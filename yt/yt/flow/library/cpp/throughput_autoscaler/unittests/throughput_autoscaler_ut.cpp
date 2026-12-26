@@ -1073,22 +1073,18 @@ TEST_F(TThroughputCommittedObservationTest, CommonMeasurementUsesEveryCurrentJob
     EXPECT_FALSE(Autoscaler_.FindTelemetry(ComputationId_)->Processed);
 }
 
-TEST_F(TThroughputCommittedObservationTest, FailureBlocksDecisionsButPreservesCommittedHistory)
+TEST_F(TThroughputCommittedObservationTest, RetryableErrorPreservesCapacityAndWarmup)
 {
     WarmUp();
     ToProto(&(*Jobs_[1]->mutable_retryable_errors())["source"], TError("Temporary input failure"));
-    Poll();
-    EXPECT_FALSE(Autoscaler_.FindTelemetry(ComputationId_)->Capacity);
-    Jobs_[1]->clear_retryable_errors();
+    Now_ += TDuration::Minutes(4);
+    Publish(0, 100);
     Poll();
     EXPECT_EQ(Autoscaler_.FindTelemetry(ComputationId_)->Capacity, 400);
     EXPECT_FALSE(Autoscaler_.FindTelemetry(ComputationId_)->WarmupReady);
-    Now_ += TDuration::Minutes(4);
-    Poll();
-    ASSERT_TRUE(Autoscaler_.FindTelemetry(ComputationId_)->Capacity);
-    EXPECT_FALSE(Autoscaler_.FindTelemetry(ComputationId_)->WarmupReady);
     EXPECT_FALSE(Autoscaler_.FindDecision(ComputationId_));
-    Publish(0, 100);
+
+    Jobs_[1]->clear_retryable_errors();
     Publish(1, 300);
     Poll();
     EXPECT_TRUE(Autoscaler_.FindTelemetry(ComputationId_)->WarmupReady);

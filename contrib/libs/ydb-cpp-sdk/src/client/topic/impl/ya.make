@@ -17,7 +17,10 @@ SRCS(
     producer.cpp
     proto_accessor.cpp
     read_session_event.cpp
+    reader_buffer_metrics.cpp
     reader_metrics.cpp
+    topic_metrics_source.cpp
+    writer_metrics.cpp
     read_session_impl.ipp
     read_session.h
     read_session.cpp

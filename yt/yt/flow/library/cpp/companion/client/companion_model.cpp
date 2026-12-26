@@ -188,6 +188,8 @@ void TInitResourceCommandArg::Register(TRegistrar registrar)
 void TUnloadResourceCommandArg::Register(TRegistrar registrar)
 {
     registrar.Parameter("incarnation_id", &TThis::IncarnationId);
+    registrar.Parameter("incarnation_generation", &TThis::IncarnationGeneration)
+        .Default();
     registrar.UnrecognizedStrategy(NYTree::EUnrecognizedStrategy::Throw);
 }
 

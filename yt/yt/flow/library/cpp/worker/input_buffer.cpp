@@ -31,7 +31,6 @@ TOfferTiming GetDefaultOfferTiming()
 IInputBufferPtr CreateInputBuffer(
     TJobId jobId,
     NFlow::TStreamLimitUsageStateMap streamLimitUsageStates,
-    NFlow::TEpochCycleTrackerPtr epochCycleTracker,
     THashMap<TStreamId, NFlow::TOfferedRateEstimatorPtr> offeredRateEstimators,
     TComputationSpecPtr computationSpec,
     TComputationId computationId,
@@ -43,7 +42,6 @@ IInputBufferPtr CreateInputBuffer(
     return New<TInputBuffer>(
         jobId,
         std::move(streamLimitUsageStates),
-        std::move(epochCycleTracker),
         std::move(offeredRateEstimators),
         std::move(computationSpec),
         std::move(computationId),

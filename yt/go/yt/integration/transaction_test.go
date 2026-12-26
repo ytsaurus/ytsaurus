@@ -201,6 +201,13 @@ func (s *Suite) TestNestedTransactions(ctx context.Context, t *testing.T, yc yt.
 	ok, err = yc.NodeExists(ctx, p, nil)
 	require.NoError(t, err)
 	require.False(t, ok)
+
+	options := &yt.StartTxOptions{TransactionOptions: &yt.TransactionOptions{TransactionID: rootTx.ID()}}
+	tx, err := yc.BeginTx(ctx, options)
+	require.NoError(t, err)
+	_, err = tx.BeginTx(ctx, options)
+	require.NoError(t, err)
+	require.Equal(t, rootTx.ID(), options.TransactionID)
 }
 
 func (s *Suite) TestExecTx_retries(ctx context.Context, t *testing.T, yc yt.Client) {
@@ -348,6 +355,7 @@ func NewDisconnectingRPCConnDialer(disconnect chan struct{}) rpcclient.Dialer {
 
 func TestTxAbortedDuringNetworkPartition(t *testing.T) {
 	env := yttest.New(t)
+	lowTimeout := yson.Duration(5 * time.Second)
 
 	for _, tc := range []struct {
 		name    string
@@ -363,7 +371,7 @@ func TestTxAbortedDuringNetworkPartition(t *testing.T) {
 				}
 				ctx := httpclient.WithRoundTripper(env.Ctx, drt)
 
-				tx, err := yc.BeginTx(ctx, nil)
+				tx, err := yc.BeginTx(ctx, &yt.StartTxOptions{Timeout: &lowTimeout})
 				require.NoError(t, err)
 
 				return tx, drt.disconnect
@@ -378,7 +386,7 @@ func TestTxAbortedDuringNetworkPartition(t *testing.T) {
 				dialer := NewDisconnectingRPCConnDialer(disconnect)
 				ctx := rpcclient.WithDialer(env.Ctx, dialer)
 
-				tx, err := yc.BeginTx(ctx, nil)
+				tx, err := yc.BeginTx(ctx, &yt.StartTxOptions{Timeout: &lowTimeout})
 				require.NoError(t, err)
 
 				return tx, disconnect

@@ -251,6 +251,26 @@ SELECT operation_id, task_id, YPathInt64(task_spec, '/gpu_limit') as gpu_limit, 
 ORDER BY gpu_limit DESC;
 ```
 
+## Названия и идентификаторы часовых поясов { #timezone_functions }
+
+Обе функции `YTTzIndex(name)` и `YTTzName(id)`  возвращают `NULL` для аргумента `NULL` и выдают ошибку при неизвестном названии или недопустимом идентификаторе.
+
+### YTTzIndex(name) { #yt_tz_index }
+Принимает название часового пояса из [реестра {{product-name}}](https://github.com/ytsaurus/ytsaurus/blob/main/library/cpp/type_info/tz/tz_gen.h) (`String`) и возвращает его идентификатор в {{product-name}} (`UInt16`).
+
+```sql
+SELECT YTTzIndex('Europe/Moscow'); -- 1
+```
+
+### YTTzName(id) { #yt_tz_name }
+Принимает идентификатор часового пояса в {{product-name}} (`UInt16`) и возвращает его название (`String`).
+
+```sql
+SELECT YTTzName(toUInt16(1)); -- 'Europe/Moscow'
+```
+
+В [режиме tuple](../../../../../user-guide/data-processing/chyt/reference/data-types.md#time-zones) (`chyt.conversion.tz_types_as_tuples = 1`) выражение `YTTzName(event_time.tz)` возвращает название часового пояса для каждого значения столбца `event_time` типа `tz_*`.
+
 ## Получение версии клики { #version_functions }
 #### Получение версии CHYT { #chyt_version }
 

@@ -6,9 +6,9 @@
 
 #include <yt/yt/server/lib/security_server/public.h>
 
-#include <yt/yt/library/profiling/producer.h>
-
 #include <yt/yt/client/api/public.h>
+
+#include <yt/yt/library/profiling/producer.h>
 
 #include <yt/yt/core/actions/public.h>
 
@@ -29,6 +29,11 @@ struct ITransactionSupervisor
     virtual TFuture<void> AbortTransaction(
         TTransactionId transactionId,
         bool force = false) = 0;
+
+    //! Defers new participating 2PCs and waits for previously admitted ones to finish.
+    virtual TFuture<void> ArmCoordinatorCommitBarrier() = 0;
+    //! Resumes deferred commits, interrupting the drain if it is still pending.
+    virtual void ReleaseCoordinatorCommitBarrier() = 0;
 
     virtual void SetDecommission(bool decommission) = 0;
 

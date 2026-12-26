@@ -47,6 +47,13 @@ import yt.environment.init_queue_agent_state as init_queue_agent_state
 ##################################################################
 
 
+class CypressProxyQueueExportMixin:
+    USE_CYPRESS_PROXY_QUEUE_EXPORT = True
+
+
+##################################################################
+
+
 class TestQueueAgent(TestQueueAgentBase):
     DELTA_QUEUE_AGENT_DYNAMIC_CONFIG = {
         "cypress_synchronizer": {
@@ -3731,6 +3738,10 @@ class TestQueueStaticExportUser(TestQueueStaticExportBase):
         self.remove_export_destination(export_dir)
 
 
+class TestQueueStaticExportUserCypressProxy(CypressProxyQueueExportMixin, TestQueueStaticExportUser):
+    pass
+
+
 # XXX(apachee): Maybe split TestQueueStaticExport in TestQueueStaticExportCommon and TestQueueStaticExportNoPortals.
 class TestQueueStaticExport(TestQueueStaticExportBase):
     NUM_TEST_PARTITIONS = 3
@@ -4718,6 +4729,47 @@ class TestQueueStaticExport(TestQueueStaticExportBase):
             "queue_agent_queue_controller_static_export_misconfiguration",
             text="Queue exporter configuration requires an \"export_period\" parameter")
 
+    # COMPAT(apachee): Ensure exports are performed by cypress proxy if and only if it is requested.
+    @authors("apachee")
+    def test_export_via_cypress_proxy(self):
+        export_via_cypress_proxy = getattr(self, "USE_CYPRESS_PROXY_QUEUE_EXPORT")
+
+        export_request_counters = [
+            profiler_factory().at_cypress_proxy(cypress_proxy).counter(
+                "rpc/server/request_count",
+                tags={"yt_service": "InternalApiService", "method": "ExportQueueIntoStaticTable"})
+            for cypress_proxy in ls("//sys/cypress_proxies")
+        ]
+
+        queue_path = self.create_queue_path()
+        export_dir = queue_path + "-export"
+
+        _, queue_id = self._create_queue(queue_path)
+
+        self._create_export_destination(export_dir, queue_id)
+
+        set(f"{queue_path}/@static_export_config", {
+            "default": {
+                "export_directory": export_dir,
+                "export_period": 1000,
+            },
+        })
+
+        insert_rows(queue_path, [{"data": "foo"}])
+        self._flush_table(queue_path)
+        wait(lambda: len(ls(export_dir)) == 1)
+
+        def get_export_request_count():
+            return sum(counter.get_delta() for counter in export_request_counters)
+
+        # NB: Sensors are exported periodically, so the request count may lag behind.
+        if export_via_cypress_proxy:
+            wait(lambda: get_export_request_count() > 0)
+        else:
+            assert get_export_request_count() == 0
+
+        self.remove_export_destination(export_dir)
+
     @authors("apachee")
     def test_export_table_name_uniqueness_invariant_violated(self):
         if getattr(self, "USE_OLD_QUEUE_EXPORTER_IMPL"):
@@ -4971,6 +5023,10 @@ class TestQueueStaticExportOldImpl(TestQueueStaticExport):
         self.remove_export_destination(export_dir_1)
         self.remove_export_destination(export_dir_2)
         self.remove_export_destination(export_dir_3)
+
+
+class TestQueueStaticExportCypressProxy(CypressProxyQueueExportMixin, TestQueueStaticExport):
+    ENABLE_MULTIDAEMON = True
 
 
 # COMPAT(apachee): Checking compatability for swithcing between queue exporter implementations
@@ -5400,6 +5456,14 @@ class TestQueueExportRowCountCheck(TestQueueStaticExportBase):
         self.remove_export_destination(export_dir)
 
 
+class TestQueueExportTaskConfigCypressProxy(CypressProxyQueueExportMixin, TestQueueExportTaskConfig):
+    ENABLE_MULTIDAEMON = True
+
+
+class TestQueueExportRowCountCheckCypressProxy(CypressProxyQueueExportMixin, TestQueueExportRowCountCheck):
+    ENABLE_MULTIDAEMON = True
+
+
 class TestQueueExportManager(TestQueueStaticExportBase):
     ENABLE_MULTIDAEMON = True
     NUM_TEST_PARTITIONS = 3
@@ -5741,6 +5805,10 @@ class TestAutomaticTrimmingWithExportsOldImpl(TestAutomaticTrimmingWithExports):
     ENABLE_MULTIDAEMON = True
 
 
+class TestAutomaticTrimmingWithExportsCypressProxy(CypressProxyQueueExportMixin, TestAutomaticTrimmingWithExports):
+    ENABLE_MULTIDAEMON = True
+
+
 class QueueStaticExportCrossCellBase(TestQueueStaticExport):
     QUEUE_PATH = None
     EXPORT_DIR = None
@@ -5793,6 +5861,10 @@ class TestQueueStaticExportPortalsOldImpl(TestQueueStaticExportOldImpl, TestQueu
     ENABLE_MULTIDAEMON = True
 
 
+class TestQueueStaticExportPortalsCypressProxy(CypressProxyQueueExportMixin, TestQueueStaticExportPortals):
+    ENABLE_MULTIDAEMON = True
+
+
 class TestQueueStaticExportSequoia(QueueStaticExportCrossCellBase):
     NUM_TEST_PARTITIONS = 8
 
@@ -5820,6 +5892,10 @@ class TestQueueStaticExportSequoia(QueueStaticExportCrossCellBase):
 class TestQueueStaticExportSequoiaOldImpl(TestQueueStaticExportOldImpl, TestQueueStaticExportSequoia):
     USE_OLD_QUEUE_EXPORTER_IMPL = True
 
+    ENABLE_MULTIDAEMON = True
+
+
+class TestQueueStaticExportSequoiaCypressProxy(CypressProxyQueueExportMixin, TestQueueStaticExportSequoia):
     ENABLE_MULTIDAEMON = True
 
 
@@ -6361,6 +6437,10 @@ class TestMultiClusterReplicatedTableObjectsTrimWithExportsOldImpl(TestMultiClus
     ENABLE_MULTIDAEMON = True
 
 
+class TestMultiClusterReplicatedTableObjectsTrimWithExportsCypressProxy(CypressProxyQueueExportMixin, TestMultiClusterReplicatedTableObjectsTrimWithExports):
+    ENABLE_MULTIDAEMON = True
+
+
 class TestControllerInfo(TestQueueAgentBase):
     ENABLE_MULTIDAEMON = True
 
@@ -6566,7 +6646,8 @@ class TestControllerInfo(TestQueueAgentBase):
         })
 
         pass_index = bad_object_orchid.get_pass_index()
-        wait(lambda: bad_object_orchid.get_pass_index() - pass_index >= 2)
+        # NB(apachee): Two delayed passes take at least 2 * CONTROLLER_DELAY_SECONDS, which is equal to the default wait timeout.
+        wait(lambda: bad_object_orchid.get_pass_index() - pass_index >= 2, timeout=3 * self.CONTROLLER_DELAY_SECONDS)
         good_object_orchid.wait_fresh_pass()
 
         min_ts = get_timestamps()[0]
@@ -7160,6 +7241,10 @@ class TestExportWithHunkStorage(TestQueueStaticExportBase):
 class TestExportWithHunkStoragePortals(TestExportWithHunkStorage):
     ENABLE_MULTIDAEMON = True
     ENABLE_TMP_PORTAL = True
+
+
+class TestExportWithHunkStorageCypressProxy(CypressProxyQueueExportMixin, TestExportWithHunkStorage):
+    ENABLE_MULTIDAEMON = True
 
 
 class TestMultiConsumerForwardCompatibility(TestQueueAgentBase):

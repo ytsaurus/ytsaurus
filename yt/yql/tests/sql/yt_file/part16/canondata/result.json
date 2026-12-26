@@ -475,9 +475,9 @@
             "uri": "https://{canondata_backend}/1871002/97f31c8231f4b7b175799459db3d9e3c1cf1a6ca/resource.tar.gz#test.test_ddl_symlink-insert_after_commit--Results_/Link.txt"
         },
         {
-            "checksum": "cf9754e9aa05e494d50f8db640fbc777",
-            "size": 731,
-            "uri": "https://{canondata_backend}/1871002/97f31c8231f4b7b175799459db3d9e3c1cf1a6ca/resource.tar.gz#test.test_ddl_symlink-insert_after_commit--Results_/Link.yqlrun.txt.attr"
+            "checksum": "b04157acd9d78c5bd1063651a548364a",
+            "size": 629,
+            "uri": "https://{canondata_backend}/1889210/9f6ef6e77111df4a9f8b03ffdc28b194b370429e/resource.tar.gz#test.TestYtFile_ddl_symlink-insert_after_commit-.test_Results_/Link.yqlrun.txt.attr"
         }
     ],
     "test.TestYtFile_distinct-distinct_count_no_gouping-default.txt.test[Debug]": [

@@ -1,5 +1,6 @@
 #include "merge_attributes.h"
 
+#include "attribute_path.h"
 #include "helpers.h"
 #include "unwrapping_consumer.h"
 
@@ -8,6 +9,7 @@
 #include <yt/yt/core/yson/yson_builder.h>
 
 #include <yt/yt/core/ypath/tokenizer.h>
+#include <yt/yt/core/ypath/trie.h>
 
 #include <yt/yt/core/ytree/convert.h>
 #include <yt/yt/core/ytree/public.h>
@@ -118,21 +120,6 @@ TYsonString NewMergeValueLists(std::vector<TAttributeValue> attributeValues, EYs
     return resultBuilder.Flush();
 }
 
-std::optional<std::tuple<TStringBuf, TStringBuf>> SplitByAsterisk(NYPath::TYPathBuf path)
-{
-    NYPath::TTokenizer tokenizer(path);
-    while (tokenizer.GetType() != NYPath::ETokenType::EndOfStream) {
-        auto prev = tokenizer.GetType();
-        auto prefix = tokenizer.GetPrefix();
-        auto next = tokenizer.Advance();
-
-        if (prev == NYPath::ETokenType::Slash && next == NYPath::ETokenType::Asterisk) {
-            return std::tuple<TStringBuf, TStringBuf>{prefix, tokenizer.GetSuffix()};
-        }
-    }
-    return std::nullopt;
-}
-
 std::vector<TAttributeValue> ExpandWildcardValueLists(
     std::vector<TAttributeValue> attributeValues,
     EYsonFormat format,
@@ -143,7 +130,7 @@ std::vector<TAttributeValue> ExpandWildcardValueLists(
     std::vector<TAttributeValue> nonWildcardAttributes;
     THashMap<NYPath::TYPath, std::vector<TAttributeValue>> attributesToExpand;
     for (auto& attributeValue : attributeValues) {
-        auto split = SplitByAsterisk(attributeValue.Path);
+        auto split = TrySplitPatternByAsterisk(attributeValue.Path);
         if (!split.has_value()) {
             nonWildcardAttributes.push_back(std::move(attributeValue));
             continue;
@@ -368,24 +355,6 @@ private:
     int IgnoringDepth_ = 0;
 };
 
-std::vector<TStringBuf> TokenizePath(const NYPath::TYPath &path)
-{
-    std::vector<TStringBuf> tokenizedPath;
-    NYPath::TTokenizer tokenizer(path);
-    tokenizer.Expect(NYPath::ETokenType::StartOfStream);
-    tokenizer.Advance();
-
-    while (tokenizer.GetType() != NYPath::ETokenType::EndOfStream) {
-        tokenizer.Expect(NYPath::ETokenType::Slash);
-        tokenizer.Advance();
-        tokenizer.Expect(NYPath::ETokenType::Literal);
-        tokenizedPath.push_back(tokenizer.GetToken());
-        tokenizer.Advance();
-    }
-
-    return tokenizedPath;
-}
-
 class TRecursiveAttributeMerger
 {
 public:
@@ -402,7 +371,7 @@ public:
         std::ranges::stable_sort(AttributeValues_, /*comparator*/ {}, /*projection*/ &TAttributeValue::Path);
         AttributePaths_.resize(AttributeValues_.size());
         for (int attributeIndex = 0; attributeIndex < std::ssize(AttributeValues_); ++attributeIndex) {
-            AttributePaths_[attributeIndex] = TokenizePath(AttributeValues_[attributeIndex].Path);
+            AttributePaths_[attributeIndex] = NYPath::TokenizeTriePath(AttributeValues_[attributeIndex].Path);
         }
     }
 

@@ -16,6 +16,10 @@ type Meta struct {
 	StreamSpecID int64
 }
 
+func (m Meta) inputStreamID() string {
+	return m.StreamID
+}
+
 // Message is an input or output message of a computation.
 type Message struct {
 	Meta
@@ -168,12 +172,12 @@ func NewYSONMessage[T any, PT ysonMessagePointer[T]](streamID string) PT {
 	return message
 }
 
-// ConvertTo decodes a message into a typed YSON value.
-func (m Message) ConvertTo(value YSONMessageValue) error {
-	if err := m.Payload.ConvertTo(value); err != nil {
+// ConvertTo decodes the payload into dst and copies the message metadata.
+func (m Message) ConvertTo(dst YSONMessageValue) error {
+	if err := m.Payload.ConvertTo(dst); err != nil {
 		return xerrors.Errorf("flow: convert message: %w", err)
 	}
-	*value.ysonMessageMeta() = m.Meta
+	*dst.ysonMessageMeta() = m.Meta
 	return nil
 }
 

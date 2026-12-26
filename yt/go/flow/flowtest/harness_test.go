@@ -236,7 +236,10 @@ func TestHarnessReportsClearedInternalState(t *testing.T) {
 		InternalStates: []string{"words"},
 	})
 	key := h.Key(Row{"word": "hello"})
+	other := h.Key(Row{"word": "world"})
 	h.PutInternalStateYSON("words", key, counterState{Count: 1})
+	h.PutInternalStateYSON("words", other, counterState{Count: 2})
+	h.PutInternalStateYSON("words", other, counterState{Count: 7})
 
 	r := h.Process(h.Timer(key, 100))
 
@@ -244,10 +247,16 @@ func TestHarnessReportsClearedInternalState(t *testing.T) {
 	require.False(t, ok)
 	require.True(t, r.InternalStateReset("words", key))
 
-	next := h.Process(h.KeyedMessage("words", key, Row{"word": "hello"}))
-	var state counterState
-	require.True(t, next.InternalStateYSON("words", key, &state))
-	require.Equal(t, int64(1), state.Count)
+	hello := h.KeyedMessage("words", key, Row{"word": "hello"})
+	world := h.KeyedMessage("words", other, Row{"word": "world"})
+	require.Equal(t, []Row{
+		{"word": "hello", "count": int64(1)},
+		{"word": "world", "count": int64(8)},
+	}, h.Process(hello, world).Rows())
+	require.Equal(t, []Row{
+		{"word": "world", "count": int64(9)},
+		{"word": "hello", "count": int64(2)},
+	}, h.Process(world, hello).Rows())
 }
 
 type timerRecorder struct {
@@ -956,6 +965,34 @@ func TestHarnessResolvesAJoinedStateByItsKeySchemaOverride(t *testing.T) {
 	r := h.Process(labelerMessage(h, "hello", 3))
 
 	require.Equal(t, []Row{{"word": "hello", "label": "greeting", "plan": "gold"}}, r.Rows())
+}
+
+func TestHarnessMatchesCompositeJoinKeysAcrossEncodings(t *testing.T) {
+	const name = "/profiles"
+	ids := flow.NewSchema(schema.Schema{Columns: []schema.Column{
+		{Name: "ids", ComplexType: schema.List{Item: schema.TypeInt64}},
+	}})
+	computation := flow.NewRowComputation("lookup", flow.RowFunc(
+		func(_ context.Context, rt flow.Runtime, msg flow.ExtendedMessage, _ flow.OutputCollector) error {
+			label, err := joinedString(rt, name, msg, "label")
+			require.NoError(t, err)
+			require.Equal(t, "hit", label)
+			return nil
+		}))
+	h := New(t, computation, Options{
+		Streams:              map[string]flow.Schema{"in": ids},
+		KeySchema:            Schema("bucket:int64"),
+		JoinedExternalStates: map[string]flow.Schema{name: Schema("label:string")},
+		JoinerKeySchemas:     map[string]flow.Schema{name: ids},
+	})
+	key := h.JoinerKey(name, Row{"ids": []byte("[1;]")})
+	h.PutJoinedExternalState(name, key, Row{"label": "hit"})
+	group := h.Key(Row{"bucket": int64(1)})
+	result := h.Process(
+		h.KeyedMessage("in", group, Row{"ids": []int64{1}}),
+		h.KeyedMessage("in", group, Row{"ids": []byte("[1;]")}),
+	)
+	require.Equal(t, Row{"label": "hit"}, result.JoinedExternalStateRow(name, key))
 }
 
 func TestHarnessIgnoresTheExpressionColumnOfAKeySchemaOverride(t *testing.T) {

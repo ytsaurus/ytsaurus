@@ -222,6 +222,12 @@ func (s *Server) runUntilShutdown(ctx context.Context, gracePeriod time.Duration
 	case <-ctx.Done():
 	}
 
+	// A resource hook may itself be waiting for its lifetime to end.
+	s.mu.Lock()
+	if s.grpcServer == grpcServer {
+		s.resources.stop()
+	}
+	s.mu.Unlock()
 	go grpcServer.GracefulStop()
 	forceStop := time.AfterFunc(gracePeriod, grpcServer.Stop)
 	defer forceStop.Stop()
@@ -260,17 +266,20 @@ func (s *Server) Stop() {
 // returns the detached gRPC server plus a function stopping the generation's
 // trackers and resources. A non-nil match detaches only if it is still the
 // current generation; nil detaches whatever is current.
-func (s *Server) detachGeneration(match *grpc.Server) (*grpc.Server, func()) {
+func (s *Server) detachGeneration(match *grpc.Server) (grpcServer *grpc.Server, stopResources func()) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
 	if match != nil && s.grpcServer != match {
 		return nil, func() {}
 	}
-	grpcServer := s.grpcServer
+	grpcServer = s.grpcServer
 	cpuTracker := s.cpuTracker
 	memoryTracker := s.memoryTracker
 	resources := s.resources
+	if resources != nil {
+		resources.stop()
+	}
 	s.grpcServer = nil
 	s.listener = nil
 	s.cpuTracker = nil
@@ -316,7 +325,7 @@ func (s *Server) Running() bool {
 	return s.running
 }
 
-func (s *Server) listen(opts ...grpc.ServerOption) (*grpc.Server, net.Listener, error) {
+func (s *Server) listen(opts ...grpc.ServerOption) (grpcServer *grpc.Server, listener net.Listener, err error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
@@ -324,13 +333,13 @@ func (s *Server) listen(opts ...grpc.ServerOption) (*grpc.Server, net.Listener, 
 		return nil, nil, xerrors.Errorf("flow: start companion server: %w", ErrServerRunning)
 	}
 
-	listener, err := net.Listen("tcp", net.JoinHostPort("::", strconv.Itoa(s.config.Port)))
+	listener, err = net.Listen("tcp", net.JoinHostPort("::", strconv.Itoa(s.config.Port)))
 	if err != nil {
 		return nil, nil, xerrors.Errorf("flow: listen on port %d: %w", s.config.Port, err)
 	}
 
 	// Rejecting a worker-accepted batch by size would make it retry forever.
-	grpcServer := grpc.NewServer(append(opts,
+	grpcServer = grpc.NewServer(append(opts,
 		grpc.MaxRecvMsgSize(math.MaxInt32),
 		grpc.MaxSendMsgSize(math.MaxInt32),
 	)...)
@@ -438,19 +447,15 @@ func (s *companionService) PutJob(
 		return nil, status.FromContextError(err).Err()
 	}
 
-	var job *Job
-	var err error
 	jobID := misc.NewGUIDFromProto(req.GetJobId())
 	requestID := misc.NewGUIDFromProto(req.GetRequestId())
+	var err error
 	s.withJobResources(ctx, jobID, func(context.Context) {
-		job, err = putJobFromProto(req)
-		if err == nil {
-			s.jobs.Put(job)
-		}
+		_, err = s.cacheJob(jobID, req.GetComputationId(), req.GetJobInfo())
 	})
 	if err != nil {
 		s.logger.Error("flow: put job failed",
-			log.String("job_id", misc.NewGUIDFromProto(req.GetJobId()).String()),
+			log.String("job_id", jobID.String()),
 			log.String("computation_id", req.GetComputationId()),
 			log.Error(err))
 		return nil, status.Errorf(codes.Internal, "flow: put job failed: %v", err)
@@ -462,7 +467,7 @@ func (s *companionService) PutJob(
 	}
 	return &companion.TRspPutJob{
 		RequestId: misc.NewProtoFromGUID(requestID),
-		JobId:     misc.NewProtoFromGUID(misc.NewGUIDFromProto(req.GetJobId())),
+		JobId:     misc.NewProtoFromGUID(jobID),
 		Metrics:   responseMetrics(0, memoryUsage),
 		Status:    companion.EResponseStatus_RS_OK.Enum(),
 	}, nil
@@ -479,94 +484,103 @@ func (s *companionService) ProcessBatch(
 		return nil, status.FromContextError(err).Err()
 	}
 
-	var data *companion.TResponseData
-	responseStatus := companion.EResponseStatus_RS_OK
-	var panicTrace []byte
 	jobID := misc.NewGUIDFromProto(req.GetJobId())
-
+	requestID := misc.NewGUIDFromProto(req.GetRequestId())
+	var outcome batchOutcome
 	var err error
 	s.withJobResources(ctx, jobID, func(ctx context.Context) {
-		err = func() (err error) {
-			defer func() {
-				if recovered := recover(); recovered != nil {
-					panicTrace = panicStack()
-					err = xerrors.Errorf("flow: computation %q panicked: %v",
-						req.GetComputationId(), recovered)
-				}
-			}()
-
-			job, ok, err := s.job(req)
-			if err != nil {
-				return err
-			}
-			if !ok {
-				responseStatus = companion.EResponseStatus_RS_JOB_NOT_FOUND
-				return nil
-			}
-
-			// A lifecycle command may advance a resource at any time, so a
-			// mismatch is reported in-band and the worker heals with a re-init.
-			lease := s.resources.acquire(job.CompanionResources())
-			if lease == nil {
-				responseStatus = companion.EResponseStatus_RS_RESOURCE_NOT_INITIALIZED
-				return nil
-			}
-			defer lease.Release()
-
-			computation, ok := s.computations[req.GetComputationId()]
-			if !ok {
-				return xerrors.Errorf("flow: computation %q is not served by this companion",
-					req.GetComputationId())
-			}
-
-			requestRuntime, batch, err := processBatchFromProto(req, job)
-			if err != nil {
-				return err
-			}
-			requestRuntime.SetResources(lease.Resources())
-
-			results, err := computation.Process(ctx, requestRuntime, batch)
-			if err != nil {
-				return err
-			}
-
-			data, err = ResponseDataToProto(requestRuntime, results)
-			return err
-		}()
+		outcome, err = s.executeBatch(ctx, jobID, requestID, req)
 	})
 	if err != nil {
 		fields := []log.Field{
-			log.String("request_id", misc.NewGUIDFromProto(req.GetRequestId()).String()),
-			log.String("job_id", misc.NewGUIDFromProto(req.GetJobId()).String()),
+			log.String("request_id", requestID.String()),
+			log.String("job_id", jobID.String()),
 			log.String("computation_id", req.GetComputationId()),
 			log.Error(err),
 		}
-		if len(panicTrace) != 0 {
-			fields = append(fields, log.String("stack_trace", string(panicTrace)))
+		if len(outcome.panicTrace) != 0 {
+			fields = append(fields, log.String("stack_trace", string(outcome.panicTrace)))
 		}
 		s.logger.Error("flow: process batch failed", fields...)
 		return nil, status.Errorf(codes.Internal, "flow: process batch failed: %v", err)
 	}
 
-	requestID := misc.NewGUIDFromProto(req.GetRequestId())
 	cpuTime := int64(0)
 	memoryUsage := int64(0)
-	if responseStatus == companion.EResponseStatus_RS_OK {
+	if outcome.status == companion.EResponseStatus_RS_OK {
 		cpuTime = s.jobs.ResponseCPUTime(jobID, requestID)
 	}
 	if s.memory != nil {
 		memoryUsage = s.memory.Usage(jobID)
-		if responseStatus == companion.EResponseStatus_RS_OK {
+		if outcome.status == companion.EResponseStatus_RS_OK {
 			memoryUsage = s.jobs.ResponseMemoryUsage(jobID, requestID, memoryUsage)
 		}
 	}
 	return &companion.TRspProcessBatch{
 		RequestId: misc.NewProtoFromGUID(requestID),
-		JobId:     misc.NewProtoFromGUID(misc.NewGUIDFromProto(req.GetJobId())),
-		Data:      data,
+		JobId:     misc.NewProtoFromGUID(jobID),
+		Data:      outcome.data,
 		Metrics:   responseMetrics(cpuTime, memoryUsage),
-		Status:    responseStatus.Enum(),
+		Status:    outcome.status.Enum(),
 	}, nil
+}
+
+// A batch reports retryable failures in status. On a panic, only panicTrace
+// accompanies the error so the RPC handler can log the stack locally.
+type batchOutcome struct {
+	data       *companion.TResponseData
+	status     companion.EResponseStatus
+	panicTrace []byte
+}
+
+func (s *companionService) executeBatch(
+	ctx context.Context,
+	jobID, requestID guid.GUID,
+	req *companion.TReqProcessBatch,
+) (outcome batchOutcome, err error) {
+	defer func() {
+		if recovered := recover(); recovered != nil {
+			outcome = batchOutcome{panicTrace: panicStack()}
+			err = xerrors.Errorf("flow: computation %q panicked: %v", req.GetComputationId(), recovered)
+		}
+	}()
+
+	job, ok, err := s.job(jobID, req)
+	if err != nil {
+		return batchOutcome{}, err
+	}
+	if !ok {
+		return batchOutcome{status: companion.EResponseStatus_RS_JOB_NOT_FOUND}, nil
+	}
+
+	// A lifecycle command may advance a resource at any time, so a
+	// mismatch is reported in-band and the worker heals with a re-init.
+	lease := s.resources.acquire(job.CompanionResources())
+	if lease == nil {
+		return batchOutcome{status: companion.EResponseStatus_RS_RESOURCE_NOT_INITIALIZED}, nil
+	}
+	defer lease.Release()
+
+	computation, ok := s.computations[req.GetComputationId()]
+	if !ok {
+		return batchOutcome{}, xerrors.Errorf("flow: computation %q is not served by this companion",
+			req.GetComputationId())
+	}
+
+	rt, batch, err := processBatchFromProto(req, job)
+	if err != nil {
+		return batchOutcome{}, xerrors.Errorf("flow: request %v of job %v: %w", requestID, jobID, err)
+	}
+	rt.SetResources(lease.Resources())
+	results, err := computation.Process(ctx, rt, batch)
+	if err != nil {
+		return batchOutcome{}, err
+	}
+	data, err := ResponseDataToProto(rt, results)
+	if err != nil {
+		return batchOutcome{}, err
+	}
+	return batchOutcome{data: data, status: companion.EResponseStatus_RS_OK}, nil
 }
 
 // RemoveJob removes a job from the registry; removal is idempotent.
@@ -638,20 +652,27 @@ func (s *companionService) GetJfr(
 	}, nil
 }
 
-func (s *companionService) job(req *companion.TReqProcessBatch) (*Job, bool, error) {
-	jobID := misc.NewGUIDFromProto(req.GetJobId())
-
+func (s *companionService) job(jobID guid.GUID, req *companion.TReqProcessBatch) (job *Job, ok bool, err error) {
 	if req.GetJobInfo() == nil {
-		job, ok := s.jobs.Get(jobID)
+		job, ok = s.jobs.Get(jobID)
 		return job, ok, nil
 	}
 
-	job, err := jobFromProto(jobID, req.GetComputationId(), req.GetJobInfo())
+	job, err = s.cacheJob(jobID, req.GetComputationId(), req.GetJobInfo())
+	return job, err == nil, err
+}
+
+func (s *companionService) cacheJob(
+	jobID guid.GUID,
+	computationID string,
+	info *companion.TJobInfo,
+) (*Job, error) {
+	job, err := jobFromProto(jobID, computationID, info)
 	if err != nil {
-		return nil, false, err
+		return nil, err
 	}
 	s.jobs.Put(job)
-	return job, true, nil
+	return job, nil
 }
 
 func (s *companionService) withJobResources(

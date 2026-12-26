@@ -1311,7 +1311,6 @@ protected:
         InputBuffer_ = CreateInputBuffer(
             DestinationJobId_,
             {{DefaultStreamId, limitState}},
-            /*epochCycleTracker*/ nullptr,
             /*offeredRateEstimators*/ {},
             computationSpec,
             ComputationId_,

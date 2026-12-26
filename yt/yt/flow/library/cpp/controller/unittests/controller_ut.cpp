@@ -558,9 +558,8 @@ public:
         EXPECT_CALL(*authenticator, CreateYTControllerRpcAuthenticator())
             .WillRepeatedly(Return(nullptr));
 
-        // Every committed scheduling iteration reports the end of leader recovery, carrying the
-        // epoch it read when it started leading; the fixture is strict, so both calls need an
-        // expectation even though no test asserts on them.
+        // Every committed scheduling iteration reports the end of recovery with the epoch
+        // captured at leadership start. The strict mock needs expectations for both calls.
         EXPECT_CALL(*YTConnector, GetLeadershipEpoch())
             .WillRepeatedly(Return(0));
         EXPECT_CALL(*YTConnector, OnLeaderRecoveryFinished(_))
@@ -2723,6 +2722,60 @@ TEST_F(TControllerTest, BrokenSpecsCanBeViewedWithoutFlowView)
 
 ////////////////////////////////////////////////////////////////////////////////
 
+TEST_F(TControllerTest, DynamicSpecAdvancesEpochPastNewerStateAndSurvivesRecovery)
+{
+    ControllerConfig->WarmUpTime = TDuration::Zero();
+    ControllerConfig->SchedulerPeriod = TDuration::MilliSeconds(10);
+    SeedPersistedSpec("{failure_handler={enabled=%true;};}");
+    const auto& state = PersistedStateManagerLocalState;
+    const auto previous = state->FlowView->State->ExecutionSpec;
+    previous->ExtendedPipelineSpec->TrySetValue(BuildExtendedPipelineSpec(state->Spec->GetValue()), TestStateVersionProvider);
+    SeedPersistedDynamicSpec("{target_state=stopped;}");
+    ASSERT_TRUE(state->DynamicSpec->TrySetValue(
+        ConvertTo<TDynamicPipelineSpecPtr>(TYsonStringBuf("{target_state=stopped;message_distributor={offer_recalculation_period_multiplier=7;};}")),
+        TestStateVersionProvider));
+    SetPersistedPipelineState(EPipelineState::Stopped);
+    const auto dynamicVersion = state->DynamicSpec->GetVersion();
+    ASSERT_LT(previous->DynamicPipelineSpec->GetVersion(), dynamicVersion);
+    ASSERT_LT(dynamicVersion, previous->PipelineState->GetVersion());
+    Prepare();
+
+    EXPECT_CALL(*YTConnector, GetLeadershipEpoch())
+        .WillOnce(Return(1))
+        .WillOnce(Return(2));
+    auto expectRecovery = [&] (ui64 epoch) {
+        auto recovered = NewPromise<void>();
+        EXPECT_CALL(*YTConnector, OnLeaderRecoveryFinished(epoch))
+            .WillRepeatedly([recovered] (ui64) {
+                recovered.TrySet();
+            });
+        return recovered.ToFuture();
+    };
+    auto firstRecovery = expectRecovery(1);
+    auto secondRecovery = expectRecovery(2);
+
+    ExecuteViaControlQueue([&] {
+        auto runLeader = [&] (const TFuture<void>& recovery) {
+            StartLeading();
+            auto stopLeading = Finally([&] {
+                StopLeading();
+            });
+            WaitFor(recovery.WithTimeout(TDuration::Seconds(30)))
+                .ThrowOnError();
+            return Controller->GetFlowViewKeeper()->GetFlowView()->State->ExecutionSpec;
+        };
+
+        auto applied = runLeader(firstRecovery);
+        EXPECT_EQ(applied->DynamicPipelineSpec->GetVersion(), dynamicVersion);
+        EXPECT_EQ(applied->PipelineState->GetVersion(), previous->PipelineState->GetVersion());
+        EXPECT_EQ(applied->Layout->GetVersion(), previous->Layout->GetVersion());
+        EXPECT_GT(applied->GetEpoch(), previous->GetEpoch());
+
+        auto recovered = runLeader(secondRecovery);
+        EXPECT_EQ(recovered->GetEpoch(), applied->GetEpoch());
+    });
+}
+
 TEST_F(TControllerTest, DynamicSpecPatchZeroDiffIsRefreshedOnRecovery)
 {
     ControllerConfig->WarmUpTime = TDuration::Zero();
@@ -4070,7 +4123,10 @@ TEST_F(TControllerTest, PausePublishesEmptyResourceLayoutWithoutWorkerAcknowledg
         while (current()->ExecutionSpec->PipelineState->GetValue() != EPipelineState::Paused && TInstant::Now() < deadline) {
             TDelayedExecutor::WaitForDuration(TDuration::MilliSeconds(10));
         }
-        EXPECT_EQ(current()->ExecutionSpec->PipelineState->GetValue(), EPipelineState::Paused);
+
+        auto executionSpec = current()->ExecutionSpec;
+        EXPECT_EQ(executionSpec->PipelineState->GetValue(), EPipelineState::Paused);
+        EXPECT_EQ(executionSpec->ExecutionConfigVersion, executionSpec->PipelineState->GetVersion());
         EXPECT_EQ(current()->ExecutionSpec->Layout->ResourceInstances.size(), 0u);
         EXPECT_EQ(current()->ExecutionSpec->Layout->Jobs.size(), 0u);
         EXPECT_EQ(current()->ExecutionSpec->Layout->WorkerSpecs.size(), 0u);

@@ -19,7 +19,7 @@ struct TJobStreamLimitUsageStates
 {
     TStreamLimitUsageStateMap Input;
     TStreamLimitUsageStateMap Output;
-    NFlow::TEpochCycleTrackerPtr InputEpochCycleTracker;
+    TBufferIOTrackerPtr IOTracker;
     THashMap<TStreamId, NFlow::TOfferedRateEstimatorPtr> InputOfferedRateEstimators;
 };
 
@@ -48,10 +48,15 @@ struct TBufferStreamDiagnostics
     double MeasuredDemand{};
     //! The controller's 1-day speed per partition.
     double BaselineDemand{};
-    //! Output side: produced over consumed inflated rate and its product with the
-    //! job's stable input demand (the fast path).
+    //! Ratio for a single observed input, or zero when there is no unique ratio.
     double IORatio{};
     double FastPathDemand{};
+    double ProjectedRate{};
+    double SupportedBytes{};
+    double ProductionRate{};
+    double ShortTermBytes{};
+    double StructuralBytes{};
+    double ProjectedBytes{};
     double OfferedRate{};
     //! Maximum of completed drain bucket rates.
     std::optional<double> MaxDrainRate;
@@ -66,7 +71,7 @@ struct TBufferStreamDiagnostics
     double SeedDemand{};
     double Demand{};
     double SmoothedDemand{};
-    double EpochCycleSeconds{};
+    double BatchSeconds{};
     double MaxDurationSeconds{};
     bool AutomaticDurationApplied{};
     std::optional<double> OverrideLimit;
@@ -132,8 +137,6 @@ struct TJobBufferDiagnostics
     : public NYTree::TYsonStructLite
 {
     TComputationId ComputationId;
-    std::optional<double> MedianEpochCycleSeconds;
-    double SmoothedEpochCycleSeconds{};
     double InputDemand{};
     double InputInflatedRate{};
     THashMap<TStreamId, TBufferStreamDiagnostics> InputStreams;

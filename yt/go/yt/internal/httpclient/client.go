@@ -17,10 +17,10 @@ import (
 	"github.com/opentracing/opentracing-go"
 
 	"go.ytsaurus.tech/library/go/blockcodecs"
-	_ "go.ytsaurus.tech/library/go/blockcodecs/all"
 	"go.ytsaurus.tech/library/go/core/log"
 	"go.ytsaurus.tech/library/go/core/log/ctxlog"
 	"go.ytsaurus.tech/library/go/core/xerrors"
+	"go.ytsaurus.tech/yt/go/ypath"
 	"go.ytsaurus.tech/yt/go/yson"
 	"go.ytsaurus.tech/yt/go/yt"
 	"go.ytsaurus.tech/yt/go/yt/internal"
@@ -438,15 +438,14 @@ func (c *httpClient) doInTx(ctx context.Context, call *internal.Call) (res *inte
 		panic("doInTx: params has no TransactionOptions()")
 	}
 
-	var txOpts yt.TransactionOptions
-	if *params.TransactionOptions() != nil {
-		txOpts = **params.TransactionOptions()
-	}
+	// The command puts its own transaction into params, but a retry must start from the same parent.
+	parent := *params.TransactionOptions()
+	defer func() { *params.TransactionOptions() = parent }()
 
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 
-	tx, err := c.BeginTx(ctx, &yt.StartTxOptions{TransactionOptions: &txOpts})
+	tx, err := c.BeginTx(ctx, &yt.StartTxOptions{TransactionOptions: parent})
 	if err != nil {
 		return nil, err
 	}
@@ -455,6 +454,7 @@ func (c *httpClient) doInTx(ctx context.Context, call *internal.Call) (res *inte
 	commandCall.DisableRetries = true
 	res, err = tx.(*internal.TxInterceptor).Invoke(ctx, &commandCall)
 	if err != nil {
+		_ = tx.Abort()
 		return
 	}
 
@@ -574,19 +574,12 @@ func (c *httpClient) doWrite(ctx context.Context, call *internal.Call) (w io.Wri
 		case yt.ClientCodecGZIP, yt.ClientCodecNone:
 			// do nothing
 		default:
-			block, ok := c.config.GetClientCompressionCodec().BlockCodec()
-			if !ok {
-				err = fmt.Errorf("unsupported compression codec %d", c.config.GetClientCompressionCodec())
-				return
+			codec, err := findRequestCodec(c.config.GetClientCompressionCodec())
+			if err != nil {
+				return nil, err
 			}
 
-			codec := blockcodecs.FindCodecByName(block)
-			if codec == nil {
-				err = fmt.Errorf("unsupported compression codec %q", block)
-				return
-			}
-
-			encoder := blockcodecs.NewEncoder(hw.w, codec)
+			encoder := blockcodecs.NewEncoderBuffer(hw.w, codec, c.config.GetCompressionBlockSize())
 			hw.w = encoder
 			hw.c = &compressorCloser{enc: encoder, pw: pw}
 		}
@@ -755,6 +748,15 @@ func (c *httpClient) AttachTx(ctx context.Context, txID yt.TxID, options *yt.Att
 	return internal.AttachTx(ctx, c.Encoder, c.log, c.stop, c.config, txID, options)
 }
 
+func (c *httpClient) Concatenate(
+	ctx context.Context,
+	sources []ypath.YPath,
+	destination ypath.YPath,
+	options *yt.ConcatenateOptions,
+) (err error) {
+	return internal.Concatenate(ctx, &c.Encoder, c.BeginTx, sources, destination, options)
+}
+
 func (c *httpClient) Stop() {
 	c.stop.Stop()
 	c.httpClient.CloseIdleConnections()
@@ -829,6 +831,11 @@ func BuildHTTPClient(c *yt.Config) (*http.Client, error) {
 
 func NewHTTPClient(c *yt.Config) (yt.Client, error) {
 	var client httpClient
+
+	if c.CompressionBlockSize < 0 || c.CompressionBlockSize > yt.MaxCompressionBlockSize {
+		return nil, xerrors.Errorf("compression block size %d is out of range [0, %d]",
+			c.CompressionBlockSize, yt.MaxCompressionBlockSize)
+	}
 
 	clusterURL, err := c.GetClusterURL()
 	if err != nil {

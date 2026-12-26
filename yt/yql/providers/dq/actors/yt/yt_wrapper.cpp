@@ -10,6 +10,8 @@
 #include <yt/yt/client/api/rpc_proxy/config.h>
 #include <yt/yt/client/api/rpc_proxy/connection.h>
 
+#include <yt/yt/core/crypto/crypto.h>
+
 #include <yt/yt/core/ytree/convert.h>
 
 #include <library/cpp/yt/string/guid.h>
@@ -240,7 +242,7 @@ namespace NYql {
             }
 
             TFileOutput output(localPath);
-            MD5 md5;
+            NCrypto::TMD5Hasher md5;
             i64 bytesDownloaded = 0;
 
             auto formatDownloadProgress = [&](i64 downloaded) {
@@ -277,8 +279,7 @@ namespace NYql {
                             << remotePath << ": " << formatDownloadProgress(bytesDownloaded);
                     }
 
-                    char digestBuf[33];
-                    const TString computedDigest{md5.End(digestBuf)};
+                    const auto computedDigest = md5.GetHexDigestLowerCase();
 
                     if (computedDigest == digest) {
                         YQL_CLOG(INFO, ProviderDq) << "ReadFile complete: "
@@ -298,7 +299,7 @@ namespace NYql {
                         << " bytes";
                 }
 
-                md5.Update(blob.Begin(), blob.Size());
+                md5.Append(blob);
                 output.Write(blob.Begin(), blob.Size());
                 bytesDownloaded += blob.Size();
 

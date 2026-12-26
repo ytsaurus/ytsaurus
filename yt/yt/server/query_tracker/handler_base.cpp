@@ -255,23 +255,32 @@ std::pair<ITransactionPtr, TActiveQuery> TQueryHandlerBase::StartIncarnationTran
     return {transaction, *optionalRecords[0]};
 }
 
-void TQueryHandlerBase::OnProgress(TYsonString progress)
+void TQueryHandlerBase::OnProgress(TYsonString progress, std::optional<TError> issues)
 {
     YT_TLOG_DEBUG("Query progress received")
-        .With("ProgressBytes", progress.AsStringBuf().size());
+        .With("ProgressBytes", progress.AsStringBuf().size())
+        .With("HasIssues", issues.has_value());
 
     auto guard = Guard(ProgressSpinLock_);
     std::swap(Progress_, progress);
+    if (issues) {
+        Issues_ = std::move(issues);
+    }
     ProgressVersion_++;
 }
 
-void TQueryHandlerBase::OnQueryFailed(const TError& error)
+void TQueryHandlerBase::OnQueryFailed(const TError& error, std::optional<TError> issues)
 {
     YT_TLOG_INFO("Query failed")
         .With(error);
 
+    if (!issues) {
+        auto guard = Guard(ProgressSpinLock_);
+        issues = Issues_ ? error.With(*Issues_) : error;
+    }
+
     while (true) {
-        if (TryWriteQueryState(EQueryState::Failing, EQueryState::Running, error, {})) {
+        if (TryWriteQueryState(EQueryState::Failing, EQueryState::Running, error, {}, issues)) {
             break;
         }
         TDelayedExecutor::WaitForDuration(Config_->QueryStateWriteBackoff);
@@ -283,7 +292,7 @@ void TQueryHandlerBase::OnQueryStarted()
     YT_TLOG_INFO("Query started");
 
     while (true) {
-        if (TryWriteQueryState(EQueryState::Running, EQueryState::Pending, {}, {})) {
+        if (TryWriteQueryState(EQueryState::Running, EQueryState::Pending, {}, {}, std::nullopt)) {
             break;
         }
         TDelayedExecutor::WaitForDuration(Config_->QueryStateWriteBackoff);
@@ -301,7 +310,7 @@ void TQueryHandlerBase::OnQueryThrottled()
     YT_TLOG_INFO("Query throttled");
 
     while (true) {
-        if (TryWriteQueryState(EQueryState::Pending, EQueryState::Running, {}, {})) {
+        if (TryWriteQueryState(EQueryState::Pending, EQueryState::Running, {}, {}, std::nullopt)) {
             break;
         }
         TDelayedExecutor::WaitForDuration(Config_->QueryStateWriteBackoff);
@@ -331,10 +340,12 @@ void TQueryHandlerBase::OnQueryCompleted(const std::vector<TErrorOr<TRowset>>& r
             results.push_back({.WireRowset = static_cast<TError>(rowsetOrError)});
         }
     }
-    OnQueryCompletedWire(results);
+    OnQueryCompletedWire(results, std::nullopt);
 }
 
-void TQueryHandlerBase::OnQueryCompletedWire(const std::vector<TQueryResultData>& results)
+void TQueryHandlerBase::OnQueryCompletedWire(
+    const std::vector<TQueryResultData>& results,
+    std::optional<TError> issues)
 {
     YT_TLOG_INFO("Query completed")
         .With("ResultCount", results.size());
@@ -352,7 +363,7 @@ void TQueryHandlerBase::OnQueryCompletedWire(const std::vector<TQueryResultData>
     }
 
     while (true) {
-        if (TryWriteQueryState(EQueryState::Completing, EQueryState::Running, {}, results)) {
+        if (TryWriteQueryState(EQueryState::Completing, EQueryState::Running, {}, results, issues)) {
             break;
         }
         TDelayedExecutor::WaitForDuration(Config_->QueryStateWriteBackoff);
@@ -374,6 +385,7 @@ void TQueryHandlerBase::WriteProgress()
 bool TQueryHandlerBase::TryWriteProgress()
 {
     TYsonString progress;
+    std::optional<TError> issues;
     int progressVersion;
     {
         auto guard = Guard(ProgressSpinLock_);
@@ -381,6 +393,7 @@ bool TQueryHandlerBase::TryWriteProgress()
             return true;
         }
         progress = Progress_;
+        issues = Issues_;
         progressVersion = ProgressVersion_;
     }
 
@@ -394,6 +407,9 @@ bool TQueryHandlerBase::TryWriteProgress()
                 .Key = {.QueryId = QueryId_},
                 .Progress = Compress(progress.ToString(), MaxDyntableStringSize),
             };
+            if (issues) {
+                newRecord.Issues = std::move(*issues);
+            }
             std::vector newRows{
                 newRecord.ToUnversionedRow(rowBuffer, TActiveQueryDescriptor::Get()->GetPartialIdMapping()),
             };
@@ -434,7 +450,8 @@ bool TQueryHandlerBase::TryWriteQueryState(
     EQueryState state,
     EQueryState previousState,
     const TError& error,
-    const std::vector<TQueryResultData>& results)
+    const std::vector<TQueryResultData>& results,
+    std::optional<TError> issues)
 {
     try {
         YT_TLOG_INFO("Writing query state")
@@ -447,12 +464,19 @@ bool TQueryHandlerBase::TryWriteQueryState(
         auto now = TInstant::Now();
         auto rowBuffer = New<TRowBuffer>();
         {
+            if (!issues) {
+                auto guard = Guard(ProgressSpinLock_);
+                issues = Issues_;
+            }
             TActiveQueryPartial newRecord{
                 .Key = {.QueryId = QueryId_},
                 .State = state,
                 .Progress = Compress(Progress_.ToString(), MaxDyntableStringSize),
                 .Error = error,
             };
+            if (issues) {
+                newRecord.Issues = std::move(*issues);
+            }
             if (state == EQueryState::Completing || state == EQueryState::Failing) {
                 newRecord.FinishTime = now;
                 newRecord.ResultCount = results.size();

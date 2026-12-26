@@ -8,14 +8,14 @@ from yt_commands import (
     get, set,
     copy, remove, exists, create_account, create_user, create_proxy_role, make_ace, start_transaction, commit_transaction, ping_transaction,
     create_access_control_object_namespace, create_access_control_object,
-    insert_rows, select_rows,
+    insert_rows, select_rows, create_table_replica, sync_enable_table_replica,
     lookup_rows, get_tablet_infos, alter_table, explain_query, read_file, write_file,
     read_table, write_table, map,
     map_reduce, sort, dump_job_context, sync_create_cells,
     sync_mount_table, sync_unmount_table, update_op_parameters, set_node_banned,
     get_cell_leader_address, update_nodes_dynamic_config,
     set_account_disk_space_limit, create_dynamic_table, execute_command, Operation, raises_yt_error,
-    issue_token, discover_proxies, get_driver, create_table_replica, sync_enable_table_replica)
+    issue_token, discover_proxies, get_driver)
 
 from yt_helpers import write_log_barrier, read_structured_log, read_structured_log_single_entry, profiler_factory
 
@@ -1835,3 +1835,272 @@ class TestRpcProxySignaturesKeyRotation(TestRpcProxySignaturesBase):
 
         set("//sys/rpc_proxies/@config", {})
         wait(lambda: frozenset(ls(owner_path)) != static_keys)
+
+
+##################################################################
+
+
+class TestRpcProxyRemoteClusterDynamicConfig(YTEnvSetup):
+    DRIVER_BACKEND = "rpc"
+    ENABLE_RPC_PROXY = True
+
+    NUM_RPC_PROXIES = 1
+    NUM_REMOTE_CLUSTERS = 1
+
+    REMOTE_CLUSTER_NAME = "remote_0"
+
+    DELTA_RPC_PROXY_CONFIG = {
+        "cluster_connection": {
+            "cluster_directory_synchronizer": {
+                "sync_period": 100,
+            },
+        },
+    }
+
+    def setup_method(self, method):
+        super().setup_method(method)
+        self._original_clusters = get("//sys/clusters")
+
+    def teardown_method(self, method):
+        try:
+            set("//sys/clusters", self._original_clusters)
+        finally:
+            super().teardown_method(method)
+
+    def _get_cluster_orchid(self):
+        proxy_name = ls("//sys/rpc_proxies")[0]
+        cluster_directory_orchid = (
+            f"//sys/rpc_proxies/{proxy_name}/orchid/cluster_directory"
+        )
+        cluster_orchid = (
+            f"{cluster_directory_orchid}/clusters/{self.REMOTE_CLUSTER_NAME}"
+        )
+        return proxy_name, cluster_directory_orchid, cluster_orchid
+
+    def _set_patch_rules(self, rules):
+        config = get("//sys/rpc_proxies/@config")
+        if rules is not None:
+            config["remote_cluster_connection_patches"] = rules
+        else:
+            config.pop("remote_cluster_connection_patches", None)
+        set("//sys/rpc_proxies/@config", config)
+
+    def _set_patch(self, patch, cluster_regex=None):
+        rules = None if patch is None else [{
+            "cluster_regex": cluster_regex or self.REMOTE_CLUSTER_NAME,
+            "patch": patch,
+        }]
+        self._set_patch_rules(rules)
+
+    @authors("ifsmirnov")
+    def test_remote_cluster_connection_dynamic_config_errors(self):
+        proxy_name, cluster_directory_orchid, cluster_orchid = self._get_cluster_orchid()
+        option = "max_rows_per_transaction"
+        effective_option_path = f"{cluster_orchid}/dynamic_config/{option}"
+        patch_layer_path = f"{cluster_orchid}/config_layers/dynamic_config_patch"
+        patch_state_path = (
+            f"{cluster_directory_orchid}/dynamic_config_patches/{self.REMOTE_CLUSTER_NAME}"
+        )
+        dynamic_config_errors_path = (
+            f"//sys/rpc_proxies/{proxy_name}/orchid/dynamic_config_manager/errors"
+        )
+
+        wait(lambda: exists(effective_option_path), ignore_exceptions=True)
+        raw_value = get(effective_option_path)
+
+        first_value = raw_value + 1
+        second_value = raw_value + 2
+        self._set_patch_rules([
+            {"cluster_regex": "remote_.*", "patch": {option: first_value}},
+            {"cluster_regex": self.REMOTE_CLUSTER_NAME, "patch": {option: second_value}},
+            {"cluster_regex": "remote", "patch": {option: raw_value + 3}},
+        ])
+        wait(lambda: get(effective_option_path) == second_value)
+        wait(
+            lambda: get(f"{patch_state_path}/patch/{option}") == second_value,
+            ignore_exceptions=True,
+        )
+        assert get(f"{patch_layer_path}/{option}") == second_value
+        assert get(f"{patch_state_path}/applied")
+        assert not exists(f"{patch_state_path}/unrecognized_options")
+
+        self._set_patch({option: first_value}, cluster_regex="[")
+        wait(lambda: get(dynamic_config_errors_path))
+        assert get(effective_option_path) == second_value
+
+        self._set_patch({"tvm_id": 1}, cluster_regex="no_such_cluster")
+        wait(lambda: "TVM ID" in str(get(dynamic_config_errors_path)))
+        assert get(effective_option_path) == second_value
+
+        self._set_patch({option: 0})
+        wait(
+            lambda: option in str(get(f"{patch_state_path}/error")),
+            ignore_exceptions=True,
+        )
+        wait(lambda: not get(dynamic_config_errors_path))
+        assert get(effective_option_path) == second_value
+        assert get(f"{patch_state_path}/patch/{option}") == 0
+        assert not get(f"{patch_state_path}/applied")
+        assert not exists(f"{patch_state_path}/unrecognized_options")
+
+        unrecognized_option = "unrecognized_option_for_test"
+        self._set_patch({unrecognized_option: 42})
+        wait(lambda: get(effective_option_path) == raw_value)
+        wait(lambda: not get(dynamic_config_errors_path))
+        wait(
+            lambda: get(f"{patch_state_path}/unrecognized_options/{unrecognized_option}") == 42,
+            ignore_exceptions=True,
+        )
+        assert get(f"{patch_state_path}/applied")
+        assert not exists(f"{patch_state_path}/error")
+
+        self._set_patch(None)
+        wait(lambda: not exists(patch_state_path))
+        assert get(patch_layer_path) == {}
+
+    @authors("ifsmirnov")
+    def test_remote_cluster_connection_dynamic_config_failed_update_is_local_to_cluster(self):
+        proxy_name, directory_orchid, cluster_orchid = self._get_cluster_orchid()
+        option = "max_rows_per_transaction"
+        source_path = f"//sys/clusters/{self.REMOTE_CLUSTER_NAME}"
+        effective_option_path = f"{cluster_orchid}/dynamic_config/{option}"
+        patch_state_path = f"{directory_orchid}/dynamic_config_patches/{self.REMOTE_CLUSTER_NAME}"
+        manager_path = f"//sys/rpc_proxies/{proxy_name}/orchid/dynamic_config_manager"
+        rules_path = f"{manager_path}/applied_config/remote_cluster_connection_patches"
+        primary = self.get_cluster_name(0)
+        primary_option_path = f"{directory_orchid}/clusters/{primary}/dynamic_config/{option}"
+
+        self._set_patch_rules([])
+        wait(lambda: get(rules_path) == [], ignore_exceptions=True)
+        wait(lambda: exists(effective_option_path) and exists(primary_option_path))
+        primary_value = get(primary_option_path)
+        remote_value = get(effective_option_path) + 1
+        rules = [
+            {"cluster_regex": primary, "patch": {option: primary_value + 1}},
+            {"cluster_regex": self.REMOTE_CLUSTER_NAME, "patch": {option: 0}},
+        ]
+
+        remove(source_path, recursive=True)
+        wait(lambda: not exists(effective_option_path))
+        self._set_patch_rules(rules)
+        wait(lambda: get(rules_path) == rules)
+        wait(lambda: get(primary_option_path) == primary_value + 1)
+
+        set(source_path, {**self._original_clusters[self.REMOTE_CLUSTER_NAME], option: remote_value})
+        wait(lambda: get(effective_option_path) == remote_value, ignore_exceptions=True)
+        wait(
+            lambda: option in str(get(f"{patch_state_path}/error")),
+            ignore_exceptions=True,
+        )
+        assert not get(f"{patch_state_path}/applied")
+        assert not get(f"{manager_path}/errors")
+
+        # The manager accepts a new rule set even while one connection still fails.
+        rules[0]["patch"][option] += 1
+        rules[1]["patch"] = {
+            option: 3,
+            "table_mount_cache": {"expire_after_successful_update_time": 1000, "refresh_time": 2000},
+        }
+        self._set_patch_rules(rules)
+        wait(lambda: get(rules_path) == rules)
+        wait(lambda: get(primary_option_path) == primary_value + 2)
+        wait(lambda: "refresh_time" in str(get(f"{patch_state_path}/error")))
+        assert get(effective_option_path) == remote_value
+        assert not get(f"{manager_path}/errors")
+        assert not get(f"{patch_state_path}/applied")
+
+        self._set_patch_rules([])
+        wait(lambda: not exists(patch_state_path))
+        wait(lambda: get(primary_option_path) == primary_value)
+        assert get(effective_option_path) == remote_value
+
+    @authors("ifsmirnov")
+    def test_remote_cluster_connection_dynamic_config_is_applied(self):
+        _, _, cluster_orchid = self._get_cluster_orchid()
+        option = "max_rows_per_transaction"
+        source_option_path = f"//sys/clusters/{self.REMOTE_CLUSTER_NAME}/{option}"
+        effective_option_path = f"{cluster_orchid}/dynamic_config/{option}"
+        wait(lambda: exists(effective_option_path), ignore_exceptions=True)
+        assert get(effective_option_path) > 5
+
+        remote_driver = get_driver(cluster=self.REMOTE_CLUSTER_NAME)
+        sync_create_cells(1)
+        sync_create_cells(1, driver=remote_driver)
+
+        schema = [
+            {"name": "key", "type": "int64", "sort_order": "ascending"},
+            {"name": "value", "type": "string"},
+        ]
+        replicated_table_path = "//tmp/replicated_table"
+        replica_table_path = "//tmp/replica_table"
+        create(
+            "replicated_table",
+            replicated_table_path,
+            attributes={
+                "dynamic": True,
+                "enable_replication_logging": True,
+                "schema": schema,
+            },
+        )
+        sync_mount_table(replicated_table_path)
+        replica_id = create_table_replica(
+            replicated_table_path,
+            self.REMOTE_CLUSTER_NAME,
+            replica_table_path,
+            attributes={"mode": "sync"},
+        )
+        create(
+            "table",
+            replica_table_path,
+            attributes={
+                "dynamic": True,
+                "schema": schema,
+                "upstream_replica_id": replica_id,
+            },
+            driver=remote_driver,
+        )
+        sync_mount_table(replica_table_path, driver=remote_driver)
+        sync_enable_table_replica(replica_id)
+
+        def wait_for_write(row_count, expected_success):
+            rows = [{"key": key, "value": str(key)} for key in range(row_count)]
+
+            def attempt():
+                try:
+                    insert_rows(replicated_table_path, rows)
+                    return expected_success
+                except YtError as error:
+                    if "Transaction affects too many rows in tablet" not in str(error):
+                        raise
+                    return not expected_success
+
+            wait(attempt, ignore_exceptions=True)
+
+        wait_for_write(5, expected_success=True)
+
+        self._set_patch({option: 3}, cluster_regex="remote_.*")
+        wait(lambda: get(effective_option_path) == 3)
+        wait_for_write(4, expected_success=False)
+
+        with Restarter(self.Env, RPC_PROXIES_SERVICE):
+            pass
+
+        wait(lambda: get(effective_option_path) == 3, ignore_exceptions=True)
+        wait_for_write(4, expected_success=False)
+
+        updated_source_value = 4
+        set(source_option_path, updated_source_value)
+
+        def check_replaced_connection():
+            cluster = get(cluster_orchid)
+            if cluster["config_layers"]["cluster_directory"].get(option) != updated_source_value:
+                return False
+            assert cluster["dynamic_config"][option] == 3
+            assert cluster["config_layers"]["dynamic_config_patch"][option] == 3
+            return True
+
+        wait(check_replaced_connection)
+        self._set_patch(None)
+        wait(lambda: get(effective_option_path) == updated_source_value)
+        wait_for_write(4, expected_success=True)
+        wait_for_write(5, expected_success=False)

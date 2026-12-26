@@ -157,6 +157,12 @@ class TBaseOptimizationChecker
     : public TBaseAstVisitor<bool, TBaseOptimizationChecker>
 {
 public:
+    bool OnQuery(TQueryExpressionPtr /*queryExpr*/)
+    {
+        // TODO(dgolear): Check correlated references in the nested scope before eliminating the joined table.
+        return false;
+    }
+
     virtual bool OnLiteral(TLiteralExpressionPtr /*literalExpr*/)
     {
         return true;

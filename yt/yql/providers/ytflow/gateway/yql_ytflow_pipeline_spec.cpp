@@ -1,5 +1,6 @@
 #include "yql_ytflow_pipeline_spec.h"
 #include "yql_ytflow_mkql_compiler.h"
+#include "yql_ytflow_prepare_common.h"
 #include "yql_ytflow_schema.h"
 #include "yql_ytflow_utils.h"
 
@@ -525,11 +526,15 @@ void ProcessSource(
         parameters->AddChild(
             "queue_path", NYT::NYTree::ConvertToNode(queueRichPath));
 
-        auto consumerRichPath = MakeYtConsumerRichPath(
-            *config,
-            configClusters,
-            ytQueueSourceSettings.GetConsumerPath());
-
+        NYT::NYPath::TRichYPath consumerRichPath;
+        if (ctx.RunOptions.IsResultRun()) {
+            consumerRichPath = NYT::NYPath::TRichYPath(CanonizeYtPath(
+                NPrepare::NPrivate::GetResultConsumerPath(ctx.RunOptions), *config));
+            consumerRichPath.SetCluster(ResolvePipelineClusterName(*config, configClusters));
+        } else {
+            consumerRichPath = MakeYtConsumerRichPath(
+                *config, configClusters, ytQueueSourceSettings.GetConsumerPath());
+        }
         parameters->AddChild(
             "consumer_path", NYT::NYTree::ConvertToNode(consumerRichPath));
 
@@ -553,7 +558,9 @@ void ProcessSource(
         NProto::TPQSourceMessage pqSourceMessage;
         settings.UnpackTo(&pqSourceMessage);
 
-        auto consumerPath = ResolveLogbrokerConsumerPath(*config, pqSourceMessage.GetConsumerPath());
+        auto consumerPath = ctx.RunOptions.IsResultRun()
+            ? NPrepare::NPrivate::GetResultLogbrokerConsumerPath(ctx.RunOptions)
+            : ResolveLogbrokerConsumerPath(*config, pqSourceMessage.GetConsumerPath());
 
         auto& parameters = sourceSpec->Parameters;
 
@@ -903,6 +910,43 @@ void ProcessSink(
     }
     computationSpec->Sinks.emplace(NYT::NFlow::TSinkId(streamName), std::move(sinkSpec));
 
+    AddOutputStream(
+        streamName,
+        sink.Output().OutputIndex().StringValue(),
+        std::move(streamSpec),
+        computationSpec,
+        pipelineSpec,
+        outputIndicesByOutputStreamId);
+}
+
+void ProcessResultSink(
+    TYtflowResultSink sink,
+    NYT::NFlow::TComputationSpecPtr computationSpec,
+    NYT::NFlow::TPipelineSpecPtr pipelineSpec,
+    THashMap<TString, TString>& outputIndicesByOutputStreamId,
+    TBuildPipelineSpecContext& ctx)
+{
+    const auto& streamName = GetStreamName(sink.Ref(), ctx);
+    const auto* rowType = sink.Output().Ref().GetTypeAnn()->Cast<TListExprType>()->GetItemType();
+    const auto& config = *ctx.RunOptions.Config();
+    auto path = NYT::NYPath::TRichYPath(CanonizeYtPath(
+        NPrepare::NPrivate::GetResultOutputPath(ctx.RunOptions, sink.OutputName().Value()), config));
+    path.SetCluster(ResolvePipelineClusterName(config, *ctx.ConfigClusters));
+
+    auto sinkSpec = NYT::New<NYT::NFlow::TSinkSpec>();
+    sinkSpec->SinkClassName = "NYT::NFlow::TSyncQueueSink";
+    sinkSpec->InputStreamIds.emplace(NYT::NFlow::TStreamId(streamName));
+    sinkSpec->Parameters->AddChild("queue_path", NYT::NYTree::ConvertToNode(path));
+    computationSpec->Sinks.emplace(NYT::NFlow::TSinkId(streamName), std::move(sinkSpec));
+
+    auto resourceDescription = NYT::New<NYT::NFlow::TResourceDescription>();
+    resourceDescription->Controller = true;
+    resourceDescription->Worker = true;
+    computationSpec->RequiredResourceIds[NYT::NFlow::YTClientFactoryDefaultResourceId] =
+        std::move(resourceDescription);
+
+    auto streamSpec = NYT::New<NYT::NFlow::TStreamSpec>();
+    streamSpec->Schema = ConvertToQueueWriteSchema(BuildTableSchema(rowType));
     AddOutputStream(
         streamName,
         sink.Output().OutputIndex().StringValue(),
@@ -1344,10 +1388,14 @@ TBuildPipelineSpecResult BuildPipelineSpec(
 {
     TVector<TYtflowOpBase> operations;
     THashMap<const TExprNode*, TVector<TYtflowPersistentSink>> persistentSinksByOperation;
+    THashMap<const TExprNode*, TVector<TYtflowResultSink>> resultSinksByOperation;
     THashMap<const TExprNode*, TVector<TYtflowOutput>> intermediateOutputsByOperation;
     NPrivate::VisitExprCurrentEpoch(node, [&] (const TExprNode::TPtr& child) {
-        if (auto sink = TMaybeNode<TYtflowPersistentSink>(child)) {
+        if (auto sink = TMaybeNode<TYtflowPersistentSink>(child); sink && !ctx.RunOptions.IsResultRun()) {
             persistentSinksByOperation[sink.Cast().Output().Operation().Raw()]
+                .push_back(sink.Cast());
+        } else if (auto sink = TMaybeNode<TYtflowResultSink>(child); sink && ctx.RunOptions.IsResultRun()) {
+            resultSinksByOperation[sink.Cast().Output().Operation().Raw()]
                 .push_back(sink.Cast());
         } else if (auto operation = TMaybeNode<TYtflowOpBase>(child)) {
             operations.push_back(operation.Cast());
@@ -1431,6 +1479,17 @@ TBuildPipelineSpecResult BuildPipelineSpec(
                 outputIndicesByOutputStreamId,
                 requestedCredentials,
                 ctx);
+        }
+
+        if (const auto* sinks = resultSinksByOperation.FindPtr(operation.Raw())) {
+            for (const auto& sink : *sinks) {
+                NPrivate::ProcessResultSink(
+                    sink,
+                    computationSpec,
+                    pipelineSpec,
+                    outputIndicesByOutputStreamId,
+                    ctx);
+            }
         }
 
         for (const auto& output : intermediateOutputs) {

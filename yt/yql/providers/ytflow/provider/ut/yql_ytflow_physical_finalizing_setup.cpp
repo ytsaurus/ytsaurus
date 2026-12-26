@@ -101,6 +101,8 @@ TExprNode::TPtr TPhysicalFinalizingSetup::MakeOutput(
     ui32 outputIndex
 ) {
     return Build<TYtflowOutput>(Ctx_, Position_)
+        .Settings()
+            .Build()
         .Operation(std::move(operation))
         .OutputIndex()
             .Value(outputIndex)

@@ -4,6 +4,8 @@
 
 #include <yt/yt/core/rpc/config.h>
 
+#include <yt/yt/library/re2/public.h>
+
 namespace NYT::NHiveClient {
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -18,6 +20,21 @@ struct TCellDirectoryConfig
 };
 
 DEFINE_REFCOUNTED_TYPE(TCellDirectoryConfig)
+
+////////////////////////////////////////////////////////////////////////////////
+
+struct TRemoteClusterConnectionPatchRule
+    : public NYTree::TYsonStruct
+{
+    NRe2::TRe2Ptr ClusterRegex;
+    NYTree::IMapNodePtr Patch;
+
+    REGISTER_YSON_STRUCT(TRemoteClusterConnectionPatchRule);
+
+    static void Register(TRegistrar registrar);
+};
+
+DEFINE_REFCOUNTED_TYPE(TRemoteClusterConnectionPatchRule)
 
 ////////////////////////////////////////////////////////////////////////////////
 

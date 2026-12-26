@@ -62,7 +62,7 @@ func (r *RequestRuntime) SetResources(resources map[string]Resource) {
 // GetResource returns a companion-hosted resource by the alias from the
 // computation's required_resource_ids entry (the resource id when no alias is
 // set).
-func (r *RequestRuntime) GetResource(alias string) (Resource, error) {
+func (r *RequestRuntime) GetResource(alias string) (resource Resource, err error) {
 	resource, ok := r.resources[alias]
 	if !ok {
 		return nil, xerrors.Errorf(
@@ -107,25 +107,24 @@ func (r *RequestRuntime) LoadJoinedExternalState(name string, stateSchema Schema
 		return err
 	}
 
-	// The worker keys a joiner declaring an override on the override schema, which the
-	// companion cannot rebuild; index the entry under the projection a lookup produces too.
-	keySchema, hasOverride := r.job.JoinerKeySchema(name)
-	if hasOverride {
-		// The caller bound the row to the group-by schema, under which its cells read as
-		// the wrong columns; rebind it to the layout the worker actually sent.
-		if len(key.row) == keySchema.Wire().Len() {
-			key = NewPayload(key.row, keySchema.Wire())
-		}
+	return r.loadJoinedEntry(holder, key, value)
+}
+
+func (r *RequestRuntime) loadJoinedEntry(holder *StatesHolder[ExternalState], key Payload, value ExternalState) error {
+	keySchema, hasOverride := r.job.JoinerKeySchema(holder.Name())
+	if !hasOverride || len(key.row) != keySchema.Wire().Len() {
+		return holder.Load(key, value)
 	}
 
+	// The caller bound the row to the group-by schema. Rebind it to the wire layout
+	// before projecting the same lookup key as for messages and timers.
+	key = NewPayload(key.row, keySchema.Wire())
 	if err := holder.Load(key, value); err != nil {
 		return err
 	}
-	if !hasOverride {
-		return nil
-	}
-	alias, ok := keySchema.strip(key)
-	if !ok {
+	alias, err := keySchema.Project(key)
+	if err != nil {
+		// A namesake state may use a different key layout. Keep its original key.
 		return nil
 	}
 	return holder.LoadAlias(alias, key)
@@ -180,7 +179,7 @@ func (r *RequestRuntime) StreamSpecs() StreamSpecs {
 }
 
 // MessageBuilder returns a builder for an output stream.
-func (r *RequestRuntime) MessageBuilder(streamID string) (*MessageBuilder, error) {
+func (r *RequestRuntime) MessageBuilder(streamID string) (builder *MessageBuilder, err error) {
 	stream, ok := r.streams.Stream(streamID)
 	if !ok {
 		return nil, xerrors.Errorf("flow: %w: %q", ErrUnknownStream, streamID)
@@ -216,61 +215,78 @@ func (r *RequestRuntime) requestMinWatermark() uint64 {
 	return minWatermark
 }
 
-// Watermark returns the event watermark of one stream.
-func (r *RequestRuntime) Watermark(streamID string) (uint64, bool) {
-	watermark, ok := r.watermarks[streamID]
+// Watermark returns the event watermark for the stream and whether it was set.
+func (r *RequestRuntime) Watermark(streamID string) (watermark uint64, ok bool) {
+	watermark, ok = r.watermarks[streamID]
 	return watermark, ok
 }
 
-// SystemWatermark returns the system watermark of one stream.
-func (r *RequestRuntime) SystemWatermark(streamID string) (uint64, bool) {
-	watermark, ok := r.systemWatermarks[streamID]
+// SystemWatermark returns the system watermark for the stream and whether it was set.
+func (r *RequestRuntime) SystemWatermark(streamID string) (watermark uint64, ok bool) {
+	watermark, ok = r.systemWatermarks[streamID]
 	return watermark, ok
 }
 
 // InternalState returns the named internal state.
-func (r *RequestRuntime) InternalState(name string) (*StatesHolder[InternalState], error) {
+func (r *RequestRuntime) InternalState(name string) (holder *StatesHolder[InternalState], err error) {
 	if err := r.job.ValidateInternalStateName(name); err != nil {
 		return nil, err
 	}
-	if holder, ok := r.internal[name]; ok {
-		return holder, nil
+	if cached, ok := r.internal[name]; ok {
+		return cached, nil
 	}
-	holder := newInternalStatesHolder(name)
+	holder = newInternalStatesHolder(name)
 	r.internal[name] = holder
 	return holder, nil
 }
 
 // ExternalState returns the named owned external state.
-func (r *RequestRuntime) ExternalState(name string) (*StatesHolder[ExternalState], error) {
+func (r *RequestRuntime) ExternalState(name string) (holder *StatesHolder[ExternalState], err error) {
 	return externalHolder(r.external, name, r.job.ValidateExternalStateName)
 }
 
 // JoinedExternalState returns the named joined external state.
-func (r *RequestRuntime) JoinedExternalState(name string) (*StatesHolder[ExternalState], error) {
+func (r *RequestRuntime) JoinedExternalState(name string) (holder *StatesHolder[ExternalState], err error) {
 	return externalHolder(r.joined, name, r.job.ValidateJoinedExternalStateName)
 }
 
-// joinerKey returns the key a joined state is addressed by for one input.
-//
-// Mirrors what the worker preloads: a message joins on its payload and a timer on its
-// key, both projected onto the override, while a visit already carries the bucket key
-// and is never projected. Resolving a message from the partition key would keep missing
-// whenever the override names a column the group-by schema does not carry.
-func (r *RequestRuntime) joinerKey(name string, input Input) (Payload, error) {
-	keySchema, ok := r.job.JoinerKeySchema(name)
-	if !ok {
-		return input.PartitionKey(), nil
+// Check the stream before looking for a holder: a batch with only excluded
+// inputs may have no rows for this joiner.
+func (r *RequestRuntime) joinerForInput(name string, input Input) (joinerConfig, error) {
+	joiner := r.job.joiners[name]
+	if streams := joiner.keyProviderStreams; streams != nil {
+		if err := validateExternalStateName(name); err != nil {
+			return joinerConfig{}, err
+		}
+		source, ok := input.(interface{ inputStreamID() string })
+		if !ok {
+			return joinerConfig{}, xerrors.Errorf("flow: joined external state %q: cannot check key_provider_streams for %T", name, input)
+		}
+		if id := source.inputStreamID(); !streams[id] {
+			return joinerConfig{}, xerrors.Errorf("flow: joined external state %q: stream %q is not in key_provider_streams", name, id)
+		}
 	}
-	if _, isVisit := input.(Visit); isVisit {
-		return input.PartitionKey(), nil
-	}
+	return joiner, nil
+}
 
-	source := input.PartitionKey()
-	if message, ok := input.(ExtendedMessage); ok {
-		source = message.Payload
+// The worker projects a message's payload and a timer's key onto the override.
+// A visit already carries the bucket key.
+func (joiner joinerConfig) keyForInput(name string, input Input) (key Payload, err error) {
+	if joiner.keySchema == nil {
+		return input.PartitionKey(), nil
 	}
-	key, err := source.Project(keySchema.Stripped())
+	var source Payload
+	switch input := input.(type) {
+	case Visit, *Visit:
+		return input.PartitionKey(), nil
+	case ExtendedMessage:
+		source = input.Payload
+	case *ExtendedMessage:
+		source = input.Payload
+	default:
+		source = input.PartitionKey()
+	}
+	key, err = joiner.keySchema.Project(source)
 	if err != nil {
 		return Payload{}, xerrors.Errorf("flow: joined external state %q: %w", name, err)
 	}
@@ -324,11 +340,11 @@ type trackedState interface {
 func (r *RequestRuntime) getTrackedState(
 	key trackedStateKey,
 	create func() (trackedState, error),
-) (trackedState, error) {
-	if state, ok := r.trackedStates[key]; ok {
-		return state, nil
+) (state trackedState, err error) {
+	if cached, ok := r.trackedStates[key]; ok {
+		return cached, nil
 	}
-	state, err := create()
+	state, err = create()
 	if err != nil {
 		return nil, err
 	}
@@ -431,8 +447,8 @@ func OpenRawState(rt Runtime, name string, input Input) (RawStateAccessor, error
 	return RawStateAccessor{holder: holder, key: input.PartitionKey()}, nil
 }
 
-// Get returns a copy of the state stored for the key.
-func (a RawStateAccessor) Get() ([]byte, bool) {
+// Get returns a copy of the state stored for the key. It reports false for missing or cleared state.
+func (a RawStateAccessor) Get() (data []byte, ok bool) {
 	state, ok := a.holder.Get(a.key)
 	if !ok || state.Reset {
 		return nil, false
@@ -497,7 +513,7 @@ func (s *YSONState[T]) Empty() bool {
 }
 
 // Get returns the mutable state value, or false when the key has none.
-func (s *YSONState[T]) Get() (*T, bool) {
+func (s *YSONState[T]) Get() (value *T, ok bool) {
 	if s.Empty() {
 		return nil, false
 	}
@@ -521,7 +537,7 @@ func (s *YSONState[T]) Clear() {
 	s.value = zero
 }
 
-// ReadOnly returns a view of the same value that is never written back.
+// ReadOnly returns a view of the same value without marking it for writeback.
 func (s *YSONState[T]) ReadOnly() ReadOnlyYSONState[T] {
 	return ReadOnlyYSONState[T]{state: s}
 }
@@ -540,7 +556,8 @@ func (s *YSONState[T]) flush() error {
 	return setTrackedState(s.raw, s.initial, data)
 }
 
-// ReadOnlyYSONState reads a YSON internal state without writing it back.
+// ReadOnlyYSONState shares its value with the mutable state. Do not modify the
+// returned value: changes can be written back if the mutable state is also used.
 type ReadOnlyYSONState[T any] struct {
 	state *YSONState[T]
 }
@@ -551,7 +568,7 @@ func (s ReadOnlyYSONState[T]) Empty() bool {
 }
 
 // Get returns the state value, or false when the key has none.
-func (s ReadOnlyYSONState[T]) Get() (*T, bool) {
+func (s ReadOnlyYSONState[T]) Get() (value *T, ok bool) {
 	if s.state.Empty() {
 		return nil, false
 	}
@@ -609,7 +626,7 @@ func (s *ProtoState[T, PT]) Empty() bool {
 }
 
 // Get returns the mutable state message, or false when the key has none.
-func (s *ProtoState[T, PT]) Get() (PT, bool) {
+func (s *ProtoState[T, PT]) Get() (value PT, ok bool) {
 	if s.Empty() {
 		return nil, false
 	}
@@ -642,7 +659,7 @@ func (s *ProtoState[T, PT]) Clear() {
 	s.value = nil
 }
 
-// ReadOnly returns a view of the same message that is never written back.
+// ReadOnly returns a view of the same message without marking it for writeback.
 func (s *ProtoState[T, PT]) ReadOnly() ReadOnlyProtoState[T, PT] {
 	return ReadOnlyProtoState[T, PT]{state: s}
 }
@@ -671,7 +688,8 @@ func (s *ProtoState[T, PT]) flush() error {
 	return setTrackedState(s.raw, s.initial, data)
 }
 
-// ReadOnlyProtoState reads a protobuf internal state without writing it back.
+// ReadOnlyProtoState shares its message with the mutable state. Do not modify the
+// returned message: changes can be written back if the mutable state is also used.
 type ReadOnlyProtoState[T any, PT ProtoStateValue[T]] struct {
 	state *ProtoState[T, PT]
 }
@@ -682,7 +700,7 @@ func (s ReadOnlyProtoState[T, PT]) Empty() bool {
 }
 
 // Get returns the state message, or false when the key has none.
-func (s ReadOnlyProtoState[T, PT]) Get() (PT, bool) {
+func (s ReadOnlyProtoState[T, PT]) Get() (value PT, ok bool) {
 	if s.state.Empty() {
 		return nil, false
 	}
@@ -717,9 +735,9 @@ func (a ExternalStateAccessor) Schema() Schema {
 	return a.holder.StateSchema()
 }
 
-// Get returns the row stored for the key. A row with every value null reports
-// as absent: it is how the worker delivers a key that has no stored row.
-func (a ExternalStateAccessor) Get() (Payload, bool) {
+// Get returns the row stored for the key. Cleared rows and rows with only null
+// values count as absent. The worker sends an all-null row for a missing key.
+func (a ExternalStateAccessor) Get() (row Payload, ok bool) {
 	state, ok := a.holder.Get(a.key)
 	if !ok || state.Reset || state.Value.row == nil || !state.Value.hasValues() {
 		return Payload{}, false
@@ -728,7 +746,7 @@ func (a ExternalStateAccessor) Get() (Payload, bool) {
 }
 
 // GetTimestamp reads the configured state column in Unix seconds. A missing value yields zero.
-func (a ExternalStateAccessor) GetTimestamp() (uint64, error) {
+func (a ExternalStateAccessor) GetTimestamp() (seconds uint64, err error) {
 	ts := a.holder.timestamp
 	if ts == nil {
 		return 0, xerrors.Errorf("flow: timestamp is not configured for state %q", a.holder.Name())
@@ -798,13 +816,13 @@ func (a ExternalStateAccessor) Or(fallback Payload) Payload {
 	return fallback
 }
 
-// ConvertTo decodes the stored row into value.
-func (a ExternalStateAccessor) ConvertTo(value any) (bool, error) {
+// ConvertTo decodes the stored row into dst. It returns false and no error if the row is absent.
+func (a ExternalStateAccessor) ConvertTo(dst any) (decoded bool, err error) {
 	row, ok := a.Get()
 	if !ok {
 		return false, nil
 	}
-	if err := row.ConvertTo(value); err != nil {
+	if err := row.ConvertTo(dst); err != nil {
 		return false, xerrors.Errorf("flow: state %q: %w", a.holder.Name(), err)
 	}
 	return true, nil
@@ -846,12 +864,17 @@ type JoinedExternalStateAccessor struct {
 }
 
 // OpenJoinedExternalState binds a joined external state to an input key.
+// If the joiner declares key_provider_streams, the input must come from a listed stream.
 func OpenJoinedExternalState(rt Runtime, name string, input Input) (JoinedExternalStateAccessor, error) {
+	joiner, err := rt.joinerForInput(name, input)
+	if err != nil {
+		return JoinedExternalStateAccessor{}, err
+	}
 	holder, err := rt.JoinedExternalState(name)
 	if err != nil {
 		return JoinedExternalStateAccessor{}, err
 	}
-	key, err := rt.joinerKey(name, input)
+	key, err := joiner.keyForInput(name, input)
 	if err != nil {
 		return JoinedExternalStateAccessor{}, err
 	}
@@ -866,12 +889,12 @@ func (a JoinedExternalStateAccessor) Schema() Schema {
 }
 
 // Get returns the row joined for the key.
-func (a JoinedExternalStateAccessor) Get() (Payload, bool) {
+func (a JoinedExternalStateAccessor) Get() (row Payload, ok bool) {
 	return a.state.Get()
 }
 
 // GetTimestamp reads the joined state's configured column in Unix seconds.
-func (a JoinedExternalStateAccessor) GetTimestamp() (uint64, error) {
+func (a JoinedExternalStateAccessor) GetTimestamp() (seconds uint64, err error) {
 	return a.state.GetTimestamp()
 }
 
@@ -880,7 +903,7 @@ func (a JoinedExternalStateAccessor) Or(fallback Payload) Payload {
 	return a.state.Or(fallback)
 }
 
-// ConvertTo decodes the joined row into value.
-func (a JoinedExternalStateAccessor) ConvertTo(value any) (bool, error) {
-	return a.state.ConvertTo(value)
+// ConvertTo decodes the joined row into dst. It returns false and no error if the row is absent.
+func (a JoinedExternalStateAccessor) ConvertTo(dst any) (decoded bool, err error) {
+	return a.state.ConvertTo(dst)
 }

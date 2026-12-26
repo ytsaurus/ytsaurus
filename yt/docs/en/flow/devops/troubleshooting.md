@@ -48,6 +48,12 @@ To evaluate a change in partition count, compare the number of working jobs, thr
 
 **Symptom:** table read or write waits dominate logs and epoch time. Inspect load, tablet health, and errors for the affected tables with the cluster's available tools; compare with the [dynamic table FAQ](../../user-guide/dynamic-tables/faq.md). For uneven load, inspect sharding and key distribution. Plan resharding or a processing-mode change separately: each can alter load or processing guarantees.
 
+Before resharding, check the planned tablet count for each pipeline table. Substitute the cluster name and pipeline path in `reshard_flow_tables --proxy <cluster> --pipeline-path <pipeline_path> --dry-run`. A dry run does not reserve quota.
+
+The tool caps each physical table at 10,000 tablets and limits growth to the remaining bundle quota. For example, a table with 9,000 tablets can grow to at most 9,300 if the bundle has 300 tablets available. The tool shrinks tables first so other tables in the same bundle can use the freed quota.
+
+If the quota cannot accommodate a plain table's `min_tablet_count`, the tool skips the table and logs a warning. When resharding a Chaos table, the tool ignores each data replica's `min_tablet_count` but still applies the table limit and bundle quota to each replica.
+
 ## Throttler errors {#throttler-errors}
 
 **Symptom:** a job reports `Throttle()` exceptions or spends time in `Input.Throttle`. Compare demand with the [Distributed Throttler](../concepts/distributed_throttler.md) quota and check controller reachability. If demand greatly exceeds quota, reduce load or request an appropriate limit; if the controller is unavailable, restore connectivity first. Do not disable throttling to hide the error.

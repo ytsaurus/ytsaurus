@@ -489,6 +489,13 @@
             "uri": "https://{canondata_backend}/1781765/4a75ddc9f037a74877e1bb0159edb9c6b5389d03/resource.tar.gz#test.test_optimizers-length_over_merge--Plan_/plan.txt"
         }
     ],
+    "test.TestDqFile_optimizers-yql-6008_limit_after_map-dq_sort_processing.test[Plan]": [
+        {
+            "checksum": "9d5d4c37305cc7feb9b3cf019240d37b",
+            "size": 10198,
+            "uri": "https://{canondata_backend}/1899731/f6e5923266d3527711111b546b0623e9a5205591/resource.tar.gz#test.TestDqFile_optimizers-yql-6008_limit_after_map-dq_sort_processing.test_Plan_/plan.txt"
+        }
+    ],
     "test.TestDqFile_optimizers-yql_6179_merge_chunks_of_outputs-.test[Plan]": [
         {
             "checksum": "3091efd3fd491993ef3b3c7f11e5c891",

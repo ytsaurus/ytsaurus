@@ -1,4 +1,5 @@
 RECURSE(
+    capacity_planner
     changelog_surgeon
     chaos_tools
     collect_stuck_transactions
@@ -18,7 +19,6 @@ RECURSE(
     offline_read
     offline_read_fmt_write
     parse_rpc_header
-    pod_size_actualization
     prepare_scheduling_usage
     print_column_statistics
     read_arrow

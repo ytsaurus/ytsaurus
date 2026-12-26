@@ -71,21 +71,8 @@ func companionResourcesFromProto(
 	return references
 }
 
-func putJobFromProto(req *companion.TReqPutJob) (*Job, error) {
-	return jobFromProto(misc.NewGUIDFromProto(req.GetJobId()), req.GetComputationId(), req.GetJobInfo())
-}
-
-func processBatchFromProto(req *companion.TReqProcessBatch, job *Job) (*RequestRuntime, Batch, error) {
-	runtime, batch, err := readProcessBatch(req, job)
-	if err != nil {
-		return nil, Batch{}, xerrors.Errorf("flow: request %v of job %v: %w",
-			misc.NewGUIDFromProto(req.GetRequestId()), misc.NewGUIDFromProto(req.GetJobId()), err)
-	}
-	return runtime, batch, nil
-}
-
-func readProcessBatch(req *companion.TReqProcessBatch, job *Job) (*RequestRuntime, Batch, error) {
-	runtime := NewRequestRuntime(job)
+func processBatchFromProto(req *companion.TReqProcessBatch, job *Job) (rt *RequestRuntime, batch Batch, err error) {
+	rt = NewRequestRuntime(job)
 
 	// Source input streams are request-scoped.
 	if len(req.GetStreams()) > 0 {
@@ -93,18 +80,18 @@ func readProcessBatch(req *companion.TReqProcessBatch, job *Job) (*RequestRuntim
 		if err != nil {
 			return nil, Batch{}, err
 		}
-		runtime.SetStreamSpecs(streams)
+		rt.SetStreamSpecs(streams)
 	}
 
 	for _, watermark := range req.GetWatermarks() {
-		runtime.SetWatermark(watermark.GetStreamId(), watermark.GetWatermark())
-		runtime.SetSystemWatermark(watermark.GetStreamId(), watermark.GetSystemWatermark())
+		rt.SetWatermark(watermark.GetStreamId(), watermark.GetWatermark())
+		rt.SetSystemWatermark(watermark.GetStreamId(), watermark.GetSystemWatermark())
 	}
 
 	keySchema := job.GroupBySchema()
-	streams := runtime.StreamSpecs()
+	streams := rt.StreamSpecs()
 
-	batch := Batch{
+	batch = Batch{
 		Messages: make([]ExtendedMessage, 0, len(req.GetMessages())),
 		Timers:   make([]Timer, 0, len(req.GetTimers())),
 		Visits:   make([]Visit, 0, len(req.GetVisits())),
@@ -134,11 +121,11 @@ func readProcessBatch(req *companion.TReqProcessBatch, job *Job) (*RequestRuntim
 		batch.Visits = append(batch.Visits, visit)
 	}
 
-	if err := loadStates(runtime, req, keySchema); err != nil {
+	if err := loadStates(rt, req, keySchema); err != nil {
 		return nil, Batch{}, err
 	}
 
-	return runtime, batch, nil
+	return rt, batch, nil
 }
 
 // ResponseDataToProto renders computation output for the worker.
@@ -304,7 +291,7 @@ func groupToProto(result OutputGroup, streams StreamSpecs) (*companion.TResponse
 		return nil, errNoParentIDs
 	}
 	if len(result.MessageIDSuffixes) > 0 && len(result.MessageIDSuffixes) != len(result.Messages) {
-		return nil, xerrors.Errorf("message ID suffixes count must match output messages count")
+		return nil, xerrors.New("message ID suffixes count must match output messages count")
 	}
 
 	group := &companion.TResponseData_TGroup{
@@ -364,11 +351,17 @@ func loadStates(runtime *RequestRuntime, req *companion.TReqProcessBatch, keySch
 		}
 	}
 
-	if err := runtime.loadExternalStates(req.GetExternalStates(), keySchema, runtime.external, runtime.job.ValidateExternalStateName); err != nil {
+	if err := runtime.loadExternalStates(
+		req.GetExternalStates(), keySchema, runtime.external,
+		runtime.job.ValidateExternalStateName, (*StatesHolder[ExternalState]).Load,
+	); err != nil {
 		return err
 	}
 
-	return runtime.loadExternalStates(req.GetJoinedExternalStates(), keySchema, runtime.joined, runtime.job.ValidateJoinedExternalStateName)
+	return runtime.loadExternalStates(
+		req.GetJoinedExternalStates(), keySchema, runtime.joined,
+		runtime.job.ValidateJoinedExternalStateName, runtime.loadJoinedEntry,
+	)
 }
 
 func (r *RequestRuntime) loadExternalStates(
@@ -376,6 +369,7 @@ func (r *RequestRuntime) loadExternalStates(
 	keySchema Schema,
 	holders map[string]*StatesHolder[ExternalState],
 	validate func(string) error,
+	load func(*StatesHolder[ExternalState], Payload, ExternalState) error,
 ) error {
 	for _, protoState := range protoStates {
 		stateSchema, err := schemaFromProto(protoState.GetSchema())
@@ -409,7 +403,7 @@ func (r *RequestRuntime) loadExternalStates(
 				}
 			}
 
-			if err := holder.Load(key, value); err != nil {
+			if err := load(holder, key, value); err != nil {
 				return err
 			}
 		}

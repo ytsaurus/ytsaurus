@@ -7,6 +7,8 @@
 
 #include <yt/yql/providers/ytflow/expr_nodes/yql_ytflow_expr_nodes.h>
 
+#include <util/generic/algorithm.h>
+
 
 namespace NYql {
 
@@ -27,11 +29,46 @@ public:
         ADD_HANDLER(TYtflowReadStub, HandleReadStub);
         ADD_HANDLER(TYtflowReadWrap, HandleReadWrap);
         ADD_HANDLER(TYtflowPersistentSource, HandlePersistentSource);
+        ADD_HANDLER(TYtflowResultOutput, HandleResultOutput);
 
 #undef ADD_HANDLER
     }
 
 private:
+    TStatus HandleResultOutput(const TExprNode::TPtr& input, TExprContext& ctx) {
+        if (!EnsureArgsCount(*input, 2, ctx)) {
+            return TStatus::Error;
+        }
+
+        if (!EnsureSpecificCallable(*input->Child(TYtflowResultOutput::idx_Run),
+            {TYtflowResultRun::CallableName()}, ctx))
+        {
+            return TStatus::Error;
+        }
+
+        if (!EnsureAtom(*input->Child(TYtflowResultOutput::idx_OutputName), ctx)) {
+            return TStatus::Error;
+        }
+
+        const auto resultOutput = TYtflowResultOutput(input);
+        const auto resultSinks = resultOutput.Run().ResultSinks();
+
+        const auto resultSink = FindIf(resultSinks, [&] (const TExprBase& candidate) {
+            const auto sink = candidate.Cast<TCoRight>()
+                .Input().Cast<TYtflowResultSink>();
+            return sink.OutputName().Value() == resultOutput.OutputName().Value();
+        });
+
+        if (resultSink == resultSinks.end()) {
+            ctx.AddError(TIssue(ctx.GetPosition(input->Pos()),
+                TStringBuilder() << "Unknown ytflow result output: " << resultOutput.OutputName().Value()));
+            return TStatus::Error;
+        }
+
+        input->SetTypeAnn((*resultSink).Ref().GetTypeAnn());
+        return TStatus::Ok;
+    }
+
     TStatus HandleConfigure(const TExprNode::TPtr& input, TExprContext& ctx) {
         if (!EnsureMinArgsCount(*input, 2, ctx)) {
             return TStatus::Error;

@@ -218,6 +218,30 @@ class TestPortoUserJobRootLayers(TestPortoLayersBase):
         )
 
     @authors("krasovav")
+    def test_vanilla_porto_place_with_root_layer(self):
+        from porto import Connection
+
+        op = run_test_vanilla(
+            with_breakpoint("portoctl get self absolute_name >&2 && portoctl get self place >&2 && BREAKPOINT"),
+            task_patch={
+                "layer_paths": [ROOTFS_LAYER_PATH],
+                "enable_porto": "isolate",
+                "restrict_porto_place": False,
+            },
+        )
+
+        job_id, = wait_breakpoint(op)
+        try:
+            wait(lambda: op.read_stderr(job_id).count(b"\n") >= 2)
+            container, policy = op.read_stderr(job_id).decode().splitlines()
+            slot_place, root_place = policy.split(";")
+            assert slot_place.endswith("/porto_place")
+            assert root_place == os.path.join(Connection().ConvertPath("/", container, "/"), "***")
+        finally:
+            release_breakpoint(job_id=job_id)
+        op.track()
+
+    @authors("krasovav")
     def test_sandbox_disk_quota_requires_job_root_layers(self):
         op = run_test_vanilla(
             events_on_fs().notify_event_cmd("quota_job_started"),
@@ -3252,6 +3276,37 @@ class TestNbdSquashFSLayers(TestNbdDiskBase):
         set("//tmp/squashfs.img/@filesystem", "squashfs")
 
     @authors("yuryalekseev")
+    def test_nbd_layer_reader_timeout(self) -> None:
+        """Check the RPC log to verify that new layers use the configured block request timeout."""
+        def check_new_layer(timeout_ms):
+            # A new chunk avoids reusing the device or a previously cached block.
+            path = f"//tmp/layer_{timeout_ms}"
+            create("file", path, attributes={"filesystem": "squashfs", "access_method": "nbd"})
+            with open("layers/squashfs.img", "rb") as image:
+                write_file(path, image.read())
+            chunk_id = get(path + "/@chunk_ids/0")
+
+            vanilla(spec={
+                "max_failed_job_count": 1,
+                "tasks": {
+                    "main": {
+                        "job_count": 1,
+                        "command": "test -e /dir/squash_file",
+                        "layer_paths": [path, ROOTFS_LAYER_PATH],
+                    },
+                },
+            })
+
+            wait(lambda: any(
+                f"ChunkId: {chunk_id}" in line and f"Timeout: {timeout_ms * 1000}us" in line
+                for line in self._get_node_debug_logs("Method: DataNodeService.GetBlockSet")
+            ))
+
+        check_new_layer(120_000)
+        update_nodes_dynamic_config(value=17_000, path="exec_node/nbd/reader/block_rpc_timeout")
+        check_new_layer(17_000)
+
+    @authors("yuryalekseev")
     @pytest.mark.timeout(180)
     @pytest.mark.parametrize("use_disk_request", [True, False])
     @pytest.mark.parametrize("access_method", ["from_user_spec", "from_cypress"])
@@ -5825,9 +5880,9 @@ class TestRWNbdDisk(TestNbdDiskBase):
     @pytest.mark.parametrize("main_root_type", ["local_disk", "nbd"])
     def test_sidecar_nbd_root_volumes(self, backend, main_root_type):
         update_nodes_dynamic_config({
-            "resource_limits": {"overrides": {"cpu": 1}},
             "exec_node": {"job_controller": {"allocation": {"enable_multiple_jobs": True}}},
         })
+
         set_account_disk_space_limit("tmp", 10 * 1024 * 1024 * 1024, "ssd_nbd")
         self._configure_nbd_backend(backend)
         self._create_squashfs_layer()
@@ -5899,6 +5954,7 @@ class TestRWNbdDisk(TestNbdDiskBase):
         op = vanilla(spec={
             "max_failed_job_count": 1,
             "enable_multiple_jobs_in_allocation": True,
+            "resource_limits": {"user_slots": 1},
             "tasks": {"master": task},
         })
         assert op.get_job_count("completed") == 2

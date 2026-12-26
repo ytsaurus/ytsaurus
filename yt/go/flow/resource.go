@@ -50,6 +50,12 @@ type ResourceContext struct {
 	// that use revisions must apply the target before Load or Reconfigure
 	// returns successfully.
 	TargetRevision *ResourceRevision
+
+	// Lifetime outlives the request and successful in-place updates. The SDK
+	// cancels it on retirement or failure of this instance or a dependency,
+	// and during graceful server shutdown. If the worker kills the process,
+	// neither cancellation nor Unload is guaranteed.
+	Lifetime context.Context
 }
 
 // Resource is a companion-hosted resource. The worker drives the lifecycle,
@@ -70,9 +76,10 @@ type Reconfigurable interface {
 
 // Unloadable releases whatever the instance holds outside the process.
 //
-// Unload runs once nothing holds the instance any more, and on an instance
-// whose Load failed partway, so it must tolerate partial initialization. A
-// panic it raises is recovered and logged.
+// Unload runs after the last reference is released, including after a failed
+// Load. If cancellation overtakes the factory, Unload can run without any
+// call to Load. Cleanup must tolerate missing context and partial initialization.
+// A panic it raises is recovered and logged.
 type Unloadable interface {
 	Unload()
 }
@@ -104,15 +111,15 @@ func (r CompanionResourceReference) aliasOrID() string {
 // Call it on every batch: the instance is served per batch, and one cached
 // across batches keeps being used after the worker retired it and its unload
 // hook ran.
-func UseResource[T Resource](rt Runtime, alias string) (T, error) {
+func UseResource[T Resource](rt Runtime, alias string) (resource T, err error) {
 	var zero T
-	resource, err := rt.GetResource(alias)
+	raw, err := rt.GetResource(alias)
 	if err != nil {
 		return zero, err
 	}
-	typed, ok := resource.(T)
+	resource, ok := raw.(T)
 	if !ok {
-		return zero, xerrors.Errorf("flow: companion resource %q is %T, want %v", alias, resource, reflect.TypeFor[T]())
+		return zero, xerrors.Errorf("flow: companion resource %q is %T, want %v", alias, raw, reflect.TypeFor[T]())
 	}
-	return typed, nil
+	return resource, nil
 }

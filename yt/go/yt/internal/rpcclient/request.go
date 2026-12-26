@@ -693,6 +693,37 @@ func (r *LinkNodeRequest) SetRetry(retry bool) {
 	*r.MutatingOptions.Retry = retry
 }
 
+var _ TransactionalRequest = (*ConcatenateNodesRequest)(nil)
+
+type ConcatenateNodesRequest struct {
+	*rpc_proxy.TReqConcatenateNodes
+}
+
+func NewConcatenateNodesRequest(r *rpc_proxy.TReqConcatenateNodes) *ConcatenateNodesRequest {
+	return &ConcatenateNodesRequest{TReqConcatenateNodes: r}
+}
+
+func (r ConcatenateNodesRequest) Log() []log.Field {
+	sources := make([]string, 0, len(r.GetSrcPaths()))
+	for _, source := range r.GetSrcPaths() {
+		sources = append(sources, string(source))
+	}
+	fields := []log.Field{
+		log.Strings("sources", sources),
+		log.String("destination", string(r.GetDstPath())),
+	}
+	fields = appendEmbeddedOptions(fields, r.TReqConcatenateNodes)
+	return fields
+}
+
+func (r ConcatenateNodesRequest) Path() (string, bool) {
+	return string(r.GetDstPath()), true
+}
+
+func (r *ConcatenateNodesRequest) SetTxOptions(opts *TransactionOptions) {
+	r.TransactionalOptions = convertTransactionOptions(opts.TransactionOptions)
+}
+
 var _ TransactionalRequest = (*StartTxRequest)(nil)
 var _ ReadRetryRequest = (*StartTxRequest)(nil)
 var _ MutatingRequest = (*StartTxRequest)(nil)
@@ -1011,6 +1042,70 @@ func (r ReadTableRequest) Path() (string, bool) {
 func (r *ReadTableRequest) SetTxOptions(opts *TransactionOptions) {
 	r.TransactionalOptions = convertTransactionOptions(opts.TransactionOptions)
 }
+
+var _ TransactionalRequest = (*PartitionTablesRequest)(nil)
+var _ ReadRetryRequest = (*PartitionTablesRequest)(nil)
+
+type PartitionTablesRequest struct {
+	*rpc_proxy.TReqPartitionTables
+}
+
+func NewPartitionTablesRequest(r *rpc_proxy.TReqPartitionTables) *PartitionTablesRequest {
+	return &PartitionTablesRequest{TReqPartitionTables: r}
+}
+
+func (r PartitionTablesRequest) Log() []log.Field {
+	paths := make([]string, 0, len(r.GetPaths()))
+	for _, path := range r.GetPaths() {
+		paths = append(paths, string(path))
+	}
+	fields := []log.Field{
+		log.Strings("paths", paths),
+		log.Any("partition_mode", r.GetPartitionMode()),
+	}
+	if r.DataWeightPerPartition != nil {
+		fields = append(fields, log.Int64("data_weight_per_partition", r.GetDataWeightPerPartition()))
+	}
+	if r.MaxPartitionCount != nil {
+		fields = append(fields, log.Int32("max_partition_count", r.GetMaxPartitionCount()))
+	}
+	if r.GetEnableCookies() {
+		fields = append(fields, log.Bool("enable_cookies", true))
+	}
+	fields = appendEmbeddedOptions(fields, r.TReqPartitionTables)
+	return fields
+}
+
+func (r PartitionTablesRequest) Path() (string, bool) {
+	return "", false
+}
+
+func (r *PartitionTablesRequest) SetTxOptions(opts *TransactionOptions) {
+	r.TransactionalOptions = convertTransactionOptions(opts.TransactionOptions)
+}
+
+func (r *PartitionTablesRequest) ReadRetryOptions() {}
+
+var _ TransactionalRequest = (*ReadTablePartitionRequest)(nil)
+
+type ReadTablePartitionRequest struct {
+	*rpc_proxy.TReqReadTablePartition
+}
+
+func NewReadTablePartitionRequest(r *rpc_proxy.TReqReadTablePartition) *ReadTablePartitionRequest {
+	return &ReadTablePartitionRequest{TReqReadTablePartition: r}
+}
+
+func (r ReadTablePartitionRequest) Log() []log.Field {
+	return nil
+}
+
+func (r ReadTablePartitionRequest) Path() (string, bool) {
+	return "", false
+}
+
+// SetTxOptions does nothing: the cookie holds the chunks to read, so the request has no transaction.
+func (r *ReadTablePartitionRequest) SetTxOptions(*TransactionOptions) {}
 
 var _ TransactionalRequest = (*StartOperationRequest)(nil)
 var _ MutatingRequest = (*StartOperationRequest)(nil)

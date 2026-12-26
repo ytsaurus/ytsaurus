@@ -34,6 +34,7 @@ const joinersYSON = `{
 func joinerStaticSpecYSON(groupBySchema string) string {
 	return fmt.Sprintf(`{
 		group_by_schema = %s;
+		external_state_managers = {"/word-metadata" = {}};
 		external_state_joiners = %s;
 	}`, groupBySchema, joinersYSON)
 }
@@ -126,11 +127,14 @@ func TestJoinedExternalStateResolvesOverrideKeyFromMessagePayload(t *testing.T) 
 	r := countKeyedRuntime(t)
 	loadJoined(t, r, "/word-metadata", wireKey(t, r, "hello", 42), "greeting")
 
-	state, err := OpenJoinedExternalState(r, "/word-metadata", joinerMessage(t, r, "hello", 3))
-	require.NoError(t, err)
-	label, ok := joinedLabel(t, state)
-	require.True(t, ok)
-	require.Equal(t, "greeting", label)
+	message := joinerMessage(t, r, "hello", 3)
+	for _, input := range []Input{message, &message} {
+		state, err := OpenJoinedExternalState(r, "/word-metadata", input)
+		require.NoError(t, err, "%T", input)
+		label, ok := joinedLabel(t, state)
+		require.True(t, ok, "%T", input)
+		require.Equal(t, "greeting", label)
+	}
 }
 
 func TestJoinedExternalStateWithOverrideMissesUnknownKey(t *testing.T) {
@@ -217,9 +221,11 @@ func TestJoinedExternalStateWithOverrideRejectsInputWithoutTheKeyColumn(t *testi
 
 	// A timer resolves from its key, which the group-by schema leaves without "word".
 	timer := Timer{Key: joinerMessage(t, r, "hello", 3).Key}
-	_, err := OpenJoinedExternalState(r, "/word-metadata", timer)
-	require.ErrorIs(t, err, ErrColumnNotFound)
-	require.ErrorContains(t, err, `"/word-metadata"`)
+	for _, input := range []Input{timer, &timer} {
+		_, err := OpenJoinedExternalState(r, "/word-metadata", input)
+		require.ErrorIs(t, err, ErrColumnNotFound)
+		require.ErrorContains(t, err, `"/word-metadata"`)
+	}
 }
 
 func TestJoinedExternalStateResolvesTimerFromItsKey(t *testing.T) {
@@ -233,11 +239,14 @@ func TestJoinedExternalStateResolvesTimerFromItsKey(t *testing.T) {
 	timerKey, err := NewPayloadBuilder(r.KeySchema()).Set("word", "hello").Finish()
 	require.NoError(t, err)
 
-	state, err := OpenJoinedExternalState(r, "/word-metadata", Timer{Key: timerKey})
-	require.NoError(t, err)
-	label, ok := joinedLabel(t, state)
-	require.True(t, ok)
-	require.Equal(t, "greeting", label)
+	timer := Timer{Key: timerKey}
+	for _, input := range []Input{timer, &timer} {
+		state, err := OpenJoinedExternalState(r, "/word-metadata", input)
+		require.NoError(t, err, "%T", input)
+		label, ok := joinedLabel(t, state)
+		require.True(t, ok, "%T", input)
+		require.Equal(t, "greeting", label)
+	}
 }
 
 // A visit already carries the bucket key and the worker inserts it verbatim rather than
@@ -254,10 +263,40 @@ func TestJoinedExternalStateDoesNotProjectVisits(t *testing.T) {
 
 	visitKey, err := NewPayloadBuilder(r.KeySchema()).Set("count", int64(1)).Finish()
 	require.NoError(t, err)
-	state, err := OpenJoinedExternalState(r, "/word-metadata", NewVisit(Meta{}, visitKey))
+	loadJoined(t, r, "/word-metadata", visitKey, "one")
+	visit := NewVisit(Meta{}, visitKey)
+	for _, input := range []Input{visit, &visit} {
+		state, err := OpenJoinedExternalState(r, "/word-metadata", input)
+		require.NoError(t, err, "%T", input)
+		label, ok := joinedLabel(t, state)
+		require.True(t, ok, "%T", input)
+		require.Equal(t, "one", label)
+	}
+}
+
+func TestJoinedStateProviderFilterWithoutOverride(t *testing.T) {
+	job, err := NewJob(guid.FromHalves(1, 2), "counter", StreamSpecs{}, []byte(`{
+		group_by_schema = [{name=word;type=string}];
+		external_state_joiners = {
+			"/filtered" = {join_on = {key_provider_streams = [tick]}};
+			"/empty" = {join_on = {key_provider_streams = []}};
+		};
+	}`), []byte(`{}`))
 	require.NoError(t, err)
-	_, ok = joinedLabel(t, state)
-	require.False(t, ok)
+	rt := NewRequestRuntime(job)
+	key := finish(t, NewPayloadBuilder(job.GroupBySchema()).Set("word", "x"))
+	timer := Timer{Meta: Meta{StreamID: "tick"}, Key: key}
+	loadJoined(t, rt, "/filtered", key, "hit")
+	loadJoined(t, rt, "/empty", key, "hit")
+	state, err := OpenJoinedExternalState(rt, "/filtered", &timer)
+	require.NoError(t, err)
+	_, ok := state.Get()
+	require.True(t, ok)
+	_, err = OpenJoinedExternalState(rt, "/empty", timer)
+	require.ErrorContains(t, err, "key_provider_streams")
+	timer.StreamID = "other"
+	_, err = OpenJoinedExternalState(rt, "/filtered", timer)
+	require.ErrorContains(t, err, "key_provider_streams")
 }
 
 func TestJoinedExternalStateWithoutOverrideResolvesByTheInputKey(t *testing.T) {

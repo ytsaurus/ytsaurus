@@ -4,7 +4,7 @@ namespace NYT::NApi::NInternalProxy {
 
 ////////////////////////////////////////////////////////////////////////////////
 
-void TQueueExportRunnerConfig::Register(TRegistrar registrar)
+void TQueueExportConfig::Register(TRegistrar registrar)
 {
     registrar.Parameter("max_table_count_per_call", &TThis::MaxTableCountPerCall)
         .Default(10)

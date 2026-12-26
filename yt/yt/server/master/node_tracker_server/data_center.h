@@ -10,6 +10,8 @@
 
 #include <library/cpp/yt/misc/property.h>
 
+#include <string_view>
+
 namespace NYT::NNodeTrackerServer {
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -23,6 +25,8 @@ public:
 
 public:
     using TObject::TObject;
+
+    std::string_view GetNameView() const Y_LIFETIME_BOUND;
 
     std::string GetLowercaseObjectName() const override;
     std::string GetCapitalizedObjectName() const override;

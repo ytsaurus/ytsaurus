@@ -345,7 +345,7 @@ TFuture<IVolumePtr> TNbdVolumeFactory::GetOrCreateVolume(
     auto value = cookie.GetValue();
 
     if (cookie.IsActive()) {
-        PrepareRONbdVolume(tag, std::move(options))
+        PrepareRONbdVolume(tag, std::move(options), nbdConfig->Reader)
             .Subscribe(BIND(
                 [
                     Logger = Logger,
@@ -644,7 +644,8 @@ TFuture<IVolumePtr> TNbdVolumeFactory::PrepareNbdVolume(
 
 IImageReaderPtr TNbdVolumeFactory::CreateArtifactReader(
     const TLogger& Logger,
-    const TArtifactKey& artifactKey)
+    const TArtifactKey& artifactKey,
+    const TReplicationReaderConfigPtr& readerConfig)
 {
     YT_VERIFY(artifactKey.has_filesystem());
 
@@ -662,7 +663,8 @@ IImageReaderPtr TNbdVolumeFactory::CreateArtifactReader(
         std::move(path),
         Bootstrap_->GetLayerReaderHost(),
         Bootstrap_->GetNbdServer()->GetInvoker(),
-        Bootstrap_->GetNbdServer()->GetLogger());
+        Bootstrap_->GetNbdServer()->GetLogger(),
+        readerConfig);
 
     return CreateCypressFileImageReader(
         std::move(fileReader),
@@ -700,7 +702,8 @@ TFuture<IBlockDevicePtr> TNbdVolumeFactory::CreateRONbdDevice(
 
 TFuture<IVolumePtr> TNbdVolumeFactory::PrepareRONbdVolume(
     TGuid tag,
-    TPrepareRONbdVolumeOptions options)
+    TPrepareRONbdVolumeOptions options,
+    const TReplicationReaderConfigPtr& readerConfig)
 {
     const auto artifactKey = options.ArtifactKey;
     const auto jobId = options.JobId;
@@ -715,7 +718,8 @@ TFuture<IVolumePtr> TNbdVolumeFactory::PrepareRONbdVolume(
     if (!options.ImageReader) {
         options.ImageReader = CreateArtifactReader(
             Logger,
-            artifactKey);
+            artifactKey,
+            readerConfig);
     }
 
     auto tagSet = TVolumeProfilerCounters::MakeTagSet(

@@ -183,6 +183,7 @@ protected:
     TExprNode::TPtr MakeOutput(const TExprNode::TPtr& operation)
     {
         auto output = Build<TYtflowOutput>(Ctx_, Pos_)
+            .Settings().Build()
             .Operation(operation)
             .OutputIndex().Value(0).Build()
             .Done().Ptr();

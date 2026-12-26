@@ -40,6 +40,20 @@ def build_master_snapshots(set_read_only, wait_for_snapshot_completion=None, ret
     return make_request("build_master_snapshots", params=params, client=client)
 
 
+def get_master_consistent_state(causal_time=None, format=None, client=None):
+    """Returns the last mutation position at or before causal_time in each master cell."""
+    params = {}
+    set_param(params, "causal_time", causal_time)
+    return make_formatted_request("get_master_consistent_state", params, format=format, client=client)
+
+
+def capture_sequoia_snapshot_cutoff(format=None, client=None):
+    """Captures the master causal time and Ground timestamp for a consistent Sequoia snapshot."""
+    # A failed attempt can still have outstanding RPCs on the masters.
+    return make_formatted_request(
+        "capture_sequoia_snapshot_cutoff", {}, format=format, allow_retries=False, client=client)
+
+
 def master_exit_read_only(retry=None, client=None):
     """Exit read-only at alln master cells."""
 

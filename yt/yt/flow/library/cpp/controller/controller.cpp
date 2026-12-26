@@ -513,7 +513,7 @@ public:
             try {
                 auto pipelineState = flowState->ExecutionSpec->PipelineState->GetValue();
                 if (pipelineState != EPipelineState::Paused && pipelineState != EPipelineState::Stopped && pipelineState != EPipelineState::Completed) {
-                    flowState->ExecutionSpec->PipelineState->TrySetValue(EPipelineState::Pausing, VersionProvider_);
+                    SetPipelineState(flowState->ExecutionSpec, EPipelineState::Pausing);
                 }
                 JobManager_->BeginIteration(committedFlowView);
                 DoScheduling(flowView);
@@ -579,7 +579,7 @@ public:
                             .With(SpecValidationError_);
                     }
 
-                    flowView->State->ExecutionSpec->PipelineState->TrySetValue(EPipelineState::Pausing, VersionProvider_);
+                    SetPipelineState(flowView->State->ExecutionSpec, EPipelineState::Pausing);
                 }
             }
 
@@ -815,6 +815,9 @@ private:
     bool UpdateSpecs(const TFlowViewPtr& flowView, const TVersionedPipelineSpecPtr& spec, const TVersionedDynamicPipelineSpecPtr& dynamicSpec)
     {
         const auto& executionSpec = flowView->State->ExecutionSpec;
+        const auto previousConfigVersion = executionSpec->GetEffectiveExecutionConfigVersion();
+        const bool dynamicSpecVersionChanged = executionSpec->DynamicPipelineSpec->GetVersion() != dynamicSpec->GetVersion();
+        bool extendedSpecVersionChanged = false;
         const bool specVersionChanged = executionSpec->PipelineSpec->GetVersion() != spec->GetVersion();
         if (specVersionChanged) {
             executionSpec->ResourceTargetRevisions->TrySetValue({}, VersionProvider_);
@@ -822,7 +825,9 @@ private:
         }
         if (specVersionChanged || !JobManager_) {
             executionSpec->PipelineSpec = spec;
-            executionSpec->ExtendedPipelineSpec->TrySetValue(BuildExtendedPipelineSpec(executionSpec->PipelineSpec->GetValue()), VersionProvider_);
+            extendedSpecVersionChanged = executionSpec->ExtendedPipelineSpec->TrySetValue(
+                BuildExtendedPipelineSpec(executionSpec->PipelineSpec->GetValue()),
+                VersionProvider_);
             UpdateStreamSpecStorageState(executionSpec->StreamSpecStorageState, *spec->GetValue(), TimeProvider_, VersionProvider_);
             try {
                 auto context = New<TJobManagerContext>();
@@ -843,11 +848,21 @@ private:
                 JobManager_ = nullptr;
             }
         }
-        if (executionSpec->DynamicPipelineSpec->GetVersion() != dynamicSpec->GetVersion()) {
+
+        if (dynamicSpecVersionChanged) {
             executionSpec->DynamicPipelineSpec = dynamicSpec;
             if (JobManager_) {
                 JobManager_->Reconfigure(executionSpec->DynamicPipelineSpec->GetValue());
             }
+        }
+
+        if (specVersionChanged || extendedSpecVersionChanged || dynamicSpecVersionChanged) {
+            // A canonical spec may predate a state transition that is already visible to workers.
+            auto version = VersionProvider_->GenerateVersion();
+
+            YT_VERIFY(version > previousConfigVersion);
+
+            executionSpec->ExecutionConfigVersion = version;
         }
 
         if (ThrottlerHost_) {
@@ -859,6 +874,18 @@ private:
         return JobManager_ != nullptr;
     }
 
+    void SetPipelineState(const TExecutionSpecPtr& executionSpec, EPipelineState state) const
+    {
+        const auto previousConfigVersion = executionSpec->GetEffectiveExecutionConfigVersion();
+        if (executionSpec->PipelineState->TrySetValue(state, VersionProvider_)) {
+            auto version = executionSpec->PipelineState->GetVersion();
+
+            YT_VERIFY(version > previousConfigVersion);
+
+            executionSpec->ExecutionConfigVersion = version;
+        }
+    }
+
     void CheckTargetState(const TFlowViewPtr& flowView) const
     {
         const auto& executionSpec = flowView->State->ExecutionSpec;
@@ -867,17 +894,17 @@ private:
             switch (dynamicSpec->TargetState) {
                 case EPipelineState::Completed:
                     if (executionSpec->PipelineState->GetValue() != EPipelineState::Working) {
-                        executionSpec->PipelineState->TrySetValue(EPipelineState::Working, VersionProvider_);
+                        SetPipelineState(executionSpec, EPipelineState::Working);
                     }
                     break;
                 case EPipelineState::Stopped:
                     if (executionSpec->PipelineState->GetValue() != EPipelineState::Draining) {
-                        executionSpec->PipelineState->TrySetValue(EPipelineState::Draining, VersionProvider_);
+                        SetPipelineState(executionSpec, EPipelineState::Draining);
                     }
                     break;
                 default:
                     if (executionSpec->PipelineState->GetValue() != EPipelineState::Pausing && executionSpec->PipelineState->GetValue() != EPipelineState::Stopped && executionSpec->PipelineState->GetValue() != EPipelineState::Completed) {
-                        executionSpec->PipelineState->TrySetValue(EPipelineState::Pausing, VersionProvider_);
+                        SetPipelineState(executionSpec, EPipelineState::Pausing);
                     }
                     break;
             }
@@ -1010,7 +1037,7 @@ private:
         };
         auto finishPipeline = [&] (EPipelineState newState) {
             ResetLayout(flowView);
-            flowView->State->ExecutionSpec->PipelineState->TrySetValue(newState, VersionProvider_);
+            SetPipelineState(flowView->State->ExecutionSpec, newState);
         };
         auto manageJobs = [&] {
             JobManager_->CancelInvalidGracefulRebalances(flowView);

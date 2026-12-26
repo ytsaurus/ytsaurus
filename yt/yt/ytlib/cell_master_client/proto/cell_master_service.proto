@@ -1,11 +1,36 @@
 package NYT.NCellMasterClient.NProto;
 
+import "yt_proto/yt/core/misc/proto/guid.proto";
+
 ////////////////////////////////////////////////////////////////////////////////
 
 message TReqResetDynamicallyPropagatedMasterCells
 { }
 
 message TRspResetDynamicallyPropagatedMasterCells
+{ }
+
+////////////////////////////////////////////////////////////////////////////////
+
+message TReqBeginSequoiaSnapshotCapture
+{
+    required NYT.NProto.TGuid capture_id = 1;
+}
+
+message TRspBeginSequoiaSnapshotCapture
+{
+    required uint64 causal_time = 1;
+}
+
+////////////////////////////////////////////////////////////////////////////////
+
+message TReqCompleteSequoiaSnapshotCapture
+{
+    required NYT.NProto.TGuid capture_id = 1;
+    required uint64 causal_time = 2;
+}
+
+message TRspCompleteSequoiaSnapshotCapture
 { }
 
 ////////////////////////////////////////////////////////////////////////////////

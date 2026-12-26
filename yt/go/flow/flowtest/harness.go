@@ -40,6 +40,7 @@ type Options struct {
 	// ExternalStates contains owned external state schemas.
 	ExternalStates map[string]flow.Schema
 
+	// JoinedExternalStates maps joined state names to their row schemas.
 	JoinedExternalStates map[string]flow.Schema
 
 	// ExternalStateTimestamps configures timestamp columns for owned states by name.
@@ -47,6 +48,7 @@ type Options struct {
 
 	// JoinedExternalStateTimestamps configures timestamp columns for joined states by name.
 	JoinedExternalStateTimestamps map[string]flow.StateTimestamp
+
 	// JoinerKeySchemas declares the join_on/key_schema_override of joined external states
 	// that have one. A joined state left out is addressed by the computation's own key.
 	JoinerKeySchemas map[string]flow.Schema
@@ -54,6 +56,7 @@ type Options struct {
 	// Parameters is the parameters map of the static spec, serialized as YSON.
 	Parameters map[string]any
 
+	// DynamicParameters supplies the dynamic spec parameters exposed by Runtime.DynamicParameters.
 	DynamicParameters map[string]any
 
 	// Resources contains companion-hosted resources by the alias the
@@ -88,9 +91,9 @@ type Harness struct {
 	watermarks       map[string]uint64
 	systemWatermarks map[string]uint64
 
-	internalStates map[string]*stateStore[flow.InternalState]
-	externalStates map[string]*stateStore[flow.ExternalState]
-	joinedStates   map[string]*stateStore[flow.ExternalState]
+	internalStates stateStore[flow.InternalState]
+	externalStates stateStore[flow.ExternalState]
+	joinedStates   stateStore[joinedStateEntry]
 }
 
 // New returns a harness driving computation under the given configuration.
@@ -114,9 +117,9 @@ func New(tb testing.TB, computation *flow.Computation, opts Options) *Harness {
 		resources:          maps.Clone(opts.Resources),
 		watermarks:         map[string]uint64{},
 		systemWatermarks:   map[string]uint64{},
-		internalStates:     map[string]*stateStore[flow.InternalState]{},
-		externalStates:     map[string]*stateStore[flow.ExternalState]{},
-		joinedStates:       map[string]*stateStore[flow.ExternalState]{},
+		internalStates:     stateStore[flow.InternalState]{},
+		externalStates:     stateStore[flow.ExternalState]{},
+		joinedStates:       stateStore[joinedStateEntry]{},
 		swiftMap:           opts.SwiftMap,
 		allowBatching:      opts.Parameters[allowBatchingParameter] == true,
 	}
@@ -312,7 +315,7 @@ func (h *Harness) PutInternalState(name string, key flow.Payload, data []byte) {
 		h.tb.Fatalf("flowtest: %v", err)
 		return
 	}
-	storeFor(h.internalStates, name).put(h.stateKey(key), key, flow.InternalState{Data: data})
+	h.internalStates.put(name, h.stateKey(key), flow.InternalState{Data: data})
 }
 
 // PutInternalStateYSON stores an internal state as YSON.
@@ -349,7 +352,7 @@ func (h *Harness) PutExternalState(name string, key flow.Payload, fields Row) {
 		return
 	}
 	value := flow.ExternalState{Value: h.payload(stateSchema, fields, fmt.Sprintf("external state %q", name))}
-	storeFor(h.externalStates, name).put(h.stateKey(key), key, value)
+	h.externalStates.put(name, h.stateKey(key), value)
 }
 
 // PutJoinedExternalState stores the row a joined external state holds for a key.
@@ -363,7 +366,7 @@ func (h *Harness) PutJoinedExternalState(name string, key flow.Payload, fields R
 		return
 	}
 	value := flow.ExternalState{Value: h.payload(stateSchema, fields, fmt.Sprintf("joined external state %q", name))}
-	storeFor(h.joinedStates, name).put(h.joinerStateKey(name, key), key, value)
+	h.joinedStates.put(name, h.joinerStateKey(name, key), joinedStateEntry{key: key, value: value})
 }
 
 // Process runs one batch and fails the test on error.
@@ -498,11 +501,11 @@ func (h *Harness) loadStates(runtime *flow.RequestRuntime, batch flow.Batch) err
 	for _, name := range slices.Sorted(maps.Keys(h.internalStates)) {
 		stored := h.internalStates[name]
 		for _, key := range keys {
-			entry, ok := stored.get(h.stateKey(key))
+			value, ok := stored[h.stateKey(key)]
 			if !ok {
 				continue
 			}
-			if err := runtime.LoadInternalState(name, key, entry.value); err != nil {
+			if err := runtime.LoadInternalState(name, key, value); err != nil {
 				return err
 			}
 		}
@@ -512,13 +515,13 @@ func (h *Harness) loadStates(runtime *flow.RequestRuntime, batch flow.Batch) err
 	// a key with no stored row travels as a row with every value null.
 	for _, name := range slices.Sorted(maps.Keys(h.external)) {
 		stateSchema := h.external[name]
-		stored := storeFor(h.externalStates, name)
+		stored := h.externalStates[name]
 		for _, key := range keys {
-			entry, ok := stored.get(h.stateKey(key))
+			value, ok := stored[h.stateKey(key)]
 			if !ok {
-				entry.value = flow.ExternalState{Value: h.nullRow(stateSchema, name)}
+				value = flow.ExternalState{Value: h.nullRow(stateSchema, name)}
 			}
-			if err := runtime.LoadExternalState(name, stateSchema, key, entry.value); err != nil {
+			if err := runtime.LoadExternalState(name, stateSchema, key, value); err != nil {
 				return err
 			}
 		}
@@ -526,9 +529,9 @@ func (h *Harness) loadStates(runtime *flow.RequestRuntime, batch flow.Batch) err
 
 	for _, name := range slices.Sorted(maps.Keys(h.joined)) {
 		stateSchema := h.joined[name]
-		stored := storeFor(h.joinedStates, name)
+		stored := h.joinedStates[name]
 		for _, lookup := range h.joinerKeys(name, batch, keys) {
-			entry, ok := stored.get(h.stateKey(lookup))
+			entry, ok := stored[h.stateKey(lookup)]
 			if !ok {
 				entry.key = lookup
 				entry.value = flow.ExternalState{Value: h.nullRow(stateSchema, name)}
@@ -566,7 +569,7 @@ func (h *Harness) joinerKeys(name string, batch flow.Batch, keys []flow.Payload)
 		resolved = append(resolved, key)
 	}
 	addProjected := func(source flow.Payload) {
-		key, err := source.Project(keySchema.Stripped())
+		key, err := keySchema.Project(source)
 		if err != nil {
 			// The input carries no such key; the lookup itself reports that to the computation.
 			return
@@ -600,18 +603,18 @@ func (h *Harness) applyStates(runtime *flow.RequestRuntime) {
 
 func applyModified[T flow.StateValue[T]](
 	h *Harness,
-	stores map[string]*stateStore[T],
+	store stateStore[T],
 	holder *flow.StatesHolder[T],
 	reset func(T) bool,
 ) {
-	stored := storeFor(stores, holder.Name())
+	name := holder.Name()
 	for key, value := range holder.Modified() {
 		encoded := h.stateKey(key)
 		if reset(value) {
-			stored.delete(encoded)
+			delete(store[name], encoded)
 			continue
 		}
-		stored.put(encoded, key, value)
+		store.put(name, encoded, value)
 	}
 }
 
@@ -690,7 +693,7 @@ func (h *Harness) joinerStateKey(name string, key flow.Payload) string {
 			"build the key with JoinerKey", name)
 		return ""
 	}
-	stripped, err := key.Project(keySchema.Stripped())
+	stripped, err := keySchema.Project(key)
 	if err != nil {
 		h.tb.Fatalf("flowtest: joined external state %q: %v", name, err)
 		return ""
@@ -707,55 +710,20 @@ func (h *Harness) stateKey(key flow.Payload) string {
 	return string(encoded)
 }
 
-func storeFor[T any](stores map[string]*stateStore[T], name string) *stateStore[T] {
-	store, ok := stores[name]
-	if !ok {
-		store = &stateStore[T]{index: map[string]int{}}
-		stores[name] = store
+// stateStore indexes values by state name and encoded lookup key.
+type stateStore[T any] map[string]map[string]T
+
+func (s stateStore[T]) put(name, key string, value T) {
+	if s[name] == nil {
+		s[name] = make(map[string]T)
 	}
-	return store
+	s[name][key] = value
 }
 
-type stateStore[T any] struct {
-	index   map[string]int
-	entries []stateEntry[T]
-}
-
-type stateEntry[T any] struct {
-	encoded string
-	key     flow.Payload
-	value   T
-}
-
-func (s *stateStore[T]) get(encoded string) (stateEntry[T], bool) {
-	i, ok := s.index[encoded]
-	if !ok {
-		return stateEntry[T]{}, false
-	}
-	return s.entries[i], true
-}
-
-func (s *stateStore[T]) put(encoded string, key flow.Payload, value T) {
-	entry := stateEntry[T]{encoded: encoded, key: key, value: value}
-	if i, ok := s.index[encoded]; ok {
-		s.entries[i] = entry
-		return
-	}
-	s.index[encoded] = len(s.entries)
-	s.entries = append(s.entries, entry)
-}
-
-func (s *stateStore[T]) delete(encoded string) {
-	i, ok := s.index[encoded]
-	if !ok {
-		return
-	}
-	s.entries = slices.Delete(s.entries, i, i+1)
-
-	s.index = make(map[string]int, len(s.entries))
-	for i := range s.entries {
-		s.index[s.entries[i].encoded] = i
-	}
+// A joined row needs its full wire key, including computed columns omitted from the lookup key.
+type joinedStateEntry struct {
+	key   flow.Payload
+	value flow.ExternalState
 }
 
 // Schema builds a table schema from name:type columns.

@@ -77,12 +77,6 @@ public class ResourceStoreTest {
         return new ResourceInitArgBuilder(INCARNATION_A);
     }
 
-    private static ByteString unloadArg(GUID incarnationId) {
-        return YsonUtils.protoFromYTree(YTree.builder().beginMap()
-                .key("incarnation_id").value(incarnationId.toString())
-                .endMap().build());
-    }
-
     /**
      * Returns the instance the store serves for the reference, or {@code null}, through the
      * production acquire path — which, unlike a bare lookup, also requires the handle to still
@@ -374,21 +368,12 @@ public class ResourceStoreTest {
     }
 
     @Test
-    @DisplayName("A retired incarnation cannot be revived")
-    void retiredIncarnationCannotBeRevived() {
-        var store = makeStore();
-        assertEquals(EResourceExecuteStatus.RES_OK, execute(store, "r", initArg()).status());
-        assertEquals(EResourceExecuteStatus.RES_OK, unload(store, "r", INCARNATION_A).status());
-        var outcome = execute(store, "r", initArg());
-        assertEquals(EResourceExecuteStatus.RES_STALE_RESOURCE_INCARNATION, outcome.status());
-    }
-
-    @Test
     @DisplayName("Re-init after unload creates a fresh instance under the new incarnation")
     void reinitAfterUnloadCreatesFreshInstance() {
         var store = makeStore();
         assertEquals(EResourceExecuteStatus.RES_OK, execute(store, "r", initArg()).status());
         assertEquals(EResourceExecuteStatus.RES_OK, unload(store, "r", INCARNATION_A).status());
+        assertEquals(EResourceExecuteStatus.RES_STALE_RESOURCE_INCARNATION, execute(store, "r", initArg()).status());
         var outcome = execute(store, "r", initArg()
                 .setIncarnationId(INCARNATION_B)
                 .setIncarnationGeneration(2));
@@ -424,15 +409,28 @@ public class ResourceStoreTest {
     }
 
     @Test
-    @DisplayName("A tombstone fences only its own incarnation, not future successors")
-    void mismatchingUnloadDoesNotFenceFutureSuccessor() {
+    void unloadFencesNewAdmissionsButRetiresOnlyTheMatchingIncarnation() {
         var store = makeStore();
-        assertEquals(EResourceExecuteStatus.RES_OK, unload(store, "r", INCARNATION_A).status());
-        // The tombstone fences only its own incarnation.
-        var outcome = execute(store, "r", initArg()
-                .setIncarnationId(INCARNATION_B)
-                .setIncarnationGeneration(2));
-        assertEquals(EResourceExecuteStatus.RES_OK, outcome.status());
+        var first = initArg().setIncarnationGeneration(0);
+        var ref = reference("r", INCARNATION_A, 0, null);
+        assertEquals(EResourceExecuteStatus.RES_OK, execute(store, "r", first).status());
+        var original = (TrackingResource) acquiredResource(store, ref);
+        assertEquals(EResourceExecuteStatus.RES_OK, unload(store, "r", INCARNATION_B, 2).status());
+        assertEquals(EResourceExecuteStatus.RES_OK, unload(store, "r", INCARNATION_B, 0).status());
+        assertEquals(EResourceExecuteStatus.RES_OK, execute(store, "r", first).status());
+        assertSame(original, acquiredResource(store, ref));
+        assertEquals(EResourceExecuteStatus.RES_OK, unload(store, "r", INCARNATION_A, 0).status());
+        assertTrue(original.unloaded);
+        assertEquals(EResourceExecuteStatus.RES_STALE_RESOURCE_INCARNATION, execute(store, "r", initArg()).status());
+        var late = initArg().setIncarnationId(INCARNATION_B).setIncarnationGeneration(2);
+        assertEquals(EResourceExecuteStatus.RES_STALE_RESOURCE_INCARNATION, execute(store, "r", late).status());
+        var next = initArg().setIncarnationGeneration(3);
+        assertEquals(EResourceExecuteStatus.RES_OK, execute(store, "r", next).status());
+        var successor = (TrackingResource) acquiredResource(store, ref);
+        assertEquals(EResourceExecuteStatus.RES_OK, unload(store, "r", INCARNATION_A, 0).status());
+        assertSame(successor, acquiredResource(store, ref));
+        assertEquals(EResourceExecuteStatus.RES_OK, unload(store, "r", INCARNATION_A, 3).status());
+        assertTrue(successor.unloaded);
     }
 
     @Test
@@ -1905,7 +1903,12 @@ public class ResourceStoreTest {
     }
 
     private static ExecuteOutcome unload(ResourceStore store, String resourceId, GUID incarnationId) {
-        return store.execute(resourceId, EResourceCommand.RC_UNLOAD_VALUE, unloadArg(incarnationId));
+        return unload(store, resourceId, incarnationId, 1);
+    }
+
+    private static ExecuteOutcome unload(ResourceStore store, String resourceId, GUID incarnationId, long generation) {
+        return store.execute(resourceId, EResourceCommand.RC_UNLOAD_VALUE,
+                ResourceInitArgBuilder.buildUnload(incarnationId, generation));
     }
 
     /**

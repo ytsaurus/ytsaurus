@@ -2087,9 +2087,9 @@
             "uri": "https://{canondata_backend}/1936947/683ba14cbe4d4a2a63ca75d5d824767b974ef087/resource.tar.gz#test.test_type_v3-native_opt_yson_append--Results_/Output.txt"
         },
         {
-            "checksum": "59adc304c9363b557acaf2fe033ce227",
-            "size": 1288,
-            "uri": "https://{canondata_backend}/1936947/683ba14cbe4d4a2a63ca75d5d824767b974ef087/resource.tar.gz#test.test_type_v3-native_opt_yson_append--Results_/Output.yqlrun.txt.attr"
+            "checksum": "3f761fd295cc268d30723c4b8cd89baa",
+            "size": 1057,
+            "uri": "https://{canondata_backend}/212715/988667a1e798a8a89a0e22269ab90d18f95cb6a1/resource.tar.gz#test.TestYtFile_type_v3-native_opt_yson_append-.test_Results_/Output.yqlrun.txt.attr"
         }
     ],
     "test.TestYtFile_udf-udaf_distinct-.test[Debug]": [

@@ -230,6 +230,28 @@ SELECT operation_id, task_id, YPathInt64(task_spec, '/gpu_limit') as gpu_limit, 
 ORDER BY gpu_limit DESC;
 ```
 
+## Time zone names and IDs { #timezone_functions }
+
+Both `YTTzIndex(name)` and `YTTzName(id)` return `NULL` for `NULL` input. An unknown time zone name or an invalid ID raises an error.
+
+### YTTzIndex(name) { #yt_tz_index }
+
+Takes a time zone name (`String`) from the [{{product-name}} registry](https://github.com/ytsaurus/ytsaurus/blob/main/library/cpp/type_info/tz/tz_gen.h) and returns its {{product-name}} ID (`UInt16`).
+
+```sql
+SELECT YTTzIndex('Europe/Moscow'); -- 1
+```
+
+### YTTzName(id) { #yt_tz_name }
+
+Takes a {{product-name}} time zone ID (`UInt16`) and returns the corresponding name (`String`).
+
+```sql
+SELECT YTTzName(toUInt16(1)); -- 'Europe/Moscow'
+```
+
+In [tuple mode](../../../../../user-guide/data-processing/chyt/reference/data-types.md#time-zones) (`chyt.conversion.tz_types_as_tuples = 1`), `YTTzName(event_time.tz)` returns the time zone name for each value in the `tz_*` column `event_time`.
+
 ## Getting a clique version { #version_functions }
 #### Getting a CHYT version { #chyt_version }
 

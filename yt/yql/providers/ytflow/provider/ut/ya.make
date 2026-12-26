@@ -11,8 +11,12 @@ PEERDIR(
     yql/essentials/core/expr_nodes
     yql/essentials/core/services
     yql/essentials/core/type_ann
+    yql/essentials/minikql
+    yql/essentials/minikql/invoke_builtins/no_llvm
     yql/essentials/providers/common/config/transformer
     yql/essentials/providers/common/provider
+    yql/essentials/providers/result/expr_nodes
+    yql/essentials/providers/result/provider
     yql/essentials/public/udf/service/stub
     yql/essentials/sql/pg_dummy
     yt/yql/providers/ytflow/expr_nodes

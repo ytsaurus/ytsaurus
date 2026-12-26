@@ -2,9 +2,9 @@
 
 import sys
 
-from yt.wrapper.admin_commands import add_switch_leader_parser
+from yt.wrapper import admin_commands
 
-from yt.wrapper.cli_helpers import ParseStructuredArgument
+from yt.wrapper.cli_helpers import ParseStructuredArgument, print_to_output
 from yt.wrapper.native_driver import get_driver_instance
 import yt.wrapper as yt
 
@@ -19,8 +19,8 @@ def build_master_snapshots(*args, **kwargs):
     print(get_driver_instance(None).build_master_snapshots(*args, **kwargs))
 
 
-def get_master_consistent_state(*args, **kwargs):
-    get_driver_instance(None).get_master_consistent_state(*args, **kwargs)
+def get_master_consistent_state(causal_time=None):
+    print_to_output(admin_commands.get_master_consistent_state(causal_time, format="json"))
 
 
 def exit_read_only(*args, **kwargs):
@@ -131,6 +131,13 @@ def main():
     get_master_consistent_state_parser = subparsers.add_parser("get-master-consistent-state",
                                                                help="Record master consistent state")
     get_master_consistent_state_parser.set_defaults(func=get_master_consistent_state)
+    get_master_consistent_state_parser.add_argument("--causal-time", type=int, help="Look up positions at this causal time")
+
+    snapshot_cutoff_parser = subparsers.add_parser(
+        "capture-sequoia-snapshot-cutoff",
+        help="Capture the master causal time and Ground timestamp for a consistent Sequoia snapshot")
+    snapshot_cutoff_parser.set_defaults(
+        func=lambda: print_to_output(admin_commands.capture_sequoia_snapshot_cutoff(format="json")))
 
     exit_read_only_parser = subparsers.add_parser("exit-read-only", help="Exit read-only mode at given cell")
     exit_read_only_parser.set_defaults(func=exit_read_only)
@@ -169,7 +176,7 @@ def main():
     schedule_restart_parser.add_argument("--cell-id", required=True)
     schedule_restart_parser.set_defaults(func=schedule_restart)
 
-    add_switch_leader_parser(subparsers)
+    admin_commands.add_switch_leader_parser(subparsers)
 
     gc_collect_parser = subparsers.add_parser("gc-collect", help="Run garbage collection at master")
     gc_collect_parser.set_defaults(func=gc_collect)

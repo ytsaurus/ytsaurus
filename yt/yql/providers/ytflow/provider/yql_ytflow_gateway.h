@@ -22,6 +22,16 @@ class IYtflowGateway: public TThrRefBase {
 public:
     using TPtr = TIntrusivePtr<IYtflowGateway>;
 
+    struct TResultOutput {
+        // Binary YQL result YSON, with struct fields in canonical type order.
+        TString Data;
+        bool Truncated = false;
+    };
+
+    struct TResultRunOperationResult : NCommon::TOperationResult {
+        THashMap<TString, TResultOutput> Outputs;
+    };
+
 #define OPTION_FIELD_METHODS(type, name)                        \
     public:                                                     \
     TSelf& name(TTypeTraits<type>::TFuncParam arg##name)& {     \
@@ -74,6 +84,7 @@ public:
         OPTION_FIELD(TYtflowConfiguration::TPtr, VersionedConfig);
         OPTION_FIELD(const TTypeAnnotationContext*, Types);
         OPTION_FIELD(TUserDataTable, UserDataBlocks);
+        OPTION_FIELD_DEFAULT(bool, IsResultRun, false);
     };
 
     struct TPipelineTask
@@ -92,10 +103,11 @@ public:
     virtual void OpenSession(const TOpenSessionOptions& options) = 0;
     virtual NThreading::TFuture<void> CloseSession(const TCloseSessionOptions& options) = 0;
 
-    virtual NThreading::TFuture<TPublishResult> Run(
-        const TExprNode::TPtr& node,
-        const TRunOptions& options,
-        TExprContext& ctx) = 0;
+    virtual NThreading::TFuture<TPublishResult> Publish(
+        const TExprNode::TPtr& node, const TRunOptions& options, TExprContext& ctx) = 0;
+
+    virtual NThreading::TFuture<TResultRunOperationResult> ResultRun(
+        const TExprNode::TPtr& node, const TRunOptions& options, TExprContext& ctx) = 0;
 };
 
 } // namespace NYql

@@ -7,8 +7,9 @@ import sys
 import time
 
 from bisect import bisect_left, bisect_right
-from dataclasses import dataclass
+from dataclasses import dataclass, field, replace
 from itertools import groupby
+from typing import Callable
 
 import yt.wrapper as yt
 from yt.wrapper import yson
@@ -16,11 +17,19 @@ from yt.wrapper.default_config import get_default_config, update_config_from_env
 
 from yt.ypath.rich import RichYPath
 
+MAX_TABLET_COUNT = 10_000
+
 EPILOG = """The plan reports old and new tablet counts for each physical table. Tables with
 identical pivot keys are left untouched, even without --dry-run. Tables keyed by
 computation_id also report how many tablets intersect each computation's key range;
 a shared tablet counts toward every computation it covers. Compact input keys are
 handled in the same way.
+
+Each physical table is limited to 10,000 tablets. Growth is also limited by the
+remaining tablet quota of its bundle, accounting for earlier changes in this plan.
+The tool skips a plain table if the limits prevent it from reaching its configured
+minimum. When resharding a Chaos table, it ignores the minimum on individual data
+replicas. Planning fails if a replication log swap lacks space for both logs.
 
 By default, only show the plan without modifying tables. Pass --commit to apply
 changes, or --dry-run to explicitly request a preview.
@@ -71,7 +80,7 @@ def get_args():
         required=False,
         default=10,
         help="base tablets per computation for pipeline tables (per key visitor stream for key_visitor_states;"
-        " frontier_deduplication_ranges always gets one per computation);"
+        " frontier_deduplication_ranges requests one per computation before limits apply);"
         " the total tablet count for an --external-table (which has no computations). Raised when needed"
         " to honor a plain table's tablet_balancer_config.min_tablet_count",
     )
@@ -99,7 +108,7 @@ def get_args():
     parser.add_argument(
         "--also-chaos-replication-logs",
         action="store_true",
-        help="also recreate the chaos replication log replicas with a width matching the data"
+        help="also recreate the chaos replication log replicas at about half the requested width of the data"
         " replica: freeze the log (further writes are rejected, but data replicas keep pulling),"
         " wait until every data replica has applied it, then drop and recreate it with the same"
         " attributes and re-attach it to the replication card. Writers see retryable commit errors"
@@ -323,6 +332,28 @@ def swapped_replica_key(cluster, path):
 
 
 @dataclass
+class LogSwapQuota:
+    bundle: str
+    remaining: int
+    canonical: int
+    temporary: int
+
+    def check(self, plan, reuse_temporary):
+        target = len(plan.pivots)
+        if reuse_temporary:
+            # Recovery keeps the serving temporary log until the canonical one is back.
+            peak = target - self.canonical
+        else:
+            # A fresh temporary log coexists first with the old canonical log, then with the new one.
+            peak = max(target - self.temporary, 2 * target - self.canonical - self.temporary)
+        if peak > self.remaining:
+            raise RuntimeError(
+                f"Cannot recreate {plan.cluster}:{plan.path}: log swap needs {peak} additional tablets,"
+                f" bundle {self.bundle} has {self.remaining} available. Rerun to refresh the plan."
+            )
+
+
+@dataclass
 class ReplicationLogPlan:
     client: object
     table: str
@@ -331,23 +362,19 @@ class ReplicationLogPlan:
     log_client: object
     pivots: list
     attached: dict
-    canonical_replica: dict
+    canonical_ready: bool
+    temporary_ready: bool
     previous_replica: dict
     previous_replica_stored: bool
     states: dict
     attributes: dict
     canonical: "TableReshardPlan | None"
     temporary: "TableReshardPlan | None"
+    quota: LogSwapQuota | None = None
 
     @functools.cached_property
     def canonical_unchanged(self):
-        return (
-            self.canonical is not None
-            and self.canonical.unchanged
-            and self.path in self.attached
-            and self.states[self.path] == "mounted"
-            and replica_ready(self.canonical_replica)
-        )
+        return self.canonical_ready and self.canonical.unchanged
 
     @functools.cached_property
     def unchanged(self):
@@ -358,6 +385,8 @@ def prepare_replication_log(
     client, table, log_cluster, log_path, log_pivot_keys, make_client=None, replicas=None, computation_ids=()
 ):
     log_client = (make_client or _replica_cluster_client)(log_cluster)
+    if len(log_pivot_keys) > MAX_TABLET_COUNT:
+        log_pivot_keys = sample_pivots(log_pivot_keys, MAX_TABLET_COUNT)
     tmp_path = f"{log_path}{TMP_SUFFIX}"
     if replicas is None:
         replicas = dict(get_replication_log_replicas(client, table))
@@ -416,7 +445,8 @@ def prepare_replication_log(
         log_client,
         log_pivot_keys,
         attached,
-        canonical_replica,
+        states[log_path] == "mounted" and replica_ready(canonical_replica),
+        states[tmp_path] == "mounted" and replica_ready(replicas.get(attached.get(tmp_path), {})),
         previous_replica,
         stored_replica is not None,
         states,
@@ -486,6 +516,7 @@ def recreate_replication_log(
 ):
     """Analyze a log swap once and optionally execute it, retaining interrupted-swap recovery."""
     plan = prepare_replication_log(client, table, log_cluster, log_path, log_pivot_keys, make_client)
+    TabletQuota().reserve_log(plan)
     log_replication_plan(plan)
     if not dry_run:
         execute_replication_log(plan, sleep, confirm_timeout, attach_attempts)
@@ -673,10 +704,15 @@ def execute_replication_log(plan, sleep=time.sleep, confirm_timeout=240.0, attac
             restore_replica_properties(canonical_replica_id)
         return
 
+    # A replica may have confirmed its era since planning, changing which logs must be created.
+    reuse_temporary = canonical_replica_id is None or (not canonical_ready and ready(tmp_replica_id, tmp_path))
+    if plan.quota is None:
+        TabletQuota().reserve_log(plan)
+    plan.quota.check(plan, reuse_temporary)
     remember_replica_properties()
     if canonical_replica_id is not None and not canonical_ready:
         logging.warning(f"Log {log_cluster}:{log_path} is not ready; recovering it before retiring the temporary log")
-        if not ready(tmp_replica_id, tmp_path):
+        if not reuse_temporary:
             if tmp_replica_id is not None:
                 if tablet_state(tmp_path) in (None, "unmounted"):
                     detach_log(tmp_replica_id, tmp_path)
@@ -753,6 +789,8 @@ class ReshardRequest:
     table: str
     parameters: dict
     computation_ids: tuple = ()
+    make_pivots: Callable[[int], list] | None = field(default=None, compare=False, repr=False)
+    is_chaos_replica: bool = False
 
 
 @dataclass
@@ -767,10 +805,6 @@ class TableReshardPlan:
     @functools.cached_property
     def unchanged(self):
         return layout_identity(self.previous_layout) == layout_identity(self.layout)
-
-    @functools.cached_property
-    def delta(self):
-        return planned_tablet_count(self.layout) - planned_tablet_count(self.previous_layout)
 
 
 def layout_identity(layout):
@@ -814,10 +848,19 @@ def uniform_pivot_keys(tablet_count, schema):
 
 def prepare_table_reshard(client, request):
     previous_layout = read_layout(client, request.table)
+    count = min(planned_tablet_count(request.parameters), MAX_TABLET_COUNT)
+    return _prepare_table_reshard(client, request, previous_layout, count)
+
+
+def _prepare_table_reshard(client, request, previous_layout, count):
     schema = client.get(f"{request.table}/@schema")
     layout = dict(request.parameters)
-    if "pivot_keys" not in layout:
-        count = layout["tablet_count"]
+    if "pivot_keys" in layout:
+        if count < len(layout["pivot_keys"]):
+            layout["pivot_keys"] = (
+                request.make_pivots(count) if request.make_pivots else sample_pivots(layout["pivot_keys"], count)
+            )
+    else:
         if count <= 0:
             raise ValueError("Tablet count must be positive")
         if "pivot_keys" in previous_layout:
@@ -893,7 +936,9 @@ def execute_table_reshard(plan):
 
 
 def reshard_one_table(client, table, dry_run=False, **reshard_kwargs):
-    plan = prepare_table_reshard(client, ReshardRequest(table, reshard_kwargs))
+    plan = TabletQuota().plan_table(client, ReshardRequest(table, reshard_kwargs), read_layout(client, table))
+    if plan is None:
+        return
     log_table_plan(plan)
     if not dry_run:
         execute_table_reshard(plan)
@@ -932,37 +977,118 @@ def configured_min_tablet_count(client, table):
     return attributes.get("tablet_balancer_config", {}).get("min_tablet_count", 0)
 
 
+def sample_pivots(pivots, count):
+    return [pivots[len(pivots) * i // count] for i in range(count)]
+
+
+class TabletQuota:
+    def __init__(self):
+        self.clusters = {}
+        self.remaining = {}
+        self.tables = set()
+
+    def table_limits(self, client, table):
+        if client not in self.clusters:
+            self.clusters[client] = client.get("//sys/@", attributes=["cluster_name"]).get(
+                "cluster_name", client.config["proxy"]["url"]
+            )
+        cluster = self.clusters[client]
+        attrs = client.get(f"{table}/@", attributes=["id", "tablet_cell_bundle", "tablet_balancer_config"])
+        # A repeated --external-table must not release the same tablets twice.
+        key = cluster, attrs["id"]
+        if key in self.tables:
+            raise ValueError(f"Duplicate physical table {cluster}:{table}")
+        self.tables.add(key)
+        bundle = attrs["tablet_cell_bundle"]
+        if (cluster, bundle) not in self.remaining:
+            resources = client.get(
+                f"//sys/tablet_cell_bundles/{yt.escape_ypath_literal(bundle)}/@",
+                attributes=["resource_limits", "resource_usage"],
+            )
+            self.remaining[cluster, bundle] = (
+                resources["resource_limits"]["tablet_count"] - resources["resource_usage"]["tablet_count"]
+            )
+        return (cluster, bundle), attrs.get("tablet_balancer_config", {}).get("min_tablet_count", 0)
+
+    def plan_table(self, client, request, previous_layout):
+        key, minimum = self.table_limits(client, request.table)
+        cluster, bundle = key
+        current = planned_tablet_count(previous_layout)
+        requested = planned_tablet_count(request.parameters)
+        count = min(requested, MAX_TABLET_COUNT, current + max(0, self.remaining[key]))
+        if not request.is_chaos_replica and count < minimum:
+            logging.warning(
+                f"Skipping {cluster}:{request.table}: limit of {count} tablets in bundle {bundle}"
+                f" cannot satisfy min_tablet_count={minimum}"
+            )
+            return None
+        if count < requested:
+            logging.warning(
+                f"Limiting {cluster}:{request.table} from {requested} to {count} tablets"
+                f" (table limit {MAX_TABLET_COUNT}, bundle {bundle} has {self.remaining[key]} tablets available)"
+            )
+        self.remaining[key] -= count - current
+        return _prepare_table_reshard(client, request, previous_layout, count)
+
+    def reserve_log(self, plan):
+        client = plan.log_client
+        canonical = planned_tablet_count(plan.canonical.previous_layout) if plan.canonical else 0
+        temporary = planned_tablet_count(plan.temporary.previous_layout) if plan.temporary else 0
+        key, _ = self.table_limits(client, (plan.canonical or plan.temporary).table)
+        if plan.canonical and plan.temporary:
+            tmp_key, _ = self.table_limits(client, plan.temporary.table)
+            if tmp_key != key:
+                self.remaining[tmp_key] += temporary
+                temporary = 0
+        plan.quota = LogSwapQuota(key[1], self.remaining[key], canonical, temporary)
+        if not plan.canonical_unchanged:
+            reuse_temporary = plan.path not in plan.attached or (not plan.canonical_ready and plan.temporary_ready)
+            plan.quota.check(plan, reuse_temporary)
+        self.remaining[key] -= len(plan.pivots) - canonical - temporary
+
+
 def apply_reshard_plans(client, plans, also_chaos_replication_logs=False, make_client=None, dry_run=False):
     """Analyze once, log the resulting layouts, then optionally apply them, smallest growth first."""
     make_client = make_client or _replica_cluster_client
-    data_plans = []
+    targets = []
     log_plans = []
+
+    def add_target(client, request):
+        previous = read_layout(client, request.table)
+        growth = min(MAX_TABLET_COUNT, planned_tablet_count(request.parameters)) - planned_tablet_count(previous)
+        targets.append((growth, client, request, previous))
+
     for request in plans:
         if not isinstance(request, ReshardRequest):
             request = ReshardRequest(*request)
         table = request.table
         if client.get(f"{table}/@type") != "chaos_replicated_table":
-            data_plans.append(prepare_table_reshard(client, request))
+            add_target(client, request)
             continue
         replicas = client.get(f"{table}/@replicas")
         logs = set()
         for replica in replicas.values():
             cluster, path = str(replica["cluster_name"]), str(replica["replica_path"])
             if replica["content_type"] == "data":
-                data_plans.append(
-                    prepare_table_reshard(
-                        make_client(cluster), ReshardRequest(path, request.parameters, request.computation_ids)
-                    )
-                )
+                add_target(make_client(cluster), replace(request, table=path, is_chaos_replica=True))
             elif also_chaos_replication_logs:
                 logs.add((cluster, path.removesuffix(TMP_SUFFIX)))
             else:
                 logging.warning(
                     f"Skipping replication log {cluster}:{path}; use --also-chaos-replication-logs to recreate it"
                 )
+        if not logs:
+            continue
         pivots = request.parameters.get("pivot_keys")
+        if request.make_pivots and len(pivots) == MAX_TABLET_COUNT:
+            # The log takes every second requested pivot, independently of the data replica's cap.
+            pivots = request.make_pivots(2 * MAX_TABLET_COUNT)
         log_pivots = (
-            pivots[::2] if pivots else uniform_uint64_pivot_keys(max(1, request.parameters.get("tablet_count", 1) // 2))
+            pivots[::2]
+            if pivots
+            else uniform_uint64_pivot_keys(
+                min(MAX_TABLET_COUNT, max(1, request.parameters.get("tablet_count", 1) // 2))
+            )
         )
         for cluster, path in sorted(logs):
             log_plans.append(
@@ -977,7 +1103,14 @@ def apply_reshard_plans(client, plans, also_chaos_replication_logs=False, make_c
                     computation_ids=request.computation_ids,
                 )
             )
-    data_plans.sort(key=lambda plan: plan.delta)
+    quota = TabletQuota()
+    data_plans = []
+    for _, target_client, request, previous in sorted(targets, key=lambda target: target[0]):
+        plan = quota.plan_table(target_client, request, previous)
+        if plan is not None:
+            data_plans.append(plan)
+    for plan in log_plans:
+        quota.reserve_log(plan)
     for plan in data_plans:
         log_table_plan(plan)
     for plan in log_plans:
@@ -997,6 +1130,35 @@ def tablets_per_range(range_count, tablet_count, min_tablet_count=0):
         return tablet_count
     minimum = (min_tablet_count + range_count - 1) // range_count
     return max(tablet_count, minimum)
+
+
+def plan_key_ranges(table, computation_ids, widths, build_range):
+    requested = sum(widths)
+
+    def make_pivots(limit):
+        count = min(requested, limit)
+        # Keep a boundary per range whenever possible. Distribute the rest in proportion to
+        # requested internal splits, so sources with only one known key stay unsplit.
+        if count < len(widths):
+            indices = [len(widths) * i // count for i in range(count)]
+            return [[]] + [next(build_range(i, 1)) for i in indices[1:]]
+        pivots = []
+        extra = count - len(widths)
+        total = requested - len(widths)
+        prefix = 0
+        for index, width in enumerate(widths):
+            start = prefix
+            prefix += width - 1
+            if count != requested:
+                width = 1 + prefix * extra // total - start * extra // total
+            pivots.extend(build_range(index, width))
+        pivots[0] = []
+        return pivots
+
+    pivots = make_pivots(MAX_TABLET_COUNT)
+    if requested > MAX_TABLET_COUNT:
+        logging.warning(f"Limiting {table} from {requested} to {MAX_TABLET_COUNT} tablets")
+    return ReshardRequest(table, {"pivot_keys": pivots}, tuple(computation_ids), make_pivots)
 
 
 def plan_computation_key_table(
@@ -1051,35 +1213,23 @@ def plan_computation_key_table(
         for index, computation_id in enumerate(hash_computations):
             tablet_counts[computation_id] += quotient + (index < remainder)
 
-    pivot_keys = []
-    for computation_id in computations:
-        computation_tablet_count = tablet_counts[computation_id]
-        if pivot_keys:
-            if compact_key:
-                pivot_keys.append(build_compact_input_message_pivot_key(computation_id))
-            else:
-                pivot_keys.append([computation_id])
-        else:
-            pivot_keys.append([])
+    def build_range(index, count):
+        computation_id = computations[index]
+        yield build_compact_input_message_pivot_key(computation_id) if compact_key else [computation_id]
         if computation_id in source_keys:
-            keys = [[computation_id, key] for key in source_keys[computation_id]]
-            # Keep all rows for a source key within one tablet: splitting them would require
-            # table-specific knowledge of the trailing key columns. Thus at most len(keys) nonempty
-            # ranges are useful; choose their internal pivots at evenly spaced source keys.
-            pivot_keys.extend(
-                keys[len(keys) * index // computation_tablet_count] for index in range(1, computation_tablet_count)
-            )
+            # Keep all rows for a source key within one tablet.
+            keys = source_keys[computation_id]
+            for i in range(1, count):
+                yield [computation_id, keys[len(keys) * i // count]]
         else:
-            # Divide this computation's uint64 hash space into computation_tablet_count ranges.
-            # Internal pivots lie at floor(2**64 * index / computation_tablet_count), so the
-            # resulting ranges differ in width by at most one.
-            for index in range(1, computation_tablet_count):
-                key_hash = 2**64 * index // computation_tablet_count
+            for i in range(1, count):
+                key_hash = 2**64 * i // count
                 if compact_key:
-                    pivot_keys.append(build_compact_input_message_pivot_key(computation_id, key_hash))
+                    yield build_compact_input_message_pivot_key(computation_id, key_hash)
                 else:
-                    pivot_keys.append([computation_id, yson.YsonList([yson.YsonUint64(key_hash)])])
-    return ReshardRequest(table, {"pivot_keys": pivot_keys}, tuple(computations))
+                    yield [computation_id, yson.YsonList([yson.YsonUint64(key_hash)])]
+
+    return plan_key_ranges(table, computations, list(tablet_counts.values()), build_range)
 
 
 def plan_partition_table(computations, table, tablet_count, min_tablet_count=0):
@@ -1134,12 +1284,15 @@ def plan_computation_uint64_table(computations, table, tablet_count, min_tablet_
         raise ValueError(f"Tablet count must be positive for {table}")
     tablet_count = tablets_per_range(len(computations), tablet_count, min_tablet_count)
 
-    pivot_keys = []
-    for computation_id in sorted(computations):
-        pivot_keys.append([computation_id] if pivot_keys else [])
-        for i in range(1, tablet_count):
-            pivot_keys.append([computation_id, yson.YsonUint64(2**64 * i // tablet_count)])
-    return ReshardRequest(table, {"pivot_keys": pivot_keys}, tuple(computations))
+    computations = sorted(computations)
+
+    def build_range(index, count):
+        computation_id = computations[index]
+        yield [computation_id]
+        for i in range(1, count):
+            yield [computation_id, yson.YsonUint64(2**64 * i // count)]
+
+    return plan_key_ranges(table, computations, [tablet_count] * len(computations), build_range)
 
 
 def plan_timer_pages_table(computations, path, tablet_count, min_tablet_count=0):
@@ -1193,24 +1346,20 @@ def plan_key_visitor_states_table(computation_streams, path, tablet_count, min_t
 
     # Keyed by (computation_id, stream_id, key, is_lower): every stream gets its own range, split uniformly over the
     # key hash.
-    pivot_keys = []
-    previous_computation_id = None
-    for computation_id, stream_id in sorted(computation_streams):
-        if not pivot_keys:
-            pivot_keys.append([])
-        elif computation_id != previous_computation_id:
-            pivot_keys.append([computation_id])
+    streams = sorted(computation_streams)
+
+    def build_range(index, count):
+        computation_id, stream_id = streams[index]
+        if index == 0 or computation_id != streams[index - 1][0]:
+            yield [computation_id]
         else:
-            pivot_keys.append([computation_id, stream_id])
-        previous_computation_id = computation_id
-        for k in range(1, tablet_count):
-            hash_value = (2**64 * k) // tablet_count
-            pivot_keys.append([computation_id, stream_id, yson.YsonList([yson.YsonUint64(hash_value)])])
-    return ReshardRequest(
-        table,
-        {"pivot_keys": pivot_keys},
-        tuple(sorted({computation_id for computation_id, _ in computation_streams})),
-    )
+            yield [computation_id, stream_id]
+        for k in range(1, count):
+            hash_value = (2**64 * k) // count
+            yield [computation_id, stream_id, yson.YsonList([yson.YsonUint64(hash_value)])]
+
+    computations = sorted({computation_id for computation_id, _ in streams})
+    return plan_key_ranges(table, computations, [tablet_count] * len(streams), build_range)
 
 
 def plan_compact_output_table(computations, source_keys, path, tablet_count, min_tablet_count=0):

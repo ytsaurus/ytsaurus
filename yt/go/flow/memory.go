@@ -60,15 +60,15 @@ type memoryProfile struct {
 }
 
 type memoryProbe interface {
-	ReadRSS() (int64, error)
-	GCCycles() (uint64, error)
-	ReadHeapProfile() (memoryProfile, error)
+	ReadRSS() (rssBytes int64, err error)
+	GCCycles() (cycles uint64, err error)
+	ReadHeapProfile() (heap memoryProfile, err error)
 	ForceGC()
 }
 
 type runtimeMemoryProbe struct{}
 
-func (runtimeMemoryProbe) ReadRSS() (int64, error) {
+func (runtimeMemoryProbe) ReadRSS() (rssBytes int64, err error) {
 	data, err := os.ReadFile("/proc/self/statm")
 	if err != nil {
 		return 0, xerrors.Errorf("read /proc/self/statm: %w", err)
@@ -88,7 +88,7 @@ func (runtimeMemoryProbe) ReadRSS() (int64, error) {
 	return pages * pageSize, nil
 }
 
-func (runtimeMemoryProbe) GCCycles() (uint64, error) {
+func (runtimeMemoryProbe) GCCycles() (cycles uint64, err error) {
 	samples := []runtimemetrics.Sample{{Name: "/gc/cycles/total:gc-cycles"}}
 	runtimemetrics.Read(samples)
 	if samples[0].Value.Kind() != runtimemetrics.KindUint64 {
@@ -97,10 +97,10 @@ func (runtimeMemoryProbe) GCCycles() (uint64, error) {
 	return samples[0].Value.Uint64(), nil
 }
 
-func (runtimeMemoryProbe) ReadHeapProfile() (memoryProfile, error) {
+func (runtimeMemoryProbe) ReadHeapProfile() (heap memoryProfile, err error) {
 	profile := pprof.Lookup("heap")
 	if profile == nil {
-		return memoryProfile{}, xerrors.Errorf("flow: Go heap profile is unavailable")
+		return memoryProfile{}, xerrors.New("flow: Go heap profile is unavailable")
 	}
 	var encoded bytes.Buffer
 	if err := profile.WriteTo(&encoded, 0); err != nil {
@@ -126,7 +126,7 @@ func memoryProfileFromPprof(profile *pprofprofile.Profile) (memoryProfile, error
 		}
 	}
 	if inUseIndex == -1 {
-		return memoryProfile{}, xerrors.Errorf("flow: heap profile has no inuse_space/bytes sample type")
+		return memoryProfile{}, xerrors.New("flow: heap profile has no inuse_space/bytes sample type")
 	}
 
 	result := memoryProfile{inUseBySlot: make(map[uint32]int64)}
@@ -150,19 +150,6 @@ func memorySlotFromProfileSample(sample *pprofprofile.Sample) (uint32, bool) {
 				if line.Function != nil {
 					yield(line.Function.Name)
 				}
-			}
-		}
-	})
-}
-
-func memorySlotFromStack(stack []uintptr) (uint32, bool) {
-	return memorySlotFromFunctionNames(func(yield func(string)) {
-		frames := runtime.CallersFrames(stack)
-		for {
-			frame, more := frames.Next()
-			yield(frame.Function)
-			if !more {
-				return
 			}
 		}
 	})
@@ -307,12 +294,12 @@ func (t *memoryTracker) Usage(jobID guid.GUID) int64 {
 	return 0
 }
 
-func (t *memoryTracker) beginJob(jobID guid.GUID) (uint32, bool) {
+func (t *memoryTracker) beginJob(jobID guid.GUID) (slot uint32, hasSlot bool) {
 	t.mu.Lock()
 	job := t.ensureJobLocked(jobID)
 	job.inFlight++
-	slot := job.slot
-	hasSlot := job.hasSlot
+	slot = job.slot
+	hasSlot = job.hasSlot
 	reportExhaustion := !hasSlot && !t.slotsExhausted
 	if reportExhaustion {
 		t.slotsExhausted = true
@@ -498,15 +485,26 @@ func distributeMemory(rss int64, profile memoryProfile, jobs []memoryJobShare) m
 	}
 	attributedRSS := float64(rss) * coverage
 	residualPerJob := (float64(rss) - attributedRSS) / float64(len(jobs))
-	assigned := int64(0)
-	for index, job := range jobs {
-		value := residualPerJob
+	// Round cumulative shares so each job receives the difference between adjacent
+	// rounded totals. Use the exact RSS at the final boundary.
+	var cumulative float64
+	var assigned int64
+	for index, job := range jobs[:len(jobs)-1] {
+		share := residualPerJob
 		if knownInUse > 0 {
-			value += attributedRSS * float64(weights[index]) / float64(knownInUse)
+			share += attributedRSS * float64(weights[index]) / float64(knownInUse)
 		}
-		result[job.id] = int64(math.Round(value))
-		assigned += result[job.id]
+		cumulative += share
+		rounded := math.Round(cumulative)
+		// Cap the boundary before converting to int64. Near MaxInt64, float64(rss)
+		// can round up to a value that does not fit in int64.
+		boundary := rss
+		if rounded < float64(rss) {
+			boundary = int64(rounded)
+		}
+		result[job.id] = boundary - assigned
+		assigned = boundary
 	}
-	result[jobs[0].id] += rss - assigned
+	result[jobs[len(jobs)-1].id] = rss - assigned
 	return result
 }

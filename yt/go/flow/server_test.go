@@ -259,7 +259,7 @@ func TestProcessBatchLabelsUserCodeWithJobID(t *testing.T) {
 }
 
 func TestPutJobCachesJobForLaterBatches(t *testing.T) {
-	_, client := startTestServer(t, echoComputation())
+	server, client := startTestServer(t, echoComputation())
 	ctx := context.Background()
 
 	put := &companion.TReqPutJob{
@@ -272,6 +272,10 @@ func TestPutJobCachesJobForLaterBatches(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, companion.EResponseStatus_RS_OK, rsp.GetStatus())
 	requireAnswered(t, put.GetRequestId(), put.GetJobId(), rsp.GetRequestId(), rsp.GetJobId(), rsp.GetMetrics())
+	job, ok := server.jobs.Get(protoJobID)
+	require.True(t, ok)
+	require.Equal(t, protoJobID, job.ID())
+	require.Equal(t, "counter", job.ComputationID())
 
 	batch, err := client.ProcessBatch(ctx, processBatchRequest(t, nil))
 	require.NoError(t, err)
@@ -398,6 +402,18 @@ func TestProcessBatchRejectsMalformedJobInfo(t *testing.T) {
 	require.Equal(t, companion.EResponseStatus_RS_JOB_NOT_FOUND, next.GetStatus())
 }
 
+func TestProcessBatchReportsMalformedRows(t *testing.T) {
+	_, client := startTestServer(t, echoComputation())
+	req := processBatchRequest(t, protoJobInfo(t))
+	req.Messages[0].Key = []byte{0xff}
+
+	rsp, err := client.ProcessBatch(context.Background(), req)
+	require.Nil(t, rsp)
+	require.Equal(t, codes.Internal, status.Code(err))
+	require.ErrorContains(t, err, fmt.Sprintf("flow: request %v of job %v:", testRequestID, protoJobID))
+	require.ErrorContains(t, err, "m-1")
+}
+
 func TestProcessBatchReturnsInternalErrorOnUnknownComputation(t *testing.T) {
 	_, client := startTestServer(t, echoComputation())
 
@@ -516,8 +532,33 @@ func TestProcessBatchSurvivesPanicInUserCode(t *testing.T) {
 	require.Contains(t, status.Convert(err).Message(), "user code exploded")
 	require.NotContains(t, status.Convert(err).Message(), "goroutine")
 	require.Len(t, logger.messages(), 1)
+	require.Contains(t, logger.lastString("stack_trace"), "goroutine")
+	require.Equal(t, protoJobID.String(), logger.lastString("job_id"))
+	require.Equal(t, testRequestID.String(), logger.lastString("request_id"))
 
 	require.Equal(t, map[string]string{"counter": "Transform"}, companionInfoOf(t, client))
+}
+
+func TestProcessBatchReleasesResourcesOnPanic(t *testing.T) {
+	f := newResourceFixture()
+	require.Equal(t, resOK, f.execute("r", commandInit, initArg(t, defaultInitSpec())).status)
+	panicking := NewRowComputation("counter", RowFunc(
+		func(context.Context, Runtime, ExtendedMessage, OutputCollector) error {
+			panic("batch failed")
+		}))
+	service := &companionService{
+		computations: map[string]*Computation{"counter": panicking},
+		jobs:         newJobCache(),
+		resources:    f.store,
+		logger:       nopLogger(),
+	}
+
+	_, err := service.ProcessBatch(context.Background(), resourceProcessBatchRequest(t, 0))
+	require.Equal(t, codes.Internal, status.Code(err))
+	require.ErrorContains(t, err, "batch failed")
+	require.False(t, f.instances[0].unloaded)
+	require.Equal(t, resOK, f.execute("r", commandUnload, unloadArg(t, incarnationA)).status)
+	require.Equal(t, 1, f.instances[0].unloadCount)
 }
 
 func TestProcessBatchHandsRequestContextToUserCode(t *testing.T) {
@@ -570,24 +611,39 @@ func TestProcessBatchReturnsHandlerErrorText(t *testing.T) {
 
 	require.Len(t, logger.messages(), 1)
 	require.Contains(t, logger.messages()[0], "process batch failed")
+	require.Empty(t, logger.lastString("stack_trace"))
 }
 
 type recordingLogger struct {
 	log.Structured
 
-	mu       sync.Mutex
-	recorded []string
+	mu         sync.Mutex
+	recorded   []string
+	lastFields []log.Field
 }
 
 func newRecordingLogger() *recordingLogger {
 	return &recordingLogger{Structured: (&nop.Logger{}).Structured()}
 }
 
-func (l *recordingLogger) Error(msg string, _ ...log.Field) {
+func (l *recordingLogger) Error(msg string, fields ...log.Field) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 
 	l.recorded = append(l.recorded, msg)
+	l.lastFields = slices.Clone(fields)
+}
+
+func (l *recordingLogger) lastString(key string) string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+
+	for _, field := range l.lastFields {
+		if field.Key() == key {
+			return field.String()
+		}
+	}
+	return ""
 }
 
 func (l *recordingLogger) messages() []string {
@@ -808,6 +864,11 @@ func testCompanionShutdown(t *testing.T, force bool) {
 	}
 
 	shutdown()
+	select {
+	case <-resource.rctx.Lifetime.Done():
+	case <-rpcCtx.Done():
+		t.Fatal("shutdown waited for the batch before canceling the resource")
+	}
 	if force {
 		select {
 		case <-canceled:
@@ -939,16 +1000,16 @@ func TestServerStopUnloadsHostedResources(t *testing.T) {
 func startResourceTestServer(
 	t *testing.T,
 	computation *Computation,
-) (*Server, companion.CompanionServiceClient) {
+) (server *Server, client companion.CompanionServiceClient) {
 	t.Helper()
 
-	s := NewServer(Config{}, withoutCPUAccounting(), withoutMemoryAccounting())
-	require.NoError(t, s.Register(computation))
-	require.NoError(t, s.RegisterResource("TrackingResource", func() Resource { return &trackingResource{} }))
-	require.NoError(t, s.StartAsync())
-	t.Cleanup(s.Stop)
+	server = NewServer(Config{}, withoutCPUAccounting(), withoutMemoryAccounting())
+	require.NoError(t, server.Register(computation))
+	require.NoError(t, server.RegisterResource("TrackingResource", func() Resource { return &trackingResource{} }))
+	require.NoError(t, server.StartAsync())
+	t.Cleanup(server.Stop)
 
-	return s, dial(t, s.Port())
+	return server, dial(t, server.Port())
 }
 
 func resourceReadingComputation(observed chan Resource) *Computation {
@@ -978,15 +1039,18 @@ func resourceProcessBatchRequest(t *testing.T, configurationGeneration uint64) *
 	return req
 }
 
-func startTestServer(t *testing.T, computations ...*Computation) (*Server, companion.CompanionServiceClient) {
+func startTestServer(
+	t *testing.T,
+	computations ...*Computation,
+) (server *Server, client companion.CompanionServiceClient) {
 	t.Helper()
 
-	s := NewServer(Config{}, withoutCPUAccounting(), withoutMemoryAccounting())
-	require.NoError(t, s.Register(computations...))
-	require.NoError(t, s.StartAsync())
-	t.Cleanup(s.Stop)
+	server = NewServer(Config{}, withoutCPUAccounting(), withoutMemoryAccounting())
+	require.NoError(t, server.Register(computations...))
+	require.NoError(t, server.StartAsync())
+	t.Cleanup(server.Stop)
 
-	return s, dial(t, s.Port())
+	return server, dial(t, server.Port())
 }
 
 func withoutCPUAccounting() ServerOption {

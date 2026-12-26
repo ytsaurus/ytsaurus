@@ -276,6 +276,7 @@ DEFINE_ENUM(EMasterReign,
     ((IncreaseMaxMediumCount)                                       (3415))  // aleksandra-zh
     ((ProjectionSecondaryIndices)                                   (3416))  // sabdenovch
     ((CloneSequoiaMapNodesWithoutChildren)                          (3417))  // evanevannnn
+    ((RemoveEnableRecursiveNodeRemovalLocking)                      (3418))  // aleksandra-zh
 );
 
 static_assert(TEnumTraits<EMasterReign>::IsMonotonic, "Master reign enum is not monotonic");

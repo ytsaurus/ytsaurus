@@ -92,8 +92,8 @@ def _init_arg(
     return yson.dumps(arg)
 
 
-def _unload_arg(incarnation_id=INCARNATION_A):
-    return yson.dumps({"incarnation_id": incarnation_id})
+def _unload_arg(incarnation_id=INCARNATION_A, incarnation_generation=1):
+    return yson.dumps({"incarnation_id": incarnation_id, "incarnation_generation": incarnation_generation})
 
 
 def _reference(resource_id, incarnation_id=INCARNATION_A, configuration_generation=0, alias=None):
@@ -307,16 +307,56 @@ class TestResourceStore:
         assert store.execute("r", COMMAND_UNLOAD, _unload_arg(INCARNATION_A)).status == RES_OK
         assert _acquired_resource(store, _reference("r", incarnation_id=INCARNATION_B)) is not None
 
-    def test_mismatching_unload_does_not_fence_future_successor(self):
+    def test_unload_fences_new_admissions_but_retires_only_the_matching_incarnation(self):
         store = _make_store()
-        assert store.execute("r", COMMAND_UNLOAD, _unload_arg(INCARNATION_A)).status == RES_OK
-        # The tombstone fences only its own incarnation.
-        outcome = store.execute(
-            "r",
-            COMMAND_INIT,
-            _init_arg(incarnation_id=INCARNATION_B, incarnation_generation=2),
+
+        def init(incarnation, generation):
+            return store.execute("r", COMMAND_INIT, _init_arg(incarnation, generation)).status
+
+        def unload(incarnation, generation):
+            assert store.execute("r", COMMAND_UNLOAD, _unload_arg(incarnation, generation)).status == RES_OK
+
+        assert init(INCARNATION_A, 0) == RES_OK
+        original = _acquired_resource(store, _reference("r"))
+        unload(INCARNATION_B, 2)
+        unload(INCARNATION_B, 0)
+        assert init(INCARNATION_A, 0) == RES_OK
+        assert _acquired_resource(store, _reference("r")) is original
+        unload(INCARNATION_A, 0)
+        assert original.unloaded
+        assert init(INCARNATION_A, 1) == RES_STALE_RESOURCE_INCARNATION
+        assert init(INCARNATION_B, 2) == RES_STALE_RESOURCE_INCARNATION
+        assert init(INCARNATION_A, 3) == RES_OK
+        successor = _acquired_resource(store, _reference("r"))
+        unload(INCARNATION_A, 0)
+        assert _acquired_resource(store, _reference("r")) is successor
+        unload(INCARNATION_A, 3)
+        assert successor.unloaded
+
+    def test_unload_without_generation_fences_zero(self):
+        store = _make_store()
+        arg = yson.dumps({"incarnation_id": INCARNATION_A})
+        assert store.execute("r", COMMAND_UNLOAD, arg).status == RES_OK
+        assert (
+            store.execute("r", COMMAND_INIT, _init_arg(incarnation_generation=0)).status
+            == RES_STALE_RESOURCE_INCARNATION
         )
-        assert outcome.status == RES_OK
+        assert store.execute("r", COMMAND_INIT, _init_arg()).status == RES_OK
+
+    @pytest.mark.parametrize("generation", [-1, 1.5, True])
+    def test_invalid_generation_does_not_retire_the_current_instance(self, generation):
+        store = _make_store()
+        assert store.execute("r", COMMAND_INIT, _init_arg()).status == RES_OK
+        assert store.execute("r", COMMAND_UNLOAD, _unload_arg(INCARNATION_A, generation)).status == RES_ERROR
+        assert store.execute("r", COMMAND_INIT, _init_arg(INCARNATION_B, generation)).status == RES_ERROR
+        assert _acquired_resource(store, _reference("r")) is TrackingResource.instances[0]
+
+    def test_unload_accepts_unsigned_generations(self):
+        store = _make_store()
+        assert store.execute("r", COMMAND_UNLOAD, _unload_arg(INCARNATION_A, 2**63)).status == RES_OK
+        late = _init_arg(INCARNATION_B, 2**63 - 1)
+        assert store.execute("r", COMMAND_INIT, late).status == RES_STALE_RESOURCE_INCARNATION
+        assert store.execute("r", COMMAND_INIT, _init_arg(INCARNATION_A, 2**63 + 1)).status == RES_OK
 
     def test_unload_before_init_creates_tombstone(self):
         store = _make_store()
@@ -1188,7 +1228,8 @@ class TestLifecycleAdmission:
         assert elapsed < 1.0
         assert len(TrackingResource.instances) == 1
 
-    def test_unload_refused_admission_still_retires_the_instance(self):
+    @pytest.mark.parametrize("extra_unload", [False, True])
+    def test_matching_unload_retires_the_loading_instance(self, extra_unload):
         loading = threading.Event()
         proceed = threading.Event()
         store = self._gated_store(loading, proceed)
@@ -1197,15 +1238,43 @@ class TestLifecycleAdmission:
         first.start()
         assert loading.wait(timeout=10)
 
-        # The worker delivers retirement once, so an unload that cannot be admitted must
-        # not be dropped: the load in flight has to honour it instead of publishing.
-        assert store.execute("r", COMMAND_UNLOAD, _unload_arg()).status == RES_OK
-        proceed.set()
-        first.join(timeout=10)
+        try:
+            assert store.execute("r", COMMAND_UNLOAD, _unload_arg()).status == RES_OK
+            assert store._entries["r"].incarnation_generation is None
+            if extra_unload:
+                # A second unload for a different ID must preserve the first retirement.
+                assert store.execute("r", COMMAND_UNLOAD, _unload_arg(INCARNATION_B)).status == RES_OK
+        finally:
+            proceed.set()
+            first.join(timeout=10)
 
         assert outcomes[0].status == RES_STALE_RESOURCE_INCARNATION
         assert _acquired_resource(store, _reference("r")) is None
         assert TrackingResource.instances[0].unloaded
+
+    @pytest.mark.parametrize("incarnation", [INCARNATION_A, INCARNATION_B])
+    def test_future_unload_preserves_the_loading_instance(self, incarnation):
+        loading = threading.Event()
+        proceed = threading.Event()
+        store = self._gated_store(loading, proceed)
+        outcomes = []
+        first = threading.Thread(target=lambda: outcomes.append(store.execute("r", COMMAND_INIT, _init_arg())))
+        first.start()
+        assert loading.wait(timeout=10)
+
+        try:
+            assert store.execute("r", COMMAND_UNLOAD, _unload_arg(incarnation, 2)).status == RES_OK
+        finally:
+            proceed.set()
+            first.join(timeout=10)
+
+        assert outcomes[0].status == RES_OK
+        original = TrackingResource.instances[0]
+        assert _acquired_resource(store, _reference("r")) is original
+        assert store.execute("r", COMMAND_INIT, _init_arg(incarnation, 2)).status == RES_STALE_RESOURCE_INCARNATION
+        assert _acquired_resource(store, _reference("r")) is original
+        assert not original.unloaded
+        assert store.execute("r", COMMAND_INIT, _init_arg(incarnation, 3)).status == RES_OK
 
     def test_failed_replacement_drops_the_retired_context(self):
         store = _make_store()
@@ -1291,32 +1360,6 @@ class TestPendingRetirement:
         assert entry.applied_specs is None
         assert entry.dependency_references == []
 
-    def test_late_unload_of_another_incarnation_does_not_erase_a_pending_one(self):
-        loading = threading.Event()
-        proceed = threading.Event()
-
-        class BlockingResource(TrackingResource):
-            def load(self, context):
-                loading.set()
-                proceed.wait(timeout=10)
-                super().load(context)
-
-        store = _make_store({"TrackingResource": BlockingResource})
-        outcomes = []
-        first = threading.Thread(target=lambda: outcomes.append(store.execute("r", COMMAND_INIT, _init_arg())))
-        first.start()
-        assert loading.wait(timeout=10)
-
-        assert store.execute("r", COMMAND_UNLOAD, _unload_arg()).status == RES_OK
-        # A late unload for a different incarnation must not displace the retirement the
-        # loading incarnation still has to honour.
-        assert store.execute("r", COMMAND_UNLOAD, _unload_arg(incarnation_id=INCARNATION_B)).status == RES_OK
-        proceed.set()
-        first.join(timeout=10)
-
-        assert outcomes[0].status == RES_STALE_RESOURCE_INCARNATION
-        assert _acquired_resource(store, _reference("r")) is None
-
     def test_same_incarnation_replacement_losing_a_dependency_drops_the_context(self):
         store = _make_store()
         assert store.execute("dep", COMMAND_INIT, _init_arg()).status == RES_OK
@@ -1333,76 +1376,6 @@ class TestPendingRetirement:
         )
         assert outcome.status == RES_RESOURCE_NOT_INITIALIZED
         assert entry.context is None
-
-
-class TestRetirementHandoff:
-    def _store_recording_after_publish(self, unloads):
-        """Store whose load records an unload after the entry is published but before the
-        command releases it — the window a publish-gate check cannot cover.
-        """
-
-        class PublishingResource(TrackingResource):
-            def load(self, context):
-                super().load(context)
-                unloads.append(True)
-
-        return _make_store({"TrackingResource": PublishingResource})
-
-    def test_unload_is_applied_without_admission_while_a_command_runs(self):
-        loading = threading.Event()
-        proceed = threading.Event()
-        observed = {}
-
-        class BlockingResource(TrackingResource):
-            def load(self, context):
-                loading.set()
-                proceed.wait(timeout=10)
-                super().load(context)
-
-        store = _make_store({"TrackingResource": BlockingResource})
-        first = threading.Thread(target=lambda: store.execute("r", COMMAND_INIT, _init_arg()))
-        first.start()
-        assert loading.wait(timeout=10)
-
-        # Retirement is never deferred: it takes effect in its own call, even though an
-        # init holds the entry, so there is no interval in which it could be dropped.
-        outcome = store.execute("r", COMMAND_UNLOAD, _unload_arg())
-        observed["retired_immediately"] = store._entries["r"].retired
-        proceed.set()
-        first.join(timeout=10)
-
-        assert outcome.status == RES_OK
-        assert observed["retired_immediately"] is True
-        assert _acquired_resource(store, _reference("r")) is None
-        assert TrackingResource.instances[0].unloaded
-
-    def test_contended_unload_of_another_incarnation_is_not_recorded(self):
-        loading = threading.Event()
-        proceed = threading.Event()
-
-        class BlockingResource(TrackingResource):
-            def load(self, context):
-                loading.set()
-                proceed.wait(timeout=10)
-                super().load(context)
-
-        store = _make_store({"TrackingResource": BlockingResource})
-        first = threading.Thread(target=lambda: store.execute("r", COMMAND_INIT, _init_arg()))
-        first.start()
-        assert loading.wait(timeout=10)
-
-        # Mismatching unload: a no-op for the admitted path, so recording it would fence a
-        # future successor — the contract test_mismatching_unload_does_not_fence... pins.
-        assert store.execute("r", COMMAND_UNLOAD, _unload_arg(incarnation_id=INCARNATION_B)).status == RES_OK
-        proceed.set()
-        first.join(timeout=10)
-
-        assert _acquired_resource(store, _reference("r")) is not None
-        # And the successor is still allowed to initialize later.
-        assert (
-            store.execute("r", COMMAND_INIT, _init_arg(incarnation_id=INCARNATION_B, incarnation_generation=2)).status
-            == RES_OK
-        )
 
     def test_failed_replacement_keeps_the_static_spec_history(self):
         store = _make_store()

@@ -98,15 +98,17 @@ TCompanionResource::~TCompanionResource()
     if (clients.empty()) {
         return;
     }
+    auto context = GetContext();
     TUnloadResourceCommandArg arg;
-    arg.IncarnationId = GetContext()->ResourceInstanceId;
+    arg.IncarnationId = context->ResourceInstanceId;
+    arg.IncarnationGeneration = context->ResourceIncarnationGeneration;
     auto argument = NYson::ConvertToYsonString(arg);
     // Detached best-effort unload captures no |this|. The incarnation fence
     // makes a delayed unload harmless after a successor has initialized.
     for (const auto& client : clients) {
-        GetContext()->Invoker->Invoke(BIND([
+        context->Invoker->Invoke(BIND([
             client,
-            resourceId = GetContext()->ResourceId,
+            resourceId = context->ResourceId,
             argument,
             logger = Logger
         ] {

@@ -1,6 +1,28 @@
 #include "config.h"
 
+#include <yt/yt/library/re2/re2.h>
+
 namespace NYT::NHiveClient {
+
+////////////////////////////////////////////////////////////////////////////////
+
+void TRemoteClusterConnectionPatchRule::Register(TRegistrar registrar)
+{
+    registrar.Parameter("cluster_regex", &TThis::ClusterRegex);
+    registrar.Parameter("patch", &TThis::Patch);
+
+    registrar.Postprocessor([] (TThis* config) {
+        if (!config->ClusterRegex) {
+            THROW_ERROR_EXCEPTION(
+                "Remote cluster dynamic configuration rule has no cluster regex");
+        }
+        if (!config->Patch) {
+            THROW_ERROR_EXCEPTION(
+                "Dynamic configuration rule for remote clusters matching %Qv has no patch",
+                config->ClusterRegex->pattern());
+        }
+    });
+}
 
 ////////////////////////////////////////////////////////////////////////////////
 

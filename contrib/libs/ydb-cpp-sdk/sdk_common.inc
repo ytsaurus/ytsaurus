@@ -4,9 +4,9 @@ LICENSE(Apache-2.0)
 
 WITHOUT_LICENSE_TEXTS()
 
-VERSION(3.30.0)
+VERSION(3.31.0)
 
-ORIGINAL_SOURCE(https://github.com/ydb-platform/ydb-cpp-sdk/archive/db6db2a2310dd938db611012f1a1f999cb7566f2.tar.gz)
+ORIGINAL_SOURCE(https://github.com/ydb-platform/ydb-cpp-sdk/archive/4b7a136918a88b02622720720dfa8c29e1faf567.tar.gz)
 
 ADDINCL(
     GLOBAL contrib/libs/ydb-cpp-sdk/include

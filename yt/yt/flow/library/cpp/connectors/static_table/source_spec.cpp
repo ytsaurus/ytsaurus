@@ -151,7 +151,8 @@ void TDynamicTableSourceParameters::Register(TRegistrar registrar)
         .Default(true);
 
     registrar.Parameter("max_partition_count", &TThis::MaxPartitionCount)
-        .Default(TSize::FromString("10K"));
+        .Default(TSize::FromString("10K"))
+        .GreaterThan(TSize(0));
     registrar.Parameter("throttler_period", &TThis::ThrottlerPeriod)
         .Default(TDuration::Seconds(10));
 

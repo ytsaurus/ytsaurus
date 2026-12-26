@@ -1,0 +1,43 @@
+syntax = "proto3";
+
+package NYT.NFleaDelta.NTest;
+
+enum EState {
+    UNKNOWN = 0;
+    READY = 1;
+    ARCHIVED = 2;
+}
+
+message TRow {
+    uint32 key = 1;
+    optional fixed32 stamp = 2;
+    repeated fixed32 values = 3;
+    bytes payload = 4;
+    repeated uint64 keys = 5;
+    repeated float weights = 6;
+    repeated fixed64 metrics = 7;
+}
+
+message TCurrent {
+    optional int64 id = 1;
+    repeated TRow rows = 2;
+    EState state = 3;
+    repeated int32 samples = 4;
+    string name = 5;
+    reserved 6;
+    map<string, TRow> index = 7;
+    oneof selected {
+        sint64 counter = 8;
+        TRow row = 9;
+    }
+    double weight = 10;
+    bool enabled = 11;
+    repeated sfixed32 offsets = 12;
+    repeated sfixed64 addresses = 13;
+    repeated sint32 errors = 14;
+    TCurrent nested = 15;
+}
+
+message TProfile {
+    repeated TCurrent parts = 1;
+}

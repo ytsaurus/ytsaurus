@@ -299,6 +299,7 @@ struct TUnloadResourceCommandArg
     : public NYTree::TYsonStructLite
 {
     TResourceInstanceId IncarnationId;
+    ui64 IncarnationGeneration{};
 
     REGISTER_YSON_STRUCT_LITE(TUnloadResourceCommandArg);
 

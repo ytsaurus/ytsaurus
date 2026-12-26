@@ -348,7 +348,7 @@ auto TDiscreteFairShareUpdateExecutor::MakeDiscreteCandidateComparer(
 
 auto TDiscreteFairShareUpdateExecutor::MakeDiscreteHeapIndexUpdater(TCompositeElement* element)
 {
-    return [element] (const int index) {
+    return [element] (int index) {
         element->DiscreteCandidateHeap_[index]->DiscreteHeapIndex_ = index;
     };
 }
@@ -583,7 +583,7 @@ bool TDiscreteFairShareUpdateExecutor::RestoreSkippedDiscreteCandidates(
 std::vector<TElement*> TDiscreteFairShareUpdateExecutor::CollectDiscreteChildrenToRestore(
     TCompositeElement* element,
     const TRoundContext& roundContext,
-    const bool includeHeapChildren) const
+    bool includeHeapChildren) const
 {
     std::vector<TElement*> children;
     auto it = roundContext.AffectedChildren.find(element);

@@ -426,17 +426,29 @@ bool TNode::HasTag(const std::optional<std::string>& tag) const
 
 TNodeDescriptor TNode::GetDescriptor(EAddressType addressType) const
 {
-    auto host = GetHost();
-    auto* rack = GetRack();
-    auto* dataCenter = GetDataCenter();
+    return TNodeDescriptor(GetDescriptorView(addressType));
+}
 
-    return TNodeDescriptor(
+TNodeDescriptorView<THashSet<std::string>> TNode::GetDescriptorView(EAddressType addressType) const
+{
+    auto host = GetHost();
+    auto rack = host ? host->GetRack() : nullptr;
+    auto dataCenter = rack ? rack->GetDataCenter() : nullptr;
+
+    return TNodeDescriptorView(
         GetAddressesOrThrow(addressType),
-        host ? std::optional(host->GetName()) : std::nullopt,
-        rack ? std::optional(rack->GetName()) : std::nullopt,
-        dataCenter ? std::optional(dataCenter->GetName()) : std::nullopt,
-        std::vector(Tags_.begin(), Tags_.end()),
+        host ? std::optional(host->GetNameView()) : std::nullopt,
+        rack ? std::optional(rack->GetNameView()) : std::nullopt,
+        dataCenter ? std::optional(dataCenter->GetNameView()) : std::nullopt,
+        Tags_,
         (GetAggregatedState() == ENodeState::Online) ? std::optional(TInstant::Now()) : std::nullopt);
+}
+
+void TNode::FillDescriptor(
+    NNodeTrackerClient::NProto::TNodeDescriptor* protoDescriptor,
+    EAddressType addressType) const
+{
+    ToProto(protoDescriptor, GetDescriptorView(addressType));
 }
 
 void TNode::InitializeStates(

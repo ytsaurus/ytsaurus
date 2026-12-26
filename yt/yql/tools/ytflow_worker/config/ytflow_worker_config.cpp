@@ -28,6 +28,9 @@ void TWorkerConfig::Register(TRegistrar registrar)
     registrar.Parameter("run_vanilla", &TThis::RunVanilla)
         .Default();
 
+    registrar.Parameter("operation_transaction_id", &TThis::OperationTransactionId)
+        .Default();
+
     registrar.Parameter("set_flow_core_target", &TThis::SetFlowCoreTarget)
         .Default(true);
 

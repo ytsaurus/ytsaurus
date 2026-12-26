@@ -191,6 +191,10 @@ TYqlResponse BuildYqlProgress(const TQueryResult& result)
         response.set_progress_revision(*result.ProgressRevision);
     }
 
+    if (result.YsonIssues) {
+        response.set_issues(*result.YsonIssues);
+    }
+
     return response;
 }
 
@@ -585,6 +589,7 @@ public:
 
         try {
             auto result = YqlPlugin_->GetProgress(queryId, progressOptions);
+
             if (result.YsonError) {
                 auto error = ConvertTo<TError>(TYsonString(*result.YsonError));
                 THROW_ERROR error;
@@ -640,6 +645,7 @@ public:
                 .Item("declare_params").Value(true)
                 .Item("yql_runner").Value(true)
                 .Item("progress_v2").Value(Config_->UseQtWorkerYqlPlugin)
+                .Item("issues").Value(true)
             .EndMap();
         response.set_supported_features(supportedFeatures.ToString());
 
@@ -918,9 +924,14 @@ private:
                 YT_TLOG_INFO("YQL plugin query run completed");
             }
 
+            const auto issues = result.YsonIssues ? result.YsonIssues : result.YsonError;
+
             auto yqlResponse = BuildYqlProgress(result);
             if (result.YsonError) {
                 yqlResponse.set_error(*result.YsonError);
+            }
+            if (issues) {
+                yqlResponse.set_issues(*issues);
             }
 
             if (result.YsonResult && !result.YsonError) {

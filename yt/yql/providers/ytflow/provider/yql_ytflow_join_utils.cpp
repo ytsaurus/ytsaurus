@@ -317,6 +317,8 @@ TMaybe<TJoinInput> BuildJoinNodeFromEquiJoinTupleImpl(
         .Done();
 
     auto output = Build<TYtflowOutput>(ctx, position)
+        .Settings()
+            .Build()
         .Operation(std::move(map))
         .OutputIndex()
             .Value(outputIndex)

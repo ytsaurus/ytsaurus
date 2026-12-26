@@ -7,6 +7,7 @@
 #include <yt/yt/flow/library/cpp/worker/input_buffer.h>
 #include <yt/yt/flow/library/cpp/worker/job.h>
 #include <yt/yt/flow/library/cpp/worker/job_spec.h>
+#include <yt/yt/flow/library/cpp/worker/lineage_tracker.h>
 #include <yt/yt/flow/library/cpp/worker/traced_invoker.h>
 
 #include <yt/yt/flow/library/cpp/computation/universal_controller.h>
@@ -212,6 +213,20 @@ public:
 
 YT_FLOW_DEFINE_COMPUTATION(TRunningKeySnapshotComputation);
 
+class TEmptyCommitComputation
+    : public TTerminalKeySnapshotComputation
+{
+public:
+    using TTerminalKeySnapshotComputation::TTerminalKeySnapshotComputation;
+
+    void Run(const IComputationRunContextPtr& context) override
+    {
+        context->Commit();
+    }
+};
+
+YT_FLOW_DEFINE_COMPUTATION(TEmptyCommitComputation);
+
 class TInputBytesComputation
     : public TTerminalKeySnapshotComputation
 {
@@ -286,6 +301,7 @@ protected:
     IInvokerPtr JobPoolInvoker_;
     TJobCpuTimeAccountantPtr CpuTimeAccountant_;
     TJobSpecPtr Spec_;
+    TBufferIOTrackerPtr IOTracker_;
 
     void SetUp() override
     {
@@ -345,6 +361,7 @@ protected:
         spec->ComputationSpec = New<TComputationSpec>();
         spec->ComputationSpec->ComputationClassName = std::move(className);
         TJobStreamLimitUsageStates streamLimits;
+        streamLimits.IOTracker = IOTracker_;
         if (input) {
             const TStreamId streamId("input");
             spec->ComputationSpec->InputStreamIds.insert(streamId);
@@ -800,6 +817,30 @@ TEST_F(TKeyCountJobTest, AutoPartitioningReportsPivotsForStringKeys)
 TEST_F(TKeyCountJobTest, KeyCountPartitioningSkipsPivotsForStringKeys)
 {
     CheckInputPivots(/*keyCountPartitioning*/ true, /*expectedPivotCount*/ 0);
+}
+
+TEST_F(TKeyCountJobTest, CommitPublishesFilteredInputWithEmptyDistributionQueue)
+{
+    IOTracker_ = New<TBufferIOTracker>();
+    IOTracker_->Reset(/*enabled*/ true);
+    TLineageDelta delta;
+    const TStreamId output("output");
+    delta[output][TStreamId("input")] = {.InputCount = 1, .InputByteSize = 10};
+    IOTracker_->SetPendingDelta(std::move(delta));
+
+    Start(TypeName<TEmptyCommitComputation>(), /*enable*/ false, /*input*/ true);
+    auto status = WaitForFinished();
+    ASSERT_TRUE(status->is_finished());
+    ASSERT_TRUE(NYT::FromProto<TError>(status->error()).IsOK());
+
+    int observations = 0;
+    IOTracker_->TakeCommitted().ForEachInput(output, [&] (const TStreamId& parent, TBufferIOTracker::TVolumes volumes) {
+        EXPECT_EQ(parent, TStreamId("input"));
+        EXPECT_EQ(volumes.Input, 10 + InputMessageExtraTechnicalMemoryCost);
+        EXPECT_EQ(volumes.Output, 0);
+        ++observations;
+    });
+    EXPECT_EQ(observations, 1);
 }
 
 TEST_F(TKeyCountJobTest, EqualSizedInputBatchesHavePositiveByteRate)
