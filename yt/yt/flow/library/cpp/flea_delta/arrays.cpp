@@ -224,6 +224,39 @@ struct TTable
         return rows * (Size + 1);
     }
 
+    bool IsPair() const
+    {
+        return Size == 2 && Columns[0].Width == 4 && Columns[1].Width == 4;
+    }
+
+    std::optional<ui32> FindSingleRow(const TTable& value) const
+    {
+        if (Keys != value.Keys) {
+            return std::nullopt;
+        }
+        const auto first = Columns[0].Data;
+        const auto second = Columns[1].Data;
+        const auto newFirst = value.Columns[0].Data;
+        const auto newSecond = value.Columns[1].Data;
+        ui32 row = 0;
+        if (Rows > 1) {
+            row = CommonPrefix(first, newFirst) / 4;
+            if (row == Rows ||
+                first.substr(4 * (row + 1)) != newFirst.substr(4 * (row + 1)) ||
+                second.substr(0, 4 * row) != newSecond.substr(0, 4 * row) ||
+                second.substr(4 * (row + 1)) != newSecond.substr(4 * (row + 1)))
+            {
+                return std::nullopt;
+            }
+        }
+        if (Columns[0].At<true>(row) == value.Columns[0].At<true>(row) ||
+            Columns[1].At<true>(row) == value.Columns[1].At<true>(row))
+        {
+            return std::nullopt;
+        }
+        return row;
+    }
+
     bool SameShape(const TTable& other) const
     {
         if (KeyTag != other.KeyTag || Size != other.Size || Suffix != other.Suffix) {
@@ -389,11 +422,36 @@ Y_NO_INLINE bool TransferColumns(TStream& s, TArrayEdits& codec, const TTable& b
     const ui32 n = base.Rows;
     const ui32 m = value ? value->Rows : 0;
     const ui32 all = (1u << columns) - 1;
-    const bool shifts = s.Bits(value && base.Keys != value->Keys, 1);
     if (!budget.Take(base.GetCellCount(n + m))) {
         return false;
     }
 
+    // A zero bit replaces the entire edit list with a row index and two words.
+    if constexpr (Reading) {
+        if (Paired && !s.Get(1)) {
+            const auto row = s.Get(std::bit_width(n - 1));
+            Require(row < n);
+            auto* dst = out->Extend(field.Size);
+            std::memcpy(dst, field.Data, field.Size);
+            for (ui32 k = 0; k < 2; ++k) {
+                const auto& col = base.Columns[k];
+                const auto word = codec.Part(s, k, col.At<true>(row), 0);
+                WriteUnaligned<ui32>(dst + (col.Data.data() - field.Data) + 4 * row, HostToLittle(word));
+            }
+            return true;
+        }
+    } else if (base.IsPair()) {
+        if (auto row = base.FindSingleRow(*value)) {
+            s.Put(*row << 1, 1 + std::bit_width(n - 1));
+            for (ui32 k = 0; k < 2; ++k) {
+                codec.Part(s, k, base.Columns[k].At<true>(*row), value->Columns[k].At<true>(*row));
+            }
+            return true;
+        }
+        s.Put(1, 1);
+    }
+
+    const bool shifts = s.Bits(value && base.Keys != value->Keys, 1);
     TStackVec<ui64, 32> oldKeys;
     TStackVec<ui64, 32> newKeys;
     if constexpr (!Reading) {
@@ -579,6 +637,8 @@ Y_NO_INLINE bool TransferColumns(TStream& s, TArrayEdits& codec, const TTable& b
     return true;
 }
 
+// Keep the new array layout disjoint from the previous command range.
+constexpr ui32 ArrayMarker = 0x80;
 constexpr ui32 LongSkip = 8;
 
 enum EArrayCommand : ui32
@@ -661,7 +721,7 @@ std::string EncodeArrays(std::string_view base, std::string_view value, ui32 pro
         };
         // A short skip counts fields. A longer skip copies the entire byte span.
         if (first) {
-            s.Put((std::min(gap, LongSkip) << 2) | type, 8);
+            s.Put(ArrayMarker | (std::min(gap, LongSkip) << 2) | type, 8);
             first = false;
         } else {
             s.Put(1, 1);
@@ -852,7 +912,8 @@ void DecodeArrays(std::string_view base, std::string_view padded, TOutput& out)
         ui32 type;
         if (firstEdit) {
             const auto code = static_cast<ui8>(padded[0]);
-            skip = code >> 2;
+            Require(code & ArrayMarker);
+            skip = (code & ~ArrayMarker) >> 2;
             Require(skip <= LongSkip);
             type = code & 3;
             firstEdit = false;
@@ -951,7 +1012,7 @@ void DecodeArrays(std::string_view base, std::string_view padded, TOutput& out)
             out.Append(field.Wire());
         } else {
             Require(field.Kind() == 2 && table.Parse(field.Payload()));
-            if (table.Size == 2 && table.Columns[0].Width == 4 && table.Columns[1].Width == 4) {
+            if (table.IsPair()) {
                 Require(TransferColumns<true>(s, edits, table, nullptr, &out, field, budget));
             } else {
                 Require(TransferColumns<false>(s, edits, table, nullptr, &out, field, budget));

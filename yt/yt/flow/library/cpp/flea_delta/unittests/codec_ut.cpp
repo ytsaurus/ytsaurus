@@ -100,6 +100,44 @@ void CheckStructuredPatch(std::string_view base, std::string_view value, bool se
     CheckDecodeError(base, patch);
 }
 
+TEST(TFleaDeltaTest, SingleRowInPairedColumns)
+{
+    NTest::TCurrent base;
+    for (int i = 0; i < 16; ++i) {
+        auto* row = base.add_rows();
+        row->set_key(i + 1);
+        for (int j = 0; j < (i == 1 ? 1 : 3); ++j) {
+            row->add_keys(10 * j);
+            row->add_weights(i + j);
+            row->add_counts(100 + j);
+        }
+    }
+    auto value = base;
+    for (auto& row : *value.mutable_rows()) {
+        int index = row.key() % row.keys_size();
+        row.set_weights(index, -1.0f);
+        row.set_counts(index, 42);
+    }
+    const auto source = base.SerializeAsString();
+    CheckStructuredPatch(source, value.SerializeAsString(), /*series*/ false);
+
+    auto body = NDetail::EncodeArrays(source, value.SerializeAsString(), TEncoderOptions{}.MaxMatchProbes);
+    ASSERT_GT(body.size(), 2u);
+    // Neither the old array layout nor an out-of-range index is valid.
+    ASSERT_EQ(static_cast<ui8>(body[1]), 0x80);
+    body[1] = 0;
+    CheckDecodeError(source, MakeFrame(source, body));
+    body[1] = '\x80';
+    ASSERT_EQ(body[2] & 7, 1 << 1);
+    body[2] |= 3 << 1;
+    CheckDecodeError(source, MakeFrame(source, body));
+
+    value.mutable_rows(2)->set_counts(2, 77);
+    value.mutable_rows(3)->set_weights(1, base.rows(3).weights(1));
+    value.mutable_rows(4)->set_keys(0, 1);
+    CheckStructuredPatch(source, value.SerializeAsString(), /*series*/ false);
+}
+
 TEST(TFleaDeltaTest, ParallelArrays)
 {
     auto make = [] (bool change) {
@@ -216,7 +254,7 @@ TEST(TFleaDeltaTest, MalformedStructuredCommands)
     using namespace std::literals;
     constexpr auto Base = "abcdefgh"sv;
     // Invalid array header, missing base field, invalid count and a 33-bit word.
-    for (auto body : {"\x01\x24\x00"sv, "\x01\x00\x00"sv, "\x01\xff\x00"sv, "\x01\xff\x01\xfb"sv}) {
+    for (auto body : {"\x01\xa4\x00"sv, "\x01\x80\x00"sv, "\x01\xff\x00"sv, "\x01\xff\x01\xfb"sv}) {
         CheckDecodeError(Base, MakeFrame(Base, body));
     }
 }
