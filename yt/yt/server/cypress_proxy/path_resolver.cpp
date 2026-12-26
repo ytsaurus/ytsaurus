@@ -130,14 +130,12 @@ private:
 
 bool StartsWithAmpersand(TYPathBuf pathSuffix)
 {
-    TTokenizer tokenizer(pathSuffix);
-    tokenizer.Advance();
-    return tokenizer.GetType() == ETokenType::Ampersand;
+    return TTokenizerWithoutDecoding(pathSuffix).Advance() == ETokenType::Ampersand;
 }
 
 bool ShouldFollowLink(TYPathBuf unresolvedSuffix, bool pathIsAdditional, TStringBuf method)
 {
-    TTokenizer tokenizer(unresolvedSuffix);
+    TTokenizerWithoutDecoding tokenizer(unresolvedSuffix);
     tokenizer.Advance();
 
     if (tokenizer.GetType() == ETokenType::Ampersand) {
@@ -420,9 +418,7 @@ TMaybeUnreachableResolveResult DoResolvePath(
     TStringBuf method,
     std::vector<TSequoiaResolveIterationResult>* history)
 {
-    auto tokenizer = TTokenizer(path);
-    tokenizer.Advance();
-    auto firstTokenType = tokenizer.GetType();
+    auto firstTokenType = TTokenizerWithoutDecoding(path).Advance();
 
     if (service == TMasterYPathProxy::GetDescriptor().ServiceName) {
         return TMasterResolveResult{};
