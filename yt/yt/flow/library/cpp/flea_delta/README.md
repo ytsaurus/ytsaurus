@@ -83,10 +83,13 @@ incompatible even if their version byte is the same. Do not mix them.
 | `0x40` | Row update |
 | `0x80` | Range-coded fields and arrays |
 
-A structured payload starts with one command byte. Values 0–35 encode the
-initial skip and array operation. An escape byte 0xff introduces a count
-and a bit stream of word changes. The decoder bounds the number of commands,
-checks offsets and run lengths, and verifies the final padding.
+A structured payload starts with one command byte. Values 0x80–0xa3 encode
+the initial skip and array operation. For two 32-bit columns, a zero bit
+selects a single row update with unchanged keys. The row index and both
+word edits follow. A one bit selects the general edit list. The escape byte
+0xff introduces a count and a bit stream of word changes. The decoder bounds
+the number of commands, checks offsets and run lengths, and verifies the
+final padding.
 
 All representations use `XXH3_64bits_withSeed(frame, seed)`. The seed is
 `XXH3_64bits(base) XOR 0x466c656144656c74`, which identifies this layout.

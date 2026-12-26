@@ -16,6 +16,7 @@ message TRow {
     repeated uint64 keys = 5;
     repeated float weights = 6;
     repeated fixed64 metrics = 7;
+    repeated fixed32 counts = 8;
 }
 
 message TCurrent {
