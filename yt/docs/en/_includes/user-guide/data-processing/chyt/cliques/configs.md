@@ -2,6 +2,29 @@
 
 This article describes clique [options](#options) and how to manage them: how to view and change the configuration via Cypress, CLI, or web interface. The article will be useful for anyone who wants to configure a clique or change its behavior.
 
+## HTTP and native authentication
+
+Each operation has one cryptographically random secret shared by all clique instances. Strawberry passes it through `secure_vault/CHYT_CLUSTER_SECRET`; CHYT reads `YT_SECURE_VAULT_CHYT_CLUSTER_SECRET` at startup and refuses to start without a valid value. Replacement jobs reuse the operation secret, and replacement operations receive a fresh secret.
+
+The same secret authenticates native interserver queries and HTTP requests. After authenticating the end user and authorizing clique access, the HTTP proxy supplies the operation secret in `X-ClickHouse-Key` and the authenticated identity in `X-ClickHouse-User`. CHYT rejects HTTP SQL requests with a missing or incorrect key. Direct HTTP access also requires this service credential. Ordinary ClickHouse native TCP clients are rejected; use the supported HTTP proxy or YT RPC entry points.
+
+Strawberry publishes secrets under `//sys/strawberry/chyt/<alias>/cluster_secrets/operations/<operation_id>`. The updated controller's `init-cluster` command creates the proxy service account. Strawberry creates a protected `cluster_secrets` subtree for each clique with ACL inheritance disabled; clique permissions do not grant access to this subtree. A custom Strawberry root must match the HTTP proxy's `chyt_strawberry_path` setting. The controller needs a separate service identity with write access, while the proxy account `chyt-http-proxy` needs only read access. Do not grant registry access to ordinary clique users. Pending launch credentials are stored in the protected `pending` directory to support retries and operation adoption after a controller crash. The operation registry entry is committed before the operation ID is published in Strawberry state; requests arriving before registration completes fail closed.
+
+The controller binds each private subtree to its immutable Cypress node ID in the family root's `chyt_cluster_secret_roots` attribute. This metadata contains no secrets; only the controller and administrators may write the family root. An unregistered or replaced subtree is initialized afresh, discarding pre-existing values and ACLs. If a running protected operation loses its credentials, Strawberry replaces that operation with a fresh secret rather than changing the running processes' key. Obsolete operation records are cleaned in bounded background passes; pending launch records are retained for retries and removed when publication succeeds.
+
+Custom launchers must provision the same secret in the secure vault and the protected operation registry through a trusted administrative identity. The Python spec builder generates the secure-vault secret, but does not publish the registry entry. Never put secrets in speclets, discovery, ordinary configuration, query logs, or diagnostics.
+
+### Production upgrade order
+
+1. Run `init-cluster` and deploy the updated Strawberry with existing clique images. It supports both old and new images and provisions registry entries for already-running legacy operations without changing their environment.
+2. Wait until all active clique operations have registry entries, then update **all** HTTP proxy replicas. Missing registry entries or lookup failures cause requests to fail; there is no unauthenticated fallback.
+3. Replace one canary clique with a protected image. Verify HTTP proxy and QT access, native distributed queries, rejected unauthenticated requests, and secret exclusion from logs.
+4. Gradually replace the remaining legacy cliques. Generate a fresh secret for every replacement operation, including replacements under the same alias. Old images may log the unused HTTP key and remain vulnerable to direct access until replaced.
+
+Keep the new Strawberry and proxy versions during clique rollbacks. Replacing a protected operation with an old image is compatible with the new infrastructure, but restores that clique's original vulnerability. Rolling proxies back while protected cliques remain active breaks HTTP access; rolling Strawberry back may prevent protected images from starting.
+
+The shared secret provides authentication, not transport encryption. Its reuse across HTTP and native TCP means compromise of either credential compromises both protocols.
+
 ## Speclet { #speclet }
 
 A clique’s configuration is described by a single [YSON document](../../../../../user-guide/storage/yson-docs.md), called a *speclet*.

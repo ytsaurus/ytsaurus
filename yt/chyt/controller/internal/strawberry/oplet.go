@@ -1333,6 +1333,12 @@ func (oplet *Oplet) restartOp(ctx context.Context, reason string) (err error) {
 		return err
 	}
 
+	if observer, ok := oplet.c.(OperationStartObserver); ok {
+		if err := observer.OnOperationStarted(ctx, oplet, opID); err != nil {
+			return err
+		}
+	}
+
 	oplet.persistentState.OpletInfo = prepared.OpletInfo
 	oplet.persistentState.YTOpID = opID
 	if adoptedOp != nil {

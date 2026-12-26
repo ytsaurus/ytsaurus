@@ -135,6 +135,7 @@ public:
         : Owner_(owner)
         , ControlInvoker_(std::move(controlInvoker))
         , Config_(std::move(config))
+        , ClusterSecret_(GetEnv("YT_SECURE_VAULT_CHYT_CLUSTER_SECRET"))
         , Connection_(std::move(connection))
         , Ports_(ports)
         , GossipExecutor_(New<TPeriodicExecutor>(
@@ -158,6 +159,10 @@ public:
         , InstanceCookie_(std::stoi(GetEnv("YT_JOB_COOKIE", /*default =*/ "0")))
         , BrokerMetadataFetcher_(New<TBrokerMetadataFetcher>(WorkerInvoker_, Config_->BrokerReader->MetadataRequestTimeout))
     {
+        if (ClusterSecret_.size() < 32) {
+            THROW_ERROR_EXCEPTION("YT_SECURE_VAULT_CHYT_CLUSTER_SECRET must contain at least 32 bytes");
+        }
+
         TableAttributesToFetch_ = TableAttributesToFetch;
         auto schemaAttribute = Config_->EnableSchemaIdFetching
             ? TableSchemaIdAttribute
@@ -638,6 +643,7 @@ public:
                 TClusterNodeName{host, tcpPort},
                 cookie,
                 getContext()->getSettingsRef(),
+                ClusterSecret_,
                 isLocal));
 
             resultIncludesLocal |= isLocal;
@@ -661,6 +667,7 @@ public:
             TClusterNodeName{*Config_->Address, Ports_.Tcp},
             GetInstanceCookie(),
             getContext()->getSettingsRef(),
+            ClusterSecret_,
             /*isLocal*/ true);
     }
 
@@ -799,6 +806,11 @@ public:
     TQueryRegistryPtr GetQueryRegistry() const
     {
         return QueryRegistry_;
+    }
+
+    const std::string& GetClusterSecret() const
+    {
+        return ClusterSecret_;
     }
 
     const TYtConfigPtr& GetConfig() const
@@ -1052,6 +1064,8 @@ private:
     THost* const Owner_;
     const IInvokerPtr ControlInvoker_;
     const TYtConfigPtr Config_;
+    // Kept outside the serializable configuration to avoid exposing it in Orchid.
+    const std::string ClusterSecret_;
     const NNative::IConnectionPtr Connection_;
     TPorts Ports_;
     THealthCheckerPtr HealthChecker_;
@@ -1571,6 +1585,11 @@ TFuture<void> THost::GetIdleFuture() const
 TQueryRegistryPtr THost::GetQueryRegistry() const
 {
     return Impl_->GetQueryRegistry();
+}
+
+const std::string& THost::GetClusterSecret() const
+{
+    return Impl_->GetClusterSecret();
 }
 
 const TYtConfigPtr& THost::GetConfig() const

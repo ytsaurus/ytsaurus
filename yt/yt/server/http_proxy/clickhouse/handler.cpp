@@ -83,6 +83,51 @@ DEFINE_ENUM(ERetryState,
     (Success)
 );
 
+using TClusterSecretKey = std::pair<std::string, TOperationId>;
+
+class TClusterSecretCache
+    : public TAsyncExpiringCache<TClusterSecretKey, std::string>
+{
+public:
+    TClusterSecretCache(
+        TAsyncExpiringCacheConfigPtr config,
+        IInvokerPtr invoker,
+        NApi::IClientPtr client,
+        NYPath::TYPath strawberryPath)
+        : TAsyncExpiringCache(
+            std::move(config),
+            std::move(invoker),
+            ClickHouseUnstructuredLogger().WithTag("Cache", "ClusterSecret"),
+            ClickHouseProxyProfiler().WithPrefix("/cluster_secret_cache"))
+        , Client_(std::move(client))
+        , StrawberryPath_(std::move(strawberryPath))
+    { }
+
+private:
+    const NApi::IClientPtr Client_;
+    const NYPath::TYPath StrawberryPath_;
+
+    TFuture<std::string> DoGet(const TClusterSecretKey& key, bool /*isPeriodicUpdate*/) noexcept override
+    {
+        const auto& [alias, operationId] = key;
+        return Client_->GetNode(Format("%v/%v/cluster_secrets/operations/%v",
+            StrawberryPath_, ToYPathLiteral(alias), operationId))
+            .Apply(BIND([] (const TYsonString& value) {
+                // Do not attach parser errors: they can contain the secret.
+                std::string secret;
+                try {
+                    secret = ConvertTo<std::string>(value);
+                } catch (...) {
+                    THROW_ERROR_EXCEPTION("Malformed clique credentials");
+                }
+                if (secret.size() < 32) {
+                    THROW_ERROR_EXCEPTION("Invalid clique credentials");
+                }
+                return secret;
+            }));
+    }
+};
+
 } // namespace
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -381,6 +426,14 @@ private:
                 }
             }
 
+            auto clusterSecret = WaitFor(Handler_->GetClusterSecret(*CliqueAlias_, OperationId_));
+            if (!clusterSecret.IsOK()) {
+                ReplyWithError(EStatusCode::ServiceUnavailable,
+                    TError("Failed to obtain clique credentials")
+                        .With("operation_id", OperationId_));
+                return false;
+            }
+            ProxiedRequestHeaders_->Set("X-Clickhouse-Key", clusterSecret.Value());
             ProxiedRequestHeaders_->Set("X-Clickhouse-User", User_);
             // In rare cases the request can be sent to an instance from another clique.
             // Setting 'expected clique id' helps to detect these situations and reject the request.
@@ -582,8 +635,7 @@ private:
 
         if (result.IsOK()) {
             YT_TLOG_DEBUG("Authorization data fetched")
-                .With("User", result.Value().User)
-                .With("Token", result.Value().Token);
+                .With("User", result.Value().User);
         } else {
             YT_TLOG_DEBUG("Failed to fetch authorization data")
                 .With(result);
@@ -1307,6 +1359,19 @@ TClickHouseHandler::TClickHouseHandler(TBootstrap* bootstrap)
         ClickHouseProxyProfiler().WithPrefix("/permission_cache"));
 
     DiscoveryCache_ = New<TDiscoveryCache>(Config_->DiscoveryCache, ClickHouseProxyProfiler().WithPrefix("/discovery_cache"));
+    auto secretCacheConfig = CloneYsonStruct(Config_->OperationCache);
+    secretCacheConfig->ExpireAfterFailedUpdateTime = TDuration::Seconds(1);
+    ClusterSecretCache_ = New<TClusterSecretCache>(
+        std::move(secretCacheConfig),
+        ControlInvoker_,
+        Bootstrap_->GetRootClient()->GetConnection()->CreateClient(
+            NApi::TClientOptions::FromUser("chyt-http-proxy")),
+        Config_->ChytStrawberryPath);
+}
+
+TFuture<std::string> TClickHouseHandler::GetClusterSecret(const std::string& alias, TOperationId operationId)
+{
+    return ClusterSecretCache_->Get({alias, operationId});
 }
 
 void TClickHouseHandler::Start()

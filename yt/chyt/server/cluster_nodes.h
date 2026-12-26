@@ -72,6 +72,7 @@ IClusterNodePtr CreateClusterNode(
     TClusterNodeName name,
     int cookie,
     const DB::Settings& settings,
+    const std::string& clusterSecret,
     bool isLocal = false);
 
 ////////////////////////////////////////////////////////////////////////////////

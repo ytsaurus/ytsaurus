@@ -115,6 +115,7 @@ class Clique(object):
                  disable_chunk_spec_cache=False,
                  chunk_spec_cache_capacity=None,
                  disable_logging=False,
+                 discovery_via_sql=False,
                  **kwargs):
         """
         alias: str
@@ -135,6 +136,7 @@ class Clique(object):
             "driver_config": get_driver().get_config(),
         })
 
+        self.discovery_via_sql = discovery_via_sql
         self.alias = (alias.removeprefix("*")
                       if alias is not None
                       else _generate_random_alias())
@@ -316,6 +318,24 @@ class Clique(object):
         )
 
         self.spec = simplify_structure(spec_builder.build(client=self.yt_client))
+        self.cluster_secret = self.spec["secure_vault"]["CHYT_CLUSTER_SECRET"]
+        create_user("chyt-http-proxy", ignore_existing=True)
+        self.cluster_secrets_root = f"//sys/strawberry/chyt/{self.alias}/cluster_secrets"
+        create("map_node", f"//sys/strawberry/chyt/{self.alias}", recursive=True, ignore_existing=True)
+        create("map_node", self.cluster_secrets_root, ignore_existing=True, attributes={
+            "inherit_acl": False,
+            "acl": [
+                make_ace("allow", "root", ["read", "write", "remove", "administer"]),
+                make_ace("allow", "chyt-http-proxy", "read"),
+            ],
+        })
+        # Test cleanup recreates service users between cases; refresh their ACL identities.
+        yt_set(self.cluster_secrets_root + "/@inherit_acl", False)
+        yt_set(self.cluster_secrets_root + "/@acl", [
+            make_ace("allow", "root", ["read", "write", "remove", "administer"]),
+            make_ace("allow", "chyt-http-proxy", "read"),
+        ])
+        create("map_node", self.cluster_secrets_root + "/operations", ignore_existing=True)
 
         for key, value in Clique.tls_secrets.items():
             self.spec.setdefault("secure_vault", {})
@@ -374,7 +394,7 @@ class Clique(object):
             instances = ls(
                 "//sys/discovery_servers/{}/orchid/discovery_server/chyt/{}/@members"
                 .format(discovery_server, group_id),
-                attributes=["host", "http_port", "monitoring_port", "job_cookie", "pid", "clique_id"],
+                attributes=["host", "http_port", "tcp_port", "monitoring_port", "job_cookie", "pid", "clique_id"],
                 verbose=False,
             )
             return [
@@ -470,6 +490,8 @@ class Clique(object):
 
     def __enter__(self):
         self.op = start_op("vanilla", spec=self.spec, track=False)
+        self.cluster_secret_path = self.cluster_secrets_root + "/operations/" + self.op.id
+        create("document", self.cluster_secret_path, attributes={"value": self.cluster_secret})
 
         self.log_root_alternative = os.path.realpath(
             os.path.join(self.log_root, "..", "clickhouse-{}".format(self.op.id))
@@ -517,6 +539,7 @@ class Clique(object):
         print_debug("Exiting clique", self.op.id)
         try:
             self.op.complete()
+            remove(self.cluster_secret_path, force=True)
 
             if self.sql_udf_path:
                 remove(self.sql_udf_path, recursive=True, force=True)
@@ -669,6 +692,8 @@ class Clique(object):
         if headers is None:
             headers = {}
 
+        headers = dict(headers)
+        headers.setdefault("X-ClickHouse-Key", self.cluster_secret)
         headers["X-ClickHouse-User"] = user
         headers["X-Yt-Trace-Id"] = query_id
         headers["X-Yt-Span-Id"] = "0"
@@ -677,7 +702,10 @@ class Clique(object):
         print_debug()
         print_debug("Querying {0}:{1} with the following data:\n> {2}".format(host, port, query))
         print_debug("Query id: {}".format(query_id))
-        print_debug(f"Query headers: {headers}")
+        print_debug("Query headers:", {
+            key: "<redacted>" if key.lower() == "x-clickhouse-key" else value
+            for key, value in headers.items()
+        })
 
         try:
             return self.make_request(
@@ -852,6 +880,14 @@ class Clique(object):
     def _check_discovery_sync(self, instances):
         if not instances:
             return False
+        if self.discovery_via_sql:
+            # Older images do not expose the current clique_discovery Orchid node.
+            try:
+                return all(self.make_direct_query(
+                    instance, "select count() as instance_count from system.clique", verbose=False
+                ) == [{"instance_count": self.instance_count}] for instance in instances)
+            except YtError:
+                return False
         job_ids = {str(instance) for instance in instances}
         for instance in instances:
             try:

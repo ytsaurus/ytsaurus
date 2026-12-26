@@ -4,9 +4,9 @@ from helpers import get_scheduling_options
 
 from yt_commands import (get, write_table, authors, raises_yt_error, abort_job, update_op_parameters, print_debug,
                          create, sync_create_cells, create_user, create_group, add_member, ls,
-                         make_ace, set as yt_set)
+                         make_ace, remove, set as yt_set)
 
-from yt.common import wait
+from yt.common import wait, YtError
 
 from yt_helpers import profiler_factory, write_log_barrier, read_structured_log
 
@@ -89,6 +89,120 @@ class TestClickHouseHttpProxy(ClickHouseTestBase):
         Clique.proxy_https_address = cls._get_proxy_https_address()
         Clique.chyt_https_address = cls._get_chyt_https_address()
 
+    @authors("a-romanov")
+    @pytest.mark.parametrize("method", ["GET", "POST"])
+    def test_http_cluster_secret(self, method):
+        with Clique(1) as first, Clique(1) as second:
+            instance = first.get_active_instances()[0]
+            address = "http://{}:{}/query".format(instance.attributes["host"], instance.attributes["http_port"])
+            query = "select currentUser() as user format JSON"
+            for key, status in [
+                (None, 401), ("", 401), ("wrong-key", 401),
+                (second.cluster_secret, 401), (first.cluster_secret, 200),
+            ]:
+                headers = {"X-ClickHouse-User": "root"}
+                if key is not None:
+                    headers["X-ClickHouse-Key"] = key
+                response = requests.request(
+                    method, address, headers=headers,
+                    params={"query": query} if method == "GET" else None,
+                    data=query if method == "POST" else None, timeout=30)
+                assert response.status_code == status, response.text
+                assert first.cluster_secret not in response.text
+                assert second.cluster_secret not in response.text
+                if status == 200:
+                    assert response.json()["data"] == [{"user": "root"}]
+            response = requests.request(
+                method, address,
+                headers={"X-ClickHouse-User": "root", "x-clickhouse-key": first.cluster_secret},
+                params={"query": query} if method == "GET" else None,
+                data=query if method == "POST" else None, timeout=30)
+            assert response.status_code == 200
+            assert response.json()["data"] == [{"user": "root"}]
+            from http.client import HTTPConnection
+            connection = HTTPConnection(instance.attributes["host"], int(instance.attributes["http_port"]), timeout=30)
+            connection.putrequest("POST", "/query")
+            connection.putheader("X-ClickHouse-User", "root")
+            connection.putheader("X-ClickHouse-Key", first.cluster_secret)
+            connection.putheader("x-clickhouse-key", first.cluster_secret)
+            connection.putheader("Content-Length", str(len(query)))
+            connection.endheaders(query.encode())
+            duplicate_response = connection.getresponse()
+            assert duplicate_response.status == 401
+            duplicate_response.read()
+            connection.close()
+            assert first.make_query_via_proxy("select 1 as value") == [{"value": 1}]
+
+    @authors("a-romanov")
+    def test_http_proxy_legacy_image(self):
+        import yatest.common
+        legacy_binary = yatest.common.get_param("legacy_chyt_binary")
+        if not legacy_binary:
+            pytest.skip("A legacy CHYT binary is required for the compatibility check")
+        create("table", "//tmp/legacy_table", attributes={"schema": [{"name": "key", "type": "int64"}]})
+        write_table("//tmp/legacy_table", [{"key": 1}, {"key": 2}])
+        with Clique(2, host_ytserver_clickhouse_path=legacy_binary, discovery_via_sql=True) as clique:
+            assert clique.make_query_via_proxy("select sum(key) as value from `//tmp/legacy_table`") == [{"value": 3}]
+            instance = clique.get_active_instances()[0]
+            response = requests.post(
+                "http://{}:{}/query".format(instance.attributes["host"], instance.attributes["http_port"]),
+                headers={"X-ClickHouse-User": "root"},
+                data="select 1 as value format JSON", timeout=30)
+            # Demonstrate that this really is an image without HTTP key enforcement.
+            assert response.status_code == 200
+            assert response.json()["data"] == [{"value": 1}]
+
+    @authors("a-romanov")
+    def test_http_secret_not_logged(self):
+        import json
+        sync_create_cells(1)
+        with Clique(1, export_query_log=True, config_patch={
+            "yt": {"enable_http_header_log": True, "http_header_blacklist": "never-match"},
+        }) as clique:
+            response = clique.make_query_via_proxy("select 1 as value", full_response=True)
+            rows = clique.wait_and_get_query_log_rows(response.headers["X-ClickHouse-Query-Id"])
+            assert clique.cluster_secret not in json.dumps(rows)
+            assert "x-clickhouse-key" not in json.dumps(rows).lower()
+            create_user("secret_reader")
+            with raises_yt_error("Access denied"):
+                get(clique.cluster_secret_path, authenticated_user="secret_reader")
+            with raises_yt_error("Access denied"):
+                yt_set(clique.cluster_secret_path, "replacement", authenticated_user="secret_reader")
+        from pathlib import Path
+        for log in Path(clique.log_root).glob("*.log"):
+            assert clique.cluster_secret not in log.read_text()
+        for log in Path(clique.log_root).parent.glob("http-proxy-*.json.log"):
+            assert clique.cluster_secret not in log.read_text()
+
+    @authors("a-romanov")
+    def test_http_proxy_requires_secret(self):
+        with Clique(1) as clique:
+            # The proxy must not fall back to forwarding unauthenticated requests.
+            yt_set(clique.cluster_secret_path, "")
+            with raises_yt_error("Failed to obtain clique credentials"):
+                clique.make_query_via_proxy("select 1")
+            yt_set(clique.cluster_secret_path, clique.cluster_secret)
+            wait(lambda: clique.make_query_via_proxy("select 1 as value") == [{"value": 1}], ignore_exceptions=True)
+
+    @authors("a-romanov")
+    def test_http_proxy_secret_operation_binding(self):
+        alias = "secret-operation-binding"
+        with Clique(1, alias=alias) as first:
+            assert first.make_query_via_proxy("select 1 as value") == [{"value": 1}]
+            old_id, old_secret = first.op.id, first.cluster_secret
+        with Clique(1, alias=alias) as second:
+            assert second.op.id != old_id
+            assert second.cluster_secret != old_secret
+            # A previous operation's record under the same alias must not suffice.
+            stale_path = second.cluster_secrets_root + "/operations/" + old_id
+            create("document", stale_path, attributes={"value": old_secret})
+            remove(second.cluster_secret_path)
+            with raises_yt_error("Failed to obtain clique credentials"):
+                second.make_query_via_proxy("select 1")
+            create("document", second.cluster_secret_path, attributes={"value": second.cluster_secret})
+            wait(lambda: second.make_query_via_proxy("select 1 as value") == [{"value": 1}], ignore_exceptions=True)
+            remove(stale_path)
+
     def _get_proxy_metric(self, metric_name):
         return profiler_factory().at_http_proxy(self.Env.get_http_proxy_address()).counter(metric_name)
 
@@ -134,7 +248,7 @@ class TestClickHouseHttpProxy(ClickHouseTestBase):
                         status = 200
                     elif status == 200 and not (allowed_source and ticket_checking):
                         status = 403
-                    headers = {"X-ClickHouse-User": "root"}
+                    headers = {"X-ClickHouse-User": "root", "X-ClickHouse-Key": clique.cluster_secret}
                     if ticket is not None:
                         headers["X-Ya-Service-Ticket"] = ticket
                     response = requests.request(
@@ -430,6 +544,14 @@ class TestClickHouseHttpProxy(ClickHouseTestBase):
         deny_u2 = {"subjects": ["u2"], "action": "deny", "permissions": ["use"]}
 
         with Clique(1, alias="alias") as clique:
+            def has_access(user):
+                try:
+                    return clique.make_query_via_proxy("select 1 as a", user=user) == [{"a": 1}]
+                except YtError as error:
+                    if error.contains_code(901):
+                        return False
+                    raise
+
             yt_set("//sys/access_control_object_namespaces/chyt/alias/principal/@acl", [allow_g, deny_u2])
             for user in ("u1", "root"):
                 assert clique.make_query_via_proxy("select 1 as a", user=user)[0] == {"a": 1}
@@ -438,7 +560,7 @@ class TestClickHouseHttpProxy(ClickHouseTestBase):
                     assert clique.make_query_via_proxy("select 1 as a", user=user)
 
             yt_set("//sys/access_control_object_namespaces/chyt/alias/principal/@acl", [allow_g])
-            time.sleep(1)
+            wait(lambda: has_access("u2"))
 
             for user in ("u1", "u2", "root"):
                 assert clique.make_query_via_proxy("select 1 as a", user=user)[0] == {"a": 1}
@@ -447,7 +569,7 @@ class TestClickHouseHttpProxy(ClickHouseTestBase):
                     assert clique.make_query_via_proxy("select 1 as a", user=user)
 
             yt_set("//sys/access_control_object_namespaces/chyt/alias/principal/@acl", [])
-            time.sleep(1)
+            wait(lambda: all(not has_access(user) for user in ("u1", "u2", "u3")))
 
             for user in ("root",):
                 assert clique.make_query_via_proxy("select 1 as a", user=user)[0] == {"a": 1}

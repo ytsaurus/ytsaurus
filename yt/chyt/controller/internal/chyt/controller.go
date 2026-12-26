@@ -11,6 +11,7 @@ import (
 	"slices"
 	"strings"
 	"sync/atomic"
+	"time"
 
 	"go.ytsaurus.tech/library/go/core/log"
 	"go.ytsaurus.tech/library/go/ptr"
@@ -162,16 +163,18 @@ type chytOpletInfo struct {
 }
 
 type Controller struct {
-	ytc                     yt.Client
-	dc                      atomic.Value // yt.DiscoveryClient
-	l                       log.Logger
-	cachedClusterConnection map[string]any
-	root                    ypath.Path
-	cluster                 string
-	tvmSecret               string
-	config                  Config
-	secrets                 map[string][]byte
-	snapshot                controllerSnapshot
+	ytc                         yt.Client
+	dc                          atomic.Value // yt.DiscoveryClient
+	l                           log.Logger
+	cachedClusterConnection     map[string]any
+	root                        ypath.Path
+	cluster                     string
+	tvmSecret                   string
+	config                      Config
+	secrets                     map[string][]byte
+	snapshot                    controllerSnapshot
+	lastClusterSecretCleanup    time.Time
+	clusterSecretCleanupRunning atomic.Bool
 }
 
 func (c *Controller) prepareTvmSecret() {
@@ -428,6 +431,15 @@ func (c *Controller) Prepare(ctx context.Context, oplet *strawberry.Oplet) (*str
 		oplet.SetSecret(secret, value)
 	}
 
+	// Persist launch credentials before starting the operation so retries and
+	// adoption after a controller crash use the original operation's secret.
+	secret, err := c.prepareClusterSecret(ctx, oplet)
+	if err != nil {
+		return nil, err
+	}
+	oplet.SetSecret("CHYT_CLUSTER_SECRET", secret)
+	result.Annotations["chyt_cluster_secret_required"] = true
+
 	// Prepare runtime stuff if need: stderr/core-table, etc.
 	if speclet.EnableRuntimeDataOrDefault(c.config.EnableRuntimeDataOrDefault()) {
 		runtimeSpec := speclet.RuntimeDataSpecOrDefault(c.root.Child(alias))
@@ -549,6 +561,19 @@ const (
 )
 
 func (c *Controller) CheckState(ctx context.Context, oplet *strawberry.Oplet) (state strawberry.ControllerOpletState, err error) {
+	operationID, operationState := oplet.OperationInfo()
+	if err = c.reconcileClusterSecret(ctx, oplet.CypressNode(), operationID, operationState); err != nil {
+		if yterrors.ContainsErrorCode(err, codeClusterSecretMissing) {
+			state.Health = strawberry.OpletHealthGood
+			if oplet.Active() {
+				state.NeedsRestart = true
+				state.Health = strawberry.OpletHealthPending
+				state.Reason = "Operation credentials are missing; replacing the operation."
+			}
+			err = nil
+		}
+		return
+	}
 	state.NeedsRestart, err = c.needsRestart(ctx, oplet)
 	if err != nil {
 		return
@@ -564,6 +589,7 @@ func (c *Controller) CheckState(ctx context.Context, oplet *strawberry.Oplet) (s
 }
 
 func (c *Controller) UpdateState() (changed bool, err error) {
+	c.scheduleClusterSecretCleanup()
 	c.initDiscoveryClient(context.Background())
 	connectionChanged, err := c.updateClusterConnection(context.Background())
 	if err != nil {

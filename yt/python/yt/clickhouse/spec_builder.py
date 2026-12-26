@@ -6,6 +6,9 @@ from yt.wrapper.common import YtError, require, update
 
 import yt.logger as logger
 
+import binascii
+import os
+
 
 # NB: this method is used not only in CLI, but also in CHYT integration tests.
 # Keep that in mind when changing it and do not forget to run both Python API tests
@@ -150,8 +153,11 @@ def get_clique_spec_builder(instance_count,
             .alias(operation_alias) \
             .spec(spec)  # noqa
 
+    secure_vault = dict(spec.get("secure_vault", {}))
     if tvm_secret is not None:
-        spec_builder = spec_builder.secure_vault({"TVM_SECRET": tvm_secret})
+        secure_vault["TVM_SECRET"] = tvm_secret
+    secure_vault["CHYT_CLUSTER_SECRET"] = binascii.hexlify(os.urandom(32)).decode("ascii")
+    spec_builder = spec_builder.secure_vault(secure_vault)
 
     if "pool" not in spec_builder.build(client=client):
         logger.warning("It is discouraged to run clique in ephemeral pool "

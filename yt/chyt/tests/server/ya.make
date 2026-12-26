@@ -24,6 +24,7 @@ ENDIF()
 
 PEERDIR(
     library/python/port_manager
+    contrib/python/clickhouse-driver
     contrib/python/clickhouse-cityhash
     contrib/python/confluent-kafka
     contrib/python/protobuf
@@ -81,6 +82,7 @@ TEST_SRCS(
     test_log_tailer.py
     test_materialized_views.py
     test_mutations.py
+    test_native_authentication.py
     test_prewhere.py
     test_pull_distribution.py
     test_query_log.py
