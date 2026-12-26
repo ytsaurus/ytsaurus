@@ -53,6 +53,17 @@ public:
         return Bootstrap_->GetNodeTracker()->CreateRack(name, hintId);
     }
 
+    std::optional<TObject*> FindObjectByAttributes(
+        const IAttributeDictionary* attributes) override
+    {
+        if (!attributes) {
+            return nullptr;
+        }
+
+        auto name = attributes->Get<std::string>("name");
+        return Bootstrap_->GetNodeTracker()->FindRackByName(name);
+    }
+
 private:
     NObjectClient::TCellTagSet DoGetReplicationCellTags(const TRack* /*rack*/) override
     {

@@ -2476,7 +2476,7 @@ def create_data_center(name, **kwargs):
     if "attributes" not in kwargs:
         kwargs["attributes"] = dict()
     kwargs["attributes"]["name"] = name
-    execute_command("create", kwargs)
+    return execute_command("create", kwargs, parse_yson=True)
 
 
 def remove_data_center(name, **kwargs):
@@ -2488,7 +2488,7 @@ def create_rack(name, **kwargs):
     if "attributes" not in kwargs:
         kwargs["attributes"] = dict()
     kwargs["attributes"]["name"] = name
-    execute_command("create", kwargs)
+    return execute_command("create", kwargs, parse_yson=True)
 
 
 def remove_rack(name, **kwargs):
