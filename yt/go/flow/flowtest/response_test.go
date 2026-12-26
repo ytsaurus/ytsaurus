@@ -251,6 +251,7 @@ func TestResponseReportsAJoinedStateAsNeverWritten(t *testing.T) {
 
 	unread := h.Process()
 	require.False(t, unread.ExternalStateWritten("/profiles"))
+	require.Nil(t, unread.JoinedExternalStateRow("/profiles", key))
 
 	r := h.Process(h.KeyedMessage("events", key, Row{"user": "bob"}))
 
@@ -259,6 +260,14 @@ func TestResponseReportsAJoinedStateAsNeverWritten(t *testing.T) {
 	require.False(t, r.ExternalStateReset("/profiles", key))
 	require.Nil(t, r.ExternalStateRow("/profiles", key))
 	require.Equal(t, Row{"plan": "gold"}, r.JoinedExternalStateRow("/profiles", key))
+}
+
+func TestResponseFailsOnAnUndeclaredJoinedState(t *testing.T) {
+	reported := failure(t, func(tb testing.TB) {
+		h := enricherHarness(tb)
+		h.Process().JoinedExternalState("/nonesuch", h.Key(Row{"user": "bob"}))
+	})
+	require.Contains(t, reported, "undeclared state")
 }
 
 func TestResponseFailsOnAStateDeclaredNowhere(t *testing.T) {

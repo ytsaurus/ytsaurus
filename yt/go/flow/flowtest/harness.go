@@ -241,9 +241,8 @@ func (h *Harness) Message(streamID string, fields Row) flow.ExtendedMessage {
 func (h *Harness) KeyedMessage(streamID string, key flow.Payload, fields Row) flow.ExtendedMessage {
 	h.tb.Helper()
 
-	stream, ok := h.streams[streamID]
+	stream, ok := h.requireStream(streamID)
 	if !ok {
-		h.tb.Fatalf("flowtest: unknown stream %q, declared: %v", streamID, slices.Sorted(maps.Keys(h.streams)))
 		return flow.ExtendedMessage{}
 	}
 	specID, _ := h.job.StreamSpecs().SpecID(streamID)
@@ -281,7 +280,7 @@ func (h *Harness) Visit(key flow.Payload) flow.Visit {
 func (h *Harness) SetWatermark(streamID string, watermark uint64) {
 	h.tb.Helper()
 
-	if !h.requireStream(streamID) {
+	if _, ok := h.requireStream(streamID); !ok {
 		return
 	}
 	h.watermarks[streamID] = watermark
@@ -291,20 +290,20 @@ func (h *Harness) SetWatermark(streamID string, watermark uint64) {
 func (h *Harness) SetSystemWatermark(streamID string, watermark uint64) {
 	h.tb.Helper()
 
-	if !h.requireStream(streamID) {
+	if _, ok := h.requireStream(streamID); !ok {
 		return
 	}
 	h.systemWatermarks[streamID] = watermark
 }
 
-func (h *Harness) requireStream(streamID string) bool {
+func (h *Harness) requireStream(streamID string) (flow.Schema, bool) {
 	h.tb.Helper()
 
-	if _, ok := h.streams[streamID]; !ok {
+	stream, ok := h.streams[streamID]
+	if !ok {
 		h.tb.Fatalf("flowtest: unknown stream %q, declared: %v", streamID, slices.Sorted(maps.Keys(h.streams)))
-		return false
 	}
-	return true
+	return stream, ok
 }
 
 // PutInternalState stores the bytes an internal state holds for a key before the run.
@@ -485,7 +484,7 @@ func (h *Harness) batch(inputs []flow.Input) flow.Batch {
 }
 
 func (h *Harness) loadStates(runtime *flow.RequestRuntime, batch flow.Batch) error {
-	keys := h.batchKeys(batch)
+	keys := h.batchKeys(batch, nil)
 
 	for _, name := range slices.Sorted(maps.Keys(h.externalTimestamps)) {
 		if err := runtime.LoadExternalStateTimestamp(name, h.external[name], h.externalTimestamps[name]); err != nil {
@@ -530,7 +529,11 @@ func (h *Harness) loadStates(runtime *flow.RequestRuntime, batch flow.Batch) err
 	for _, name := range slices.Sorted(maps.Keys(h.joined)) {
 		stateSchema := h.joined[name]
 		stored := h.joinedStates[name]
-		for _, lookup := range h.joinerKeys(name, batch, keys) {
+		lookupKeys := keys
+		if override, ok := h.job.JoinerKeySchema(name); ok {
+			lookupKeys = h.batchKeys(batch, &override)
+		}
+		for _, lookup := range lookupKeys {
 			entry, ok := stored[h.stateKey(lookup)]
 			if !ok {
 				entry.key = lookup
@@ -548,47 +551,45 @@ func (h *Harness) loadStates(runtime *flow.RequestRuntime, batch flow.Batch) err
 	return nil
 }
 
-// joinerKeys returns the keys a joined state is looked up by in one batch: the input keys, or,
-// for a joiner declaring a key schema override, the key every input resolves to.
-func (h *Harness) joinerKeys(name string, batch flow.Batch, keys []flow.Payload) []flow.Payload {
+// batchKeys returns distinct state keys in first-seen order.
+func (h *Harness) batchKeys(batch flow.Batch, override *flow.JoinerKeySchema) []flow.Payload {
 	h.tb.Helper()
 
-	keySchema, ok := h.job.JoinerKeySchema(name)
-	if !ok {
-		return keys
-	}
-
-	var resolved []flow.Payload
+	var keys []flow.Payload
 	seen := map[string]bool{}
-	addKey := func(key flow.Payload) {
+	add := func(key flow.Payload, projection *flow.JoinerKeySchema) {
+		if projection != nil {
+			projected, err := projection.Project(key)
+			if err != nil {
+				// The lookup itself reports the projection error to the computation.
+				return
+			}
+			key = projected
+		}
+
 		encoded := h.stateKey(key)
 		if seen[encoded] {
 			return
 		}
 		seen[encoded] = true
-		resolved = append(resolved, key)
-	}
-	addProjected := func(source flow.Payload) {
-		key, err := keySchema.Project(source)
-		if err != nil {
-			// The input carries no such key; the lookup itself reports that to the computation.
-			return
-		}
-		addKey(key)
+		keys = append(keys, key)
 	}
 
-	// A message joins on its payload and a timer on its key; a visit already carries the bucket
-	// key, which the worker inserts verbatim rather than projecting.
-	for _, message := range batch.Messages {
-		addProjected(message.Payload)
+	for _, msg := range batch.Messages {
+		if override == nil {
+			add(msg.Key, nil)
+		} else {
+			add(msg.Payload, override)
+		}
 	}
 	for _, timer := range batch.Timers {
-		addProjected(timer.Key)
+		add(timer.Key, override)
 	}
+	// A visit already carries the bucket key, even under an override.
 	for _, visit := range batch.Visits {
-		addKey(visit.Key)
+		add(visit.Key, nil)
 	}
-	return resolved
+	return keys
 }
 
 func (h *Harness) applyStates(runtime *flow.RequestRuntime) {
@@ -616,31 +617,6 @@ func applyModified[T flow.StateValue[T]](
 		}
 		store.put(name, encoded, value)
 	}
-}
-
-func (h *Harness) batchKeys(batch flow.Batch) []flow.Payload {
-	var keys []flow.Payload
-	seen := map[string]bool{}
-
-	add := func(key flow.Payload) {
-		encoded := h.stateKey(key)
-		if seen[encoded] {
-			return
-		}
-		seen[encoded] = true
-		keys = append(keys, key)
-	}
-
-	for _, msg := range batch.Messages {
-		add(msg.Key)
-	}
-	for _, timer := range batch.Timers {
-		add(timer.Key)
-	}
-	for _, visit := range batch.Visits {
-		add(visit.Key)
-	}
-	return keys
 }
 
 func (h *Harness) payload(s flow.Schema, fields Row, what string) flow.Payload {
