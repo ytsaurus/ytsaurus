@@ -1083,7 +1083,8 @@ inline bool TComputationContext::CheckAdjustedMemLimit(ui64 memLimit, ui64 initM
         UpdateUsageAdjustor(memLimit);
     }
     const auto currentMemUsage = HolderFactory.GetMemoryUsed();
-    return currentMemUsage * UsageAdjustor >= initMemUsage + memLimit;
+    // Only the delta is adjusted: memory which was in use before can't be released by a flush.
+    return currentMemUsage > initMemUsage && (currentMemUsage - initMemUsage) * UsageAdjustor >= memLimit;
 }
 
 void GetDictionaryKeyTypes(const TType* keyType, TKeyTypes& types,
