@@ -1,5 +1,6 @@
-This is [BusyBox](https://a.yandex-team.ru/review/4013388/files/1) like CLI tool that provides several CLI utilities within:
+This is [BusyBox](https://en.wikipedia.org/wiki/BusyBox) like CLI tool that provides several CLI utilities within:
 
     - yt-admin
     - yt
+    - yt_env_watcher
     - python-yt
