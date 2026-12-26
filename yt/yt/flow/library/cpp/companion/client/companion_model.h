@@ -226,6 +226,7 @@ struct TCompanionInfo
     //! Process serving the client channel used for this request.
     std::optional<i64> ProcessId;
     bool SupportsThrottlerCallbacks = false;
+    size_t MaxBatchRequestSize = MaxCompanionBatchRpcSize;
     THashMap<TComputationId, TCompanionComputationInfoPtr> Computations;
 
     REGISTER_YSON_STRUCT(TCompanionInfo);

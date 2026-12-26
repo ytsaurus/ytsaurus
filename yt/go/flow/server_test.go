@@ -50,6 +50,18 @@ func TestParseConfigReadsWorkerConfig(t *testing.T) {
 	require.Equal(t, 4242, config.Port)
 }
 
+func TestParseConfigSelectsTransport(t *testing.T) {
+	for _, transport := range []string{TransportGRPC, TransportYTRPC} {
+		config, err := ParseConfig(WorkerMode, fmt.Appendf(nil, `{port=1234;transport=%q}`, transport))
+		require.NoError(t, err)
+		require.Equal(t, Config{Port: 1234, Transport: transport}, config)
+	}
+
+	config, err := ParseConfig(WorkerMode, []byte(`{transport=yt_rpc;unix_domain_socket_path="/tmp/flow.sock"}`))
+	require.NoError(t, err)
+	require.Equal(t, Config{Transport: TransportYTRPC, UnixDomainSocketPath: "/tmp/flow.sock"}, config)
+}
+
 func TestParseConfigIgnoresCompanionProcessCount(t *testing.T) {
 	config, err := ParseConfig(WorkerMode, []byte(`{companion_process_count = 16}`))
 	require.NoError(t, err)
@@ -67,6 +79,12 @@ func TestParseConfigRejectsBadEnvironment(t *testing.T) {
 		{name: "config unset", mode: WorkerMode, raw: ""},
 		{name: "config is not a map", mode: WorkerMode, raw: `["port"]`},
 		{name: "config is not yson", mode: WorkerMode, raw: `{port = }`},
+		{name: "unknown transport", mode: WorkerMode, raw: `{port=1234;transport=unknown}`},
+		{name: "YT RPC without endpoint", mode: WorkerMode, raw: `{transport=yt_rpc}`},
+		{name: "gRPC with socket", mode: WorkerMode, raw: `{transport=grpc;unix_domain_socket_path="/tmp/flow.sock"}`},
+		{name: "default with socket", mode: WorkerMode, raw: `{unix_domain_socket_path="/tmp/flow.sock"}`},
+		{name: "empty socket", mode: WorkerMode, raw: `{port=1234;transport=yt_rpc;unix_domain_socket_path=""}`},
+		{name: "relative socket", mode: WorkerMode, raw: `{transport=yt_rpc;unix_domain_socket_path="rpc.sock"}`},
 		{name: "port is negative", mode: WorkerMode, raw: `{port = -1}`},
 		{name: "port is out of range", mode: WorkerMode, raw: `{port = 65536}`},
 		{name: "process count is negative", mode: WorkerMode, raw: `{companion_process_count = -1}`},
@@ -553,7 +571,19 @@ func TestProcessBatchReleasesResourcesOnPanic(t *testing.T) {
 		logger:       nopLogger(),
 	}
 
-	_, err := service.ProcessBatch(context.Background(), resourceProcessBatchRequest(t, 0))
+	// The gRPC interceptor converts the computation error to an RPC status.
+	server := newGRPCServer(service, false)
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	served := make(chan error, 1)
+	go func() { served <- server.Serve(listener) }()
+	t.Cleanup(func() {
+		server.Stop()
+		require.NoError(t, <-served)
+	})
+	client := dial(t, listener.Addr().(*net.TCPAddr).Port)
+
+	_, err = client.ProcessBatch(t.Context(), resourceProcessBatchRequest(t, 0))
 	require.Equal(t, codes.Internal, status.Code(err))
 	require.ErrorContains(t, err, "batch failed")
 	require.False(t, f.instances[0].unloaded)
@@ -800,11 +830,13 @@ func TestResourceExecuteReportsUnknownClass(t *testing.T) {
 }
 
 func TestCompanionShutdownDrainsBatchBeforeResourceUnload(t *testing.T) {
-	t.Run("graceful", func(t *testing.T) { testCompanionShutdown(t, false) })
-	t.Run("forced", func(t *testing.T) { testCompanionShutdown(t, true) })
+	for _, transport := range []string{TransportGRPC, TransportYTRPC} {
+		t.Run(transport+"/graceful", func(t *testing.T) { testCompanionShutdown(t, transport, false) })
+		t.Run(transport+"/forced", func(t *testing.T) { testCompanionShutdown(t, transport, true) })
+	}
 }
 
-func testCompanionShutdown(t *testing.T, force bool) {
+func testCompanionShutdown(t *testing.T, transport string, force bool) {
 	ctx, shutdown := context.WithCancel(context.Background())
 	defer shutdown()
 	inBatch := make(chan struct{})
@@ -813,7 +845,7 @@ func testCompanionShutdown(t *testing.T, force bool) {
 	resume := sync.OnceFunc(func() { close(proceed) })
 	defer resume()
 	resource := &trackingResource{}
-	s := NewServer(Config{}, withoutCPUAccounting(), withoutMemoryAccounting())
+	s := NewServer(Config{Transport: transport}, withoutCPUAccounting(), withoutMemoryAccounting())
 	require.NoError(t, s.RegisterResource("TrackingResource", func() Resource { return resource }))
 	require.NoError(t, s.Register(NewRowComputation("counter", RowFunc(
 		func(ctx context.Context, rt Runtime, _ ExtendedMessage, _ OutputCollector) error {
@@ -839,24 +871,34 @@ func testCompanionShutdown(t *testing.T, force bool) {
 	go func() { done <- s.runUntilShutdown(ctx, gracePeriod) }()
 	require.Eventually(t, s.Running, 5*time.Second, time.Millisecond)
 	port := s.Port()
-	client := dial(t, port)
 	rpcCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	initRsp, err := client.ResourceExecute(rpcCtx, &companion.TReqResourceExecute{
+	initReq := &companion.TReqResourceExecute{
 		RequestId:  misc.NewProtoFromGUID(testRequestID),
 		ResourceId: proto.String("r"),
 		Command:    commandInit.Enum(),
 		Argument:   initArg(t, defaultInitSpec()),
-	})
-	require.NoError(t, err)
-	require.Equal(t, resOK, initRsp.GetStatus())
-
+	}
 	request := resourceProcessBatchRequest(t, 0)
 	result := make(chan error, 1)
-	go func() {
-		_, err := client.ProcessBatch(rpcCtx, request)
-		result <- err
-	}()
+	if transport == TransportYTRPC {
+		client := dialYTRPC(t, s)
+		var initRsp companion.TRspResourceExecute
+		require.NoError(t, client.Send(rpcCtx, companionServiceName, "ResourceExecute", initReq, &initRsp))
+		require.Equal(t, resOK, initRsp.GetStatus())
+		go func() {
+			result <- client.Send(rpcCtx, companionServiceName, "ProcessBatch", request, &companion.TRspProcessBatch{})
+		}()
+	} else {
+		client := dial(t, port)
+		initRsp, err := client.ResourceExecute(rpcCtx, initReq)
+		require.NoError(t, err)
+		require.Equal(t, resOK, initRsp.GetStatus())
+		go func() {
+			_, err := client.ProcessBatch(rpcCtx, request)
+			result <- err
+		}()
+	}
 	select {
 	case <-inBatch:
 	case err := <-result:

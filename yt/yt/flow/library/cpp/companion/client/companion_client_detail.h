@@ -14,6 +14,8 @@
 
 #include <library/cpp/yt/system/spin_lock.h>
 
+#include <atomic>
+
 namespace NYT::NFlow::NCompanion {
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -65,6 +67,8 @@ private:
 private:
     const ECompanionTransport Transport_;
     const size_t MaxBatchRpcSize_;
+    // The peer's receive limit applies only to requests on this client.
+    std::atomic<size_t> MaxBatchRequestSize_;
     const TDuration Timeout_;
     const TDuration ProcessBatchTimeout_;
     const TExponentialBackoffOptions BackoffOptions_;

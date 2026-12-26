@@ -96,7 +96,7 @@ For a passthrough source, don’t use Go. Instead, specify `NYT::NFlow::TSwiftPa
 
 ### Interaction with Worker {#companion-info}
 
-When initializing, the [worker](../../flow/concepts/glossary.md#worker) requests from the Go companion the list of registered computations together with their type (`Source` or `Transform`). The list is fixed when the gRPC server starts: a computation added to the `Pipeline` after the start is no longer visible to the worker.
+When initializing, the [worker](../../flow/concepts/glossary.md#worker) requests from the Go companion the list of registered computations together with their type (`Source` or `Transform`). The list is fixed when the companion server starts: a computation added to the `Pipeline` after the start is no longer visible to the worker.
 
 After that, the worker addresses the computation by its `id` and sends batches of inputs. The worker reports the streams a source supplies messages to not once per job but on every request, so `rt.StreamSpecs()` and `rt.MessageBuilder(...)` in a source always describe the current request.
 
@@ -119,7 +119,7 @@ Every handler receives four arguments:
 | `msg` / `timer` / `visit` | The input being processed, together with the [key](../../flow/concepts/glossary.md#key) it is grouped by |
 | `out flow.OutputCollector` | Collecting output messages and setting [timers](../../flow/concepts/glossary.md#timer) |
 
-An error returned by a handler stops the processing of the rest of the batch: the worker retries the whole request, so a partial response would cause already processed inputs to be counted twice. The companion returns the `INTERNAL` gRPC error to the worker with the original text and by default writes it to `stderr`; the logger can be replaced with the `flow.WithLogger` option (see [Node companion](getting-started.md#node-companion)).
+An error returned by a handler stops the processing of the rest of the batch: the worker retries the whole request, so a partial response would cause already processed inputs to be counted twice. The companion returns an RPC error (`INTERNAL` for gRPC) to the worker with the original text and by default writes it to `stderr`; the logger can be replaced with the `flow.WithLogger` option (see [Node companion](getting-started.md#node-companion)).
 
 ### RowFunction {#row-function}
 

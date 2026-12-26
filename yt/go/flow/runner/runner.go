@@ -182,7 +182,7 @@ func Enrich(
 		} else {
 			log.Print("flow/runner: every companion resource declares its entrypoint: shipping no companion binary, the job environment provides it")
 		}
-		// The worker talks to the companion over a port either way.
+		// Keep the companion port available for TCP with either entrypoint.
 		ensureCompanionPortCount(worker)
 	}
 

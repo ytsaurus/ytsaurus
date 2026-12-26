@@ -16,13 +16,19 @@ require (
 	github.com/stretchr/testify v1.12.1
 	go.ytsaurus.tech/library/go/core/log v0.0.5
 	go.ytsaurus.tech/library/go/core/xerrors v0.0.4
-	go.ytsaurus.tech/yt/go v0.0.37
+	go.ytsaurus.tech/yt/go v0.0.38
 	google.golang.org/grpc v1.85.0
 	google.golang.org/protobuf v1.36.12
 )
 
 require (
+	github.com/andybalholm/brotli v1.1.1 // indirect
 	github.com/gofrs/uuid v4.4.0+incompatible // indirect
+	github.com/golang/protobuf v1.5.4 // indirect
+	github.com/golang/snappy v1.0.0 // indirect
+	github.com/klauspost/compress v1.20.2 // indirect
+	github.com/pierrec/lz4/v4 v4.1.22 // indirect
+	go.uber.org/atomic v1.11.0 // indirect
 	go.uber.org/multierr v1.11.0 // indirect
 	go.uber.org/zap v1.27.0 // indirect
 	go.yaml.in/yaml/v3 v3.0.5 // indirect

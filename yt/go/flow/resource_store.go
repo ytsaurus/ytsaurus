@@ -636,7 +636,7 @@ func (s *resourceStore) acquire(references []CompanionResourceReference) *resour
 	return &resourceLease{resources: resources, handles: handles}
 }
 
-// Stop pending hooks before gRPC waits for them. Leases and the final
+// Stop pending hooks before the RPC server waits for them. Leases and the final
 // shutdown still govern when it is safe to run user cleanup.
 func (s *resourceStore) stop() {
 	s.mu.Lock()

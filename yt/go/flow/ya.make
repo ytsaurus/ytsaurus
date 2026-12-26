@@ -1,6 +1,7 @@
 GO_LIBRARY()
 
 SRCS(
+    batch_codec.go
     computation.go
     context.go
     cpu.go
@@ -17,6 +18,7 @@ SRCS(
     server.go
     state.go
     stream.go
+    yt_rpc_server.go
 )
 
 GO_TEST_SRCS(
@@ -35,6 +37,7 @@ GO_TEST_SRCS(
     server_test.go
     state_test.go
     stream_test.go
+    yt_rpc_server_test.go
 )
 
 END()
