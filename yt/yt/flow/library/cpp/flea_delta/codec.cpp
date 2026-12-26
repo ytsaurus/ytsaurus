@@ -3,6 +3,9 @@
 #include "output.h"
 #include "private.h"
 
+// Prefetch further ahead when hashing cold bases on the SSE2 path.
+#define XXH_INLINE_ALL
+#define XXH_PREFETCH_DIST 768
 #include <contrib/libs/xxhash/xxhash.h>
 
 #include <util/generic/buffer.h>

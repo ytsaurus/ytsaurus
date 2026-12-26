@@ -59,9 +59,14 @@ public:
         out.Put(code.Value, code.Length);
     }
 
+    Y_FORCE_INLINE auto Lookup(ui64 bits) const
+    {
+        return Tree_[bits & (Tree_.size() - 1)];
+    }
+
     Y_FORCE_INLINE ui32 Read(TBitReader& in) const
     {
-        const auto code = Tree_[in.Look() & (Tree_.size() - 1)];
+        const auto code = Lookup(in.Look());
         in.Advance(code.Length);
         return code.Value;
     }
@@ -339,10 +344,23 @@ public:
         Require(count && count <= MaxEdits);
         ui32 src = 0;
         for (ui32 i = 0; i < count; ++i) {
-            const auto op = Ops[Context[Previous_]].Read(In_);
-            const ui32 form = op / Widths;
+            const auto bits = In_.Look();
+            const auto op = Ops[Context[Previous_]].Lookup(bits);
+            const ui32 form = op.Value / Widths;
             Previous_ = form;
-            auto entry = ReadEntry(form, op % Widths);
+            const auto keep = ReadGap(bits, op.Length, op.Value % Widths);
+            if (form <= Word4) {
+                const ui32 size = form + 1;
+                Require(keep + size <= base.size() - src);
+                const auto word = ReadWord(base.substr(src + keep), form);
+                auto* dst = out.AppendEdit(base.substr(src), keep, size);
+                WriteUnaligned<ui32>(dst, HostToLittle(word));
+                Recent_.Save({{keep, static_cast<int>(size), size}, word});
+                src += keep + size;
+                continue;
+            }
+
+            auto entry = ReadEntry(form, keep);
             Require(entry.Keep <= base.size() - src);
             const ui32 start = src + entry.Keep;
             const ui32 next = start + entry.Drop;
@@ -353,16 +371,7 @@ public:
 
             char* dst = out.AppendEdit(base.substr(src), entry.Keep, entry.Add);
             if (entry.Add && entry.Add <= 4) {
-                if (form <= Word4) {
-                    Require(entry.Add <= base.size() - start);
-                    const ui32 n = Delta[form].Read(In_);
-                    Require(n < 8 * entry.Add);
-                    const ui32 zigzag = (1u << n) | In_.Get(n);
-                    const ui32 old = base.size() - start >= 4
-                        ? LittleToHost(ReadUnaligned<ui32>(base.data() + start))
-                        : LoadSmallWord(base.data() + start, entry.Add);
-                    entry.Word = old + ((zigzag >> 1) ^ (0u - (zigzag & 1)));
-                } else if (form < RepeatValue) {
+                if (form < RepeatValue) {
                     entry.Word = In_.Get(8 * entry.Add);
                 }
                 WriteUnaligned<ui32>(dst, HostToLittle(entry.Word));
@@ -383,6 +392,33 @@ public:
     }
 
 private:
+    // Read each short Huffman code and its payload from the same word.
+    Y_FORCE_INLINE ui32 ReadGap(ui64 bits, ui32 length, ui32 width)
+    {
+        if (width == Widths - 1) {
+            In_.Advance(length);
+            return LargeGap + In_.ReadLong();
+        }
+        const ui32 extra = width > 1 ? width - 1 : 0;
+        In_.Advance(length + extra);
+        const ui32 high = 1u << extra;
+        return width ? high | ((bits >> length) & (high - 1)) : 0;
+    }
+
+    Y_FORCE_INLINE ui32 ReadWord(std::string_view base, ui32 form)
+    {
+        const auto bits = In_.Look();
+        const auto code = Delta[form].Lookup(bits);
+        const ui32 n = code.Value;
+        Require(n < 8 * (form + 1));
+        In_.Advance(code.Length + n);
+        const ui32 zigzag = (1u << n) | ((bits >> code.Length) & ((1u << n) - 1));
+        const ui32 old = base.size() >= 4
+            ? LittleToHost(ReadUnaligned<ui32>(base.data()))
+            : LoadSmallWord(base.data(), form + 1);
+        return old + ((zigzag >> 1) ^ (0u - (zigzag & 1)));
+    }
+
     int ReadJump(bool splice)
     {
         const auto code = (splice ? JumpAdd : Jumps).Read(In_);
@@ -410,22 +446,18 @@ private:
         return size + (splice ? 1 : 5);
     }
 
-    Y_FORCE_INLINE TEntry ReadEntry(ui32 form, ui32 width)
+    Y_FORCE_INLINE TEntry ReadEntry(ui32 form, ui32 keep)
     {
         if (form == RepeatEdit) {
             return Recent_.At(Copies.Read(In_));
         }
-        const ui32 keep = width == Widths - 1 ? LargeGap + In_.ReadLong()
-            : width > 1                       ? (1u << (width - 1)) | In_.Get(width - 1)
-                                              : width;
         if (form == RepeatValue) {
             auto entry = Recent_.At(Words.Read(In_));
             entry.Keep = keep;
             return entry;
         }
         const int jump = form >= Move ? ReadJump(form == Splice) : 0;
-        const ui32 add = form <= Word4 ? form + 1 : form == Move ? 0
-                                                                 : ReadLength(form == Splice);
+        const ui32 add = form == Move ? 0 : ReadLength(form == Splice);
         Require(add <= MaxValueSize);
         return {{keep, jump + static_cast<int>(add), add}, 0};
     }
@@ -444,7 +476,9 @@ private:
 
 std::string EncodeQuick(std::string_view base, std::string_view value, ui32 maxProbes)
 {
-    const auto edits = FindEdits(base, value, 3, /*mergeDense*/ false, maxProbes);
+    // A sparser index on large bases trades short matches for fewer hash table writes.
+    const ui32 stride = base.size() >= 16_KB ? 6 : 3;
+    const auto edits = FindEdits(base, value, stride, /*mergeDense*/ false, maxProbes);
     if (edits.empty()) {
         return {};
     }
