@@ -629,6 +629,52 @@ class TestSecondaryIndexMaster(TestSecondaryIndexBase):
             move("//tmp/table", "//tmp/fable", tx=tx)
         abort_transaction(tx)
 
+    @authors("aleksandra-zh")
+    @pytest.mark.parametrize("force", [False, True])
+    @not_implemented_in_sequoia
+    def test_failed_move_preserves_source_and_destination(self, force):
+        if self.NUM_REMOTE_CLUSTERS:
+            pytest.skip("Replicated tables are not movable")
+
+        create_user("index_user")
+        set("//tmp/@acl", [make_ace("allow", "index_user", ["read", "write", "remove"])])
+        self._create_map_node("//tmp/source")
+        source_id = get("//tmp/source/@id")
+        table_id, index_table_id, index_id, _ = self._create_basic_tables(
+            table_path="//tmp/source/table",
+            index_path="//tmp/source/index")
+        secondary_indices = get("//tmp/source/table/@secondary_indices")
+        if force:
+            destination_id = create("document", "//tmp/destination")
+            set("//tmp/destination", {"preserved": True})
+
+        set("//sys/schemas/secondary_index/@acl", [make_ace("deny", "index_user", "create")])
+        with raises_yt_error("Access denied"):
+            move("//tmp/source", "//tmp/destination", force=force, authenticated_user="index_user")
+
+        assert get("//tmp/source/@id") == source_id
+        assert get("//tmp/source/table/@id") == table_id
+        assert get("//tmp/source/index/@id") == index_table_id
+        assert get("//tmp/source/table/@secondary_indices") == secondary_indices
+        assert get("//tmp/source/index/@index_to/index_id") == index_id
+        assert get(f"#{index_id}/@table_id") == table_id
+        assert get(f"#{index_id}/@index_table_id") == index_table_id
+        if force:
+            assert get("//tmp/destination/@id") == destination_id
+            assert get("//tmp/destination") == {"preserved": True}
+        else:
+            assert not exists("//tmp/destination")
+
+        # Grant only the permission checked by ValidateCloneIndices and retry.
+        set("//sys/schemas/secondary_index/@acl", [make_ace("allow", "index_user", "create")])
+        move("//tmp/source", "//tmp/destination", force=force, authenticated_user="index_user")
+        assert not exists("//tmp/source")
+        assert not exists(f"#{index_id}")
+        new_index_id = get("//tmp/destination/index/@index_to/index_id")
+        assert list(get("//tmp/destination/table/@secondary_indices")) == [new_index_id]
+        assert get(f"#{new_index_id}/@table_id") == get("//tmp/destination/table/@id")
+        assert get(f"#{new_index_id}/@index_table_id") == get("//tmp/destination/index/@id")
+
     @authors("sabdenovch")
     def test_evaluated(self):
         index_schema = [
