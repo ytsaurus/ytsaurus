@@ -10,7 +10,7 @@ void AppendAsCanonicalRelativePathOrThrow(
     TStringBuilderBase* builder,
     TStringBuf path)
 {
-    TTokenizer tokenizer(path);
+    TTokenizerWithoutDecoding tokenizer(path);
     tokenizer.Advance();
 
     tokenizer.Skip(ETokenType::Ampersand);
@@ -63,7 +63,7 @@ TAbsolutePath TAbsolutePath::MakeCanonicalPathOrThrow(TStringBuf path)
     builder.Reserve(path.size());
 
     try {
-        TTokenizer tokenizer(path);
+        TTokenizerWithoutDecoding tokenizer(path);
         tokenizer.Advance();
         tokenizer.Expect(ETokenType::Slash);
         builder.AppendString(tokenizer.GetToken());
