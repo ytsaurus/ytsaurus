@@ -957,6 +957,31 @@ func labelerMessage(h *Harness, word string, count int64) flow.ExtendedMessage {
 	return h.KeyedMessage("words", h.Key(Row{"count": count}), Row{"word": word, "count": count})
 }
 
+func TestHarnessDeduplicatesKeysAfterProjection(t *testing.T) {
+	h := labelerHarness(t)
+	first := labelerMessage(h, "z", 2)
+	second := labelerMessage(h, "a", 2)
+	third := labelerMessage(h, "z", 1)
+	timer := h.Timer(h.Key(Row{"count": 4}), 100)
+	visit := h.Visit(h.Key(Row{"count": 3}))
+	batch := flow.Batch{
+		Messages: []flow.ExtendedMessage{first, second, third},
+		Timers:   []flow.Timer{timer},
+		Visits:   []flow.Visit{visit, visit},
+	}
+
+	keys := h.batchKeys(batch, nil)
+	require.Equal(t, []flow.Payload{first.Key, third.Key, timer.Key, visit.Key}, keys)
+
+	override, ok := h.job.JoinerKeySchema("/word-metadata")
+	require.True(t, ok)
+	var rows []Row
+	for _, key := range h.batchKeys(batch, &override) {
+		rows = append(rows, ToRow(key))
+	}
+	require.Equal(t, []Row{{"word": "z"}, {"word": "a"}, {"count": int64(3)}}, rows)
+}
+
 func TestHarnessResolvesAJoinedStateByItsKeySchemaOverride(t *testing.T) {
 	h := labelerHarness(t)
 	h.PutJoinedExternalState("/word-metadata", h.JoinerKey("/word-metadata", Row{"word": "hello"}), Row{"label": "greeting"})

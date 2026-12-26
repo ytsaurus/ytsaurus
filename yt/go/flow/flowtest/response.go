@@ -230,16 +230,8 @@ func (r *Response) joinedStateDeclared(name string) bool {
 
 func (r *Response) joinedHolder(name string) *flow.StatesHolder[flow.ExternalState] {
 	r.tb.Helper()
-	return r.stateHolder(name, r.runtime.JoinedExternalState)
-}
 
-func (r *Response) stateHolder(
-	name string,
-	open func(string) (*flow.StatesHolder[flow.ExternalState], error),
-) *flow.StatesHolder[flow.ExternalState] {
-	r.tb.Helper()
-
-	holder, err := open(name)
+	holder, err := r.runtime.JoinedExternalState(name)
 	switch {
 	case err == nil:
 		return holder
