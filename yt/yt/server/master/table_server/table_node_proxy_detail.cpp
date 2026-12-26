@@ -301,17 +301,22 @@ void TTableNodeProxy::ListSystemAttributes(std::vector<TAttributeDescriptor>* de
         .SetExternal(isExternal)
         .SetPresent(isDynamic && trunkTable->GetReplicationCardId()));
 
-    if (isChaosTable) {
+    if (!isReplicated) {
         descriptors->push_back(TAttributeDescriptor(EInternedAttributeKey::Era)
-            .SetExternal(isExternal));
+            .SetExternal(isExternal)
+            .SetPresent(isChaosTable));
         descriptors->push_back(TAttributeDescriptor(EInternedAttributeKey::CoordinatorCellIds)
-            .SetExternal(isExternal));
+            .SetExternal(isExternal)
+            .SetPresent(isChaosTable));
         descriptors->push_back(TAttributeDescriptor(EInternedAttributeKey::Replicas)
-            .SetExternal(isExternal));
+            .SetExternal(isExternal)
+            .SetPresent(isChaosTable));
         descriptors->push_back(TAttributeDescriptor(EInternedAttributeKey::ReplicatedTableOptions)
-            .SetExternal(isExternal));
+            .SetExternal(isExternal)
+            .SetPresent(isChaosTable));
         descriptors->push_back(TAttributeDescriptor(EInternedAttributeKey::CollocatedReplicationCardIds)
             .SetExternal(isExternal)
+            .SetPresent(isChaosTable)
             .SetOpaque(true));
     }
 
