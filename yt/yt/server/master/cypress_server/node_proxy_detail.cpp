@@ -3003,6 +3003,11 @@ void TNontemplateCypressNodeProxyBase::CopyCore(
     }
 
     auto* clonedNode = clonedTreeBuilder(factory.get(), inheritedAttributes.Get());
+
+    // Validate before attaching the clone, since factory rollback does not
+    // undo changes to the destination parent.
+    factory->ValidateCloneIndices();
+
     auto* clonedTrunkNode = clonedNode->GetTrunkNode();
     if (!inplace) {
         auto clonedProxy = GetProxy(clonedTrunkNode);
@@ -3026,8 +3031,6 @@ void TNontemplateCypressNodeProxyBase::CopyCore(
         YT_TLOG_WARNING("Copy inplace target node is unreachable")
             .With("NodeId", clonedTrunkNode->GetVersionedId());
     }
-
-    factory->ValidateCloneIndices();
 
     factory->Commit();
 
