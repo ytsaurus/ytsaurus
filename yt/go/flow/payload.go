@@ -181,12 +181,17 @@ func (p Payload) Schema() Schema {
 
 // Value returns the named cell, copying byte data. An explicit null counts as a present cell.
 func (p Payload) Value(column string) (value wire.Value, ok bool) {
+	value, ok = p.valueByName(column)
+	return cloneValue(value), ok
+}
+
+// valueByName and valueByID return cells whose byte slices belong to the payload.
+func (p Payload) valueByName(column string) (wire.Value, bool) {
 	id, ok := p.schema.FindColumn(column)
 	if !ok {
 		return wire.Value{}, false
 	}
-	value, ok = p.valueByID(id)
-	return cloneValue(value), ok
+	return p.valueByID(id)
 }
 
 func (p Payload) valueByID(id int) (wire.Value, bool) {
@@ -243,7 +248,7 @@ func cloneValue(value wire.Value) wire.Value {
 
 // Has reports whether the named column carries a non-null value, including numeric zero.
 func (p Payload) Has(column string) bool {
-	v, ok := p.Value(column)
+	v, ok := p.valueByName(column)
 	return ok && v.Type != wire.TypeNull
 }
 
@@ -277,7 +282,7 @@ func (p Payload) Project(target Schema) (Payload, error) {
 	b := NewPayloadBuilder(target)
 	for id := range target.Len() {
 		name, _ := target.ColumnName(id)
-		value, ok := p.Value(name)
+		value, ok := p.valueByName(name)
 		if !ok {
 			return Payload{}, xerrors.Errorf("flow: %w: %q is not in the payload", ErrColumnNotFound, name)
 		}
@@ -287,7 +292,11 @@ func (p Payload) Project(target Schema) (Payload, error) {
 		}
 		b.Set(name, cell)
 	}
-	return b.Finish()
+	if b.err != nil {
+		return Payload{}, b.err
+	}
+	// Set already copied the byte slices, and this builder is never reused.
+	return Payload{row: b.values, schema: target}, nil
 }
 
 // ToBuilder returns a builder prefilled with this payload's cells.
@@ -367,11 +376,7 @@ func (p Payload) ConvertTo(dst any) error {
 	}
 
 	for _, f := range structFields(row.Type()) {
-		id, ok := p.schema.FindColumn(f.name)
-		if !ok {
-			continue
-		}
-		v, ok := p.valueByID(id)
+		v, ok := p.valueByName(f.name)
 		if !ok || v.Type == wire.TypeNull {
 			continue
 		}
@@ -418,6 +423,7 @@ func (p Payload) typedValue(column string, want wire.ValueType) (wire.Value, err
 	return v, nil
 }
 
+// goValue returns the cell's Go value without copying its byte data.
 func goValue(v wire.Value) (any, error) {
 	switch v.Type {
 	case wire.TypeNull:
@@ -431,7 +437,7 @@ func goValue(v wire.Value) (any, error) {
 	case wire.TypeBool:
 		return v.Bool(), nil
 	case wire.TypeBytes, wire.TypeAny, wire.TypeComposite:
-		return bytes.Clone(v.Bytes()), nil
+		return v.Bytes(), nil
 	default:
 		return nil, xerrors.Errorf("flow: unsupported value type %v in column %d", v.Type, v.ID)
 	}

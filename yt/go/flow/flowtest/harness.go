@@ -669,8 +669,10 @@ func sameColumns(a, b flow.Schema) bool {
 	if a.Len() != b.Len() {
 		return false
 	}
-	for i, column := range a.Columns() {
-		if column.Name != b.Columns()[i].Name {
+	for i := range a.Len() {
+		left, _ := a.ColumnName(i)
+		right, _ := b.ColumnName(i)
+		if left != right {
 			return false
 		}
 	}
