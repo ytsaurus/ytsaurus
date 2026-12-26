@@ -122,8 +122,7 @@ func TestSchemaSnapshotsTable(t *testing.T) {
 
 func (p Payload) toMap() map[string]any {
 	result := make(map[string]any)
-	for i := range p.row {
-		v := p.row[i]
+	for _, v := range p.Row() {
 		if v.Type == wire.TypeNull {
 			continue
 		}
@@ -236,6 +235,66 @@ func TestPayloadOwnsByteSlices(t *testing.T) {
 	read, err = p.Bytes("blob")
 	require.NoError(t, err)
 	require.Equal(t, []byte("blob"), read)
+}
+
+func TestPayloadProject(t *testing.T) {
+	columns := []schema.Column{
+		{Name: "count", Type: schema.TypeInt64},
+		{Name: "blob", Type: schema.TypeBytes},
+		{Name: "extra", Type: schema.TypeAny},
+		{Name: "list", ComplexType: schema.List{Item: schema.TypeInt64}},
+	}
+	original := wire.Row{
+		wire.NewNull(0),
+		wire.NewBytes(1, []byte("data")),
+		wire.NewAny(2, []byte("{a=1}")),
+		wire.NewComposite(3, []byte("[1;2]")),
+	}
+	p := NewPayload(original, NewSchema(schema.Schema{Columns: columns}))
+	target := NewSchema(schema.Schema{Columns: []schema.Column{columns[1], columns[2], columns[3], columns[0]}})
+
+	projected, err := p.Project(target)
+	require.NoError(t, err)
+	require.Equal(t, wire.Row{
+		wire.NewBytes(0, []byte("data")),
+		wire.NewAny(1, []byte("{a=1}")),
+		wire.NewComposite(2, []byte("[1;2]")),
+		wire.NewNull(3),
+	}, projected.Row())
+
+	for _, cell := range projected.row {
+		if data := cell.Bytes(); len(data) > 0 {
+			data[0] = 'X'
+		}
+	}
+	require.Equal(t, original, p.Row())
+
+	_, err = p.Project(testSchema())
+	require.ErrorIs(t, err, ErrColumnNotFound)
+
+	wrongType := NewSchema(schema.Schema{Columns: []schema.Column{{Name: "blob", Type: schema.TypeInt64}}})
+	_, err = p.Project(wrongType)
+	require.ErrorIs(t, err, ErrTypeMismatch)
+}
+
+func BenchmarkPayload(b *testing.B) {
+	p, err := NewPayloadBuilder(messageSchema()).Set("word", make([]byte, 4096)).Finish()
+	require.NoError(b, err)
+
+	b.Run("Has", func(b *testing.B) {
+		b.ReportAllocs()
+		for b.Loop() {
+			p.Has("word")
+		}
+	})
+	b.Run("Project", func(b *testing.B) {
+		b.ReportAllocs()
+		for b.Loop() {
+			if _, err := p.Project(p.Schema()); err != nil {
+				b.Fatal(err)
+			}
+		}
+	})
 }
 
 func TestPayloadUnknownColumn(t *testing.T) {

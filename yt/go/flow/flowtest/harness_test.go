@@ -1065,6 +1065,28 @@ func TestHarnessDoesNotProjectAVisitOntoAnOverride(t *testing.T) {
 	}, r.Rows())
 }
 
+func TestSameColumns(t *testing.T) {
+	s := Schema("one:string", "two:string")
+	require.True(t, sameColumns(Schema(), Schema()))
+	require.True(t, sameColumns(s, Schema("one:int64", "two:string")))
+	require.False(t, sameColumns(s, Schema("two:string", "one:string")))
+	require.False(t, sameColumns(s, Schema("one:string", "three:string")))
+	require.False(t, sameColumns(s, Schema("one:string")))
+}
+
+func BenchmarkSameColumns(b *testing.B) {
+	columns := make([]string, 64)
+	for i := range columns {
+		columns[i] = fmt.Sprintf("column%d:string", i)
+	}
+	left, right := Schema(columns...), Schema(columns...)
+
+	b.ReportAllocs()
+	for b.Loop() {
+		sameColumns(left, right)
+	}
+}
+
 func TestHarnessRefusesAJoinedStateKeyedByTheComputationKey(t *testing.T) {
 	reported := failure(t, func(tb testing.TB) {
 		h := labelerHarness(tb)
