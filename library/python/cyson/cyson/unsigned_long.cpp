@@ -74,7 +74,7 @@ namespace NCYson {
         PyObject* result;
         PyObject* tmp;
 
-        tmp = PyLong_FromUnsignedLong(n);
+        tmp = PyLong_FromUnsignedLongLong(n);
         if (Y_UNLIKELY(!tmp)) {
             return nullptr;
         }
