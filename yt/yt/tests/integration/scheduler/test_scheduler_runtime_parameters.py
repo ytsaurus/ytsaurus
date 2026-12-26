@@ -10,7 +10,7 @@ from yt_commands import (
     exists, create_user, print_debug, update_pool_tree_config_option,
     create_pool, add_member, map, run_test_vanilla, run_sleeping_vanilla,
     update_op_parameters, create_test_tables, execute_command, make_ace,
-    abort_job)
+    abort_job, with_breakpoint, wait_breakpoint, release_breakpoint)
 
 from yt_scheduler_helpers import (
     scheduler_orchid_pool_path, scheduler_orchid_default_pool_tree_path,
@@ -615,6 +615,7 @@ class TestJobsAreScheduledAfterPoolChange(YTEnvSetup):
     NUM_MASTERS = 1
     NUM_NODES = 1
     NUM_SCHEDULERS = 1
+    USER_SLOTS = 10
 
     DELTA_SCHEDULER_CONFIG = {
         "scheduler": {
@@ -627,8 +628,8 @@ class TestJobsAreScheduledAfterPoolChange(YTEnvSetup):
     DELTA_NODE_CONFIG = {
         "job_resource_manager": {
             "resource_limits": {
-                "user_slots": 10,
-                "cpu": 10,
+                "user_slots": USER_SLOTS,
+                "cpu": USER_SLOTS,
                 "memory": 10 * 1024 ** 3,
             }
         }
@@ -638,14 +639,22 @@ class TestJobsAreScheduledAfterPoolChange(YTEnvSetup):
     def test_jobs_are_scheduled_after_pool_change(self):
         create_pool("initial_pool")
         create_pool("changed_pool")
-        op = run_test_vanilla(":", job_count=100000, spec={"pool": "initial_pool"})
-        wait(lambda: op.get_job_count("running") > 5, iter=10)
+
+        # Keep all slots busy until the pool changes, then require more than one
+        # full round of new allocations from the scheduler.
+        op = run_test_vanilla(
+            with_breakpoint("BREAKPOINT"),
+            job_count=2 * self.USER_SLOTS + 1,
+            spec={"pool": "initial_pool", "enable_multiple_jobs_in_allocation": False},
+        )
+        wait_breakpoint(op, job_count=self.USER_SLOTS)
 
         update_op_parameters(op.id, parameters={"pool": "changed_pool"})
-        time.sleep(0.1)
+        pool_path = "scheduling_info_per_pool_tree/default/pool"
+        wait(lambda: op.get_runtime_progress(pool_path) == "changed_pool")
 
-        scheduled = op.get_job_count("running") + op.get_job_count("completed")
-        wait(lambda: op.get_job_count("running") + op.get_job_count("completed") > scheduled + 10)
+        release_breakpoint()
+        op.track()
 
 
 class TestOperationDetailedLogs(YTEnvSetup):
