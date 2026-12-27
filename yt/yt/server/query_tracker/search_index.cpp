@@ -285,18 +285,20 @@ protected:
             attributes = TAttributeFilter(std::move(keys));
         }
 
-        auto userSubjects = GetUserSubjects(user, StateClient_);
-        userSubjects.insert(user);
-
-        YT_TLOG_DEBUG("Fetched user subjects")
-            .With("User", user)
-            .With("Subjects", MakeShrunkFormattableView(userSubjects, TDefaultFormatter(), ShrunkFormattableViewLimit));
-
-        bool hasAdminAccess = HasQueryTrackerAdminAccess(userSubjects, AdminsGroup_);
+        auto userSubjects = TryGetUserSubjects(user, StateClient_);
+        bool hasAdminAccess = userSubjects && HasQueryTrackerAdminAccess(*userSubjects, AdminsGroup_);
         std::vector<std::string> acosForUser;
 
-        if (!hasAdminAccess) {
-            acosForUser = GetAcosForSubjects(userSubjects, /*filterEveryoneShareAco*/ true);
+        if (userSubjects) {
+            userSubjects->insert(user);
+
+            YT_TLOG_DEBUG("Fetched user subjects")
+                .With("User", user)
+                .With("Subjects", MakeShrunkFormattableView(*userSubjects, TDefaultFormatter(), ShrunkFormattableViewLimit));
+        }
+
+        if (userSubjects && !hasAdminAccess) {
+            acosForUser = GetAcosForSubjects(*userSubjects, /*filterEveryoneShareAco*/ true);
             YT_TLOG_DEBUG("Fetched suitable access control objects for user")
                 .With("User", user)
                 .With("Acos", MakeShrunkFormattableView(acosForUser, TDefaultFormatter(), ShrunkFormattableViewLimit));

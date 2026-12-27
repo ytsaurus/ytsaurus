@@ -1,5 +1,8 @@
 import logging
+import struct
 import sys
+
+from types import SimpleNamespace
 
 import pytest
 import yt.wrapper as yt
@@ -10,11 +13,17 @@ from yt.yt.flow.tools.reshard_flow_tables.lib import (
     TMP_SUFFIX,
     ReshardRequest,
     build_compact_input_message_pivot_key,
+    computation_tablet_counts,
+    configured_min_tablet_count,
     planned_tablet_count,
     uniform_pivot_keys,
     apply_reshard_plans,
     current_tablet_count,
     get_args,
+    plan_computation_key_table,
+    plan_pipeline_tables,
+    plan_partition_table,
+    prepare_table_reshard,
     reshard_timer_table,
     get_reshard_targets,
     recreate_replication_log,
@@ -49,7 +58,20 @@ class FakeClient:
     # noise to tests that are not about the tablet layout.
     DEFAULT_ATTRIBUTES = {"@sorted": True, "@schema": HASH_SCHEMA, "@tablet_count": 1}
 
-    def get(self, path):
+    def get(self, path, attributes=None):
+        if attributes is not None:
+            assert path.endswith("/@")
+            defaults = {
+                "id": path,
+                "tablet_cell_bundle": "default",
+                "resource_limits": {"tablet_count": 100000},
+                "resource_usage": {"tablet_count": 0},
+            }
+            return {
+                attribute: self.attributes.get(f"{path}{attribute}", defaults.get(attribute))
+                for attribute in attributes
+                if f"{path}{attribute}" in self.attributes or attribute in defaults
+            }
         if path not in self.attributes:
             if path.endswith("/@pivot_keys"):
                 count = self.attributes.get(
@@ -393,6 +415,33 @@ def test_chaos_table_width_is_read_from_its_replicas():
     assert current_tablet_count(client, crt, make_client=clients.get) == 40
 
 
+def test_plain_table_minimum_is_read_from_its_tablet_balancer_config():
+    table = "//pipeline/states"
+    client = FakeClient(
+        {
+            f"{table}/@type": "table",
+            f"{table}/@tablet_balancer_config": {"min_tablet_count": 30},
+        }
+    )
+
+    assert configured_min_tablet_count(client, table) == 30
+
+
+def test_chaos_table_minimum_does_not_change_the_plan():
+    crt = "//pipeline/states"
+    client = FakeClient(
+        {
+            f"{crt}/@type": "chaos_replicated_table",
+            f"{crt}/@replicas": {
+                "id-1": {"cluster_name": "pythia", "replica_path": crt, "content_type": "data"},
+                "id-2": {"cluster_name": "zeno", "replica_path": "//replica/states", "content_type": "data"},
+            },
+        }
+    )
+
+    assert configured_min_tablet_count(client, crt) == 0
+
+
 def test_failed_mount_restores_the_previous_layout():
     # The new layout is in place but will not come up; the previous one did, so go back to it.
     class FailingMountClient(FakeClient):
@@ -474,6 +523,167 @@ def test_plans_run_smallest_growth_first():
     ]
 
 
+def bundle_quota(limit, usage, bundle="default"):
+    path = f"//sys/tablet_cell_bundles/{bundle}"
+    return {
+        f"{path}/@resource_limits": {"tablet_count": limit},
+        f"{path}/@resource_usage": {"tablet_count": usage},
+    }
+
+
+@pytest.fixture
+def many_computations():
+    return [f"comp_{i:04d}" for i in range(1329)]
+
+
+def test_partition_table_caps_uniform_pivots(many_computations):
+    table = "//pipeline/partition_states"
+    request = plan_partition_table(many_computations, table, 10)
+    client = FakeClient({f"{table}/@type": "table", **bundle_quota(20000, 1)})
+
+    apply_reshard_plans(client, [request])
+
+    assert ("reshard", table, {"pivot_keys": uniform_pivot_keys(10000, HASH_SCHEMA)}) in client.calls
+
+
+def test_compact_input_table_caps_and_redistributes_hash_ranges(many_computations):
+    table = "//pipeline/compact_input_messages"
+    request = plan_computation_key_table(many_computations, {}, table, 10, compact_key=True)
+    client = FakeClient({f"{table}/@type": "table", f"{table}/@tablet_count": 9030, **bundle_quota(32886, 30226)})
+
+    apply_reshard_plans(client, [request])
+
+    pivots = client.calls[1][2]["pivot_keys"]
+    assert len(pivots) == 10000
+    assert pivots[0] == []
+    assert set(computation_tablet_counts(pivots, many_computations, compact=True).values()) == {7, 8}
+    assert pivots[-1] == build_compact_input_message_pivot_key(many_computations[-1], 2**64 * 7 // 8)
+
+
+@pytest.mark.parametrize("dry_run", [True, False])
+def test_bundle_quota_counts_shrinkage_and_existing_overuse(caplog, dry_run):
+    client = FakeClient(
+        {
+            **bundle_quota(100, 103),
+            "//shrink/@type": "table",
+            "//shrink/@tablet_count": 12,
+            "//small/@type": "table",
+            "//large/@type": "table",
+            "//other/@type": "table",
+            "//other/@tablet_cell_bundle": "independent",
+        }
+    )
+    requests = [
+        (table, {"tablet_count": count, "uniform": True})
+        for table, count in (("//large", 20), ("//small", 4), ("//shrink", 4), ("//other", 10))
+    ]
+    with caplog.at_level(logging.INFO):
+        apply_reshard_plans(client, requests, dry_run=dry_run)
+
+    assert "//large: 1 => 3 tablets" in caplog.text
+    if dry_run:
+        assert client.calls == []
+    else:
+        assert [call for call in client.calls if call[0] == "reshard"] == [
+            ("reshard", table, {"pivot_keys": uniform_pivot_keys(count, HASH_SCHEMA)})
+            for table, count in (("//shrink", 4), ("//small", 4), ("//other", 10), ("//large", 3))
+        ]
+
+
+def test_bundle_quota_cannot_fit_minimum(caplog):
+    table = "//pipeline/states"
+    client = FakeClient(
+        {
+            **bundle_quota(100, 98),
+            f"{table}/@type": "table",
+            f"{table}/@tablet_balancer_config": {"min_tablet_count": 4},
+        }
+    )
+    apply_reshard_plans(client, [(table, {"tablet_count": 10, "uniform": True})])
+    assert client.calls == []
+    assert "cannot satisfy min_tablet_count=4" in caplog.text
+
+
+def test_tight_bundle_quota_shares_tablets_across_all_computations():
+    table = "//pipeline/states"
+    client = FakeClient({f"{table}/@type": "table", **bundle_quota(100, 99)})
+    request = plan_computation_key_table(["a", "b", "c", "d"], {}, table, 10)
+    apply_reshard_plans(client, [request])
+    assert client.calls[1] == ("reshard", table, {"pivot_keys": [[], ["c"]]})
+
+
+def reshard_chaos_data_replicas(table, clients, tablet_count):
+    replicas = {
+        cluster: {"cluster_name": cluster, "replica_path": table, "content_type": "data"} for cluster in clients
+    }
+    client = FakeClient({f"{table}/@type": "chaos_replicated_table", f"{table}/@replicas": replicas})
+    reshard_mounted_table(client, table, make_client=clients.get, tablet_count=tablet_count, uniform=True)
+
+
+@pytest.mark.parametrize("available, expected", [(100, 10), (2, 7)])
+def test_chaos_data_replicas_ignore_balancer_minimum_but_respect_quota(available, expected):
+    table = "//pipeline/states"
+    clients = {
+        "pythia": FakeClient(
+            {
+                f"{table}/@tablet_count": 5,
+                f"{table}/@tablet_balancer_config": {"min_tablet_count": 20},
+                **bundle_quota(5 + available, 5),
+            },
+            proxy="pythia",
+        ),
+        "zeno": FakeClient({f"{table}/@tablet_count": 5, **bundle_quota(105, 5)}, proxy="zeno"),
+    }
+
+    reshard_chaos_data_replicas(table, clients, tablet_count=10)
+
+    for cluster, count in (("pythia", expected), ("zeno", 10)):
+        assert ("reshard", table, {"pivot_keys": uniform_pivot_keys(count, HASH_SCHEMA)}) in clients[cluster].calls
+
+
+def test_same_bundle_name_on_two_clusters_has_independent_quotas():
+    table = "//pipeline/states"
+    clients = {
+        "pythia": FakeClient(bundle_quota(100, 101), proxy="pythia"),
+        "zeno": FakeClient(bundle_quota(100, 98), proxy="zeno"),
+    }
+    reshard_chaos_data_replicas(table, clients, tablet_count=10)
+    assert clients["pythia"].calls == []
+    assert clients["zeno"].calls[1] == ("reshard", table, {"pivot_keys": uniform_pivot_keys(3, HASH_SCHEMA)})
+
+
+@pytest.mark.parametrize("dry_run", [True, False])
+@pytest.mark.parametrize("old_log_count, usage, peak", [(2, 84, 8), (9, 87, 5)])
+def test_log_swap_checks_peak_after_data_reshard_before_any_changes(dry_run, old_log_count, usage, peak):
+    table, log = "//pipeline/states", "//pipeline/states_log"
+    client = FakeClient(
+        {
+            f"{table}/@type": "chaos_replicated_table",
+            f"{table}/@replicas": {
+                "data": {"cluster_name": "zeno", "replica_path": table, "content_type": "data"},
+                "log": {"cluster_name": "zeno", "replica_path": log, "content_type": "queue"},
+            },
+        }
+    )
+    # After data grows by 9, the peak occurs when the temporary log coexists with
+    # the larger of the old log and its 5-tablet replacement.
+    replica = FakeClient(
+        {**bundle_quota(100, usage), f"{log}/@tablet_state": "mounted", f"{log}/@tablet_count": old_log_count},
+        proxy="zeno",
+    )
+    with pytest.raises(RuntimeError, match=f"log swap needs {peak} additional tablets"):
+        reshard_mounted_table(
+            client,
+            table,
+            make_client=lambda _: replica,
+            tablet_count=10,
+            uniform=True,
+            also_chaos_replication_logs=True,
+            dry_run=dry_run,
+        )
+    assert client.calls == replica.calls == []
+
+
 def test_dry_run_logs_before_after_without_mutating_tables(caplog, monkeypatch):
     client = FakeClient(
         {
@@ -513,6 +723,20 @@ def test_plan_width_comes_from_the_pivot_keys_when_they_are_given():
     apply_reshard_plans(client, [("//pipeline/states", {"pivot_keys": [[], ["a"]]})])
 
     assert ("reshard", "//pipeline/states", {"pivot_keys": [[], ["a"]]}) in client.calls
+
+
+@pytest.mark.parametrize("requested, expected", [(4, 4), (10001, 10000)])
+def test_prepare_table_reshard_reads_current_layout_without_modifying_table(requested, expected):
+    table = "//pipeline/partition_states"
+    previous = uniform_pivot_keys(2, HASH_SCHEMA)
+    client = FakeClient({f"{table}/@pivot_keys": previous})
+    request = ReshardRequest(table, {"tablet_count": requested, "uniform": True})
+
+    plan = prepare_table_reshard(client, request)
+
+    assert plan.previous_layout == {"pivot_keys": previous}
+    assert plan.layout == {"pivot_keys": uniform_pivot_keys(expected, HASH_SCHEMA)}
+    assert client.calls == []
 
 
 def test_reshard_timer_table_plans_and_applies_in_one_call():
@@ -1152,7 +1376,8 @@ def test_every_replica_cluster_gets_its_log_recreated():
                     f"{log}/@schema": [],
                     f"{log}/@tablet_count": 3,
                     f"{log}/@tablet_state": "mounted",
-                }
+                },
+                proxy=proxy,
             ),
         )
 
@@ -1235,6 +1460,45 @@ def test_every_replica_cluster_gets_its_log_recreated():
     assert marker not in client.attributes
 
 
+@pytest.mark.parametrize("changed", ["canonical", "temporary"])
+def test_swap_rechecks_quota_when_it_can_no_longer_reuse_the_temporary_log(changed):
+    table, log = "//pipeline/states", "//pipeline/states_log"
+    tmp = f"{log}{TMP_SUFFIX}"
+    replicas = {
+        name: {
+            "cluster_name": "zeno",
+            "replica_path": path,
+            "content_type": "queue",
+            "replica_reached_last_own_era": name == "temporary",
+        }
+        for name, path in (("canonical", log), ("temporary", tmp))
+    }
+
+    class ChangingClient(FakeClient):
+        reads = 0
+
+        def get(self, path, attributes=None):
+            if path == f"{table}/@replicas":
+                self.reads += 1
+                if self.reads == 2:
+                    replicas[changed]["replica_reached_last_own_era"] = changed == "canonical"
+            return super().get(path, attributes=attributes)
+
+    client = ChangingClient({f"{table}/@type": "chaos_replicated_table", f"{table}/@replicas": replicas})
+    replica = FakeClient(
+        {
+            f"{log}/@tablet_state": "mounted",
+            f"{tmp}/@tablet_state": "mounted",
+            **bundle_quota(100, 99),
+        }
+    )
+    # The first read observes a usable temporary log. Only the execution-time check observes the change.
+    with pytest.raises(RuntimeError, match="log swap needs 2 additional tablets"):
+        recreate_replication_log(client, table, "zeno", log, [[], [10], [20]], make_client=lambda _: replica)
+    assert client.reads >= 2
+    assert client.calls == replica.calls == []
+
+
 def test_unmounted_canonical_log_is_discarded_before_the_serving_tmp():
     # A previous run died inside the attach of the canonical log, between creating its chaos replica
     # and mounting the table: the card carries a replica whose table never attached to it. Such a
@@ -1273,6 +1537,8 @@ def test_unmounted_canonical_log_is_discarded_before_the_serving_tmp():
             f"{log}/@schema": [{"name": "key", "type": "string"}],
             f"{log}/@tablet_state": "unmounted",
             f"{tmp}/@tablet_state": "mounted",
+            # Enough quota to replace the two canonical tablets with three, reusing the serving tmp.
+            **bundle_quota(100, 99),
         }
     )
 
@@ -1281,7 +1547,7 @@ def test_unmounted_canonical_log_is_discarded_before_the_serving_tmp():
         crt,
         "zeno",
         log,
-        log_pivot_keys=[[]],
+        log_pivot_keys=[[], ["a"], ["b"]],
         make_client=lambda proxy: log_client,
         sleep=lambda seconds: None,
     )
@@ -1476,11 +1742,11 @@ def test_analyze_layout_once_and_skip_exact_matches(caplog, dry_run, same_bounda
             super().__init__({f"{table}/@type": "table", f"{table}/@pivot_keys": old})
             self.reads = Counter()
 
-        def get(self, path):
+        def get(self, path, attributes=None):
             self.reads[path] += 1
             assert self.reads[path] == 1, f"Repeated analysis: {path}"
             assert not self.calls, f"Analysis after mutation: {path}"
-            return super().get(path)
+            return super().get(path, attributes=attributes)
 
     client = ReadOnceClient()
     with caplog.at_level(logging.INFO):
@@ -1519,8 +1785,6 @@ def test_uniform_reshard_skips_matching_boundaries(caplog, dry_run):
 
 @pytest.mark.parametrize("compact", [False, True])
 def test_computation_counts_include_shared_tablets_and_first_computation(caplog, compact):
-    from yt.yt.flow.tools.reshard_flow_tables.lib import plan_computation_key_table
-
     table = "//pipeline/states"
     schema = [
         {
@@ -1537,6 +1801,149 @@ def test_computation_counts_include_shared_tablets_and_first_computation(caplog,
     assert "computation_id='a': 1 => 2 tablets" in caplog.text
     assert "computation_id='b': 1 => 2 tablets" in caplog.text
     assert client.calls == []
+
+
+@pytest.mark.parametrize(
+    "computations, min_tablet_count, expected_per_computation",
+    [
+        (["a"], 30, 30),
+        (["a", "b"], 30, 15),
+        (["a", "b"], 15, 10),
+        (["a", "b"], 31, 16),
+    ],
+)
+def test_minimum_is_distributed_equally_between_computations(
+    computations,
+    min_tablet_count,
+    expected_per_computation,
+):
+    request = plan_computation_key_table(
+        computations,
+        {},
+        "//pipeline/states",
+        tablet_count=10,
+        min_tablet_count=min_tablet_count,
+    )
+    pivots = request.parameters["pivot_keys"]
+
+    assert len(pivots) == expected_per_computation * len(computations)
+    assert computation_tablet_counts(pivots, computations) == {
+        computation: expected_per_computation for computation in computations
+    }
+
+
+@pytest.mark.parametrize("tablet_count", [0, -1])
+@pytest.mark.parametrize("source_keys", [{}, {"a": [[0], [1]]}])
+def test_computation_key_table_rejects_non_positive_tablet_count(tablet_count, source_keys):
+    with pytest.raises(ValueError, match="Tablet count must be positive"):
+        plan_computation_key_table(["a"], source_keys, "//pipeline/states", tablet_count)
+
+
+def test_compact_hash_pivots_exactly_match_the_effective_tablet_count():
+    from yt.yt.flow.tools.reshard_flow_tables.lib import plan_compact_input_table
+
+    request = plan_compact_input_table(["Reducer"], "//pipeline", tablet_count=10, min_tablet_count=30)
+    pivots = request.parameters["pivot_keys"]
+
+    assert len(pivots) == 30
+    assert pivots[0] == []
+    assert pivots[1] == build_compact_input_message_pivot_key("Reducer", 2**64 // 30)
+    assert pivots[-1] == build_compact_input_message_pivot_key("Reducer", 2**64 * 29 // 30)
+
+
+def test_pipeline_plan_reads_the_table_minimum():
+    table = "//pipeline/compact_input_messages"
+    client = FakeClient(
+        {
+            f"{table}/@type": "table",
+            f"{table}/@tablet_balancer_config": {"min_tablet_count": 30},
+        }
+    )
+    client.get_pipeline_spec = lambda path: {
+        "spec": {
+            "computations": {
+                "Reducer": {
+                    "input_stream_ids": ["input"],
+                    "output_stream_ids": [],
+                    "timer_streams": [],
+                    "source_streams": [],
+                    "group_by_schema": [{"type": "uint64"}],
+                }
+            }
+        }
+    }
+    client.get_flow_view = lambda path, view, cache: {}
+    args = SimpleNamespace(
+        pipeline_path="//pipeline",
+        tablet_count=10,
+        table="compact_input_messages",
+    )
+
+    [request] = plan_pipeline_tables(client, args)
+
+    assert len(request.parameters["pivot_keys"]) == 30
+
+
+@pytest.mark.parametrize(
+    "min_tablet_count, expected_tablet_count",
+    [(30, 30), (15, 20), (31, 32)],
+)
+def test_partition_table_rounds_the_minimum_up_to_equal_computation_widths(
+    min_tablet_count,
+    expected_tablet_count,
+):
+    _, parameters = plan_partition_table(
+        ["a", "b"],
+        "//pipeline/partition_states",
+        tablet_count=10,
+        min_tablet_count=min_tablet_count,
+    )
+
+    assert parameters["tablet_count"] == expected_tablet_count
+
+
+@pytest.mark.parametrize("tablet_count", [0, -1])
+def test_partition_table_rejects_non_positive_tablet_count(tablet_count):
+    with pytest.raises(ValueError, match="Tablet count must be positive"):
+        plan_partition_table(["a"], "//pipeline/partition_states", tablet_count)
+
+
+def test_source_key_pivots_do_not_create_an_extra_tablet():
+    source_keys = {"source": [[index] for index in range(35)]}
+    request = plan_computation_key_table(
+        ["source"],
+        source_keys,
+        "//pipeline/states",
+        tablet_count=10,
+    )
+
+    assert len(request.parameters["pivot_keys"]) == 10
+
+
+def test_source_key_table_rejects_an_unreachable_minimum():
+    with pytest.raises(ValueError, match="without splitting rows of a source key"):
+        plan_computation_key_table(
+            ["source"],
+            {"source": [[0], [1], [2]]},
+            "//pipeline/states",
+            tablet_count=10,
+            min_tablet_count=30,
+        )
+
+
+def test_hash_computation_absorbs_source_key_minimum_shortfall():
+    computations = ["source", "worker"]
+    request = plan_computation_key_table(
+        computations,
+        {"source": [[0], [1], [2]]},
+        "//pipeline/states",
+        tablet_count=10,
+        min_tablet_count=30,
+    )
+    pivots = request.parameters["pivot_keys"]
+
+    assert len(pivots) == 30
+    assert computation_tablet_counts(pivots, computations) == {"source": 3, "worker": 27}
 
 
 def test_binary_compact_pivot_keys_are_counted(caplog):
@@ -1574,6 +1981,43 @@ def test_removed_computation_reports_remaining_shared_shard(caplog):
     assert "computation_id='old': 2 => 1 tablets" in caplog.text
 
 
+@pytest.mark.parametrize("name", ["compact_input_messages", "partition_states"])
+@pytest.mark.parametrize("width, log_count", [(60, 7500), (80, 10000), (100, 10000)])
+def test_chaos_log_width_is_based_on_the_uncapped_request(caplog, name, width, log_count):
+    from yt.yt.flow.tools.reshard_flow_tables.lib import uniform_uint64_pivot_keys
+
+    computations = [f"comp_{i:03d}" for i in range(250)]
+    table = f"//pipeline/{name}"
+    log = f"{table}_log"
+    if name == "compact_input_messages":
+        request = plan_computation_key_table(computations, {}, table, width, compact_key=True)
+        existing_log = plan_computation_key_table(
+            computations, {}, log, log_count // len(computations), compact_key=True
+        )
+        log_pivots = existing_log.parameters["pivot_keys"]
+    else:
+        request = plan_partition_table(computations, table, width)
+        log_pivots = uniform_uint64_pivot_keys(log_count)
+
+    client = FakeClient(
+        {
+            f"{table}/@type": "chaos_replicated_table",
+            f"{table}/@replicas": {
+                "data": {"cluster_name": "zeno", "replica_path": table, "content_type": "data"},
+                "queue": {"cluster_name": "zeno", "replica_path": log, "content_type": "queue"},
+            },
+        }
+    )
+    replica = FakeClient({f"{log}/@pivot_keys": log_pivots, f"{log}/@tablet_state": "mounted"}, proxy="zeno")
+    with caplog.at_level(logging.INFO):
+        apply_reshard_plans(client, [request], also_chaos_replication_logs=True, make_client=lambda _: replica)
+
+    assert f"{table}: 1 => 10000 tablets" in caplog.text
+    assert f"{log}: {log_count} => {log_count} tablets (+0, already OK" in caplog.text
+    assert client.calls == []
+    assert [call[:2] for call in replica.calls] == [("unmount", table), ("reshard", table), ("mount", table)]
+
+
 @pytest.mark.parametrize("dry_run", [False, True])
 def test_matching_chaos_logs_are_not_recreated(caplog, dry_run):
     from collections import Counter
@@ -1602,11 +2046,11 @@ def test_matching_chaos_logs_are_not_recreated(caplog, dry_run):
             )
             self.reads = Counter()
 
-        def get(self, path):
+        def get(self, path, attributes=None):
             self.reads[path] += 1
             if not path.endswith(("/@replicas", "/@tablet_state")):
                 assert self.reads[path] == 1, path
-            return super().get(path)
+            return super().get(path, attributes=attributes)
 
     replica = ReadOnceClient()
     with caplog.at_level(logging.INFO):
@@ -1637,6 +2081,31 @@ def test_boundary_comparison_preserves_signedness():
     client = FakeClient({f"{table}/@type": "table", f"{table}/@pivot_keys": [[], [1]]})
     apply_reshard_plans(client, [(table, {"pivot_keys": [[], [yson.YsonUint64(1)]]})])
     assert len(client.calls) == 3
+
+
+@pytest.mark.parametrize("nan_boundary", [False, True], ids=["zero", "nan"])
+def test_equivalent_double_boundaries_do_not_trigger_reshard(nan_boundary):
+    table = "//pipeline/states"
+    (nan,) = struct.unpack(">d", bytes.fromhex("7ff8000000000042"))
+    if nan_boundary:
+        values = [1.0, nan, float("nan"), float("nan")]
+        installed_value = float("nan")
+    else:
+        values = [-1.0, 0.0, nan, -2.0, -0.0, float("nan"), float("nan"), float("nan")]
+        installed_value = -0.0
+    keys = [["queue", value] for value in values]
+    keys = read_back(keys)
+    request = plan_computation_key_table(["a"], {"a": keys}, table, tablet_count=2)
+    pivots = request.parameters["pivot_keys"]
+    original = yson.dumps(pivots, yson_format="binary")
+    installed = yson.loads(yson.dumps([[], ["a", ["queue", installed_value]]], yson_format="text"))
+    assert original != yson.dumps(installed, yson_format="binary")
+    client = FakeClient({f"{table}/@type": "table", f"{table}/@pivot_keys": installed})
+
+    apply_reshard_plans(client, [request])
+
+    assert client.calls == []
+    assert yson.dumps(pivots, yson_format="binary") == original
 
 
 @pytest.mark.parametrize("dry_run", [False, True])
@@ -1696,7 +2165,7 @@ def test_chaos_execution_does_not_repeat_layout_analysis():
             self.reads = Counter()
             clients.append(self)
 
-        def get(self, path):
+        def get(self, path, attributes=None):
             executing = any(client.calls for client in clients)
             if executing:
                 # The marker is not layout analysis: it is read back right before it is written, so
@@ -1707,7 +2176,7 @@ def test_chaos_execution_does_not_repeat_layout_analysis():
                 self.reads[path] += 1
                 if not path.endswith(("/@replicas", "/@tablet_state")):
                     assert self.reads[path] == 1, f"Repeated planning read: {path}"
-            return super().get(path)
+            return super().get(path, attributes=attributes)
 
     client = StrictClient(
         {
@@ -1828,8 +2297,91 @@ def test_cli_defaults_to_dry_run(caplog, monkeypatch, flags, applies):
     assert "Running without --commit" not in caplog.text
 
 
+@pytest.mark.parametrize("target", [["--pipeline-path", "//pipeline"], ["--external-table", "//table"]])
+@pytest.mark.parametrize("tablet_count", ["0", "-1"])
+def test_cli_rejects_non_positive_tablet_count(monkeypatch, capsys, target, tablet_count):
+    monkeypatch.setattr(sys, "argv", ["reshard_flow_tables", *target, "--tablet-count", tablet_count, "--commit"])
+
+    with pytest.raises(SystemExit) as error:
+        get_args()
+
+    assert error.value.code == 2
+    assert "--tablet-count must be positive" in capsys.readouterr().err
+
+
 def test_cli_commit_and_dry_run_are_mutually_exclusive(monkeypatch):
     monkeypatch.setattr(sys, "argv", ["reshard_flow_tables", "--external-table", "//table", "--commit", "--dry-run"])
     with pytest.raises(SystemExit) as error:
         get_args()
     assert error.value.code == 2
+
+
+@pytest.mark.parametrize(
+    "flags", [["--reshard-leases", "--no-reshard-leases"], ["--no-reshard-leases", "--reshard-leases"]]
+)
+def test_cli_leases_overrides_are_mutually_exclusive(monkeypatch, capsys, flags):
+    monkeypatch.setattr(sys, "argv", ["reshard_flow_tables", "--pipeline-path", "//pipeline", *flags])
+    with pytest.raises(SystemExit) as error:
+        get_args()
+    assert error.value.code == 2
+    assert "not allowed with argument" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("option", ["--spec-file", "--flow-view-file"])
+@pytest.mark.parametrize("target", [["--pipeline-path", "//pipeline"], ["--external-table", "//table"]])
+def test_cli_rejects_single_file(monkeypatch, capsys, option, target):
+    monkeypatch.setattr(sys, "argv", ["reshard_flow_tables", *target, option, "input.yson", "--commit"])
+    with pytest.raises(SystemExit) as error:
+        get_args()
+    assert error.value.code == 2
+    assert "--spec-file and --flow-view-file must be provided together" in capsys.readouterr().err
+
+
+def test_cli_files_require_pipeline_path(monkeypatch, capsys):
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "reshard_flow_tables",
+            "--external-table",
+            "//table",
+            "--spec-file",
+            "spec.yson",
+            "--flow-view-file",
+            "view.yson",
+        ],
+    )
+    with pytest.raises(SystemExit) as error:
+        get_args()
+    assert error.value.code == 2
+    assert "--spec-file and --flow-view-file require --pipeline-path" in capsys.readouterr().err
+
+
+def test_empty_spec_still_plans_external_table(tmp_path, monkeypatch, caplog):
+    path = tmp_path / "spec.yson"
+    path.write_bytes(b"{spec={};dynamic_spec={}}")
+    view_path = tmp_path / "view.yson"
+    view_path.write_bytes(b"{state={execution_spec={layout={partitions={}}}}}")
+    client = FakeClient({"//external/@type": "table", "//external/@tablet_count": 3})
+    monkeypatch.setattr(yt, "YtClient", lambda **kwargs: client)
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "reshard_flow_tables",
+            "--pipeline-path",
+            "//pipeline",
+            "--spec-file",
+            str(path),
+            "--flow-view-file",
+            str(view_path),
+            "--external-table",
+            "//external",
+            "--tablet-count",
+            "5",
+        ],
+    )
+    with caplog.at_level(logging.INFO):
+        reshard_tables(get_args())
+    assert "//external: 3 => 5 tablets" in caplog.text
+    assert client.calls == []

@@ -140,12 +140,7 @@ public:
         TDelayedExecutor::WaitForDuration(TDuration::MilliSeconds(10) * std::ssize(input->GetMessages()));
 
         i64 count = state->GetColumnValue<std::optional<i64>>("count").value_or(0);
-
-        count += std::ssize(input->GetMessages());
-
-        TPayloadBuilder builder(state->Schema);
-        builder.Set(count, "count");
-        state->Payload = builder.Finish();
+        state->SetColumnValue("count", count + std::ssize(input->GetMessages()));
     }
 
 private:

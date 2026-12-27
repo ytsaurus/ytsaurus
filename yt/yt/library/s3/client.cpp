@@ -196,6 +196,9 @@ void TPutObjectRequest::Serialize(THttpRequest* request) const
     if (ContentMd5) {
         request->Headers["content-md5"] = *ContentMd5;
     }
+    if (StorageClass) {
+        request->Headers["x-amz-storage-class"] = *StorageClass;
+    }
 }
 
 void TPutObjectResponse::Deserialize(const NHttp::IResponsePtr& response)
@@ -319,6 +322,9 @@ void TCreateMultipartUploadRequest::Serialize(THttpRequest* request) const
     request->Method = NHttp::EMethod::Post;
     request->Path = Format("/%v/%v", Bucket, Key);
     request->Query["uploads"] = "";
+    if (StorageClass) {
+        request->Headers["x-amz-storage-class"] = *StorageClass;
+    }
 }
 
 void TCreateMultipartUploadResponse::Deserialize(const NHttp::IResponsePtr& response)

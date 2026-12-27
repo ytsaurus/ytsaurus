@@ -18,7 +18,7 @@ add_executable(force_remove_coordinator_shortcut)
 target_link_libraries(force_remove_coordinator_shortcut PUBLIC
   contrib-libs-cxxsupp
   yutil
-  build-cow-on
+  build-cow-off
   yt-yt-ytlib
 )
 

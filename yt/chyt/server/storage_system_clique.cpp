@@ -1,12 +1,16 @@
 #include "storage_system_clique.h"
 
-#include <Columns/ColumnString.h>
 #include <Columns/ColumnsNumber.h>
+#include <Columns/ColumnString.h>
+
 #include <DataTypes/DataTypeDateTime64.h>
-#include <DataTypes/DataTypeString.h>
 #include <DataTypes/DataTypesNumber.h>
+#include <DataTypes/DataTypeString.h>
+
 #include <Processors/Sources/SourceFromSingleChunk.h>
+
 #include <Storages/IStorage.h>
+
 #include <QueryPipeline/Pipe.h>
 
 namespace NYT::NClickHouseServer {

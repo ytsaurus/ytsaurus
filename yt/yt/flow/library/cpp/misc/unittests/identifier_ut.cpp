@@ -2,6 +2,8 @@
 
 #include <yt/yt/flow/library/cpp/misc/identifier.h>
 
+#include <yt/yt/client/table_client/helpers.h>
+
 #include <yt/yt/core/yson/string.h>
 #include <yt/yt/core/ytree/convert.h>
 
@@ -108,6 +110,15 @@ TEST(TIdentifierTest, ToProtoFromProto)
     TTestId result;
     FromProto(&result, serialized);
     EXPECT_EQ(original, result);
+}
+
+TEST(TIdentifierTest, FromUnversionedValueOwnsString)
+{
+    std::string rowData = "/partition/external_state";
+    auto id = NTableClient::FromUnversionedValue<TTestId>(NTableClient::MakeUnversionedStringValue(rowData));
+
+    rowData.front() = 'x';
+    EXPECT_EQ(id.Underlying(), "/partition/external_state");
 }
 
 TEST(TIdentifierTest, SerializeDeserializeYson)

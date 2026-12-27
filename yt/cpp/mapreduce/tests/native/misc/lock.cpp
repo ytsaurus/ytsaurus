@@ -4,6 +4,8 @@
 
 #include <library/cpp/testing/gtest/gtest.h>
 
+#include <atomic>
+
 using namespace NYT;
 using namespace NYT::NTesting;
 
@@ -189,16 +191,48 @@ TEST(TLockTest, AttributeKey)
 
 TEST(TLockTest, GetLockedNodeId)
 {
-    TTestFixture fixture;
+    class TCountingRetryConfigProvider
+        : public IRetryConfigProvider
+    {
+    public:
+        std::atomic<int> RequestCount = 0;
+
+        TRetryConfig CreateRetryConfig() override
+        {
+            ++RequestCount;
+            return {};
+        }
+    };
+
+    auto counter = MakeIntrusive<TCountingRetryConfigProvider>();
+    TTestFixture fixture(TCreateClientOptions().RetryConfigProvider(counter));
     auto client = fixture.GetClient();
-    auto workingDir = fixture.GetWorkingDir();
+    auto path = fixture.GetWorkingDir() + "/node_for_lock";
+    auto batchPath = fixture.GetWorkingDir() + "/node_for_batch_lock";
+    auto nodeId = client->Create(path, NT_TABLE);
+    auto batchNodeId = client->Create(batchPath, NT_TABLE);
 
-    client->Create(workingDir + "/node_for_lock", NT_TABLE);
-    auto tx = client->StartTransaction();
-    auto lock = tx->Lock(workingDir + "/node_for_lock", ELockMode::LM_EXCLUSIVE, TLockOptions().Waitable(true));
-    auto expectedId = GetGuid(tx->Get(workingDir + "/node_for_lock/@id").AsString());
+    auto expectNodeId = [&] (const ILockPtr& lock, const TNodeId& expectedId, int expectedGetCount) {
+        EXPECT_NE(lock->GetId(), expectedId);
+        int before = counter->RequestCount.load();
+        EXPECT_EQ(lock->GetLockedNodeId(), expectedId);
+        EXPECT_EQ(counter->RequestCount.load() - before, expectedGetCount);
+    };
 
-    EXPECT_EQ(lock->GetLockedNodeId(), expectedId);
+    for (TStringBuf version : {"v3", "v4"}) {
+        SCOPED_TRACE(version.data());
+        auto tx = client->StartTransaction(TStartTransactionOptions().AutoPingable(false));
+        TConfigSaverGuard guard;
+        TConfig::Get()->ApiVersion = version;
+        auto lock = tx->Lock(path, LM_EXCLUSIVE, TLockOptions().Waitable(true));
+        auto batch = tx->CreateBatchRequest();
+        auto batchLock = batch->Lock(batchPath, LM_EXCLUSIVE);
+        batch->ExecuteBatch();
+
+        int expectedGetCount = version == "v3" && !UseRpcClient() ? 1 : 0;
+        expectNodeId(lock, nodeId, expectedGetCount);
+        expectNodeId(batchLock.GetValue(), batchNodeId, expectedGetCount);
+    }
 }
 
 TEST(TLockTest, Unlock)

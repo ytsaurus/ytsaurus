@@ -50,6 +50,35 @@ public:
         return YtflowProviderName;
     }
 
+    bool GetTasksInfo(NYson::TYsonWriter& writer) override
+    {
+        for (const auto& task : State_->PipelineTasks) {
+            writer.OnListItem();
+            writer.OnBeginMap();
+            writer.OnKeyedItem("Category");
+            writer.OnStringScalar(YtflowProviderName);
+            writer.OnKeyedItem("Cluster");
+            writer.OnStringScalar(task.Cluster);
+            writer.OnKeyedItem("TaskId");
+            writer.OnStringScalar(task.PipelinePath);
+            if (task.Url) {
+                writer.OnKeyedItem("Url");
+                writer.OnStringScalar(*task.Url);
+            }
+
+            writer.OnKeyedItem("Flow");
+            writer.OnBeginMap();
+            writer.OnKeyedItem("Cluster");
+            writer.OnStringScalar(task.Cluster);
+            writer.OnKeyedItem("PipelinePath");
+            writer.OnStringScalar(task.PipelinePath);
+            writer.OnEndMap();
+            writer.OnEndMap();
+        }
+
+        return !State_->PipelineTasks.empty();
+    }
+
     bool CanParse(const TExprNode& node) override {
         return TypeAnnotationTransformer_->CanParse(node);
     }
@@ -119,6 +148,7 @@ public:
 
     void GetRequiredChildren(const TExprNode& node, TExprNode::TListType& children) override {
         if (auto persistentSink = TMaybeNode<TYtflowPersistentSink>(&node)) {
+            children.push_back(persistentSink.Cast().World().Ptr());
             children.push_back(persistentSink.Cast().Output().Ptr());
             return;
         }

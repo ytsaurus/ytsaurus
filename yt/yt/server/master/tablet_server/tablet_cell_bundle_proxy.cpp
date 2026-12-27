@@ -210,7 +210,7 @@ private:
                         const std::vector<IListNodePtr>& remoteActions)
                     {
                         TStringStream output;
-                        TYsonWriter writer(&output, EYsonFormat::Binary, EYsonType::Node);
+                        TBufferedYsonWriter writer(&output, EYsonFormat::Binary, EYsonType::Node);
 
                         writer.OnBeginList();
 

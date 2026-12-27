@@ -13,14 +13,14 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 class FlowApplicationTest {
 
     @Test
-    void testControllerModeIsRejected() {
+    void testControllerModeRequiresCompanionConfig() {
         var env = new MockEnvironmentReader();
         env.setVar(EnvironmentReader.ENV_VAR_FLOW_MODE, FlowRunMode.Controller.name());
 
         var error = assertThrows(
-                IllegalStateException.class,
+                IllegalArgumentException.class,
                 () -> FlowApplication.run(new String[]{}, new PipelineContext(), env));
-        assertTrue(error.getMessage().contains("Controller mode is not supported"));
+        assertTrue(error.getMessage().contains("YT_FLOW_COMPANION_CONFIG"));
     }
 
     @Test

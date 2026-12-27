@@ -22,6 +22,8 @@ const TStatisticPath InputPrefix = "/data/input"_SP;
 const TStatisticPath OutputPrefix = "/data/output"_SP;
 const TStatisticPath OutputPipePrefix = "/user_job/pipes/output"_SP;
 const TStatisticPath IdleTimeSuffix = "/idle_time"_SP;
+const TStatisticPath TmpfsVolumesByIdPrefix = "/user_job/tmpfs_volumes_by_id"_SP;
+const TStatisticPath TmpfsVolumesByIndexPrefix = "/user_job/tmpfs_volumes"_SP;
 
 TDataStatistics GetTotalInputDataStatistics(const TStatistics& jobStatistics)
 {
@@ -71,6 +73,24 @@ THashMap<int, i64> GetOutputPipeIdleTimes(const TStatistics& jobStatistics)
     }
 
     return result;
+}
+
+std::optional<i64> FindMaxUsedTmpfsSize(
+    const TStatistics& jobStatistics,
+    const std::string& volumeId,
+    int tmpfsIndex)
+{
+    if (auto volumeIdLiteral = ParseStatisticPathLiteral(volumeId); volumeIdLiteral.IsOK()) {
+        auto size = FindNumericValue(jobStatistics, TmpfsVolumesByIdPrefix / volumeIdLiteral.Value() / "max_size"_L);
+        if (size) {
+            return size;
+        }
+    }
+
+    // COMPAT(krasovav): Older job proxies report tmpfs volumes by index.
+    return FindNumericValue(
+        jobStatistics,
+        TmpfsVolumesByIndexPrefix / TStatisticPathLiteral(ToString(tmpfsIndex)) / "max_size"_L);
 }
 
 ////////////////////////////////////////////////////////////////////////////////

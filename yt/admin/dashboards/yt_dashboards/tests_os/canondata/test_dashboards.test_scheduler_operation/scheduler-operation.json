@@ -36,6 +36,10 @@
                             {
                                 "id": "min",
                                 "value": 0
+                            },
+                            {
+                                "id": "noValue",
+                                "value": "0"
                             }
                         ]
                     },
@@ -48,6 +52,10 @@
                             {
                                 "id": "min",
                                 "value": 0
+                            },
+                            {
+                                "id": "noValue",
+                                "value": "0"
                             }
                         ]
                     },
@@ -120,6 +128,10 @@
                             {
                                 "id": "min",
                                 "value": 0
+                            },
+                            {
+                                "id": "noValue",
+                                "value": "0"
                             }
                         ]
                     },
@@ -136,6 +148,10 @@
                             {
                                 "id": "min",
                                 "value": 0
+                            },
+                            {
+                                "id": "noValue",
+                                "value": "0"
                             }
                         ]
                     },
@@ -208,6 +224,10 @@
                             {
                                 "id": "min",
                                 "value": 0
+                            },
+                            {
+                                "id": "noValue",
+                                "value": "0"
                             }
                         ]
                     },
@@ -220,6 +240,10 @@
                             {
                                 "id": "min",
                                 "value": 0
+                            },
+                            {
+                                "id": "noValue",
+                                "value": "0"
                             }
                         ]
                     },
@@ -316,6 +340,10 @@
                             {
                                 "id": "min",
                                 "value": 0
+                            },
+                            {
+                                "id": "noValue",
+                                "value": "0"
                             }
                         ]
                     },
@@ -328,6 +356,10 @@
                             {
                                 "id": "min",
                                 "value": 0
+                            },
+                            {
+                                "id": "noValue",
+                                "value": "0"
                             }
                         ]
                     },
@@ -340,6 +372,10 @@
                             {
                                 "id": "min",
                                 "value": 0
+                            },
+                            {
+                                "id": "noValue",
+                                "value": "0"
                             }
                         ]
                     }
@@ -396,6 +432,10 @@
                             {
                                 "id": "min",
                                 "value": 0
+                            },
+                            {
+                                "id": "noValue",
+                                "value": "0"
                             }
                         ]
                     },
@@ -408,6 +448,10 @@
                             {
                                 "id": "min",
                                 "value": 0
+                            },
+                            {
+                                "id": "noValue",
+                                "value": "0"
                             }
                         ]
                     },
@@ -420,6 +464,10 @@
                             {
                                 "id": "min",
                                 "value": 0
+                            },
+                            {
+                                "id": "noValue",
+                                "value": "0"
                             }
                         ]
                     }
@@ -481,6 +529,10 @@
                             {
                                 "id": "min",
                                 "value": 0
+                            },
+                            {
+                                "id": "noValue",
+                                "value": "0"
                             }
                         ]
                     },
@@ -493,6 +545,10 @@
                             {
                                 "id": "min",
                                 "value": 0
+                            },
+                            {
+                                "id": "noValue",
+                                "value": "0"
                             }
                         ]
                     },
@@ -505,6 +561,10 @@
                             {
                                 "id": "min",
                                 "value": 0
+                            },
+                            {
+                                "id": "noValue",
+                                "value": "0"
                             }
                         ]
                     }

@@ -38,7 +38,8 @@ using namespace NChunkClient;
 void ValidateColumnSchemaUpdate(
     const TColumnSchema& oldColumn,
     const TColumnSchema& newColumn,
-    const NComplexTypes::TTypeCompatibilityOptions& typeCompatibilityOptions)
+    const NComplexTypes::TTypeCompatibilityOptions& typeCompatibilityOptions,
+    bool allowResetMaxInlineHunkSize)
 {
     YT_VERIFY(oldColumn.StableName() == newColumn.StableName());
 
@@ -90,7 +91,7 @@ void ValidateColumnSchemaUpdate(
             newColumn.Lock());
     }
 
-    if (oldColumn.MaxInlineHunkSize() && !newColumn.MaxInlineHunkSize()) {
+    if (!allowResetMaxInlineHunkSize && oldColumn.MaxInlineHunkSize() && !newColumn.MaxInlineHunkSize()) {
         THROW_ERROR_EXCEPTION(NTableClient::EErrorCode::IncompatibleSchemas, "Cannot reset max inline hunk size for column %v",
             oldColumn.GetDiagnosticNameString());
     }
@@ -178,7 +179,8 @@ static void ValidateColumnsNotInserted(const TTableSchema& oldSchema, const TTab
 static void ValidateColumnsMatch(
     const TTableSchema& oldSchema,
     const TTableSchema& newSchema,
-    const NComplexTypes::TTypeCompatibilityOptions& typeCompatibilityOptions)
+    const NComplexTypes::TTypeCompatibilityOptions& typeCompatibilityOptions,
+    bool allowResetMaxInlineHunkSize)
 {
     int commonKeyColumnPrefix = 0;
     for (int oldColumnIndex = 0; oldColumnIndex < oldSchema.GetColumnCount(); ++oldColumnIndex) {
@@ -189,7 +191,7 @@ static void ValidateColumnsMatch(
             continue;
         }
         const auto& newColumn = *newColumnPtr;
-        ValidateColumnSchemaUpdate(oldColumn, newColumn, typeCompatibilityOptions);
+        ValidateColumnSchemaUpdate(oldColumn, newColumn, typeCompatibilityOptions, allowResetMaxInlineHunkSize);
 
         if (oldColumn.SortOrder() && newColumn.SortOrder()) {
             int newColumnIndex = newSchema.GetColumnIndex(newColumn);
@@ -385,6 +387,7 @@ void ValidateTableSchemaUpdateInternal(
     bool isTableDynamic,
     bool isTableEmpty,
     bool allowAlterKeyColumnToAny,
+    bool allowResetMaxInlineHunkSize,
     const TSchemaValidationOptions& options)
 {
     try {
@@ -442,7 +445,7 @@ void ValidateTableSchemaUpdateInternal(
                 ? enabledFeatures.EnableDynamicTableStructFieldRemoval
                 : enabledFeatures.EnableStaticTableStructFieldRemoval,
         };
-        ValidateColumnsMatch(oldSchema, newSchema, typeCompatibilityOptions);
+        ValidateColumnsMatch(oldSchema, newSchema, typeCompatibilityOptions, allowResetMaxInlineHunkSize);
 
         // We allow adding computed columns only on creation of the table.
         if (!oldSchema.IsEmpty() || !isTableEmpty) {

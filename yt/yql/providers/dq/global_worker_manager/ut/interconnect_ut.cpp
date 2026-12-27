@@ -1,14 +1,21 @@
 #include <yt/yql/providers/dq/global_worker_manager/global_worker_manager.h>
+
+#include <yt/yql/providers/dq/actors/events/events.h>
+
+#include <yt/yql/providers/dq/common/attrs/attrs.h>
+
 #include <yt/yql/providers/dq/testlib/test_coordination_helper.h>
 
 #include <contrib/ydb/library/actors/interconnect/interconnect.h>
+
 #include <contrib/ydb/library/actors/testlib/test_runtime.h>
-#include <contrib/ydb/library/yql/providers/dq/actors/events/events.h>
+
 #include <contrib/ydb/library/yql/providers/dq/actors/execution_helpers.h>
-#include <contrib/ydb/library/yql/providers/dq/common/attrs.h>
 
 #include <library/cpp/svnversion/svnversion.h>
+
 #include <library/cpp/testing/unittest/registar.h>
+
 #include <library/cpp/yson/node/node_io.h>
 
 #include <yql/essentials/utils/log/log.h>
@@ -24,7 +31,7 @@ TString LeaderAttributes(ui32 nodeId) {
     attributes[NCommonAttrs::ACTOR_NODEID_ATTR] = nodeId;
     attributes[NCommonAttrs::HOSTNAME_ATTR] = "localhost";
     attributes[NCommonAttrs::GRPCPORT_ATTR] = "1234";
-    attributes[NCommonAttrs::REVISION_ATTR] = GetProgramCommitId();
+    attributes[NCommonAttrs::REVISION_ATTR] = GetProgramHash();
     return NYT::NodeToYsonString(attributes);
 }
 
@@ -104,7 +111,7 @@ struct TWorkerManagerTest {
         request->SetNodeId(Allocator.NodeId());
         request->SetRole("worker_node");
         request->SetClusterName("test");
-        request->SetRevision(GetProgramCommitId());
+        request->SetRevision(GetProgramHash());
         request->SetCapacity(1);
         request->AddKnownNodes(Runtime.GetNodeId());
         NExecutionHelpers::GuidToProto(*request->MutableGuid(), WorkerId);

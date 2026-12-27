@@ -75,7 +75,7 @@ public:
                 // storage data centers and RS(3, 3) chunk. Data center replica count limit forbids to
                 // put more than two replicas in every data center, so it's impossible to allocate extra
                 // replica to move unsafely placed replica there.
-                if (!node->IsDecommissioned() && replica != unsafelyPlacedReplica) {
+                if (!IsReplicaDecommissioned(chunkLocation) && replica != unsafelyPlacedReplica) {
                     processAllocatedNode(node);
                 }
             }
@@ -581,7 +581,7 @@ int TChunkPlacement::GetMaxReplicasPerRack(
     auto maxReplicasPerActiveDataCenter = DoGetMaxReplicasPerDataCenter(
         mediumIndex,
         chunk,
-        std::ssize(PerMediumAliveStorageDataCenters_[mediumIndex]) + std::ssize(TemporarilyUnavailableStorageDataCenters_),
+        GetAliveStorageDataCenterCount(mediumIndex) + std::ssize(TemporarilyUnavailableStorageDataCenters_),
         replicationFactorOverride);
     return std::min(maxReplicasPerRack, maxReplicasPerActiveDataCenter);
 }
@@ -606,7 +606,7 @@ int TChunkPlacement::GetMaxReplicasPerDataCenter(
     return DoGetMaxReplicasPerDataCenter(
         mediumIndex,
         chunk,
-        std::ssize(PerMediumAliveStorageDataCenters_[mediumIndex]),
+        GetAliveStorageDataCenterCount(mediumIndex),
         replicationFactorOverride);
 }
 
@@ -634,7 +634,7 @@ int TChunkPlacement::DoGetMaxReplicasPerDataCenter(
         return replicaCount;
     }
 
-    auto aliveStorageDataCenterCount = std::ssize(PerMediumAliveStorageDataCenters_[mediumIndex]);
+    auto aliveStorageDataCenterCount = GetAliveStorageDataCenterCount(mediumIndex);
     if (aliveStorageDataCenterCount == 0) {
         // Dividing by zero is bad, so case of zero alive data centers is handled separately.
         // Actually, in this case replica allocation is impossible, so we can return any possible value.

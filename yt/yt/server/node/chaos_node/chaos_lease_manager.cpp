@@ -93,6 +93,22 @@ TError CreateChaosCellIsNotEnabledError(EChaosLeaseManagerState state)
     THROW_ERROR(CreateChaosCellIsNotEnabledError(state));
 }
 
+TError CheckHydraResponse(const TErrorOr<TMutationResponse>& responseOrError)
+{
+    if (!responseOrError.IsOK()) {
+        return TError(responseOrError);
+    }
+
+    NRpc::NProto::TResponseHeader responseHeader;
+    YT_VERIFY(NRpc::TryParseResponseHeader(responseOrError.Value().Data, &responseHeader));
+
+    if (responseHeader.has_error()) {
+        return FromProto<TError>(responseHeader.error());
+    }
+
+    return TError();
+}
+
 } // namespace
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -192,7 +208,18 @@ public:
 
         auto chaosLeaseId = FromProto<TChaosLeaseId>(context->Request().chaos_lease_id());
 
-        auto removeFuture = mutation->Commit().AsVoid().Apply(BIND([this, this_ = MakeStrong(this), chaosLeaseId] {
+        auto removeFuture = mutation->Commit()
+            .Apply(BIND(CheckHydraResponse))
+            .AsUnique()
+            .Apply(BIND([this, this_ = MakeStrong(this), chaosLeaseId] (TError&& error) {
+                if (!error.IsOK()) {
+                    if (error.FindMatching(NYTree::EErrorCode::ResolveError)) {
+                        return OKFuture;
+                    }
+
+                    return MakeFuture(std::move(error));
+                }
+
                 auto* chaosLease = FindChaosLease(chaosLeaseId);
                 if (!chaosLease) {
                     return OKFuture;
@@ -207,6 +234,8 @@ public:
 
     TFuture<void> PingChaosLease(TChaosLeaseId chaosLeaseId, bool pingAncestors) override
     {
+        ValidateEnabledState();
+
         return ChaosLeaseTracker_->PingTransaction(chaosLeaseId, pingAncestors)
             .Apply(BIND([chaosLeaseId] (const TError& error) {
                 if (error.FindMatching(NTransactionClient::EErrorCode::NoSuchTransaction)) {

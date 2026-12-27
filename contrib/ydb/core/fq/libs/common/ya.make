@@ -1,0 +1,35 @@
+YQL_LIBRARY()
+
+GENERATE_ENUM_SERIALIZATION(util.h)
+
+SRCS(
+    cache.h
+    debug_info.cpp
+    entity_id.cpp
+    entity_id.h
+    external_service.cpp
+    external_service.h
+    iceberg_processor.cpp
+    iceberg_processor.h
+    rows_proto_splitter.cpp
+    rows_proto_splitter.h
+    util.cpp
+    util.h
+)
+
+PEERDIR(
+    library/cpp/uri
+    contrib/ydb/core/fq/libs/config
+    contrib/ydb/core/fq/libs/events
+    contrib/ydb/public/api/protos
+    yql/essentials/providers/common/structured_token
+    yql/essentials/public/issue
+)
+
+END()
+
+RECURSE_FOR_TESTS(
+    ut
+)
+
+RECURSE_FOR_TESTS(ut_external_service)

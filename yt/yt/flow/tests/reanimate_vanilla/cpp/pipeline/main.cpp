@@ -52,10 +52,8 @@ public:
         auto secret = GetEnv("YT_MY_SECRET");
         auto state = StateClient_.GetState(message->Key);
         i64 count = state->GetColumnValue<std::optional<i64>>("count").value_or(0);
-        TPayloadBuilder builder(state->Schema);
-        builder.Set(count + 1, "count");
-        builder.Set(secret, "secret");
-        state->Payload = builder.Finish();
+        state->SetColumnValue("count", count + 1);
+        state->SetColumnValue("secret", secret);
     }
 
 private:

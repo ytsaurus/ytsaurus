@@ -4,6 +4,7 @@ import sys
 import yt.cli.yt_binary
 
 import yt.python.yt.wrapper.bin.yt_cli_all_make.yt_admin as yt_admin
+import yt_env_watcher
 
 import library.python.resource
 
@@ -24,6 +25,7 @@ def fish_hunts_crickets():
 MAIN_DICT = {
     "yt": yt.cli.yt_binary.main,
     "yt-admin": yt_admin.main,
+    "yt_env_watcher": yt_env_watcher.main,
     "python-yt": python_yt,
     "fish-hunts-crickets": fish_hunts_crickets,
 }

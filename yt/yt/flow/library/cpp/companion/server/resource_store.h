@@ -8,6 +8,10 @@
 
 #include <yt/yt/core/yson/string.h>
 
+#include <yt/yt/library/profiling/sensor.h>
+
+#include <library/cpp/yt/misc/enum.h>
+
 #include <library/cpp/yt/system/spin_lock.h>
 
 namespace NYT::NFlow::NCompanionServer {
@@ -26,6 +30,14 @@ struct TResourceCommandOutcome
 
 ////////////////////////////////////////////////////////////////////////////////
 
+DEFINE_ENUM(EResourceEntryState,
+    (Registered)
+    (Loading)
+    (Initialized)
+    (Reconfiguring)
+    (ReconfigureFailed)
+);
+
 //! Process-wide store of the resources hosted inside this companion, keyed by
 //! resource id. Owned by the companion service for its entire lifetime:
 //! resources are process-scoped and shared by every job that requires them.
@@ -35,16 +47,18 @@ class TResourceStore
 public:
     //! |resourceClassNames| are the classes declared via
     //! #TPipeline::AddResource; only they may be instantiated by the "init"
-    //! command. |invoker| must support fibers; per-resource-id lifecycle
-    //! commands are serialized on top of it.
+    //! command. |invoker| must support fibers. Lifecycle hooks are serialized
+    //! per resource id, but retirement can interrupt a pending load.
+    //! |profiler| is the base of every hosted resource's #TResourceContext::Profiler.
     TResourceStore(
         THashSet<std::string> resourceClassNames,
-        IInvokerPtr invoker);
+        IInvokerPtr invoker,
+        NProfiling::TProfiler profiler = {});
 
     ~TResourceStore() override;
 
-    //! Dispatches one ResourceExecute command. The returned future carries
-    //! user-code failures in-band and only fails on companion bugs.
+    //! Dispatches one ResourceExecute command. User-code failures travel
+    //! in-band. Canceling the returned future stops only the caller's wait.
     TFuture<TResourceCommandOutcome> Execute(
         const TResourceId& resourceId,
         NCompanion::ECompanionResourceCommand command,
@@ -55,19 +69,7 @@ public:
     IResourcePtr FindInitializedResource(
         const NCompanion::TCompanionResourceInstanceReference& reference) const;
 
-    //! Returns the exact references that are not initialized in this process.
-    std::vector<NCompanion::TCompanionResourceInstanceReference> FindUninitialized(
-        const std::vector<NCompanion::TCompanionResourceInstanceReference>& references) const;
-
 private:
-    enum class EState
-    {
-        Registered,
-        Initialized,
-        Reconfiguring,
-        ReconfigureFailed,
-    };
-
     struct TEntry
         : public TRefCounted
     {
@@ -93,15 +95,20 @@ private:
         IInvokerPtr LifecycleInvoker;
 
         YT_DECLARE_SPIN_LOCK(TSpinLock, Lock);
-        //! Published under |Lock| for cross-thread readers; mutated only from
-        //! |LifecycleInvoker|.
-        EState State = EState::Registered;
-        IResourcePtr Resource;
+        //! The incarnation fence advances at admission, even while the lifecycle
+        //! invoker is waiting for #IResource::Load. Protected by |Lock|.
         TResourceInstanceId IncarnationId;
-        ui64 IncarnationGeneration = 0;
+        std::optional<ui64> IncarnationGeneration;
+        //! An unload can precede its init. It fences new admissions but does
+        //! not retire a different incarnation that is already admitted.
+        std::optional<ui64> HighestIncarnationGeneration;
+
+        //! Published under |Lock| for cross-thread readers; mutated only from
+        //! |LifecycleInvoker|. The active generation can lag the admission fence.
+        std::optional<ui64> ActiveIncarnationGeneration;
+        EResourceEntryState State = EResourceEntryState::Registered;
+        IResourcePtr Resource;
         ui64 ConfigurationGeneration = 0;
-        bool HasIncarnation = false;
-        bool Retired = false;
 
         //! Touched only from |LifecycleInvoker|; set only after a successful
         //! Load or a committed Reconfigure.
@@ -109,12 +116,14 @@ private:
         std::vector<NCompanion::TCompanionResourceInstanceReference> DependencyReferences;
 
         //! Touched only from |LifecycleInvoker|; set while the entry is
-        //! #EState::Reconfiguring and the hosted resource has not reached the
+        //! #EResourceEntryState::Reconfiguring and the hosted resource has not reached the
         //! requested target revision yet. Holds what a later retry commits.
         std::optional<TAppliedSpecs> PendingSpecs;
         ui64 PendingConfigurationGeneration = 0;
         //! Empty when the pending init carried no revision.
         std::optional<i64> PendingTargetRevisionId;
+
+        bool IsActiveIncarnation() const;
 
         void ResetApplied()
         {
@@ -134,6 +143,7 @@ private:
 
     const THashSet<std::string> ResourceClassNames_;
     const IInvokerPtr Invoker_;
+    const NProfiling::TProfiler Profiler_;
 
     YT_DECLARE_SPIN_LOCK(TSpinLock, Lock_);
     THashMap<TResourceId, TEntryPtr> Entries_;
@@ -144,11 +154,12 @@ private:
     TResourceCommandOutcome DoInit(
         TResourceId resourceId,
         TEntryPtr entry,
-        NYson::TYsonString argument);
+        const NCompanion::TInitResourceCommandArg& arg);
     TResourceCommandOutcome DoUnload(
         TResourceId resourceId,
         TEntryPtr entry,
-        NYson::TYsonString argument);
+        TResourceInstanceId incarnationId,
+        ui64 incarnationGeneration);
 
     IResourcePtr CreateResourceInstance(
         const TResourceId& resourceId,

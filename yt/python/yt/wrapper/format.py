@@ -181,6 +181,10 @@ class Format(object):
         self._raw = raw
         self._encoding = self._get_encoding(encoding)
 
+    def prepare_for_read(self, table, client=None):
+        """Prepares the format for reading the specified table, in place."""
+        pass
+
     def to_yson_type(self):
         """Returns YSON representation of format."""
         return self._name
@@ -1439,16 +1443,8 @@ class SchemafulDsvFormat(Format):
         all_attributes = Format._make_attributes(attributes, defaults, options)
         super(SchemafulDsvFormat, self).__init__("schemaful_dsv", all_attributes, raw, encoding)
 
-        if "columns" not in self.attributes:
-            raise YtError("Attribute 'columns' is required for SchemafulDsvFormat")
-
-        if self.enable_table_index:
-            self._columns = [self.attributes["table_index_column"]] + self.columns
-        else:
-            self._columns = self.columns
-
-        self._coerced_columns = list(map(self._coerce_column_key, self._columns))
-        self._coerced_table_index_column = self._coerce_column_key(self.attributes["table_index_column"])
+        if "columns" in self.attributes:
+            self._setup_columns(self.columns)
 
     columns = Format._create_property("columns")
 
@@ -1458,7 +1454,27 @@ class SchemafulDsvFormat(Format):
 
     table_index_column = Format._create_property("table_index_column")
 
+    def prepare_for_read(self, table, client=None):
+        if "columns" not in self.attributes:
+            from .table_commands import _try_get_schema
+
+            schema = _try_get_schema(table, client=client)
+            if schema is not None:
+                self._setup_columns([col.name for col in schema.columns])
+
+    def _setup_columns(self, new_columns):
+        self.attributes["columns"] = new_columns
+        if self.enable_table_index:
+            self._columns = [self.attributes["table_index_column"]] + self.attributes["columns"]
+        else:
+            self._columns = self.attributes["columns"]
+
+        self._coerced_columns = list(map(self._coerce_column_key, self._columns))
+        self._coerced_table_index_column = self._coerce_column_key(self.attributes["table_index_column"])
+
     def load_row(self, stream, raw=None):
+        if "columns" not in self.attributes:
+            raise YtError("Attribute 'columns' is required for SchemafulDsvFormat")
         line = stream.readline()
 
         if not line:

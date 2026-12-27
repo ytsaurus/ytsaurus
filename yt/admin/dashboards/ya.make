@@ -44,6 +44,7 @@ PY_SRCS(
     yt_dashboards/flow/diagnostics.py
     yt_dashboards/flow/distributed_throttler.py
     yt_dashboards/flow/event_time.py
+    yt_dashboards/flow/frontier_deduplication.py
     yt_dashboards/flow/general.py
     yt_dashboards/flow/key_visitor.py
     yt_dashboards/flow/message_transfering.py
@@ -63,6 +64,7 @@ PY_SRCS(
     yt_dashboards/sequoia_replicas.py
     yt_dashboards/table_dispersion.py
     yt_dashboards/table_replication.py
+    yt_dashboards/tablet_balancer.py
     yt_dashboards/user_load.py
 )
 

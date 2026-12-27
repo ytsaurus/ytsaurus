@@ -30,6 +30,7 @@ TTableSchemaPtr MakeSchema()
 
 struct TMessageParams
 {
+    std::string MessageId = "m1";
     std::string StreamId = "s1";
     std::string UserId = "u1";
     i64 Value = 0;
@@ -43,7 +44,7 @@ TMessage MakeMessage(const TTableSchemaPtr& schema, const TMessageParams& params
     TMessageBuilder builder(TStreamId(params.StreamId), schema);
     builder.Payload().SetValue(MakeUnversionedStringValue(params.UserId, 0));
     builder.Payload().SetValue(MakeUnversionedInt64Value(params.Value, 1));
-    builder.SetMessageId(TMessageId("m1"));
+    builder.SetMessageId(TMessageId(params.MessageId));
     builder.SetSystemTimestamp(TSystemTimestamp(params.SystemTimestamp));
     builder.SetEventTimestamp(TSystemTimestamp(params.EventTimestamp));
     builder.SetAlignmentTimestamp(TSystemTimestamp(params.AlignmentTimestamp));
@@ -110,6 +111,67 @@ TEST(TMessageFilterTest, TimestampCutoff)
     EXPECT_TRUE(filter->ShouldSkip(MakeMessage(schema, {.SystemTimestamp = 999})));
     EXPECT_FALSE(filter->ShouldSkip(MakeMessage(schema, {.SystemTimestamp = 1000})));
     EXPECT_FALSE(filter->ShouldSkip(MakeMessage(schema, {.SystemTimestamp = 1001})));
+}
+
+TEST(TMessageFilterTest, MessageMetaPredicate)
+{
+    auto schema = MakeSchema();
+    auto filter = CreateMessageFilter(
+        "[$message_id] = \"m2\" and "
+        "[$stream_id] = \"s2\" and "
+        "[$system_timestamp] = 1001u and "
+        "[$event_timestamp] = 1002u and "
+        "[$alignment_timestamp] = 1003u");
+
+    const TMessageParams matchingParams{
+        .MessageId = "m2",
+        .StreamId = "s2",
+        .SystemTimestamp = 1001,
+        .EventTimestamp = 1002,
+        .AlignmentTimestamp = 1003,
+    };
+
+    EXPECT_TRUE(filter->ShouldSkip(MakeMessage(
+        schema,
+        matchingParams)));
+
+    EXPECT_FALSE(filter->ShouldSkip(MakeMessage(
+        schema,
+        {.MessageId = "other"})));
+}
+
+TEST(TMessageFilterTest, AlignmentTimestampPredicate)
+{
+    auto schema = MakeSchema();
+    auto filter = CreateMessageFilter("[$alignment_timestamp] = 1003u and value > 10");
+
+    EXPECT_TRUE(filter->ShouldSkip(MakeMessage(
+        schema,
+        {.Value = 11, .AlignmentTimestamp = 1003})));
+
+    EXPECT_FALSE(filter->ShouldSkip(MakeMessage(
+        schema,
+        {.Value = 11, .AlignmentTimestamp = 1002})));
+
+    EXPECT_FALSE(filter->ShouldSkip(MakeMessage(
+        schema,
+        {.Value = 10, .AlignmentTimestamp = 1003})));
+}
+
+TEST(TMessageFilterTest, RejectsMessageMetaPayloadColumn)
+{
+    auto schema = New<TTableSchema>(std::vector<TColumnSchema>{
+        TColumnSchema("$message_id", EValueType::String),
+    });
+
+    TMessageBuilder builder("stream", schema);
+    builder.Payload().SetValue(MakeUnversionedStringValue("shadow", 0));
+    builder.SetMessageId(TMessageId("meta"));
+
+    auto filter = CreateMessageFilter("[$message_id] = \"meta\"");
+    EXPECT_THROW_WITH_SUBSTRING(
+        filter->ShouldSkip(builder.Finish()),
+        "may only be referenced in expressions");
 }
 
 TEST(TMessageFilterTest, PayloadColumnPredicate)

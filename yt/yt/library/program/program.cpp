@@ -204,8 +204,9 @@ void TProgram::PrintYTVersionAndExit()
 void TProgram::PrintBuildAndExit()
 {
     if (UseYson_) {
-        TYsonWriter writer(&Cout, EYsonFormat::Pretty);
+        TBufferedYsonWriter writer(&Cout, EYsonFormat::Pretty);
         Serialize(BuildBuildAttributes(), &writer);
+        writer.Flush();
         Cout << Endl;
     } else {
         Cout << "Build Time: " << GetBuildTime() << Endl;

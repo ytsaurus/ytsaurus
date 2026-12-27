@@ -1,8 +1,10 @@
 #include "helpers.h"
 
-#include <yt/yt/server/controller_agent/config.h>
+#include "config.h"
+#include "operation_controller.h"
+
 #include <yt/yt/server/controller_agent/controllers/helpers.h>
-#include <yt/yt/server/controller_agent/operation_controller.h>
+#include <yt/yt/server/controller_agent/controllers/job_memory.h>
 
 #include <yt/yt/ytlib/chunk_client/data_source.h>
 #include <yt/yt/ytlib/chunk_client/helpers.h>
@@ -521,7 +523,7 @@ void EnrichFromDockerImage(
         return layers;
     };
 
-    auto enrichFromDockerImage = [&] (TVolumePtr& rootVolume, bool isSidecar) {
+    auto enrichFromDockerImage = [&] (const TVolumePtr& rootVolume, bool isSidecar) {
         if (!isSidecar && spec->DockerImage) {
             NYT::NControllerAgent::NControllers::TDockerImageSpec dockerImage(*spec->DockerImage, config->DockerRegistry);
 
@@ -546,6 +548,7 @@ void EnrichFromDockerImage(
                         THROW_ERROR_EXCEPTION("Docker image %Qv sets an invalid environment variable %Qv", dockerImage.GetDockerImage(), key)
                             .With(ex);
                     }
+
                     // The image env is carried in its own channel so that the job proxy
                     // applies it verbatim, without $(...)-pattern substitution, as docker does.
                     // The image must not override the cluster-wide environment (e.g. HOME and TMPDIR pointing to the sandbox).
@@ -871,12 +874,6 @@ void ValidateAndEnrichVolumeSpec(TNonNullPtr<TUserJobSpec> spec)
         for (const auto& volumeMount : sidecar->SidecarVolumeMounts) {
             if (volumeMount->MountPath == "/") {
                 sidecarRootVolume = volumeMount->VolumeId;
-                auto& volume = spec->Volumes[volumeMount->VolumeId];
-                if (!volume->DiskRequest) {
-                    THROW_ERROR_EXCEPTION("Sidecar root volume must have \"disk_request\"")
-                        .With("volume_id", volumeMount->VolumeId)
-                        .With("volume", volume);
-                }
                 break;
             }
         }
@@ -938,36 +935,7 @@ void ValidateAndEnrichVolumeSpec(TNonNullPtr<TUserJobSpec> spec)
         spec->Volumes[std::move(nameForNewVolume)] = std::move(newVolume);
     }
 
-    i64 totalTmpfsSize = 0;
-    for (const auto& [_, volume] : spec->Volumes) {
-        if (!IsDiskRequestTmpfs(volume->DiskRequest)) {
-            continue;
-        }
-
-        totalTmpfsSize += (*volume->DiskRequest)->DiskSpace;
-    }
-
-    // Memory reserve should be greater than or equal to tmpfs_size (see YT-5518 for more details).
-    if (totalTmpfsSize > spec->MemoryLimit) {
-        THROW_ERROR_EXCEPTION("Total size of tmpfs volumes must be less than or equal to memory limit")
-            .With("tmpfs_size", totalTmpfsSize)
-            .With("memory_limit", spec->MemoryLimit);
-    }
-
-    if (spec->MemoryReserveFactor &&
-        (*spec->MemoryReserveFactor == 1.0 || !spec->IgnoreMemoryReserveFactorLessThanOne))
-    {
-        spec->UserJobMemoryDigestLowerBound = spec->UserJobMemoryDigestDefaultValue = *spec->MemoryReserveFactor;
-    }
-
-    auto memoryDigestLowerLimit = static_cast<double>(totalTmpfsSize) / spec->MemoryLimit;
-    spec->UserJobMemoryDigestDefaultValue = std::min(
-        1.0,
-        std::max(spec->UserJobMemoryDigestDefaultValue, memoryDigestLowerLimit));
-    spec->UserJobMemoryDigestLowerBound = std::min(
-        1.0,
-        std::max(spec->UserJobMemoryDigestLowerBound, memoryDigestLowerLimit));
-    spec->UserJobMemoryDigestDefaultValue = std::max(spec->UserJobMemoryDigestLowerBound, spec->UserJobMemoryDigestDefaultValue);
+    NControllers::ValidateUserJobTmpfsSize(*spec);
 
     if (!spec->DiskSpaceLimit && spec->InodeLimit) {
         THROW_ERROR_EXCEPTION("Option \"inode_limit\" can be specified only with \"disk_space_limit\"");
@@ -1067,9 +1035,10 @@ void ValidateAndEnrichVolumeSpec(TNonNullPtr<TUserJobSpec> spec)
     }
 
     int tmpfsVolumeIndex = 0;
+    THashSet<std::string_view> indexedTmpfsVolumeIds;
     for (const auto& jobVolumeMount : spec->JobVolumeMounts) {
         auto& volume = GetOrCrash(spec->Volumes, jobVolumeMount->VolumeId);
-        if (!IsDiskRequestTmpfs(volume->DiskRequest)) {
+        if (!IsDiskRequestTmpfs(volume->DiskRequest) || !indexedTmpfsVolumeIds.insert(jobVolumeMount->VolumeId).second) {
             continue;
         }
         // COMPAT (krasovav)
@@ -1087,7 +1056,7 @@ void ValidateAndEnrichVolumeSpec(TNonNullPtr<TUserJobSpec> spec)
         const auto& sidecar = GetOrCrash(spec->Sidecars, sidecarName);
         for (const auto& volumeMount : sidecar->SidecarVolumeMounts) {
             auto& volume = GetOrCrash(spec->Volumes, volumeMount->VolumeId);
-            if (!IsDiskRequestTmpfs(volume->DiskRequest) || volume->DiskRequest->GetConcrete<TTmpfsStorageRequest>()->TmpfsIndex) {
+            if (!IsDiskRequestTmpfs(volume->DiskRequest) || !indexedTmpfsVolumeIds.insert(volumeMount->VolumeId).second) {
                 continue;
             }
             // COMPAT (krasovav)
@@ -1132,6 +1101,7 @@ void ValidateAndEnrichVolumeSpec(
     TNonNullPtr<NScheduler::TUserJobSpec> providedSpec)
 {
     ValidateProvidedVolumeMountsSpec(providedSpec);
+
     // DockerImageEnvironment is derived from the docker image config during enrichment;
     // user-supplied entries would bypass environment name validation and, once
     // present, survive the emplace below and override the image values.

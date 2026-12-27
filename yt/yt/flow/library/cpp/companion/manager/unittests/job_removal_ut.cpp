@@ -7,7 +7,7 @@
 
 #include <yt/yt/flow/library/cpp/common/spec.h>
 
-#include <yt/yt/flow/library/cpp/misc/status_profiler.h>
+#include <yt/yt/flow/library/cpp/status_profiler/status_profiler.h>
 
 #include <yt/yt/core/concurrency/action_queue.h>
 #include <yt/yt/core/concurrency/scheduler_api.h>
@@ -191,7 +191,7 @@ class TRecordingProcessManager
     : public TProcessManagerBase
 {
 public:
-    explicit TRecordingProcessManager(const IInvokerPtr& invoker)
+    TRecordingProcessManager(const IInvokerPtr& invoker, TCompanionExecutionConfigPtr companionConfig)
         : TProcessManagerBase(
             invoker,
             /*companionClient*/ nullptr,
@@ -202,7 +202,8 @@ public:
             /*metricsCollectionInterval*/ TDuration::Hours(1),
             NLogging::TLogger("RecordingProcessManager"),
             NProfiling::TProfiler(),
-            CreateSyncStatusProfiler())
+            CreateSyncStatusProfiler(),
+            std::move(companionConfig))
     { }
 
     bool IsShutDown() const
@@ -255,7 +256,7 @@ public:
     //! Installs the process manager the destructor must shut down.
     TRecordingProcessManagerPtr AttachRecordingProcessManager()
     {
-        auto processManager = New<TRecordingProcessManager>(GetContext()->Invoker);
+        auto processManager = New<TRecordingProcessManager>(GetContext()->Invoker, CompanionConfig_);
         ProcessManager_ = processManager;
         return processManager;
     }

@@ -21,6 +21,8 @@
 
 #include <yt/yt/core/misc/aggregate_property.h>
 
+#include <yt/yt/core/phoenix/yson_decl.h>
+
 #include <library/cpp/yt/compact_containers/compact_vector.h>
 
 #include <library/cpp/yt/misc/property.h>
@@ -34,7 +36,11 @@ struct TDynamicTableLock
     NTransactionClient::TTimestamp Timestamp;
     int PendingTabletCount;
 
-    void Persist(const NCellMaster::TPersistenceContext& context);
+    using TSaveContext = NCellMaster::TSaveContext;
+    using TLoadContext = NCellMaster::TLoadContext;
+
+    PHOENIX_DECLARE_TYPE(TDynamicTableLock, 0x67842922);
+    PHOENIX_DECLARE_YSON_DUMPABLE_MIXIN(TDynamicTableLock);
 };
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -96,13 +102,15 @@ private:
 
         TDynamicTableAttributes();
 
-        void Save(NCellMaster::TSaveContext& context) const;
-        void Load(NCellMaster::TLoadContext& context);
-
         void CopyFrom(const TDynamicTableAttributes* other);
         void SerializeNode(NCypressServer::TSerializeNodeContext* context) const;
         void MaterializeNode(NCypressServer::TMaterializeNodeContext* context);
+
+        PHOENIX_DECLARE_TYPE(TDynamicTableAttributes, 0xad98b18d);
+        PHOENIX_DECLARE_YSON_DUMPABLE_MIXIN(TDynamicTableAttributes);
     };
+
+    friend void Serialize(const TDynamicTableAttributes& value, NYson::IYsonConsumer* consumer);
 
 public:
     DEFINE_CYPRESS_BUILTIN_VERSIONED_ATTRIBUTE(TTableNode, NTableClient::EOptimizeFor, OptimizeFor);
@@ -170,9 +178,6 @@ public:
 
     bool IsSorted() const override;
 
-    void Save(NCellMaster::TSaveContext& context) const override;
-    void Load(NCellMaster::TLoadContext& context) override;
-
     bool IsDynamic() const;
     bool IsQueue() const;
     bool IsTrackedQueueObject() const;
@@ -231,15 +236,23 @@ public:
     void ResetHunkStorage();
     NTabletServer::THunkStorageNode* GetHunkStorage() const;
 
+protected:
+    // NB: Disambiguate between TObject and TSchemafulNode aliases.
+    using TSaveContext = NCellMaster::TSaveContext;
+    using TLoadContext = NCellMaster::TLoadContext;
+
 private:
     NTransactionClient::TTimestamp CalculateRetainedTimestamp() const;
     NTransactionClient::TTimestamp CalculateUnflushedTimestamp(
         NTransactionClient::TTimestamp latestTimestamp) const;
+
+    PHOENIX_DECLARE_POLYMORPHIC_TYPE(TTableNode, 0x7fe36351);
+    PHOENIX_DECLARE_YSON_DUMPABLE_POLYMORPHIC_MIXIN(TTableNode);
 };
 
 DEFINE_MASTER_OBJECT_TYPE(TTableNode)
 // Think twice before increasing this.
-YT_STATIC_ASSERT_SIZEOF_SANITY(TTableNode, 648);
+YT_STATIC_ASSERT_SIZEOF_SANITY(TTableNode, 664);
 
 ////////////////////////////////////////////////////////////////////////////////
 

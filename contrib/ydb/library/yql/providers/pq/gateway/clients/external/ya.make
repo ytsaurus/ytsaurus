@@ -1,0 +1,16 @@
+LIBRARY()
+
+SRCS(
+    yql_pq_deferred_publish_client.cpp
+    yql_pq_federated_topic_client.cpp
+    yql_pq_topic_client.cpp
+)
+
+PEERDIR(
+    contrib/ydb/library/yql/providers/abstract
+    contrib/ydb/library/yql/providers/pq/gateway/abstract
+    contrib/ydb/library/yql/providers/pq/gateway/clients/message_stream
+    contrib/ydb/public/sdk/cpp/src/client/topic
+)
+
+END()

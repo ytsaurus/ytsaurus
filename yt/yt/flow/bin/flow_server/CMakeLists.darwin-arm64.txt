@@ -32,11 +32,12 @@ target_compile_options(flow_server PRIVATE
 target_link_libraries(flow_server PUBLIC
   contrib-libs-cxxsupp
   yutil
-  build-cow-on
+  build-cow-off
   library-cpp-companion
   library-cpp-computation
   flow-extensions-http
   flow-extensions-kafka
+  extensions-ydb-cpp
   cpp-connectors-queue
   cpp-connectors-random
   cpp-connectors-servicelog

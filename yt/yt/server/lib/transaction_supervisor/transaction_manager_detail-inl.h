@@ -139,8 +139,7 @@ void TTransactionManagerBase<TTransaction, TSaveContext, TLoadContext>::RunCommi
 template <class TTransaction, class TSaveContext, class TLoadContext>
 void TTransactionManagerBase<TTransaction, TSaveContext, TLoadContext>::RunAbortTransactionActions(
     TTransaction* transaction,
-    const TTransactionAbortOptions& options,
-    bool requireLegacyBehavior)
+    const TTransactionAbortOptions& options)
 {
     // See RunPrepareTransactionActions().
     if (transaction->Actions().empty()) {
@@ -149,7 +148,7 @@ void TTransactionManagerBase<TTransaction, TSaveContext, TLoadContext>::RunAbort
 
     TTransactionActionGuard transactionActionGuard;
 
-    auto runAbort = [&] (int index) {
+    for (int index = transaction->GetPreparedActionCount().value_or(0) - 1; index >= 0; --index) {
         auto& action = transaction->Actions()[index];
         try {
             auto it = ActionDescriptorMap_.find(action.Type);
@@ -169,21 +168,6 @@ void TTransactionManagerBase<TTransaction, TSaveContext, TLoadContext>::RunAbort
         // After transaction is finished its side effects should become
         // observable immediately.
         action.State.reset();
-    };
-
-    // COMPAT(kvk1920)
-    if (!transaction->GetPreparedActionCount().has_value() && requireLegacyBehavior) {
-        // Previous versions treated |nullopt| as "run all abort actions".The
-        // target state is to run nothing (i.e. |nullopt| is semantically equal
-        // to 0). This optional<int> should be just int but it cannot be just
-        // changed to int due to compatibility reasons.
-        for (int index = 0; index < std::ssize(transaction->Actions()); ++index) {
-            runAbort(index);
-        }
-    } else {
-        for (int index = transaction->GetPreparedActionCount().value_or(0) - 1; index >= 0; --index) {
-            runAbort(index);
-        }
     }
 }
 

@@ -886,7 +886,7 @@ private:
     int PeerId_;
     TCellDescriptor CellDescriptor_;
     // Can be accessed from any thread so is stored separately from CellDescriptor_.
-    TCellId CellId_;
+    const TCellId CellId_;
     int ConfigVersion_ = 0;
 
     const std::string CellBundleName_;

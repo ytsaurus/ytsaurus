@@ -3,6 +3,7 @@
 #include "environment/common/job_filesystem.h"
 
 #include "bootstrap.h"
+#include "helpers.h"
 #include "job_directory_manager.h"
 #include "job_environment.h"
 #include "private.h"
@@ -237,7 +238,7 @@ void TSlotLocation::OnDynamicConfigChanged(const TSlotManagerDynamicConfigPtr& c
     JobDirectoryManager_->OnDynamicConfigChanged(config->JobDirectoryManager);
 }
 
-TFuture<void> TSlotLocation::ValidateRootFS(const IVolumePtr& rootVolume) const
+TFuture<void> TSlotLocation::ValidateJobRootFS(const IVolumePtr& rootVolume) const
 {
     // We assume that dynamic linker resides in one of the following paths.
     static constexpr std::string_view ldLinuxPaths[] = {
@@ -502,16 +503,14 @@ TFuture<void> TSlotLocation::PrepareSandboxDirectories(
 void TSlotLocation::TakeIntoAccountNonRootVolumes(
     int slotIndex,
     const IVolumePtr& rootVolume,
-    const std::vector<TVolumeResultPtr>& volumeResults,
+    const std::vector<TBaseVolumeParamsPtr>& volumeParams,
     const std::vector<TVolumeMountPtr>& volumeMounts)
 {
     YT_TLOG_DEBUG("Taking into account non-root volumes")
         .With("SlotIndex", slotIndex)
-        .With("VolumeCount", volumeResults.size());
+        .With("VolumeCount", volumeParams.size());
 
-    auto guard = WriterGuard(SlotsLock_);
-
-    auto& nonRootVolumeRegistry = NonRootVolumeRegistryPerSlot_[slotIndex];
+    TNonRootVolumeRegistry nonRootVolumeRegistry;
 
     if (rootVolume) {
         nonRootVolumeRegistry.AddSandboxPath(TAbsoluteNormalizedPath(NFS::CombinePaths(
@@ -522,16 +521,16 @@ void TSlotLocation::TakeIntoAccountNonRootVolumes(
     // TODO(yuryalekseev): it should be in the else clause of the above if.
     nonRootVolumeRegistry.AddSandboxPath(TAbsoluteNormalizedPath(std::string(GetSandboxPath(slotIndex, ESandboxKind::User))));
 
-    for (const auto& volumeMount: volumeMounts) {
+    for (const auto& volumeMount : volumeMounts) {
         if (volumeMount->MountPath.Path() == "/") {
             continue;
         }
 
-        auto volumeIt = std::find_if(volumeResults.begin(), volumeResults.end(), [&volumeMount] (const auto& volume) {
+        auto volumeIt = std::find_if(volumeParams.begin(), volumeParams.end(), [&volumeMount] (const auto& volume) {
             return volumeMount->VolumeId == volume->VolumeId;
         });
 
-        if (volumeIt == volumeResults.end()) {
+        if (volumeIt == volumeParams.end()) {
             continue;
         }
         nonRootVolumeRegistry.AddVolumeInfo(TAbsoluteNormalizedPath(NFS::JoinPaths(GetSlotPath(slotIndex), volumeMount->MountPath.Path().string())), (*volumeIt)->VolumeType);
@@ -539,6 +538,9 @@ void TSlotLocation::TakeIntoAccountNonRootVolumes(
             nonRootVolumeRegistry.AddVolumeInfo(TAbsoluteNormalizedPath(NFS::JoinPaths(rootVolume->GetPath(), volumeMount->MountPath.Path().string())), (*volumeIt)->VolumeType);
         }
     }
+
+    auto guard = WriterGuard(SlotsLock_);
+    NonRootVolumeRegistryPerSlot_[slotIndex] = std::move(nonRootVolumeRegistry);
 }
 
 TFuture<void> TSlotLocation::DoMakeSandboxFile(
@@ -863,10 +865,11 @@ TFuture<void> TSlotLocation::MakeConfig(int slotIndex, INodePtr config)
 
         try {
             TFile file(proxyConfigPath, CreateAlways | WrOnly | Seq | CloseOnExec);
-            TUnbufferedFileOutput output(file);
-            TYsonWriter writer(&output, EYsonFormat::Pretty);
+            TFileOutput output(file);
+            TBufferedYsonWriter writer(&output, EYsonFormat::Pretty);
             Serialize(config, &writer);
             writer.Flush();
+            output.Finish();
         } catch (const std::exception& ex) {
             // Job will be aborted.
             auto error = TError(
@@ -1250,10 +1253,6 @@ void TSlotLocation::UpdateDiskResources()
 
     YT_TLOG_DEBUG("Updating disk resources");
 
-    auto getEffectiveDiskSpaceLimit = [] (const TUserSandboxOptions& sandboxOptions) {
-        return sandboxOptions.RootVolumeParams ? sandboxOptions.RootVolumeParams->Size : sandboxOptions.DiskSpaceLimit;
-    };
-
     try {
         auto locationStatistics = GetDiskSpaceStatistics(Config_->Path);
         i64 diskLimit = locationStatistics.TotalSpace;
@@ -1304,7 +1303,7 @@ void TSlotLocation::UpdateDiskResources()
                 return;
             }
 
-            std::optional<i64> diskSpaceLimit = getEffectiveDiskSpaceLimit(sandboxOptions);
+            auto diskSpaceLimit = ComputeTotalDiskSpaceLimit(sandboxOptions);
 
             diskStatisticsPerSlot.insert(std::pair(
                 slotIndex,
@@ -1354,12 +1353,8 @@ void TSlotLocation::UpdateDiskResources()
             for (auto& [slotIndex, reservedDiskSpace] : ReservedDiskSpacePerSlot_) {
                 auto it = sandboxOptionsPerSlot.find(slotIndex);
                 if (it != sandboxOptionsPerSlot.end()) {
-                    const auto& sandboxOptions = it->second;
-                    std::optional<i64> diskSpaceLimit = getEffectiveDiskSpaceLimit(sandboxOptions);
-                    if (!diskSpaceLimit) {
-                        reservedDiskSpace = GetOrCrash(diskStatisticsPerSlot, slotIndex).Usage;
-                    }
-                    // Otherwise reserved disk space is same as disk space limit of slot.
+                    const auto& diskStatistics = GetOrCrash(diskStatisticsPerSlot, slotIndex);
+                    reservedDiskSpace = diskStatistics.Limit.value_or(diskStatistics.Usage);
                 } else {
                     diskUsage += reservedDiskSpace;
                 }
@@ -1602,9 +1597,9 @@ TRootDirectoryConfigPtr TSlotLocation::CreateDefaultRootDirectoryConfig(
         /*removeIfExists*/ false));
 
     // Create directory that porto uses to create volumes and import layers inside container.
-    // Do not remove it during slot root directory rebuild: reusable root volumes may be
-    // stored there for the whole allocation lifetime. User-imported Porto resources are
-    // cleaned explicitly before regular volume removal.
+    // Do not remove it during slot root directory rebuild: reusable root and non-root
+    // volumes may be stored there for the whole allocation lifetime. User-imported Porto
+    // resources are cleaned explicitly before regular volume removal.
     config->Directories.push_back(getDirectory(
         GetSandboxPath(slotIndex, ESandboxKind::PortoPlace),
         uid,

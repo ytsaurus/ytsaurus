@@ -24,6 +24,9 @@
 #include <library/cpp/yson/node/node_io.h>
 #include <library/cpp/yson/node/node_builder.h>
 
+#include <algorithm>
+#include <iterator>
+
 namespace NYT::NSequoiaReconstructor {
 
 using namespace NYson;
@@ -42,7 +45,7 @@ public:
     explicit TFileWriter(TFileOutputConfigPtr config)
         : FileToWrite_(config->FileName, EOpenModeFlag::CreateNew | EOpenModeFlag::WrOnly | EOpenModeFlag::ARW)
         , OutputFile_(FileToWrite_)
-        , Output_(std::make_unique<TYsonWriter>(
+        , Output_(std::make_unique<TBufferedYsonWriter>(
             &OutputFile_,
             config->TextYsonOutputFormat ? EYsonFormat::Text : EYsonFormat::Binary,
             EYsonType::Node))
@@ -53,6 +56,7 @@ public:
     ~TFileWriter() override
     {
         Output_->OnEndList();
+        Output_->Flush();
     }
 
     void Consume(const TRecord& record) override
@@ -77,7 +81,7 @@ public:
 private:
     TFile FileToWrite_;
     TFileOutput OutputFile_;
-    const std::unique_ptr<TYsonWriter> Output_;
+    const std::unique_ptr<TBufferedYsonWriter> Output_;
 };
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -215,6 +219,11 @@ TRecordsConsumer CreateMapperRecordsConsumer(TYtMapJobConfigPtr config, TTableWr
     TRecordsConsumer recordsConsumer;
 
     for (const auto& [tableType, tableIndex] : config->TableIndexes) {
+        // The mapper writes queue deltas directly from the persisted queue.
+        if (std::ranges::find(QueueDeltaTables, tableType, &TQueueDeltaTable::Output) != std::end(QueueDeltaTables)) {
+            continue;
+        }
+
         switch (tableType) {
             case EOutputTableType::NodeIdToPath:
                 recordsConsumer.NodeIdToPath = std::make_unique<TTableRecordWriter<NRecords::TNodeIdToPath>>(tableWriter, tableIndex);

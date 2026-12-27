@@ -11,6 +11,7 @@ SRCS(
 PEERDIR(
     yt/yt/core
     yt/yt/library/program
+    yt/yt/library/log_parser
     yt/yt/tools/trigrep/lib
     library/cpp/getopt
 )

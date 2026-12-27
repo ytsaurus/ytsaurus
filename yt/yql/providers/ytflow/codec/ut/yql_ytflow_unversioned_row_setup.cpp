@@ -47,9 +47,10 @@ void TUnversionedRowSetup::SetCompositeValue(
     TProduceCallback&& callback
 ) {
     auto stream = TStringStream();
-    auto writer = NYT::NYson::TYsonWriter(&stream);
+    auto writer = NYT::NYson::TBufferedYsonWriter(&stream);
 
     callback(NYT::NYTree::BuildYsonFluently(&writer));
+    writer.Flush();
 
     auto columnIndex = YtSchema->GetColumnIndex(name);
     mutableUnversionedRow[columnIndex] = RowBuffer->CaptureValue(

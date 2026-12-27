@@ -774,19 +774,25 @@ public:
     TFuture<void> ValidateOperationPoolPermissions(
         const IOperation* operation,
         const std::string& user,
-        EPermissionSet permissions) override
+        EPermissionSet permissions,
+        const TPoolPermissionValidationFilter& filter) override
     {
         auto operationId = operation->GetId();
 
         std::vector<TFuture<void>> futures;
         const auto& state = GetOperationState(operationId);
         for (const auto& [treeId, poolName] : state->TreeIdToPoolNameMap()) {
-            if (auto tree = GetTree(treeId)) {
+            if (auto tree = GetTree(treeId); filter.Matches(tree)) {
                 futures.push_back(tree->ValidateOperationPoolPermissions(
                     operationId,
                     user,
                     permissions));
             }
+        }
+
+        if (futures.empty()) {
+            return MakeFuture(TError("No operation pool trees are eligible for permission validation")
+                .With("operation_id", operationId));
         }
 
         return AllSucceeded(futures);
@@ -1219,6 +1225,7 @@ public:
                     UnregisterNodeInTree(tree, nodeId);
                 } else {
                     NodeIdsWithoutTree_.erase(nodeId);
+                    ProcessNodesWithoutPoolTreeAlert();
                 }
 
                 EraseOrCrash(NodeAddresses_, nodeAddress);
@@ -1261,7 +1268,11 @@ public:
         if (alert.IsOK()) {
             alerts.erase(treeId);
         } else {
-            alerts[treeId] = alert;
+            auto [it, inserted] = alerts.try_emplace(treeId);
+            if (inserted) {
+                it->second.FirstOccurrenceTime = TInstant::Now();
+            }
+            it->second.Error = alert;
         }
     }
 
@@ -1269,23 +1280,27 @@ public:
     {
         YT_ASSERT_INVOKERS_AFFINITY(FeasibleInvokers_);
 
+        auto now = TInstant::Now();
         for (const auto& [alertType, alertMessage] : GetSchedulerTreeAlertDescriptors()) {
             const auto& treeAlerts = TreeAlerts_[alertType];
-            if (treeAlerts.empty()) {
-                Host_->SetSchedulerAlert(alertType, TError());
-                continue;
-            }
-
             std::vector<TError> alerts;
             for (const auto& [treeId, alert] : treeAlerts) {
-                alerts.push_back(alert
+                if (alertType == ESchedulerAlertType::StaticPoolTreeConfigMismatch &&
+                    now < alert.FirstOccurrenceTime + Config_->StaticPoolTreeConfigMismatchAlertGracePeriod)
+                {
+                    continue;
+                }
+
+                alerts.push_back(alert.Error
                     .With("tree_id", treeId));
             }
 
             Host_->SetSchedulerAlert(
                 alertType,
-                TError(TRuntimeFormat(alertMessage))
-                    .With(std::move(alerts)));
+                alerts.empty()
+                    ? TError()
+                    : TError(TRuntimeFormat(alertMessage))
+                        .With(std::move(alerts)));
         }
     }
 
@@ -1588,6 +1603,12 @@ private:
     class TPoolTreeService;
     friend class TPoolTreeService;
 
+    struct TTreeAlert
+    {
+        TError Error;
+        TInstant FirstOccurrenceTime;
+    };
+
     // Thread affinity: Control.
     TStrategyConfigPtr Config_;
     // Thread affinity: any.
@@ -1647,7 +1668,7 @@ private:
     TYsonString LastPoolTreesYson_;
     TYsonString LastTemplatePoolTreeConfigMapYson_;
 
-    TEnumIndexedArray<ESchedulerAlertType, THashMap<std::string, TError>> TreeAlerts_;
+    TEnumIndexedArray<ESchedulerAlertType, THashMap<std::string, TTreeAlert>> TreeAlerts_;
 
     bool Connected_ = false;
 

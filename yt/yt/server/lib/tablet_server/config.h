@@ -2,13 +2,15 @@
 
 #include "public.h"
 
-#include <yt/yt/server/lib/tablet_node/config.h>
-
 #include <yt/yt/server/lib/hive/config.h>
+
+#include <yt/yt/server/lib/tablet_node/config.h>
 
 #include <yt/yt/core/misc/cache_config.h>
 
 #include <yt/yt/core/ytree/yson_struct.h>
+
+#include <yt/yt/library/profiling/solomon/config.h>
 
 namespace NYT::NTabletServer {
 
@@ -44,6 +46,8 @@ struct TDynamicReplicatedTableTrackerConfig
     i64 MaxActionQueueSize;
 
     TDuration ClientExpirationTime;
+
+    NProfiling::TSolomonExporterDynamicConfigPtr SolomonExporter;
 
     REGISTER_YSON_STRUCT(TDynamicReplicatedTableTrackerConfig);
 

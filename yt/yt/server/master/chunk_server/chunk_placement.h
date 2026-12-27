@@ -15,7 +15,6 @@
 
 #include <yt/yt/core/misc/fenwick_tree.h>
 
-#include <array>
 #include <optional>
 
 namespace NYT::NChunkServer {
@@ -51,6 +50,7 @@ public:
     void OnNodeDisposed(TNode* node);
 
     void OnDataCenterChanged(NNodeTrackerServer::TDataCenter* dataCenter);
+    void OnMediumCreated(TDomesticMedium* medium);
     void OnMediumChanged();
 
     bool IsDataCenterFeasible(const NNodeTrackerServer::TDataCenter* dataCenter, int mediumIndex) const;
@@ -125,7 +125,7 @@ private:
     public:
         friend class TAllocationSession;
 
-        void InsertNodeOrCrash(TNodeId nodeId, double weight, double loadFactor);
+        void InsertNodeOrCrash(TNodeId nodeId, double unscaledWeight, double loadFactor);
 
         // NB: This may change the order of the elements in NodeDescriptors_!
         void RemoveNode(TNodeId nodeId);
@@ -137,22 +137,24 @@ private:
         TAllocationSession StartAllocationSession(int nodesToCheckBeforeGivingUpOnWriteTargetAllocation);
 
     private:
+        static constexpr i64 WeightMultiplier_ = 100'000;
+
         struct TNodeDescriptor
         {
             TNodeId NodeId;
-            double Weight = 0.0;
+            i64 Weight = 0;
             double LoadFactor = 0.0;
         };
 
-        TNodeId GetNode(double weight) const;
-        double GetLeftBound(TNodeId nodeId) const;
-        double GetWeight(TNodeId nodeId) const;
+        TNodeId GetNode(i64 weight) const;
+        i64 GetLeftBound(TNodeId nodeId) const;
+        i64 GetWeight(TNodeId nodeId) const;
         double GetLoadFactor(TNodeId nodeId) const;
 
         std::vector<TNodeDescriptor> NodeDescriptors_;
         THashMap<TNodeId, i64> NodeToIndex_;
-        TFenwickTree<double> WeightedNodes_;
-        double TotalSumOfWeights_ = 0.0;
+        TFenwickTree<i64> WeightedNodes_;
+        i64 TotalSumOfWeights_ = 0;
     };
 
     // Allocation session picks random node using the power of two choices
@@ -176,22 +178,22 @@ private:
         struct TRemovedNodeDescriptor
         {
             TNodeId NodeId;
-            double LeftBound = 0.0;
-            double Weight = 0.0;
+            i64 LeftBound = 0;
+            i64 Weight = 0;
 
             bool operator==(const TRemovedNodeDescriptor& other) const = default;
         };
 
         TAllocationSession(
             TWeightedRandomNodeChooser* weightedRandomNodeChooser,
-            double totalSumOfWeights,
+            i64 totalSumOfWeights,
             int nodesToCheckBeforeGivingUpOnWriteTargetAllocation);
 
         TNodeId PickOneNode();
 
         TWeightedRandomNodeChooser* WeightedRandomNodeChooser_;
         std::list<TRemovedNodeDescriptor> RemovedNodes_;
-        double RemainingSumOfWeights_ = 0.0;
+        i64 RemainingSumOfWeights_ = 0;
         int NodesToCheckBeforeFailing_ = 0;
         int NodesChecked_ = 0;
     };
@@ -222,7 +224,7 @@ private:
     THashSet<const NNodeTrackerServer::TDataCenter*> BannedStorageDataCenters_;
     THashSet<const NNodeTrackerServer::TDataCenter*> TemporarilyUnavailableStorageDataCenters_;
     THashSet<const NNodeTrackerServer::TDataCenter*> FaultyStorageDataCenters_;
-    std::array<THashSet<const NNodeTrackerServer::TDataCenter*>, NChunkClient::MaxMediumCount> PerMediumAliveStorageDataCenters_;
+    TMediumMap<THashSet<const NNodeTrackerServer::TDataCenter*>> PerMediumAliveStorageDataCenters_;
     std::vector<TError> DataCenterSetErrors_;
     std::vector<TError> DataCenterFaultErrors_;
 
@@ -278,6 +280,7 @@ private:
         bool enableHostAwareness);
     bool IsValidWriteTargetCore(TNode* node, const TDomesticMedium* medium);
 
+    int GetAliveStorageDataCenterCount(int mediumIndex) const;
     const THashSet<std::string>& GetStorageDataCenterNames(int mediumIndex) const;
     const THashSet<std::string>& GetBannedStorageDataCenterNames(int mediumIndex) const;
     THashSet<std::string> GetAllStorageDataCenterNames() const;
@@ -297,6 +300,7 @@ private:
     const TDynamicChunkManagerConfigPtr& GetDynamicConfig() const;
     bool IsConsistentChunkPlacementEnabled() const;
 
+    THashSet<const NNodeTrackerServer::TDataCenter*> ComputeAliveStorageDataCenters(int mediumIndex) const;
     void RecomputeDataCenterSets();
 
     TError ComputeDataCenterFaultiness(

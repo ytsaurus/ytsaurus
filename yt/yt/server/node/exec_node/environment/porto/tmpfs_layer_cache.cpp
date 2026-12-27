@@ -145,7 +145,6 @@ TFuture<void> TTmpfsLayerCache::Initialize()
         locationConfig->LowWatermark = 0;
         locationConfig->MinDiskSpace = 0;
         locationConfig->Path = path;
-        locationConfig->LocationIsAbsolute = false;
         locationConfig->ResidesOnTmpfs = true;
 
         TmpfsLocation_ = New<TLayerLocation>(

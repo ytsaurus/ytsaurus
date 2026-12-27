@@ -622,8 +622,7 @@ private:
             return;
         }
 
-        auto message = std::move(*StackSizeError_);
-        StackSizeError_.reset();
+        auto message = std::exchange(*StackSizeError_, {});
 
         THROW_ERROR_EXCEPTION(
             "JIT-compiled function stack frame exceeds the limit of %v bytes",
@@ -752,11 +751,11 @@ TCGModulePtr TCGModule::Create(
     std::optional<int> maxStackFrameSize)
 {
     return New<TCGModule>(std::make_unique<TImpl>(
-        routineRegistry,
-        backend,
-        optimizationLevel,
-        moduleName,
-        maxStackFrameSize));
+            routineRegistry,
+            backend,
+            optimizationLevel,
+            moduleName,
+            maxStackFrameSize));
 }
 
 TCGModule::TCGModule(std::unique_ptr<TImpl> impl)

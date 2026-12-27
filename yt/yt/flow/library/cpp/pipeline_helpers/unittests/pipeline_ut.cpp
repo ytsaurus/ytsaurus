@@ -111,6 +111,67 @@ TEST(TRunPipelineTest, FailsOnceTheVanillaOperationIsTerminal)
         "Vanilla operation 1-2-3-4 is failed");
 }
 
+TEST(TRunPipelineTest, AllowsSpecUpdateWithoutStopOnlyForPause)
+{
+    for (auto [graceful, supported] : {std::pair(true, true), std::pair(false, true), std::pair(true, false), std::pair(false, false)}) {
+        SCOPED_TRACE(Format("Graceful: %v, Supported: %v", graceful, supported));
+
+        auto client = New<StrictMock<TMockClient>>();
+        auto connection = New<StrictMock<TMockConnection>>();
+        const std::optional<std::string> clusterName = "primary";
+        EXPECT_CALL(*connection, GetClusterName())
+            .WillRepeatedly(ReturnRef(clusterName));
+        EXPECT_CALL(*client, GetConnection())
+            .WillRepeatedly(Return(connection));
+        EXPECT_CALL(*client, NodeExists("//tmp/pipeline", _))
+            .WillRepeatedly(Return(MakeFuture(true)));
+        EXPECT_CALL(*client, GetTabletInfos(_, _, _))
+            .WillOnce(Return(MakeFuture(std::vector<TTabletInfo>{TTabletInfo{}})));
+
+        // The pipeline is already in the state the runner would bring it to.
+        InSequence sequence;
+        EXPECT_CALL(*client, FlowExecute("//tmp/pipeline", "get-pipeline-state", _, _))
+            .WillOnce(Return(MakePipelineStateResult(graceful ? EPipelineState::Stopped : EPipelineState::Paused)));
+        // A controller that predates the new option either lacks get-supported-features or does not
+        // advertise the option; the unsupported case models the former.
+        EXPECT_CALL(*client, FlowExecute("//tmp/pipeline", "get-supported-features", _, _))
+            .WillOnce(Return(supported
+                    ? MakeFuture(TFlowExecuteResult{
+                          .Result = NYson::ConvertToYsonString(std::vector<std::string>{"dynamic_spec_patches", "spec_update_without_stop"}),
+                      })
+                    : MakeFuture<TFlowExecuteResult>(TError("Unknown command \"get-supported-features\""))));
+        EXPECT_CALL(*client, FlowExecute("//tmp/pipeline", "set-pipeline-specs", _, _))
+            .WillOnce([graceful, supported] (const auto& /*path*/, const auto& /*command*/, const NYson::TYsonString& argument, const auto& /*options*/) {
+                auto node = NYTree::ConvertToNode(argument)->AsMap();
+                // The legacy option is always sent: the argument is serialized as a whole.
+                EXPECT_EQ(node->GetChildValueOrThrow<bool>("allow_spec_update_on_pause"), !graceful && !supported);
+                auto withoutStop = node->FindChild("allow_spec_update_without_stop");
+                EXPECT_EQ(withoutStop && withoutStop->GetValue<bool>(), !graceful && supported);
+                // An older controller rejects the new option even when it is false.
+                EXPECT_TRUE(supported || !withoutStop);
+                return MakeFuture(TFlowExecuteResult{
+                    .Result = NYson::ConvertToYsonString(TSetPipelineSpecsResult()),
+                });
+            });
+        EXPECT_CALL(*client, FlowExecute("//tmp/pipeline", "set-target-pipeline-state", _, _))
+            .WillOnce(Return(MakeFuture(TFlowExecuteResult{
+                .Result = NYson::ConvertToYsonString(TSetTargetPipelineStateResult()),
+            })));
+        EXPECT_CALL(*client, FlowExecute("//tmp/pipeline", "get-pipeline-state", _, _))
+            .WillOnce(Return(MakePipelineStateResult(EPipelineState::Working)));
+
+        RunPipeline(
+            Target(client),
+            "//tmp/pipeline",
+            New<TPipelineSpec>(),
+            New<TDynamicPipelineSpec>(),
+            /*setFlowCoreTarget*/ false,
+            graceful,
+            TDuration::Hours(1),
+            /*enablePipelineStopOrPause*/ true);
+    }
+}
+
 TEST(TWaitPipelineTest, KeepsWaitingWhenTheVanillaOperationLookupFails)
 {
     auto client = New<StrictMock<TMockClient>>();

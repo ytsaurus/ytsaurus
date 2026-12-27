@@ -5,7 +5,27 @@ from yt_commands import (
     create, exists, get, read_table, write_table,
     merge, map, reduce, join_reduce, map_reduce, sorted_dicts)
 
+from yt_helpers import skip_if_component_old
+
 import pytest
+
+
+def _slow_cat(slow_delay, fast_delay, *, job_id_env="YT_JOB_INDEX"):
+    # Large rows keep the job proxy from buffering all input. Bash's read would read them one byte at a time.
+    return f"""
+python3 -c '
+import os
+import sys
+import time
+
+delay = {slow_delay} if os.environ["{job_id_env}"] == "0" else {fast_delay}
+for row in sys.stdin.buffer:
+    if delay:
+        time.sleep(delay)
+    sys.stdout.buffer.write(row)
+    sys.stdout.buffer.flush()
+'
+"""
 
 
 class TestJobSplitter(YTEnvSetup):
@@ -100,16 +120,11 @@ class TestJobSplitter(YTEnvSetup):
         create("table", output)
 
         command = with_breakpoint(
-            """
+            f"""
 if [ "$YT_JOB_INDEX" == 0 ]; then
     BREAKPOINT
 fi
-while read ROW; do
-    if [ "$YT_JOB_INDEX" == 0 ]; then
-        sleep 3
-    fi
-    echo "$ROW"
-done
+{_slow_cat(slow_delay=3, fast_delay=0)}
 """
         )
 
@@ -142,9 +157,10 @@ done
         assert completed["total"] >= 6
         assert interrupted["job_split"] >= 1
 
-    @authors("gritukan")
-    @pytest.mark.skip(reason="Job splitting + lost jobs = no way.")
+    @authors("gritukan", "pavook")
     def test_job_splitting(self):
+        skip_if_component_old(self.Env, (27, 1), "controller-agent")
+
         create("table", "//tmp/t_in")
         create("table", "//tmp/t_out")
         expected = []
@@ -153,36 +169,30 @@ done
             write_table("<append=%true>//tmp/t_in", row)
             expected.append({"a": str(i)})
 
-        slow_cat = """
-while read ROW; do
-    if [ "$YT_JOB_COOKIE" == 0 ]; then
-        sleep 5
-    else
-        sleep 0.1
-    fi
-    echo "$ROW"
-done
-"""
         op = map_reduce(
             in_="//tmp/t_in",
             out="//tmp/t_out",
-            mapper_command=slow_cat,
+            mapper_command=_slow_cat(slow_delay=5, fast_delay=0.1, job_id_env="YT_JOB_COOKIE"),
             reducer_command="cat",
             sort_by=["key"],
             spec={
                 "mapper": {"format": "dsv"},
                 "reducer": {"format": "dsv"},
-                "data_size_per_map_job": 14 * 1024 * 1024,
+                "enable_job_interrupts": True,
+                "enable_intermediate_output_recalculation": False,
+                "data_size_per_map_job": 10**9,
                 "partition_count": 2,
                 "map_job_io": {
                     "buffer_row_count": 1,
                 },
-            })
+            },
+        )
 
-        assert get(op.get_path() + "/controller_orchid/progress/tasks/0/task_name") == "partition_map(0)"
-
-        path = op.get_path() + "/controller_orchid/progress/tasks/0/job_counter/completed/interrupted/job_split"
-        assert get(path) == 1
+        tasks = get(op.get_path() + "/@progress/tasks")
+        assert tasks[0]["task_name"] == "partition_map(0)"
+        completed = tasks[0]["job_counter"]["completed"]
+        assert completed["interrupted"]["job_split"] >= 1
+        assert completed["non-interrupted"] >= 2
 
         assert sorted_dicts(read_table("//tmp/t_out{a}", verbose=False)) == sorted_dicts(expected)
 
@@ -196,26 +206,16 @@ done
             write_table("<append=%true>//tmp/t_in", row)
             expected.append({"a": str(i)})
 
-        mapper = """
-while read ROW; do
-    if [ "$YT_JOB_INDEX" == 0 ]; then
-        sleep 5
-    else
-        sleep 0.1
-    fi
-    echo "$ROW"
-done
-"""
         op = map_reduce(
             in_="//tmp/t_in",
             out="//tmp/t_out",
-            mapper_command=mapper,
+            mapper_command=_slow_cat(slow_delay=5, fast_delay=0.1),
             reducer_command="cat",
             sort_by=["a"],
             spec={
                 "mapper": {"format": "dsv"},
                 "reducer": {"format": "dsv"},
-                "data_size_per_map_job": 14 * 1024 * 1024,
+                "map_job_count": 1,
                 "partition_count": 2,
                 "enable_job_splitting": False,
                 "reduce_job_io": {
@@ -243,23 +243,12 @@ done
         output = "//tmp/output"
         create("table", output)
 
-        command = """
-while read ROW; do
-    if [ "$YT_JOB_INDEX" == 0 ]; then
-        sleep 10
-    else
-        sleep 0.1
-    fi
-    echo "$ROW"
-done
-"""
-
         op = map(
             ordered=ordered,
             track=False,
             in_=input_,
             out=output,
-            command=command,
+            command=_slow_cat(slow_delay=10, fast_delay=0.1),
             spec={
                 "mapper": {
                     "format": "dsv",
@@ -383,6 +372,7 @@ done
     @authors("klyachin")
     @pytest.mark.parametrize("sort_order", ["ascending", "descending"])
     def test_reduce_job_splitter(self, sort_order):
+        row_size = 1024
         create("table", "//tmp/in_1")
         for j in range(5):
             x = j if sort_order == "ascending" else 4 - j
@@ -390,7 +380,7 @@ done
                 {
                     "key": "%08d" % (x * 4 + i),
                     "value": "(t_1)",
-                    "data": "a" * (1024 * 1024),
+                    "data": "a" * row_size,
                 }
                 for i in range(4)
             ]
@@ -448,13 +438,17 @@ done
                 "reducer": {
                     "format": "dsv",
                 },
-                "data_size_per_job": 21 * 1024 * 1024,
+                "data_size_per_job": 21 * row_size,
                 "max_failed_job_count": 1,
                 "job_io": {
+                    # Keep small rows available for interruption instead of buffering all input.
+                    "testing_options": {"pipe_delay": 200},
                     "buffer_row_count": 1,
                 },
                 "job_splitter": {
                     "enable_job_speculation": False,
+                    "exec_to_prepare_time_ratio": 0,
+                    "min_job_time": 1000,
                 },
             },
         )

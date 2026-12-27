@@ -16,6 +16,8 @@ using namespace NYT::NFlow::NStateJoinerTest;
 // `computation_class_name` and names the function via `processing_function`.
 YT_FLOW_DEFINE_PROCESS_FUNCTION(TAccumulatorFunction);
 YT_FLOW_DEFINE_PROCESS_FUNCTION(TJoinerFunction);
+YT_FLOW_DEFINE_PROCESS_FUNCTION(TProfileKeeperFunction);
+YT_FLOW_DEFINE_PROCESS_FUNCTION(TActiveProfileJoinerFunction);
 
 ////////////////////////////////////////////////////////////////////////////////
 

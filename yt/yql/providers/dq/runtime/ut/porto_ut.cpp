@@ -1,5 +1,8 @@
 #include <yt/yql/providers/dq/runtime/file_cache.h>
+#include <yt/yql/providers/dq/runtime/pipe_factory_options.h>
 #include <yt/yql/providers/dq/runtime/porto.h>
+
+#include <library/cpp/protobuf/util/pb_io.h>
 
 #include <library/cpp/testing/unittest/registar.h>
 
@@ -148,6 +151,27 @@ void CheckFailedPoolStart(bool initialWarmup, bool useOldApi = false, bool shutd
 } // namespace
 
 Y_UNIT_TEST_SUITE(TTaskRunnerPortoTest) {
+    Y_UNIT_TEST(WorkerBackendTextCarriesProportionalOptionsIndependentlyOfPorto) {
+        using TBackend = NProto::TDqConfig::TYtBackend;
+        const auto defaults = MakePipeFactoryOptions(TBackend{});
+        UNIT_ASSERT(!defaults.EnableProportionalRunnerPool);
+        UNIT_ASSERT_VALUES_EQUAL(defaults.ProportionalRunnerPoolWindowSize, 500);
+
+        for (bool enablePorto : {false, true}) {
+            TBackend backend;
+            if (enablePorto) {
+                backend.SetEnablePorto("isolate");
+            }
+            backend.SetEnableProportionalRunnerPool(true);
+            backend.SetProportionalRunnerPoolWindowSize(6);
+            const auto parsed = ParseTextFormatFromString<TBackend>(
+                SerializeToTextFormatString(backend), EParseFromTextFormatOption::AllowUnknownField);
+            const auto options = MakePipeFactoryOptions(parsed);
+            UNIT_ASSERT(options.EnableProportionalRunnerPool);
+            UNIT_ASSERT_VALUES_EQUAL(options.ProportionalRunnerPoolWindowSize, 6);
+        }
+    }
+
     Y_UNIT_TEST(DisabledPortoDoesNotTouchFilesystemOrStartPorto) {
         for (bool withPortoLayer : {false, true}) {
             for (bool withOperationLayer : {false, true}) {
@@ -173,7 +197,7 @@ Y_UNIT_TEST_SUITE(TTaskRunnerPortoTest) {
         }
     }
 
-    void CheckJobRoot(bool failHardLink) {
+    void CheckJobRoot(bool failHardLink, bool explicitJobRoot = false) {
         TTempDir root;
         const auto previousDirectory = NFs::CurrentWorkingDirectory();
         Y_DEFER { NFs::SetCurrentWorkingDirectory(previousDirectory); };
@@ -190,8 +214,11 @@ Y_UNIT_TEST_SUITE(TTaskRunnerPortoTest) {
         NProto::TDqConfig::TYtBackend config;
         config.SetEnablePorto("isolate");
         config.SetEnablePortoAnonLimitRaiseBeforeDestroy(false);
-        config.AddOperationLayer("//not-in-sandbox/layer.tar");
+        if (!explicitJobRoot) {
+            config.AddOperationLayer("//not-in-sandbox/layer.tar");
+        }
         NTaskRunnerProxy::TPipeFactoryOptions options;
+        options.UseJobRoot = explicitJobRoot;
         options.FileCache = new TFileCache(cacheDir, 1_MB);
         if (failHardLink) {
             NFs::MakeDirectory(cacheDir + "/Slot-1");
@@ -239,6 +266,10 @@ Y_UNIT_TEST_SUITE(TTaskRunnerPortoTest) {
 
     Y_UNIT_TEST(JobRootBindsExecutableWhenHardLinkFails) {
         CheckJobRoot(true);
+    }
+
+    Y_UNIT_TEST(ExplicitJobRootDoesNotRequireBackendOperationLayers) {
+        CheckJobRoot(false, true);
     }
 
     Y_UNIT_TEST(JobRootPreparationFailureDoesNotLeakPipes) {
@@ -317,6 +348,7 @@ Y_UNIT_TEST_SUITE(TTaskRunnerPortoTest) {
                 "if [ \"$1\" = exec ]; then\n"
                 "    printf '%s\\n' \"$@\" > \"$0.exec\"\n"
                 "    : > \"$0.executed\"\n"
+                "    exec /bin/cat >/dev/null\n"
                 "fi\n");
             TShellCommandOptions commandOptions;
             commandOptions.SetUseShell(false);
@@ -337,6 +369,7 @@ Y_UNIT_TEST_SUITE(TTaskRunnerPortoTest) {
             setting->SetValue("42");
             NTaskRunnerProxy::TPipeFactoryOptions options;
             options.FileCache = new TFileCache(cacheDir + "/cache", 1_MB);
+            options.UseJobRoot = true;
 
             const auto guardFile = PrepareTaskRunnerPorto(config, cacheDir, &options);
             UNIT_ASSERT_VALUES_EQUAL(guardFile, options.PortoCtlPath);
@@ -357,6 +390,11 @@ Y_UNIT_TEST_SUITE(TTaskRunnerPortoTest) {
             UNIT_ASSERT_C(args.Contains("bind=" + cacheDir + "/cache/Slot-1 mnt/work rw;"
                 + cacheDir + "/cache/Slot-1 usr/local/bin ro;TmpDirSlot-1 /tmp rw;\n"), args);
             UNIT_ASSERT_C(!args.Contains("\nroot=/\n"), args);
+
+            // A builtin may share its parent with unrelated files. Both strategies bind only its slot.
+            UNIT_ASSERT(NFs::Remove(guardFile + ".executed"));
+            options.EnableProportionalRunnerPool = true;
+            UNIT_ASSERT_VALUES_EQUAL(RunPortoTaskRunner(options, guardFile), args);
         }
     }
 

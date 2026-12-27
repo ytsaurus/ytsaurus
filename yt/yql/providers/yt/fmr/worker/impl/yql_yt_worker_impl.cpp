@@ -4,6 +4,7 @@
 #include <queue>
 #include <thread>
 #include <util/system/condvar.h>
+#include <util/system/event.h>
 #include <util/system/mutex.h>
 #include <util/system/rusage.h>
 #include <yql/essentials/utils/log/log.h>
@@ -127,7 +128,7 @@ public:
         TimeToSleepBetweenRequests_(settings.TimeToSleepBetweenRequests),
         MemoryLimitBytes_(settings.MemoryLimitBytes),
         HeartbeatLoopNotifier_(MakeIntrusive<THeartbeatLoopNotifier>()),
-        TaskProcessingLoopNotifier_(MakeIntrusive<THeartbeatLoopNotifier>())
+        TaskProcessingLoopNotifier_(std::make_shared<TAutoEvent>())
 {
     YQL_ENSURE(Coordinator_ && RandomProvider_ && JobPreparer_);
     GenerateVolatileId();
@@ -381,9 +382,7 @@ public:
                 } catch (...) {
                     YQL_CLOG(ERROR, FastMapReduce) << "Error in task processing thread: " << CurrentExceptionMessage();
                 }
-                with_lock(TaskProcessingLoopNotifier_->Mutex) {
-                    TaskProcessingLoopNotifier_->CondVar.WaitI(TaskProcessingLoopNotifier_->Mutex);
-                }
+                TaskProcessingLoopNotifier_->WaitI();
             }
         };
 
@@ -512,7 +511,7 @@ private:
     const TDuration TimeToSleepBetweenRequests_;
     const ui64 MemoryLimitBytes_;
     TIntrusivePtr<THeartbeatLoopNotifier> HeartbeatLoopNotifier_;
-    TIntrusivePtr<THeartbeatLoopNotifier> TaskProcessingLoopNotifier_;
+    std::shared_ptr<TAutoEvent> TaskProcessingLoopNotifier_;
 };
 
 } // namespace

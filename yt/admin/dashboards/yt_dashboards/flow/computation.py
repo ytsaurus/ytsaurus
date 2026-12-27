@@ -115,6 +115,32 @@ class ComputationCellGenerator:
                 .unit("UNIT_SECONDS")
                 .stack(False))
 
+    def add_epoch_duration_difference_cell(self, row, backend):
+        difference = (MonitoringExpr(FlowController("yt.flow.controller.computations.partition_epoch_duration.max")) -
+            MonitoringExpr(FlowController("yt.flow.controller.computations.batch_duration")))
+        if self._has_computation_id_tag:
+            difference = difference.value("computation_id", TemplateTag("computation_id"))
+            if backend == "monitoring":
+                difference = MonitoringExpr.conditional(
+                    "\"{{computation_id}}\" == '-'",
+                    difference.all("computation_id"),
+                    difference)
+        else:
+            difference = difference.all("computation_id")
+
+        return row.cell(
+            "Max per-job mean epoch duration - configured batch duration",
+            difference
+                .alias("{{computation_id}}")
+                .unit("UNIT_SECONDS")
+                .stack(False),
+            description="Maximum per-job mean nonempty epoch duration minus the configured batch duration, in seconds. "
+                "One line per computation; each job's mean covers its lifetime and includes waiting. "
+                "If no fresh observations qualify, the maximum resets to zero "
+                "and the difference equals the negative configured batch duration. "
+                "A negative value alone does not establish that observed epochs "
+                "were shorter than the configured batch duration.")
+
     def add_epoch_count_total_cell(self, row):
         return row.cell(
             "Epoch count total",
@@ -351,10 +377,12 @@ class ComputationCellGenerator:
 
     def build_partition_store_operations_rowset(self):
         host_alias = "{{computation_id}} - {{host}}" if not self._has_computation_id_tag else "{{host}}"
+        table_alias = "{{table}} - {{computation_id}}" if not self._has_computation_id_tag else "{{table}}"
         return (Rowset()
             .stack(False)
             .value("computation_id", TemplateTag("computation_id") if self._has_computation_id_tag else "!-")
             .row()
+                .apply_func(self.add_epoch_count_total_cell)
                 .cell(
                     "Transaction manager commit rate",
                     MultiSensor(
@@ -383,6 +411,7 @@ class ComputationCellGenerator:
                             .alias(host_alias)
                             .top(50))
                         .unit("UNIT_SECONDS"))
+            .row()
                 .cell(
                     "Input messages lookup time",
                     MultiSensor(
@@ -393,8 +422,8 @@ class ComputationCellGenerator:
                         MonitoringExpr(FlowWorker("yt.flow.worker.computation.tables.lookup_time.max"))
                             .value("table", "input_messages|compact_input_messages")
                             .aggr("tag")
-                            .all("host")
-                            .alias("{{table}} - " + host_alias)
+                            .aggr("host")
+                            .alias(table_alias)
                             .top(50))
                         .unit("UNIT_SECONDS"))
         )
@@ -496,13 +525,13 @@ class ComputationCellGenerator:
 GENERATOR = ComputationCellGenerator(has_computation_id_tag=True)
 
 
-def build_epoch_timings():
+def build_epoch_timings(backend="monitoring"):
     return (Rowset()
         .row()
             .apply_func(GENERATOR.add_epoch_parts_time_cell)
             .apply_func(GENERATOR.add_epoch_parts_max_time_cell)
             .apply_func(GENERATOR.add_epoch_duration_max_time_cell)
-            .apply_func(GENERATOR.add_epoch_count_total_cell)
+            .apply_func(lambda row: GENERATOR.add_epoch_duration_difference_cell(row, backend))
     )
 
 
@@ -521,7 +550,7 @@ def build_flow_computation(backend="monitoring"):
                 discover_values=PrometheusDiscoverValues("computation_id", "{cluster=~\"$cluster\", service=~\"worker\"}")),
             backends=["grafana"])
 
-        d.add(build_epoch_timings())
+        d.add(build_epoch_timings(backend))
         d.add(GENERATOR.build_message_rate_rowset())
         d.add(GENERATOR.build_event_lag_rowset(backend))
         d.add(GENERATOR.build_resources_rowset())

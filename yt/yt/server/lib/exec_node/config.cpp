@@ -2,13 +2,15 @@
 
 #include <yt/yt/ytlib/exec_node/public.h>
 
-#include <yt/yt/library/nbd/chunk/public.h>
+#include <yt/yt/library/nbd/chunk/config.h>
 
 #include <yt/yt/library/tracing/jaeger/sampler.h>
 
 #include <yt/yt/library/profiling/solomon/config.h>
 
 #include <yt/yt/library/signature/components/config.h>
+
+#include <yt/yt/client/chunk_client/config.h>
 
 #include <yt/yt/core/misc/config.h>
 
@@ -285,10 +287,9 @@ void TChunkCacheDynamicConfig::Register(TRegistrar registrar)
     registrar.Parameter("enforce_cache_quota", &TThis::EnforceCacheQuota)
         .Default(false);
 
-    registrar.Parameter("disk_space_gap_ratio", &TThis::DiskSpaceGapRatio)
-        .GreaterThanOrEqual(0.0)
-        .LessThanOrEqual(1.0)
-        .Default(0.02);
+    registrar.Parameter("disk_space_gap_bytes", &TThis::DiskSpaceGapBytes)
+        .GreaterThanOrEqual(0)
+        .Default(1_GB);
 }
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -501,6 +502,8 @@ void TControllerAgentConnectorDynamicConfig::Register(TRegistrar registrar)
     registrar.Parameter("resend_full_job_info", &TThis::ResendFullJobInfo)
         .Default(true);
     registrar.Parameter("omit_data_statistics_from_yson", &TThis::OmitDataStatisticsFromYson)
+        .Default(false);
+    registrar.Parameter("compact_job_statistics", &TThis::CompactJobStatistics)
         .Default(false);
 }
 
@@ -715,6 +718,9 @@ void TJobCommonConfig::Register(TRegistrar registrar)
     registrar.Parameter("node_directory_prepare_backoff_time", &TThis::NodeDirectoryPrepareBackoffTime)
         .Default(TDuration::Seconds(3));
 
+    registrar.Parameter("filter_input_node_directory", &TThis::FilterInputNodeDirectory)
+        .Default(false);
+
     registrar.Parameter("job_proxy_preparation_timeout", &TThis::JobProxyPreparationTimeout)
         .Default(TDuration::Minutes(3));
 
@@ -781,7 +787,7 @@ void TJobCommonConfig::Register(TRegistrar registrar)
         .Default(TDuration::Seconds(5));
 
     registrar.Parameter("statistics_reporting_period", &TThis::StatisticsReportingPeriod)
-        .Default();
+        .Default(TDuration::Seconds(30));
 }
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -886,8 +892,12 @@ void TNbdConfig::Register(TRegistrar registrar)
         .DefaultNew();
     registrar.Parameter("server", &TThis::Server)
         .DefaultNew();
+    registrar.Parameter("reader", &TThis::Reader)
+        .Default();
     registrar.Parameter("block_cache_compressed_data_capacity", &TThis::BlockCacheCompressedDataCapacity)
         .Default(512_MB);
+    registrar.Parameter("page_cache", &TThis::PageCache)
+        .Default();
 }
 
 ////////////////////////////////////////////////////////////////////////////////

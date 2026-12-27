@@ -6,8 +6,6 @@
 
 #include <yt/yt/core/ytree/yson_struct.h>
 
-#include <yt/yt/core/compression/public.h>
-
 #include <yt/yt/library/erasure/public.h>
 
 namespace NYT::NCypressServer {
@@ -44,6 +42,10 @@ struct TDynamicCypressManagerConfig
     //! This limit concerns the binary YSON representation of attributes.
     int MaxAttributeSize;
 
+    //! Maximum allowed size of a document fragment in bytes.
+    //! This limit concerns the serialized YSON representation of the submitted fragment.
+    std::optional<int> MaxDocumentFragmentSize;
+
     //! Maximum allowed length of keys in map nodes.
     int MaxMapNodeKeyLength;
 
@@ -53,8 +55,6 @@ struct TDynamicCypressManagerConfig
     TDuration ExpirationBackoffTime;
     TDuration ExpirationAttemptPersistPeriod;
     bool EnableAuthorizedExpiration;
-
-    NCompression::ECodec TreeSerializationCodec;
 
     TDuration RecursiveResourceUsageCacheExpirationTimeout;
 
@@ -69,9 +69,6 @@ struct TDynamicCypressManagerConfig
 
     //! Maximum number of candidate link versions allowed in a backfill.
     int SymlinkBackfillMaxLinkCount;
-
-    // COMPAT(h0pless): YT-26842. Remove in 25.4.
-    bool UseBetterCheckWhenRewritingPath;
 
     TDuration ScionRemovalPeriod;
 
@@ -91,6 +88,9 @@ struct TDynamicCypressManagerConfig
 
     // COMPAT(koloshmet)
     bool EnablePreserveAclDuringMove;
+
+    // COMPAT(danilalexeev)
+    bool EnableAclResetOnCopyToSequoia;
 
     i64 MaxAttributeFilterSizeToLog;
 

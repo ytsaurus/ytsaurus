@@ -10,18 +10,31 @@ const TEmaCounterWindowDurations<TPerformanceCounters::WindowCount> TPerformance
     TDuration::Days(1),
 };
 
-TPerformanceCounters& operator+=(TPerformanceCounters& lhs, const TPerformanceCounters& rhs)
+void TPerformanceCounters::Merge(const TPerformanceCounters& other, TInstant currentTimestamp)
 {
-    lhs.RowCount += rhs.RowCount;
-    lhs.DataWeight += rhs.DataWeight;
-    return lhs;
+    currentTimestamp = std::max({
+        currentTimestamp,
+        RowCount.LastTimestamp.value_or(TInstant::Zero()),
+        DataWeight.LastTimestamp.value_or(TInstant::Zero()),
+        other.RowCount.LastTimestamp.value_or(TInstant::Zero()),
+        other.DataWeight.LastTimestamp.value_or(TInstant::Zero()),
+    });
+
+    RowCountRateEstimate = GetRowCountRate() + other.GetRowCountRate();
+    DataWeightRateEstimate = GetDataWeightRate() + other.GetDataWeightRate();
+
+    RowCount.Merge(other.RowCount, currentTimestamp);
+    DataWeight.Merge(other.DataWeight, currentTimestamp);
 }
 
-TPerformanceCounters& operator*(TPerformanceCounters& lhs, double coefficient)
+double TPerformanceCounters::GetRowCountRate() const
 {
-    lhs.RowCount *= coefficient;
-    lhs.DataWeight *= coefficient;
-    return lhs;
+    return RowCountRateEstimate.value_or(RowCount.ImmediateRate);
+}
+
+double TPerformanceCounters::GetDataWeightRate() const
+{
+    return DataWeightRateEstimate.value_or(DataWeight.ImmediateRate);
 }
 
 ////////////////////////////////////////////////////////////////////////////////

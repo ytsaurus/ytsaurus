@@ -3,5 +3,5 @@ items:
 - { name: Global,                href: global.md  }
 - { name: Yson,                  href: yson.md    }
 - { name: Working with files,    href: file.md    }
-# - { name: Debug and service,     href: debug.md   }
+- { name: Debugging and service pragmas, href: debug.md }
 - { name: YT pragmas,            href: yt.md      }

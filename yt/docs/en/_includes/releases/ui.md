@@ -8,6 +8,231 @@ Is released as a docker image.
 
 **Releases:**
 
+{% cut "**3.37.0**" %}
+
+**Release date:** 2026-12-09
+
+
+**Release page:** [3.37.0](https://github.com/ytsaurus/ytsaurus-ui/releases/tag/ui-v3.37.0)
+
+
+**Docker image:** [ghcr.io/ytsaurus/ui:3.37.0](https://github.com/orgs/ytsaurus/packages/container/ui/1730390079?tag=3.37.0)
+
+
+#### [3.37.0](https://github.com/ytsaurus/ytsaurus-ui/compare/ui-v3.36.1...ui-v3.37.0) (2026-12-09)
+
+
+#### Features
+
+* **AiChat:** migrate chat to AIKit and Responses API [YTFRONT-5940] ([39901c6](https://github.com/ytsaurus/ytsaurus-ui/commit/39901c6b671ce154ad469e377c74096b0c99b417))
+* **AiChat:** support model selection [YTFRONT-5940] ([45bb1e0](https://github.com/ytsaurus/ytsaurus-ui/commit/45bb1e04f85fd54d26f9bd19c127d55f361c1711))
+* enable infrastructure branding permanently [YTFRONT-6145] ([74bacb4](https://github.com/ytsaurus/ytsaurus-ui/commit/74bacb438a01cba5806a0c67a82220dd842013ed))
+* **Flow:** highlight zero-diff dynamic spec patches [YTFRONT-6163] ([0cd5091](https://github.com/ytsaurus/ytsaurus-ui/commit/0cd509168367efb8cacc60caa93d0df2844e3791))
+* **QueryTracker:** integrate querieskit charts tab [YTFRONT-5935] ([27e6b02](https://github.com/ytsaurus/ytsaurus-ui/commit/27e6b0237c71481566f1bc90ca4f7a82cb3e9c9b))
+* **QueryTracker:** integrate querieskit error tab [YTFRONT-5935] ([90c3fdf](https://github.com/ytsaurus/ytsaurus-ui/commit/90c3fdf94109663449714a4cb69655361a1ae498))
+* **QueryTracker:** integrate querieskit history tab [YTFRONT-5935] ([93ff651](https://github.com/ytsaurus/ytsaurus-ui/commit/93ff6519999630627968a91eda64e04a680df9e7))
+* **QueryTracker:** integrate querieskit meta tab [YTFRONT-5935] ([dd08307](https://github.com/ytsaurus/ytsaurus-ui/commit/dd08307a25035a856206c48e66bd5a4989758f66))
+* **QueryTracker:** integrate querieskit navigation tab [YTFRONT-5935] ([6550f24](https://github.com/ytsaurus/ytsaurus-ui/commit/6550f24bd8458ce9b29c346e5ed37fa7d24660af))
+* **QueryTracker:** integrate querieskit progress tab [YTFRONT-5935] ([ee26197](https://github.com/ytsaurus/ytsaurus-ui/commit/ee2619779608b43cd056b3f99a521e893bd3a87e))
+* **QueryTracker:** integrate querieskit statistics tab [YTFRONT-5935] ([18e7b67](https://github.com/ytsaurus/ytsaurus-ui/commit/18e7b67d98d07dd5a898e3689cceabdbfee199d0))
+* **QueryTracker:** integrate querieskit vcs tab [YTFRONT-5935] ([5695934](https://github.com/ytsaurus/ytsaurus-ui/commit/5695934332912531884108705e5f3e2e7cdb2d94))
+* **QueryTracker:** integrate query execution panel [YTFRONT-5935] ([516994b](https://github.com/ytsaurus/ytsaurus-ui/commit/516994b1436cdff926afb58c7f9fb1df6c19c2c3))
+* **QueryTracker:** integrate tabs [YTFRONT-5935] ([b2c955c](https://github.com/ytsaurus/ytsaurus-ui/commit/b2c955c1cc4e65af88849495d71de51110180926))
+
+
+#### Bug Fixes
+
+* **Accounts:** remove custom resource column padding [YTFRONT-6145] ([b879c56](https://github.com/ytsaurus/ytsaurus-ui/commit/b879c56dd75b6091a9ea1f1a104b26ca655c08e4))
+* **Bundles:** clarify bundle controller alerts [YTFRONT-6155] ([b6042a9](https://github.com/ytsaurus/ytsaurus-ui/commit/b6042a9916fd34a9cca54f0477b30ab002b11548))
+* **CHYT:** open the selected clique from the breadcrumb dropdown [YTFRONT-6171] ([57a1d90](https://github.com/ytsaurus/ytsaurus-ui/commit/57a1d9055d9e469da69374cdc1bd752d4cb68ab5))
+* **CHYT:** preserve the cluster when returning to the clique list [YTFRONT-6165] ([100d678](https://github.com/ytsaurus/ytsaurus-ui/commit/100d67829c3c9e65150126b3f8c8d507798ff4a3))
+* **Components/Nodes:** prevent missing table rows in Firefox [YTFRONT-6042] ([7699de1](https://github.com/ytsaurus/ytsaurus-ui/commit/7699de13c84691ad5069489b7e7016439eda869a))
+* **deps:** update vulnerable UI dependencies [YT-28839] ([51e54b4](https://github.com/ytsaurus/ytsaurus-ui/commit/51e54b452cb6c319d5e695b0e23f46bf4292bb8d))
+* **Flow/Graph:** keep the ELK layout of sinks and sources with data-channel edges [[#1999](https://github.com/ytsaurus/ytsaurus-ui/issues/1999)] ([fc4664d](https://github.com/ytsaurus/ytsaurus-ui/commit/fc4664d9da81218b4ab71e2588bfa2b46c130d4f))
+* **MetaTable:** recognize unpadded Query Tracker IDs [YTFRONT-6017] ([1b512ad](https://github.com/ytsaurus/ytsaurus-ui/commit/1b512ad6e7cc782d1b0d688049fa5db9eb1cac3c))
+* **Operation/Details:** show spec and runtime descriptions separately [YTFRONT-6035] ([4eaf059](https://github.com/ytsaurus/ytsaurus-ui/commit/4eaf05982235ae85a2d6d8c68e3d3dc3c214bb83))
+* **Queries:** wrong vcs hint [YTFRONT-5935] ([4ea4f88](https://github.com/ytsaurus/ytsaurus-ui/commit/4ea4f885da00d5066263cf1017b764d607da6254))
+* **QueryTracker:** restore CHYT and SPYT progress indicators [YTFRONT-5935] ([766b3ad](https://github.com/ytsaurus/ytsaurus-ui/commit/766b3ad32ff03c888f281829982b877fc1369110))
+* **Scheduling:** prevent scroll jumps when virtual rows mount [YTFRONT-6153] ([9a8e8ae](https://github.com/ytsaurus/ytsaurus-ui/commit/9a8e8aeb741020beeecd8614d495301143d6b4ac))
+* **Select:** distinguish labels from selected values [YTFRONT-6124] ([79df960](https://github.com/ytsaurus/ytsaurus-ui/commit/79df9602aa02a04b7d3289dde18c4aabe4030db5))
+* **TabletCellBundles:** show a warning when drills mode is enabled [YTFRONT-5819] ([464d35c](https://github.com/ytsaurus/ytsaurus-ui/commit/464d35c5dde2cc8d03833db40e8a13c4ccbf4eac))
+
+{% endcut %}
+
+
+{% cut "**3.36.1**" %}
+
+**Release date:** 2026-11-26
+
+
+**Release page:** [3.36.1](https://github.com/ytsaurus/ytsaurus-ui/releases/tag/ui-v3.36.1)
+
+
+**Docker image:** [ghcr.io/ytsaurus/ui:3.36.1](https://github.com/orgs/ytsaurus/packages/container/ui/1642989030?tag=3.36.1)
+
+
+#### [3.36.1](https://github.com/ytsaurus/ytsaurus-ui/compare/ui-v3.36.0...ui-v3.36.1) (2026-11-26)
+
+
+#### Bug Fixes
+
+* **UI:** ytsaurus components 2.1.1 ([3f64b52](https://github.com/ytsaurus/ytsaurus-ui/commit/3f64b5296dffecb0a3f6af1963a2b0218e3df3e1))
+
+{% endcut %}
+
+
+{% cut "**3.36.0**" %}
+
+**Release date:** 2026-11-26
+
+
+**Release page:** [3.36.0](https://github.com/ytsaurus/ytsaurus-ui/releases/tag/ui-v3.36.0)
+
+
+#### [3.36.0](https://github.com/ytsaurus/ytsaurus-ui/compare/ui-v3.35.0...ui-v3.36.0) (2026-11-26)
+
+
+#### Features
+
+* **Flow/Graph:** draw key-visitor streams in their computation group [YTFRONT-6152] ([273fdf8](https://github.com/ytsaurus/ytsaurus-ui/commit/273fdf89562884094424daf4705e02116039359a))
+* **Flow/Graph:** make edges follow the sides of their ports [YTFRONT-6161] ([16383b2](https://github.com/ytsaurus/ytsaurus-ui/commit/16383b22ae5cacc36fb9a1ff4018ae8ba5c1f9b0))
+* **QueryTracker:** integrate querieskit tutorials tab [YTFRONT-5935] ([f10401c](https://github.com/ytsaurus/ytsaurus-ui/commit/f10401cb0a319c75ca1ba3a470b8ced4d14bce5c))
+
+
+#### Bug Fixes
+
+* **ActionModal:** show link after dumping job input context [YTFRONT-6057] ([63f59ac](https://github.com/ytsaurus/ytsaurus-ui/commit/63f59ac3779053ad894e1f4a299235d64c39ad9c))
+* **Flow:** clarify dynamic spec patch removal actions [YTFRONT-6164] ([7e7aaa1](https://github.com/ytsaurus/ytsaurus-ui/commit/7e7aaa1c6b0be04ab26ee0f6eb817e2e7818d53c))
+* **Flow:** refresh pipeline messages automatically [YTFRONT-6134] ([0e2b4c1](https://github.com/ytsaurus/ytsaurus-ui/commit/0e2b4c1f2af69a31c0cf8d6062f66f141d15a5ef))
+* **Job:** improve missing job and operation errors [YTFRONT-6138] ([c3e2149](https://github.com/ytsaurus/ytsaurus-ui/commit/c3e2149b60a24d57e3b810a9cb8c3c880f8ccc07))
+* **Navigation:** format frozen YSON keys safely [[#1979](https://github.com/ytsaurus/ytsaurus-ui/issues/1979)] ([96057e7](https://github.com/ytsaurus/ytsaurus-ui/commit/96057e73c8b6e66aedd70e0944894d2351fe7cb5))
+* **Navigation:** reset table data when navigation changes [[#1979](https://github.com/ytsaurus/ytsaurus-ui/issues/1979)] ([da2cdaa](https://github.com/ytsaurus/ytsaurus-ui/commit/da2cdaa916b5fd19365606b306d1ed79a6e032fc))
+* **Navigation:** show scion resource usage [YTFRONT-6137] ([68abb24](https://github.com/ytsaurus/ytsaurus-ui/commit/68abb24813049181b35d2c5e49d7a02850aebf2f))
+* **Operations:** complete operation page localization [YTFRONT-5069] ([e379ca9](https://github.com/ytsaurus/ytsaurus-ui/commit/e379ca9f114efe867f6f2551c1006f76ea051466))
+* review fixes [YTFRONT-5069] ([fb2f417](https://github.com/ytsaurus/ytsaurus-ui/commit/fb2f4175148ca43f11a7c84a441d4cb7b434a74e))
+* **Suggest:** keep dropdown open during scrollbar interaction [YTFRONT-5975] ([d823f46](https://github.com/ytsaurus/ytsaurus-ui/commit/d823f465ca60cb5fa61a639bb6ca76cbebdd4ac0))
+* **Yson:** show rendering errors with a UTF-8 hint [YTFRONT-6136] ([565254a](https://github.com/ytsaurus/ytsaurus-ui/commit/565254afec6350bc192ee3a8185f3f99ee3170d6))
+
+
+#### Dependencies
+
+* The following workspace dependencies were updated
+  * devDependencies
+    * @ytsaurus/components bumped from ^2.1.0 to ^2.1.1
+
+{% endcut %}
+
+
+{% cut "**3.35.0**" %}
+
+**Release date:** 2026-11-19
+
+
+**Release page:** [3.35.0](https://github.com/ytsaurus/ytsaurus-ui/releases/tag/ui-v3.35.0)
+
+
+**Docker image:** [ghcr.io/ytsaurus/ui:3.35.0](https://github.com/orgs/ytsaurus/packages/container/ui/1596101042?tag=3.35.0)
+
+
+#### [3.35.0](https://github.com/ytsaurus/ytsaurus-ui/compare/ui-v3.34.0...ui-v3.35.0) (2026-11-18)
+
+
+#### Features
+
+* **Bundles:** support monitoring for chaos cell bundles [YTFRONT-6131] ([ec75a8e](https://github.com/ytsaurus/ytsaurus-ui/commit/ec75a8ececdc7210ada98b7f6401e06f673e27fa))
+* **Flow/Graph:** draw sink to source data-channel edges [YTFRONT-6143] ([9afef85](https://github.com/ytsaurus/ytsaurus-ui/commit/9afef8531897be5fafd1ed81a94022c46698d3ad))
+* update logo and favicons [YTFRONT-5743] ([c1a8831](https://github.com/ytsaurus/ytsaurus-ui/commit/c1a883197e3f5549f37ccf7c8d48894b1caaf86a))
+
+
+#### Bug Fixes
+
+* **Flow/Graph:** order sinks like their output streams [[#1952](https://github.com/ytsaurus/ytsaurus-ui/issues/1952)] ([c4a80e1](https://github.com/ytsaurus/ytsaurus-ui/commit/c4a80e183f1d1052dcfe31713baf913cc3434af9))
+* **Navigation:** normalize table metadata spacing [YTFRONT-6096] ([85b96ec](https://github.com/ytsaurus/ytsaurus-ui/commit/85b96ec7ea2e2755fdb170824b0c64dffe233701))
+
+{% endcut %}
+
+
+{% cut "**3.34.0**" %}
+
+**Release date:** 2026-11-13
+
+
+**Release page:** [3.34.0](https://github.com/ytsaurus/ytsaurus-ui/releases/tag/ui-v3.34.0)
+
+
+#### [3.34.0](https://github.com/ytsaurus/ytsaurus-ui/compare/ui-v3.33.0...ui-v3.34.0) (2026-11-13)
+
+
+#### Features
+
+* **Accounts:** show selected account branches and parent resources [YTFRONT-6021] ([5f40ba6](https://github.com/ytsaurus/ytsaurus-ui/commit/5f40ba606ae8cd5f174c5caec0fc446666e176b6))
+
+{% endcut %}
+
+
+{% cut "**3.33.0**" %}
+
+**Release date:** 2026-11-13
+
+
+**Release page:** [3.33.0](https://github.com/ytsaurus/ytsaurus-ui/releases/tag/ui-v3.33.0)
+
+
+#### [3.33.0](https://github.com/ytsaurus/ytsaurus-ui/compare/ui-v3.32.0...ui-v3.33.0) (2026-11-13)
+
+
+#### Features
+
+* **Bundles:** support custom bundle tabs [YTFRONT-6036] ([2c51f94](https://github.com/ytsaurus/ytsaurus-ui/commit/2c51f94c7a8e1d4c1b5e0e34fb073000011e6c93))
+* **Flow:** add dynamic specification tabs and patch table [YTFRONT-6091] ([aacd75d](https://github.com/ytsaurus/ytsaurus-ui/commit/aacd75d29d7b45ae2e4601bf4397064ca32f9f48))
+* **Flow:** cancel and reset dynamic specification patches [YTFRONT-6091] ([f95d690](https://github.com/ytsaurus/ytsaurus-ui/commit/f95d69081c3e7a8af33758feadea008b93f7fdf1))
+* **Flow:** create dynamic spec patches from root editor [YTFRONT-6091] ([c18a27a](https://github.com/ytsaurus/ytsaurus-ui/commit/c18a27a44a70f126d5c368361c870b0b52bcf4cf))
+* **Flow:** show patch blame in effective specification [YTFRONT-6091] ([ce60f4a](https://github.com/ytsaurus/ytsaurus-ui/commit/ce60f4a5bbea2a8ca2ed89499bf43cd9cf05cb45))
+* **Flow:** update existing dynamic specification patches [YTFRONT-6091] ([036338e](https://github.com/ytsaurus/ytsaurus-ui/commit/036338eb696bab55de5491fe9394d34ac5ff6c25))
+* **Queue:** support multi-consumer creation and named registration [YTFRONT-6109] ([f19bd77](https://github.com/ytsaurus/ytsaurus-ui/commit/f19bd77807284e3cf02db8c7fd6e031ed96d69b6))
+
+
+#### Bug Fixes
+
+* **Flow/Graph:** handle missing extended streams [YTFRONT-6108] ([1eb060c](https://github.com/ytsaurus/ytsaurus-ui/commit/1eb060ce4f7aaa4fa674b81ccf548885e045715f))
+* **Flow:** keep state filters consistent with URLs and navigation [YTFLOW-966] ([846674d](https://github.com/ytsaurus/ytsaurus-ui/commit/846674dccf5e8326d3d9c54319e2f8616d24cfce))
+* **Health:** preserve table error codes [YTFRONT-6036] ([fa99d26](https://github.com/ytsaurus/ytsaurus-ui/commit/fa99d2653c50f213fdbb55a734d3e23ad4f782e1))
+* **Navigation:** ignore stale responses after cancellation [YTFRONT-6098] ([d602390](https://github.com/ytsaurus/ytsaurus-ui/commit/d602390edf6be3dda307ebef4f8c947efc1bf676))
+* **Navigation:** reset node state on path change [YTFRONT-6098] ([43b5897](https://github.com/ytsaurus/ytsaurus-ui/commit/43b5897e52796ce2f76bdebe650a2ee32f18c020))
+* **QueryTracker:** preserve annotations when updating query metadata [YTFRONT-5935] ([4265a8f](https://github.com/ytsaurus/ytsaurus-ui/commit/4265a8fe92b3a5d4191e4f1885606f7f75a90182))
+* **QueryTracker:** preserve draft changes across query sessions [YTFRONT-5935] ([80ea4b1](https://github.com/ytsaurus/ytsaurus-ui/commit/80ea4b1f4d0f9cf1e257aea07483681c0bdf90dc))
+* **Queue:** suggest consumer paths during registration [YTFRONT-6109] ([a3f0258](https://github.com/ytsaurus/ytsaurus-ui/commit/a3f02581fbfec3c05dfc2662a766b026b76dfb9e))
+
+{% endcut %}
+
+
+{% cut "**3.32.0**" %}
+
+**Release date:** 2026-11-05
+
+
+**Release page:** [3.32.0](https://github.com/ytsaurus/ytsaurus-ui/releases/tag/ui-v3.32.0)
+
+
+**Docker image:** [ghcr.io/ytsaurus/ui:3.32.0](https://github.com/orgs/ytsaurus/packages/container/ui/1507836982?tag=3.32.0)
+
+
+#### [3.32.0](https://github.com/ytsaurus/ytsaurus-ui/compare/ui-v3.31.0...ui-v3.32.0) (2026-11-03)
+
+
+#### Features
+
+* **Clusters:** exclude configured clusters from browser config [YTFRONT-6126] ([87dc4fa](https://github.com/ytsaurus/ytsaurus-ui/commit/87dc4fab8b3ee7f75eea9a3c59906f37ac560841))
+* **Operations:** add pinnable job timeline details panel [YTFRONT-6116] ([f853e65](https://github.com/ytsaurus/ytsaurus-ui/commit/f853e654ff1c23a957301e4a8ee8f9385acf8f30))
+
+
+#### Bug Fixes
+
+* **OperationProgress:** use failure limit for failed job counters [YTFRONT-5610] ([8c14997](https://github.com/ytsaurus/ytsaurus-ui/commit/8c14997d2fa0892784e9661225b744bb2483b371))
+
+{% endcut %}
+
+
 {% cut "**3.31.0**" %}
 
 **Release date:** 2026-10-28

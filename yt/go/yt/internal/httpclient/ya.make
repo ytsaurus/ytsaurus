@@ -4,6 +4,7 @@ SRCS(
     batch_request.go
     batch.go
     client.go
+    compression.go
     http_reader.go
     http_writer.go
     table_reader.go
@@ -24,7 +25,10 @@ IF (NOT OPENSOURCE)
     )
 ENDIF()
 
-GO_TEST_SRCS(client_test.go)
+GO_TEST_SRCS(
+    client_test.go
+    write_params_test.go
+)
 
 END()
 

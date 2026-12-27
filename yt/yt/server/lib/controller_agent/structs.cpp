@@ -42,10 +42,9 @@ EAbortReason GetAbortReason(const TError& resultError, const TLogger& Logger)
     try {
         return resultError.Attributes().Get<EAbortReason>("abort_reason", EAbortReason::Scheduler);
     } catch (const std::exception& ex) {
-        // Process unknown abort reason from node.
-        YT_TLOG_WARNING("Found unknown abort reason in job result")
+        YT_TLOG_WARNING("Failed to parse abort reason in job result")
             .With(ex);
-        return EAbortReason::Unknown;
+        return EAbortReason::UnrecognizedAbortReason;
     }
 }
 
@@ -85,6 +84,7 @@ TJobSummary::TJobSummary(NProto::TJobStatus* status)
     Error = FromProto<TError>(Result->error());
 
     TimeStatistics = FromProto<NJobAgent::TTimeStatistics>(status->time_statistics());
+    HasJobProxyStatistics = status->has_job_proxy_statistics();
     if (status->has_statistics()) {
         auto mutableStatistics = std::make_shared<TStatistics>();
         *mutableStatistics = DecodeJobStatisticsFromHeartbeat(*status);

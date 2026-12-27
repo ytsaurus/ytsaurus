@@ -463,6 +463,25 @@ void TJobSplitterConfig::Register(TRegistrar registrar)
 
 ////////////////////////////////////////////////////////////////////////////////
 
+void TSlowStartConfig::Register(TRegistrar registrar)
+{
+    registrar.Parameter("enable", &TThis::Enable)
+        .Default(false);
+
+    registrar.Parameter("starting_job_count", &TThis::StartingJobCount)
+        .Default(10)
+        .GreaterThan(0);
+    registrar.Parameter("sample_ratio", &TThis::SampleRatio)
+        .Default(0.5)
+        .GreaterThan(0.0)
+        .LessThanOrEqual(1.0);
+    registrar.Parameter("growth_factor", &TThis::GrowthFactor)
+        .Default(20)
+        .GreaterThan(1);
+}
+
+////////////////////////////////////////////////////////////////////////////////
+
 void TAutoMergeConfig::Register(TRegistrar registrar)
 {
     registrar.Parameter("job_io", &TThis::JobIO)
@@ -491,6 +510,8 @@ void TAutoMergeConfig::Register(TRegistrar registrar)
         .Default(64_KB);
     registrar.Parameter("single_chunk_teleport_strategy", &TThis::SingleChunkTeleportStrategy)
         .Default(ESingleChunkTeleportStrategy::Enabled);
+    registrar.Parameter("enable_teleport_remaining_chunks", &TThis::EnableTeleportRemainingChunks)
+        .Default(true);
 
     registrar.Preprocessor([] (TAutoMergeConfig* config) {
         config->JobIO->TableWriter->DesiredChunkWeight = 8_GB;
@@ -858,10 +879,6 @@ void TOperationSpecBase::Register(TRegistrar registrar)
         .GreaterThanOrEqual(0)
         .LessThanOrEqual(150);
 
-    registrar.Parameter("job_proxy_memory_overcommit_limit", &TThis::JobProxyMemoryOvercommitLimit)
-        .Default()
-        .GreaterThanOrEqual(0);
-
     registrar.Parameter("job_proxy_ref_counted_tracker_log_period", &TThis::JobProxyRefCountedTrackerLogPeriod)
         .Default(TDuration::Seconds(5));
 
@@ -923,6 +940,9 @@ void TOperationSpecBase::Register(TRegistrar registrar)
     registrar.Parameter("job_proxy_resource_overdraft_memory_multiplier", &TThis::JobProxyResourceOverdraftMemoryMultiplier)
         .InRange(1.0, 10.0)
         .Default(std::nullopt);
+
+    registrar.Parameter("enable_adaptive_tmpfs_memory_reserve", &TThis::EnableAdaptiveTmpfsMemoryReserve)
+        .Default(false);
 
     registrar.Parameter("fail_on_job_restart", &TThis::FailOnJobRestart)
         .Default(false);
@@ -1011,6 +1031,9 @@ void TOperationSpecBase::Register(TRegistrar registrar)
         .Default();
 
     registrar.Parameter("job_splitter", &TThis::JobSplitter)
+        .DefaultNew();
+
+    registrar.Parameter("slow_start", &TThis::SlowStart)
         .DefaultNew();
 
     registrar.Parameter("experiment_overrides", &TThis::ExperimentOverrides)
@@ -1547,7 +1570,10 @@ void TUserJobSpec::Register(TRegistrar registrar)
         }
 
         for (const auto& [variableName, _] : spec->Environment) {
-            NControllerAgent::ValidateEnvironmentVariableName(variableName);
+            // User job environments accept empty names because some clients emit them for unset options.
+            if (!variableName.empty()) {
+                NControllerAgent::ValidateEnvironmentVariableName(variableName);
+            }
         }
 
         for (const auto& [sidecarName, _] : spec->Sidecars) {
@@ -1993,6 +2019,10 @@ void TSortOperationSpecBase::Register(TRegistrar registrar)
 
     registrar.Parameter("use_push_based_shuffle", &TThis::UsePushBasedShuffle)
         .Default(false);
+
+    registrar.Preprocessor([] (TSortOperationSpecBase* spec) {
+        spec->EnableJobInterrupts = false;
+    });
 
     registrar.Postprocessor([] (TSortOperationSpecBase* spec) {
         if (spec->UsePushBasedShuffle) {
@@ -3253,6 +3283,22 @@ bool TOperationRuntimeParametersUpdate::IsAllowedForPoolManagers() const
     }
 
     return true;
+}
+
+std::optional<THashSet<std::string>> TOperationRuntimeParametersUpdate::ComputePoolTreeIdsForPermissionValidation() const
+{
+    YT_VERIFY(IsAllowedForPoolManagers());
+
+    if (Weight || SchedulingTagFilter || ControllerAgentTag || SchedulingOptionsPerPoolTree.empty()) {
+        return std::nullopt;
+    }
+
+    THashSet<std::string> treeIds;
+    treeIds.reserve(SchedulingOptionsPerPoolTree.size());
+    for (const auto& [treeId, _] : SchedulingOptionsPerPoolTree) {
+        treeIds.insert(treeId);
+    }
+    return treeIds;
 }
 
 EPermissionSet TOperationRuntimeParametersUpdate::GetRequiredPermissions() const

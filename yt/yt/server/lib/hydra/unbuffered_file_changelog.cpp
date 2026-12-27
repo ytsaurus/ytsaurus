@@ -56,13 +56,14 @@ class TUnbufferedFileChangelog
 public:
     TUnbufferedFileChangelog(
         IIOEnginePtr ioEngine,
-        IMemoryUsageTrackerPtr memoryUsageTracker,
         std::string fileName,
-        TFileChangelogConfigPtr config)
+        TFileChangelogConfigPtr config,
+        TUnbufferedFileChangelogOptions options)
         : IOEngine_(std::move(ioEngine))
-        , MemoryUsageTracker_(std::move(memoryUsageTracker))
+        , MemoryUsageTracker_(std::move(options.MemoryUsageTracker))
         , FileName_(std::move(fileName))
         , Config_(std::move(config))
+        , WorkloadDescriptor_(std::move(options.WorkloadDescriptor))
         , Logger(HydraLogger().WithTag("Path", FileName_))
         , Index_(MakeIndex(MakeIndexFileName()))
     { }
@@ -367,7 +368,9 @@ public:
             .With("WithIndex", withIndex);
 
         try {
-            WaitFor(IOEngine_->FlushFile({.Handle = DataFileHandle_, .Mode = EFlushFileMode::Data}))
+            WaitFor(IOEngine_->FlushFile(
+                {.Handle = DataFileHandle_, .Mode = EFlushFileMode::Data},
+                WorkloadDescriptor_.Category))
                 .ThrowOnError();
 
             Index_->SetFlushedDataRecordCount(GetRecordCount());
@@ -499,6 +502,7 @@ private:
     const IMemoryUsageTrackerPtr MemoryUsageTracker_;
     const std::string FileName_;
     const TFileChangelogConfigPtr Config_;
+    const TWorkloadDescriptor WorkloadDescriptor_;
     const NLogging::TLogger Logger;
 
     TError Error_;
@@ -568,8 +572,7 @@ private:
             MemoryUsageTracker_,
             std::move(fileName),
             Config_,
-            // TODO(capone212): better workload category?
-            EWorkloadCategory::UserBatch);
+            WorkloadDescriptor_);
     }
 
     void Cleanup()
@@ -676,7 +679,7 @@ private:
                     .Offset = 0,
                     .Buffers = {std::move(buffer)}
                 },
-                EWorkloadCategory::UserBatch))
+                WorkloadDescriptor_.Category))
                 .ThrowOnError();
 
             WaitFor(IOEngine_->Close({.Handle = dataFile, .Flush = true}))
@@ -779,7 +782,9 @@ private:
             // Preallocate file if needed.
             if (Config_->PreallocateSize && currentFileOffset > CurrentFileSize_) {
                 auto newFileSize = std::max(CurrentFileSize_ + *Config_->PreallocateSize, currentFileOffset);
-                WaitFor(IOEngine_->Allocate({.Handle = DataFileHandle_, .Size = newFileSize}))
+                WaitFor(IOEngine_->Allocate(
+                    {.Handle = DataFileHandle_, .Size = newFileSize},
+                    WorkloadDescriptor_.Category))
                     .ThrowOnError();
                 CurrentFileSize_ = newFileSize;
             }
@@ -790,7 +795,7 @@ private:
                     .Offset = CurrentFileOffset_.load(),
                     .Buffers = std::move(buffers)
                 },
-                EWorkloadCategory::UserBatch))
+                WorkloadDescriptor_.Category))
                 .ThrowOnError();
 
             RecordCount_ += std::ssize(records);
@@ -1132,7 +1137,7 @@ private:
                     .Offset = currentOffset,
                     .Buffers = {std::move(currentBuffer)}
                 },
-                EWorkloadCategory::UserBatch))
+                WorkloadDescriptor_.Category))
                 .ThrowOnError();
             currentOffset += currentSize;
         }
@@ -1145,15 +1150,15 @@ private:
 
 IUnbufferedFileChangelogPtr CreateUnbufferedFileChangelog(
     IIOEnginePtr ioEngine,
-    IMemoryUsageTrackerPtr memoryUsageTracker,
     std::string fileName,
-    TFileChangelogConfigPtr config)
+    TFileChangelogConfigPtr config,
+    TUnbufferedFileChangelogOptions options)
 {
     return New<TUnbufferedFileChangelog>(
         std::move(ioEngine),
-        std::move(memoryUsageTracker),
         std::move(fileName),
-        std::move(config));
+        std::move(config),
+        std::move(options));
 }
 
 ////////////////////////////////////////////////////////////////////////////////

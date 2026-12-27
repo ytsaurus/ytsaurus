@@ -8,7 +8,9 @@ from yt_commands import (
     start_transaction, commit_transaction, get_singular_chunk_id, write_file, read_hunks, remote_copy,
     write_journal, update_nodes_dynamic_config, raises_yt_error, copy, move, get_tablet_infos,
     get_account_disk_space_limit, set_account_disk_space_limit, create_dynamic_table, create_user, wait_for_tablet_state,
-    freeze_table, unmount_table, sync_control_chunk_replicator)
+    freeze_table, unmount_table, sync_control_chunk_replicator,
+    sync_freeze_table, sync_unfreeze_table,
+    set_node_banned, get_job_spec, with_breakpoint, wait_breakpoint, release_breakpoint)
 
 from yt_type_helpers import make_schema
 
@@ -47,30 +49,14 @@ HUNK_COMPATIBLE_CHUNK_FORMATS = [
 ################################################################################
 
 
-class TestSortedDynamicTablesHunks(TestSortedDynamicTablesBase):
+class SortedDynamicTablesHunksBase(TestSortedDynamicTablesBase):
     ENABLE_MULTIDAEMON = True
-    NUM_TEST_PARTITIONS = 7
-
-    NUM_NODES = 15
-
     NUM_SCHEDULERS = 1
 
     SCHEMA = [
         {"name": "key", "type": "int64", "sort_order": "ascending"},
         {"name": "value", "type": "string"},
     ]
-
-    ROWS_WITH_VARIOUS_ANY_VALUES = [
-        {"key": 0, "value": "0"},
-        {"key": 1, "value": 123},
-        {"key": 2, "value": 3.14},
-        {"key": 3, "value": True},
-        {"key": 4, "value": [{}, {}]},
-        {"key": 5, "value": "0" * 20},
-        {"key": 6, "value": yson.YsonEntity()}
-    ]
-
-    KEYS_OF_ROWS_WITH_VARIOUS_ANY_VALUES = [{"key": x["key"]} for x in ROWS_WITH_VARIOUS_ANY_VALUES]
 
     # Do not allow multiple erasure parts per node.
     DELTA_MASTER_CONFIG = {}
@@ -118,6 +104,23 @@ class TestSortedDynamicTablesHunks(TestSortedDynamicTablesBase):
             chunk_format=chunk_format,
             hunk_erasure_codec=hunk_erasure_codec,
             replication_factor=replication_factor)
+
+
+class TestSortedDynamicTablesHunks(SortedDynamicTablesHunksBase):
+    NUM_TEST_PARTITIONS = 7
+    NUM_NODES = 10
+
+    ROWS_WITH_VARIOUS_ANY_VALUES = [
+        {"key": 0, "value": "0"},
+        {"key": 1, "value": 123},
+        {"key": 2, "value": 3.14},
+        {"key": 3, "value": True},
+        {"key": 4, "value": [{}, {}]},
+        {"key": 5, "value": "0" * 20},
+        {"key": 6, "value": yson.YsonEntity()}
+    ]
+
+    KEYS_OF_ROWS_WITH_VARIOUS_ANY_VALUES = [{"key": x["key"]} for x in ROWS_WITH_VARIOUS_ANY_VALUES]
 
     @authors("babenko")
     @pytest.mark.parametrize("chunk_format", HUNK_COMPATIBLE_CHUNK_FORMATS)
@@ -358,76 +361,6 @@ class TestSortedDynamicTablesHunks(TestSortedDynamicTablesBase):
         assert_items_equal(select_rows("* from [//tmp/t]"), rows)
 
         remove("//tmp/t")
-
-    @authors("gritukan", "akozhikhov")
-    @pytest.mark.parametrize("chunk_format", HUNK_COMPATIBLE_CHUNK_FORMATS)
-    def test_lookup_hunk_chunk_with_repair(self, chunk_format):
-        self._separate_tablet_and_data_nodes()
-        set("//sys/@config/chunk_manager/enable_chunk_replicator", False)
-
-        sync_create_cells(1)[0]
-        self._create_table(chunk_format=chunk_format, hunk_erasure_codec="isa_reed_solomon_3_3")
-        if chunk_format == "table_versioned_indexed":
-            self._enable_hash_chunk_index("//tmp/t")
-
-        sync_mount_table("//tmp/t")
-        keys = [{"key": i} for i in range(10)]
-        rows = [{"key": i, "value": "value" + str(i) + "x" * 20} for i in range(10)]
-        insert_rows("//tmp/t", rows)
-        assert_items_equal(select_rows("* from [//tmp/t]"), rows)
-        assert_items_equal(lookup_rows("//tmp/t", keys), rows)
-        sync_unmount_table("//tmp/t")
-        sync_mount_table("//tmp/t")
-
-        hunk_chunk_ids = self._get_hunk_chunk_ids("//tmp/t")
-        assert len(hunk_chunk_ids) == 1
-        hunk_chunk_id = hunk_chunk_ids[0]
-
-        self._set_ban_for_chunk_parts([0, 1, 4], True, hunk_chunk_id)
-        assert_items_equal(lookup_rows("//tmp/t", keys), rows)
-        self._set_ban_for_chunk_parts([0, 1, 4], False, hunk_chunk_id)
-
-        self._set_ban_for_chunk_parts([0, 1, 2, 4], True, hunk_chunk_id)
-        with raises_yt_error("Chunk fragment reader has exceeded retry count limit"):
-            lookup_rows("//tmp/t", keys)
-        self._set_ban_for_chunk_parts([0, 1, 2, 4], False, hunk_chunk_id)
-
-    @authors("gritukan")
-    @pytest.mark.parametrize("chunk_format", HUNK_COMPATIBLE_CHUNK_FORMATS)
-    @pytest.mark.parametrize("available", [False, True])
-    def test_repair_erasure_hunk_chunk(self, chunk_format, available):
-        self._separate_tablet_and_data_nodes()
-
-        sync_create_cells(1)[0]
-        # Store chunks are not erasure-coded, so bump their RF to survive banning three data nodes below.
-        self._create_table(chunk_format=chunk_format, hunk_erasure_codec="isa_reed_solomon_6_3", replication_factor=4)
-        if chunk_format == "table_versioned_indexed":
-            self._enable_hash_chunk_index("//tmp/t")
-
-        sync_mount_table("//tmp/t")
-        keys = [{"key": i} for i in range(10)]
-        rows = [{"key": i, "value": "value" + str(i) + "x" * 20} for i in range(10)]
-        insert_rows("//tmp/t", rows)
-        assert_items_equal(select_rows("* from [//tmp/t]"), rows)
-        assert_items_equal(lookup_rows("//tmp/t", keys), rows)
-        sync_unmount_table("//tmp/t")
-        sync_mount_table("//tmp/t")
-
-        hunk_chunk_ids = self._get_hunk_chunk_ids("//tmp/t")
-        assert len(hunk_chunk_ids) == 1
-        hunk_chunk_id = hunk_chunk_ids[0]
-
-        if available:
-            self._set_ban_for_chunk_parts([0, 1, 4], True, hunk_chunk_id)
-            time.sleep(1)
-            wait(lambda: get("//sys/data_missing_chunks/@count") == 0)
-            wait(lambda: get("//sys/parity_missing_chunks/@count") == 0)
-            assert_items_equal(lookup_rows("//tmp/t", keys), rows)
-        else:
-            sync_control_chunk_replicator(False)
-            self._set_ban_for_chunk_parts([0, 1, 2, 8], True, hunk_chunk_id)
-            wait(lambda: hunk_chunk_id in ls("//sys/data_missing_chunks"))
-            wait(lambda: hunk_chunk_id in ls("//sys/parity_missing_chunks"))
 
     @authors("babenko")
     @pytest.mark.parametrize("chunk_format", HUNK_COMPATIBLE_CHUNK_FORMATS)
@@ -1575,13 +1508,14 @@ class TestSortedDynamicTablesHunks(TestSortedDynamicTablesBase):
 
     @authors("akozhikhov")
     @pytest.mark.parametrize("chunk_format", ["table_unversioned_schemaless_horizontal", "table_unversioned_columnar"])
-    @pytest.mark.parametrize("in_memory_mode", ["none", "compressed", "uncompressed"])
+    @pytest.mark.parametrize("in_memory_mode,enable_lookup_hash_table", [
+        ("none", False),
+        ("compressed", False),
+        ("uncompressed", False),
+        ("uncompressed", True),
+    ])
     @pytest.mark.parametrize("versioned", [False, True])
-    @pytest.mark.parametrize("enable_lookup_hash_table", [False, True])
     def test_unversioned_lookup_all_formats(self, chunk_format, in_memory_mode, versioned, enable_lookup_hash_table):
-        if enable_lookup_hash_table and in_memory_mode != "uncompressed":
-            return
-
         self._create_table(chunk_format=chunk_format, max_inline_hunk_size=5, dynamic=False)
 
         rows = [{"key": 0, "value": "0"}, {"key": 1, "value": "1111111111"}]
@@ -2006,6 +1940,83 @@ class TestSortedDynamicTablesHunks(TestSortedDynamicTablesBase):
 ################################################################################
 
 
+class TestSortedDynamicTablesHunkRepair(SortedDynamicTablesHunksBase):
+    NUM_NODES = 15
+
+    @authors("gritukan", "akozhikhov")
+    @pytest.mark.parametrize("chunk_format", HUNK_COMPATIBLE_CHUNK_FORMATS)
+    def test_lookup_hunk_chunk_with_repair(self, chunk_format):
+        self._separate_tablet_and_data_nodes()
+        set("//sys/@config/chunk_manager/enable_chunk_replicator", False)
+
+        sync_create_cells(1)[0]
+        self._create_table(chunk_format=chunk_format, hunk_erasure_codec="isa_reed_solomon_3_3")
+        if chunk_format == "table_versioned_indexed":
+            self._enable_hash_chunk_index("//tmp/t")
+
+        sync_mount_table("//tmp/t")
+        keys = [{"key": i} for i in range(10)]
+        rows = [{"key": i, "value": "value" + str(i) + "x" * 20} for i in range(10)]
+        insert_rows("//tmp/t", rows)
+        assert_items_equal(select_rows("* from [//tmp/t]"), rows)
+        assert_items_equal(lookup_rows("//tmp/t", keys), rows)
+        sync_unmount_table("//tmp/t")
+        sync_mount_table("//tmp/t")
+
+        hunk_chunk_ids = self._get_hunk_chunk_ids("//tmp/t")
+        assert len(hunk_chunk_ids) == 1
+        hunk_chunk_id = hunk_chunk_ids[0]
+
+        self._set_ban_for_chunk_parts([0, 1, 4], True, hunk_chunk_id)
+        assert_items_equal(lookup_rows("//tmp/t", keys), rows)
+        self._set_ban_for_chunk_parts([0, 1, 4], False, hunk_chunk_id)
+
+        self._set_ban_for_chunk_parts([0, 1, 2, 4], True, hunk_chunk_id)
+        with raises_yt_error("Chunk fragment reader has exceeded retry count limit"):
+            lookup_rows("//tmp/t", keys)
+        self._set_ban_for_chunk_parts([0, 1, 2, 4], False, hunk_chunk_id)
+
+    @authors("gritukan")
+    @pytest.mark.parametrize("chunk_format", HUNK_COMPATIBLE_CHUNK_FORMATS)
+    @pytest.mark.parametrize("available", [False, True])
+    def test_repair_erasure_hunk_chunk(self, chunk_format, available):
+        self._separate_tablet_and_data_nodes()
+
+        sync_create_cells(1)[0]
+        # Store chunks are not erasure-coded, so bump their RF to survive banning three data nodes below.
+        self._create_table(chunk_format=chunk_format, hunk_erasure_codec="isa_reed_solomon_6_3", replication_factor=4)
+        if chunk_format == "table_versioned_indexed":
+            self._enable_hash_chunk_index("//tmp/t")
+
+        sync_mount_table("//tmp/t")
+        keys = [{"key": i} for i in range(10)]
+        rows = [{"key": i, "value": "value" + str(i) + "x" * 20} for i in range(10)]
+        insert_rows("//tmp/t", rows)
+        assert_items_equal(select_rows("* from [//tmp/t]"), rows)
+        assert_items_equal(lookup_rows("//tmp/t", keys), rows)
+        sync_unmount_table("//tmp/t")
+        sync_mount_table("//tmp/t")
+
+        hunk_chunk_ids = self._get_hunk_chunk_ids("//tmp/t")
+        assert len(hunk_chunk_ids) == 1
+        hunk_chunk_id = hunk_chunk_ids[0]
+
+        if available:
+            self._set_ban_for_chunk_parts([0, 1, 4], True, hunk_chunk_id)
+            time.sleep(1)
+            wait(lambda: get("//sys/data_missing_chunks/@count") == 0)
+            wait(lambda: get("//sys/parity_missing_chunks/@count") == 0)
+            assert_items_equal(lookup_rows("//tmp/t", keys), rows)
+        else:
+            sync_control_chunk_replicator(False)
+            self._set_ban_for_chunk_parts([0, 1, 2, 8], True, hunk_chunk_id)
+            wait(lambda: hunk_chunk_id in ls("//sys/data_missing_chunks"))
+            wait(lambda: hunk_chunk_id in ls("//sys/parity_missing_chunks"))
+
+
+################################################################################
+
+
 class TestOrderedDynamicTablesHunks(TestSortedDynamicTablesBase):
     ENABLE_MULTIDAEMON = False  # There are component restarts.
     NUM_TEST_PARTITIONS = 7
@@ -2201,6 +2212,99 @@ class TestOrderedDynamicTablesHunks(TestSortedDynamicTablesBase):
         if state == "unmounted":
             sync_mount_table("//tmp/t")
         assert_items_equal(select_rows("key, value from [//tmp/t]"), rows)
+
+    def _disable_transactions_prepare(self, target_config=None):
+        old_config = get("//sys/cluster_nodes/@config/%true/rpc_server", default={})
+        if target_config is None:
+            update_nodes_dynamic_config({"concurrency_limit": 0}, path=(
+                "rpc_server/services/TransactionParticipantService/methods/PrepareTransaction"
+            ))
+        else:
+            update_nodes_dynamic_config(target_config, path="rpc_server", replace=True)
+        return old_config
+
+    def _disable_store_flusher(self, target_config=None):
+        old_config = get("//sys/cluster_nodes/@config/%true/tablet_node/store_flusher", default={})
+        if target_config is None:
+            update_nodes_dynamic_config({"enable": False}, path="tablet_node/store_flusher")
+        else:
+            update_nodes_dynamic_config(target_config, path="tablet_node/store_flusher", replace=True)
+        return old_config
+
+    @authors("akozhikhov")
+    @pytest.mark.parametrize("unmount_mode", ["force", "remount", "graceful"])
+    def test_hunk_lock_acquisition_after_locker_unmount(self, unmount_mode):
+        update_nodes_dynamic_config({
+            "unlock_check_period": 600000,
+            "hunk_store_extra_lifetime": 600000,
+        }, path="tablet_node/hunk_lock_manager")
+
+        locker_cell_id, hunk_cell_id = sync_create_cells(2)
+        self._create_table()
+        hunk_storage_id = create("hunk_storage", "//tmp/h", attributes={
+            "store_rotation_period": 600000,
+        })
+        set("//tmp/t/@hunk_storage_id", hunk_storage_id)
+        sync_mount_table("//tmp/h", cell_id=hunk_cell_id)
+        sync_mount_table("//tmp/t", cell_id=locker_cell_id)
+
+        hunk_store_id = self._write_hunks_with_retries("//tmp/h", ["warmup"])[0]["chunk_id"]
+        tablet_id = get("//tmp/t/@tablets/0/tablet_id")
+        tablet_path = f"#{locker_cell_id}/orchid/tablets/{tablet_id}"
+        mount_revision = get("//tmp/t/@tablets/0/mount_revision")
+        hunk_tablet_id = get("//tmp/h/@tablets/0/tablet_id")
+        locks_path = f"//sys/tablets/{hunk_tablet_id}/orchid/stores/{hunk_store_id}/tablet_locks"
+
+        commits_path = f"#{locker_cell_id}/orchid/transaction_supervisor/persistent_commits"
+        wait(lambda: get(commits_path) == {})
+        term_path = f"#{locker_cell_id}/orchid/hydra/term"
+        term = get(term_path)
+        old_rpc_config = None
+        old_flusher_config = None
+        try:
+            if unmount_mode == "graceful":
+                old_flusher_config = self._disable_store_flusher()
+                insert_rows("//tmp/t", [{"key": -1, "value": "inline"}])
+
+            old_rpc_config = self._disable_transactions_prepare()
+            response = insert_rows("//tmp/t", [{"key": 0, "value": "x" * 100}], return_response=True)
+            wait(lambda: len(get(commits_path)) == 1)
+            transaction_id, = get(commits_path)
+            commit_path = f"{commits_path}/{transaction_id}"
+            participant_transaction_path = f"#{hunk_cell_id}/orchid/transactions/{transaction_id}"
+
+            if unmount_mode == "graceful":
+                unmount_table("//tmp/t")
+                wait(lambda: get(f"{tablet_path}/state") == "unmount_flushing")
+            else:
+                sync_unmount_table("//tmp/t", force=True)
+                response.wait()
+                if unmount_mode == "remount":
+                    sync_mount_table("//tmp/t", cell_id=locker_cell_id)
+                    assert get("//tmp/t/@tablets/0/tablet_id") == tablet_id
+                    assert get("//tmp/t/@tablets/0/mount_revision") != mount_revision
+
+            assert get(f"{commit_path}/persistent_state") == "prepare"
+
+            self._disable_transactions_prepare(old_rpc_config)
+            wait(lambda: not exists(commit_path))
+            wait(lambda: not exists(participant_transaction_path))
+            assert get(term_path) == term
+            if unmount_mode == "graceful":
+                assert get(f"{tablet_path}/state") == "unmount_flushing"
+                assert get(f"{tablet_path}/mount_revision") == mount_revision
+            locks = get(locks_path)
+            assert tablet_id not in locks, locks
+        finally:
+            if old_rpc_config is not None:
+                self._disable_transactions_prepare(old_rpc_config)
+            if old_flusher_config is not None:
+                self._disable_store_flusher(old_flusher_config)
+
+        if unmount_mode == "graceful":
+            wait(lambda: get("//tmp/t/@tablet_state") == "unmounted")
+            response.wait()
+        assert not response.is_ok()
 
     @authors("akozhikhov", "aleksandra-zh")
     @pytest.mark.parametrize("optimize_for", ["scan", "lookup"])
@@ -4127,6 +4231,8 @@ class TestDynamicTablesHunkMedia(YTEnvSetup):
 class TestHunkValuesDictionaryCompression(TestSortedDynamicTablesHunks):
     ENABLE_MULTIDAEMON = True
 
+    CHUNK_FORMATS = ["table_versioned_simple", "table_versioned_columnar"]
+
     def _perform_forced_compaction(self, path, compaction_type):
         chunk_ids_before_compaction = builtins.set(self._get_store_chunk_ids(path))
         set("{}/@forced_{}_revision".format(path, compaction_type), 1)
@@ -4139,9 +4245,10 @@ class TestHunkValuesDictionaryCompression(TestSortedDynamicTablesHunks):
 
     @authors("akozhikhov")
     @pytest.mark.parametrize("in_memory_mode", ["none", "compressed", "uncompressed"])
-    def test_value_compression_simple(self, in_memory_mode):
+    @pytest.mark.parametrize("chunk_format", CHUNK_FORMATS)
+    def test_value_compression_simple(self, in_memory_mode, chunk_format):
         sync_create_cells(1)
-        self._create_table()
+        self._create_table(chunk_format=chunk_format)
         self._setup_for_value_dictionary_compression("//tmp/t")
         set("//tmp/t/@in_memory_mode", in_memory_mode)
         sync_mount_table("//tmp/t")
@@ -4159,10 +4266,65 @@ class TestHunkValuesDictionaryCompression(TestSortedDynamicTablesHunks):
         keys = [{"key": i} for i in range(200)]
         assert_items_equal(lookup_rows("//tmp/t", keys), rows + rows2)
 
-    @authors("akozhikhov")
-    def test_value_compression_compaction(self):
+    @authors("smalltownboy")
+    @pytest.mark.parametrize("chunk_format", CHUNK_FORMATS)
+    def test_value_compression_backing_store(self, chunk_format):
+        schema = [
+            {"name": "key", "type": "int64", "sort_order": "ascending"},
+            {"name": "value", "type": "string", "group": "first"},
+            {"name": "value2", "type": "string", "group": "second", "max_inline_hunk_size": 1000},
+            {"name": "counter", "type": "int64", "group": "first"},
+        ]
+        dynamic_options = get("//sys/tablet_cell_bundles/default/@dynamic_options")
+        dynamic_options["max_backing_store_memory_ratio"] = yson.YsonEntity()
+        set("//sys/tablet_cell_bundles/default/@dynamic_options", dynamic_options)
         sync_create_cells(1)
-        self._create_table()
+        self._create_table(chunk_format=chunk_format, schema=schema, max_inline_hunk_size=1000)
+        set("//tmp/t/@in_memory_mode", "none")
+        set("//tmp/t/@enable_compaction_and_partitioning", False)
+        set("//tmp/t/@dynamic_store_auto_flush_period", yson.YsonEntity())
+        set("//tmp/t/@max_dynamic_store_row_count", 100)
+        set("//tmp/t/@backing_store_retention_time", 1000000000)
+        sync_mount_table("//tmp/t")
+
+        rows = [
+            {
+                "key": i,
+                "value": "first" + str(i) + "x" * 100,
+                "value2": "second" + str(i) + "y" * 100,
+                "counter": i,
+            }
+            for i in range(100)
+        ]
+        insert_rows("//tmp/t", rows)
+        wait(lambda: len(self._get_store_chunk_ids("//tmp/t")) == 1)
+        chunk_id = self._get_store_chunk_ids("//tmp/t")[0]
+        tablet_id = get("//tmp/t/@tablets/0/tablet_id")
+        address = get_tablet_leader_address(tablet_id)
+
+        def has_backing_store():
+            orchid = self._find_tablet_orchid(address, tablet_id)
+            for partition in [orchid["eden"]] + orchid["partitions"]:
+                store = partition["stores"].get(chunk_id)
+                if store is not None:
+                    return bool(store.get("backing_store"))
+            return False
+
+        wait(has_backing_store)
+        self._setup_for_value_dictionary_compression("//tmp/t")
+        remount_table("//tmp/t")
+        self._wait_value_dictionaries_built("//tmp/t", 0)
+        for dictionary_id in self._get_hunk_chunk_ids("//tmp/t"):
+            assert get(f"#{dictionary_id}/@hunk_count") == 2
+        keys = [{"key": i} for i in range(100)]
+        assert_items_equal(lookup_rows("//tmp/t", keys), rows)
+        assert has_backing_store()
+
+    @authors("akozhikhov")
+    @pytest.mark.parametrize("chunk_format", CHUNK_FORMATS)
+    def test_value_compression_compaction(self, chunk_format):
+        sync_create_cells(1)
+        self._create_table(chunk_format=chunk_format)
         self._setup_for_value_dictionary_compression("//tmp/t")
         sync_mount_table("//tmp/t")
 
@@ -4193,9 +4355,10 @@ class TestHunkValuesDictionaryCompression(TestSortedDynamicTablesHunks):
         assert_items_equal(lookup_rows("//tmp/t", keys), rows + rows2)
 
     @authors("akozhikhov")
-    def test_value_compression_no_policy_probation(self):
+    @pytest.mark.parametrize("chunk_format", CHUNK_FORMATS)
+    def test_value_compression_no_policy_probation(self, chunk_format):
         sync_create_cells(1)
-        self._create_table()
+        self._create_table(chunk_format=chunk_format)
         self._setup_for_value_dictionary_compression("//tmp/t")
         set("//tmp/t/@mount_config/value_dictionary_compression/policy_probation_samples_size", 500)
         set("//tmp/t/@mount_config/value_dictionary_compression/max_acceptable_compression_ratio", 1)
@@ -4215,9 +4378,10 @@ class TestHunkValuesDictionaryCompression(TestSortedDynamicTablesHunks):
         assert_items_equal(lookup_rows("//tmp/t", keys), rows + rows2)
 
     @authors("akozhikhov")
-    def test_value_compression_dictionary_refs(self):
+    @pytest.mark.parametrize("chunk_format", CHUNK_FORMATS)
+    def test_value_compression_dictionary_refs(self, chunk_format):
         sync_create_cells(1)
-        self._create_table()
+        self._create_table(chunk_format=chunk_format)
         self._setup_for_value_dictionary_compression("//tmp/t")
         set("//tmp/t/@max_hunk_compaction_size", 1)
         sync_mount_table("//tmp/t")
@@ -4290,9 +4454,10 @@ class TestHunkValuesDictionaryCompression(TestSortedDynamicTablesHunks):
         assert not get("#{}/@hunk_chunk_refs".format(new_store_chunk_ids_5[0]))
 
     @authors("akozhikhov")
-    def test_value_compression_inline_hunks(self):
+    @pytest.mark.parametrize("chunk_format", CHUNK_FORMATS)
+    def test_value_compression_inline_hunks(self, chunk_format):
         sync_create_cells(1)
-        self._create_table(max_inline_hunk_size=1000)
+        self._create_table(chunk_format=chunk_format, max_inline_hunk_size=1000)
         self._setup_for_value_dictionary_compression("//tmp/t")
         sync_mount_table("//tmp/t")
 
@@ -4315,9 +4480,78 @@ class TestHunkValuesDictionaryCompression(TestSortedDynamicTablesHunks):
         assert_items_equal(lookup_rows("//tmp/t", keys), rows + rows2)
 
     @authors("akozhikhov")
-    def test_value_compression_read_after_disable(self):
+    def test_bulk_insert_overwrite_hunks(self):
         sync_create_cells(1)
-        self._create_table(max_inline_hunk_size=1000)
+        update_nodes_dynamic_config({"tablet_node": {"hunk_chunk_sweeper": {"enable": False}}})
+        self._create_simple_table(
+            "//tmp/t",
+            schema=self._get_table_schema(deepcopy(self.SCHEMA), max_inline_hunk_size=10),
+            optimize_for="lookup",
+            hunk_chunk_reader={},
+            enable_dynamic_store_read=False)
+        self._setup_for_value_dictionary_compression("//tmp/t")
+        set("//tmp/t/@mount_config/value_dictionary_compression/rebuild_period", 3600000)
+        sync_mount_table("//tmp/t")
+
+        rows = [{"key": i, "value": "value" + str(i) + "x" * 100} for i in range(100)]
+        insert_rows("//tmp/t", rows)
+        sync_flush_table("//tmp/t")
+
+        self._wait_value_dictionaries_built("//tmp/t", 1)
+
+        dangling_hunk_ids = self._find_data_hunk_chunks("//tmp/t")
+        assert dangling_hunk_ids
+        self._perform_forced_compaction("//tmp/t", "compaction")
+        sync_freeze_table("//tmp/t")
+
+        tablet = get("//tmp/t/@tablets/0")
+        orchid = "//sys/cluster_nodes/{}/orchid/tablet_cells/{}/tablets/{}".format(
+            tablet["cell_leader_address"], tablet["cell_id"], tablet["tablet_id"])
+        old_hunk_ids = self._get_hunk_chunk_ids("//tmp/t")
+        assert builtins.set(dangling_hunk_ids).issubset(old_hunk_ids)
+        wait(lambda: all(get(f"{orchid}/hunk_chunks/{chunk_id}/dangling") for chunk_id in dangling_hunk_ids))
+
+        referenced_hunk_ids = self._find_data_hunk_chunks("//tmp/t")
+        assert referenced_hunk_ids
+        assert builtins.set(dangling_hunk_ids).isdisjoint(referenced_hunk_ids)
+
+        wait(lambda: all(not info["building_in_progress"]
+                         for info in get(f"{orchid}/compression_dictionary_infos").values()))
+        dictionary_infos = get(f"{orchid}/compression_dictionary_infos")
+        for policy in ["large_chunk_first", "fresh_chunk_first"]:
+            info = dictionary_infos[policy]
+            assert info["chunk_id"] in old_hunk_ids
+
+        create("table", "//tmp/input", attributes={
+            "schema": [
+                {"name": "key", "type": "int64", "sort_order": "ascending"},
+                {"name": "value", "type": "string"},
+            ],
+            "optimize_for": "lookup",
+        })
+        new_rows = [{"key": i, "value": "replacement" + str(i) + "y" * 100} for i in range(100)]
+        write_table("//tmp/input", new_rows)
+        merge(in_="//tmp/input", out="//tmp/t", mode="sorted")
+
+        wait(lambda: ls(f"{orchid}/hunk_chunks") == [])
+        assert self._get_hunk_chunk_ids("//tmp/t") == []
+        assert_items_equal(select_rows("* from [//tmp/t]"), new_rows)
+        for info in get(f"{orchid}/compression_dictionary_infos").values():
+            assert info["chunk_id"] == "0-0-0-0"
+
+        update_nodes_dynamic_config({"tablet_node": {"hunk_chunk_sweeper": {"enable": True}}})
+        sync_unfreeze_table("//tmp/t")
+        insert_rows("//tmp/t", new_rows)
+        sync_flush_table("//tmp/t")
+        self._wait_value_dictionaries_built("//tmp/t", 1)
+        wait(lambda: all(not exists(f"#{chunk_id}") for chunk_id in old_hunk_ids))
+        assert_items_equal(select_rows("* from [//tmp/t]"), new_rows)
+
+    @authors("akozhikhov")
+    @pytest.mark.parametrize("chunk_format", CHUNK_FORMATS)
+    def test_value_compression_read_after_disable(self, chunk_format):
+        sync_create_cells(1)
+        self._create_table(chunk_format=chunk_format, max_inline_hunk_size=1000)
         self._setup_for_value_dictionary_compression("//tmp/t")
         sync_mount_table("//tmp/t")
 
@@ -4345,9 +4579,10 @@ class TestHunkValuesDictionaryCompression(TestSortedDynamicTablesHunks):
         assert_items_equal(lookup_rows("//tmp/t", keys), rows)
 
     @authors("akozhikhov")
-    def test_value_compression_read_after_schema_alter(self):
+    @pytest.mark.parametrize("chunk_format", CHUNK_FORMATS)
+    def test_value_compression_read_after_schema_alter(self, chunk_format):
         sync_create_cells(1)
-        self._create_table()
+        self._create_table(chunk_format=chunk_format)
         self._setup_for_value_dictionary_compression("//tmp/t")
         sync_mount_table("//tmp/t")
 
@@ -4374,9 +4609,10 @@ class TestHunkValuesDictionaryCompression(TestSortedDynamicTablesHunks):
         assert_items_equal(lookup_rows("//tmp/t", keys), rows)
 
     @authors("akozhikhov")
-    def test_value_compression_specify_policy_and_check_attribute(self):
+    @pytest.mark.parametrize("chunk_format", CHUNK_FORMATS)
+    def test_value_compression_specify_policy_and_check_attribute(self, chunk_format):
         sync_create_cells(1)
-        self._create_table()
+        self._create_table(chunk_format=chunk_format)
         self._setup_for_value_dictionary_compression("//tmp/t")
         sync_mount_table("//tmp/t")
 
@@ -4428,14 +4664,15 @@ class TestHunkValuesDictionaryCompression(TestSortedDynamicTablesHunks):
         assert not exists("#{}/@compression_dictionary_id".format(dictionary_ids[0]))
 
     @authors("akozhikhov")
-    def test_value_compression_multiple_columns_1(self):
+    @pytest.mark.parametrize("chunk_format", CHUNK_FORMATS)
+    def test_value_compression_multiple_columns_1(self, chunk_format):
         SCHEMA_WITH_MULTIPLE_COLUMNS = [
             {"name": "key", "type": "int64", "sort_order": "ascending"},
             {"name": "value", "type": "string"},
             {"name": "value2", "type": "string", "max_inline_hunk_size": 200},
         ]
         sync_create_cells(1)
-        self._create_table(schema=SCHEMA_WITH_MULTIPLE_COLUMNS)
+        self._create_table(chunk_format=chunk_format, schema=SCHEMA_WITH_MULTIPLE_COLUMNS)
         self._setup_for_value_dictionary_compression("//tmp/t")
         sync_mount_table("//tmp/t")
 
@@ -4468,14 +4705,19 @@ class TestHunkValuesDictionaryCompression(TestSortedDynamicTablesHunks):
         assert exists("#{}/@compression_dictionary_id".format(hunk_chunk_ids[0]))
 
     @authors("akozhikhov")
-    def test_value_compression_multiple_columns_2(self):
+    @pytest.mark.parametrize("chunk_format", CHUNK_FORMATS)
+    def test_value_compression_multiple_columns_2(self, chunk_format):
         SCHEMA_WITH_MULTIPLE_COLUMNS = [
             {"name": "key", "type": "int64", "sort_order": "ascending"},
             {"name": "value", "type": "string", "max_inline_hunk_size": 25},
             {"name": "value2", "type": "string", "max_inline_hunk_size": 25},
         ]
         sync_create_cells(1)
-        self._create_table(schema=SCHEMA_WITH_MULTIPLE_COLUMNS, max_inline_hunk_size=25)
+        self._create_table(
+            chunk_format=chunk_format,
+            schema=SCHEMA_WITH_MULTIPLE_COLUMNS,
+            max_inline_hunk_size=25,
+        )
         self._setup_for_value_dictionary_compression("//tmp/t")
         sync_mount_table("//tmp/t")
 
@@ -4516,9 +4758,10 @@ class TestHunkValuesDictionaryCompression(TestSortedDynamicTablesHunks):
         assert_items_equal(lookup_rows("//tmp/t", keys), rows + rows2 + rows3)
 
     @authors("akozhikhov")
-    def test_value_compression_lookup_nonexistent_rows(self):
+    @pytest.mark.parametrize("chunk_format", CHUNK_FORMATS)
+    def test_value_compression_lookup_nonexistent_rows(self, chunk_format):
         sync_create_cells(1)
-        self._create_table()
+        self._create_table(chunk_format=chunk_format)
         self._setup_for_value_dictionary_compression("//tmp/t")
         sync_mount_table("//tmp/t")
 
@@ -4534,9 +4777,10 @@ class TestHunkValuesDictionaryCompression(TestSortedDynamicTablesHunks):
         assert_items_equal(lookup_rows("//tmp/t", keys, keep_missing_rows=True), rows + [None] * 100)
 
     @authors("akozhikhov")
-    def test_value_compression_rebuild_dictionary(self):
+    @pytest.mark.parametrize("chunk_format", CHUNK_FORMATS)
+    def test_value_compression_rebuild_dictionary(self, chunk_format):
         sync_create_cells(1)
-        self._create_table()
+        self._create_table(chunk_format=chunk_format)
         self._setup_for_value_dictionary_compression("//tmp/t")
         sync_mount_table("//tmp/t")
 
@@ -4573,20 +4817,28 @@ class TestHunkValuesDictionaryCompression(TestSortedDynamicTablesHunks):
         wait(lambda: not exists("#{}".format(dictionary_ids[1])))
 
     @authors("akozhikhov")
-    def test_value_compression_alter_from_static(self):
+    @pytest.mark.parametrize("unversioned_chunk_format, versioned_chunk_format", [
+        ("table_unversioned_schemaless_horizontal", "table_versioned_simple"),
+        ("table_unversioned_columnar", "table_versioned_columnar"),
+    ])
+    def test_value_compression_alter_from_static(self, unversioned_chunk_format, versioned_chunk_format):
         sync_create_cells(1)
-        self._create_table(chunk_format="table_unversioned_schemaless_horizontal", dynamic=False)
+        self._create_table(chunk_format=unversioned_chunk_format, dynamic=False)
 
         rows = [{"key": i, "value": "value" + str(i) + "x" * 100} for i in range(100)]
         write_table("//tmp/t", rows)
+        source_chunk_id = get_singular_chunk_id("//tmp/t")
+        assert get(f"#{source_chunk_id}/@chunk_format") == unversioned_chunk_format
         alter_table("//tmp/t", dynamic=True)
 
         self._setup_for_value_dictionary_compression("//tmp/t")
-        set("//tmp/t/@chunk_format", "table_versioned_simple")
+        set("//tmp/t/@chunk_format", versioned_chunk_format)
+        set("//tmp/t/@enable_compaction_and_partitioning", False)
 
         sync_mount_table("//tmp/t")
 
         self._wait_value_dictionaries_built("//tmp/t", 0)
+        dictionary_ids = self._find_referenced_dictionary_hunk_chunks("//tmp/t", 2)
 
         keys = [{"key": i} for i in range(100)]
         assert_items_equal(lookup_rows("//tmp/t", keys), rows)
@@ -4595,18 +4847,35 @@ class TestHunkValuesDictionaryCompression(TestSortedDynamicTablesHunks):
         insert_rows("//tmp/t", rows2)
         sync_flush_table("//tmp/t")
 
+        new_chunk_ids = [
+            chunk_id
+            for chunk_id in self._get_store_chunk_ids("//tmp/t")
+            if chunk_id != source_chunk_id
+        ]
+        assert len(new_chunk_ids) == 1
+        new_chunk_id = new_chunk_ids[0]
+        assert get(f"#{new_chunk_id}/@chunk_format") == versioned_chunk_format
+        dictionary_id = get(f"#{new_chunk_id}/@compression_dictionary_id")
+        assert dictionary_id in dictionary_ids
+        assert any(
+            ref["chunk_id"] == dictionary_id
+            for ref in get(f"#{new_chunk_id}/@hunk_chunk_refs")
+        )
+
         keys = [{"key": i} for i in range(200)]
         assert_items_equal(lookup_rows("//tmp/t", keys), rows + rows2)
 
+        set("//tmp/t/@enable_compaction_and_partitioning", True)
         self._perform_forced_compaction("//tmp/t", "store_compaction")
 
         keys = [{"key": i} for i in range(200)]
         assert_items_equal(lookup_rows("//tmp/t", keys), rows + rows2)
 
     @authors("akozhikhov")
-    def test_value_compression_destroy_dictionaries_upon_remount(self):
+    @pytest.mark.parametrize("chunk_format", CHUNK_FORMATS)
+    def test_value_compression_destroy_dictionaries_upon_remount(self, chunk_format):
         sync_create_cells(1)
-        self._create_table()
+        self._create_table(chunk_format=chunk_format)
         self._setup_for_value_dictionary_compression("//tmp/t")
         sync_mount_table("//tmp/t")
 
@@ -4631,14 +4900,15 @@ class TestHunkValuesDictionaryCompression(TestSortedDynamicTablesHunks):
         wait(lambda: not exists("#{}".format(dictionary_ids[1])))
 
     @authors("akozhikhov")
-    def test_value_compression_schema_alter_new_column(self):
+    @pytest.mark.parametrize("chunk_format", CHUNK_FORMATS)
+    def test_value_compression_schema_alter_new_column(self, chunk_format):
         SCHEMA_WITH_MULTIPLE_COLUMNS = [
             {"name": "key", "type": "int64", "sort_order": "ascending"},
             {"name": "value", "type": "string", "max_inline_hunk_size": 25},
             {"name": "value2", "type": "string"},
         ]
         sync_create_cells(1)
-        self._create_table(schema=SCHEMA_WITH_MULTIPLE_COLUMNS)
+        self._create_table(chunk_format=chunk_format, schema=SCHEMA_WITH_MULTIPLE_COLUMNS)
         self._setup_for_value_dictionary_compression("//tmp/t")
         sync_mount_table("//tmp/t")
 
@@ -4674,14 +4944,15 @@ class TestHunkValuesDictionaryCompression(TestSortedDynamicTablesHunks):
         assert_items_equal(lookup_rows("//tmp/t", keys), rows + rows2)
 
     @authors("akozhikhov")
-    def test_value_compression_schema_alter_switch_columns(self):
+    @pytest.mark.parametrize("chunk_format", CHUNK_FORMATS)
+    def test_value_compression_schema_alter_switch_columns(self, chunk_format):
         SCHEMA_WITH_MULTIPLE_COLUMNS = [
             {"name": "key", "type": "int64", "sort_order": "ascending"},
             {"name": "value", "type": "string", "max_inline_hunk_size": 25},
             {"name": "value2", "type": "string", "max_inline_hunk_size": 25},
         ]
         sync_create_cells(1)
-        self._create_table(schema=SCHEMA_WITH_MULTIPLE_COLUMNS)
+        self._create_table(chunk_format=chunk_format, schema=SCHEMA_WITH_MULTIPLE_COLUMNS)
         self._setup_for_value_dictionary_compression("//tmp/t")
         sync_mount_table("//tmp/t")
 
@@ -4707,16 +4978,17 @@ class TestHunkValuesDictionaryCompression(TestSortedDynamicTablesHunks):
     @authors("akozhikhov")
     @pytest.mark.parametrize("enable_hash_chunk_index", [False, True])
     @pytest.mark.parametrize("enable_data_node_lookup", [False, True])
-    def test_value_compression_dnl_and_hash_index(self, enable_hash_chunk_index, enable_data_node_lookup):
+    @pytest.mark.parametrize("chunk_format", CHUNK_FORMATS)
+    def test_value_compression_dnl_and_hash_index(self, enable_hash_chunk_index, enable_data_node_lookup, chunk_format):
         SCHEMA_WITH_MULTIPLE_COLUMNS = [
             {"name": "key", "type": "int64", "sort_order": "ascending"},
             {"name": "value", "type": "string", "max_inline_hunk_size": 50},
             {"name": "value2", "type": "string", "max_inline_hunk_size": 50},
         ]
         sync_create_cells(1)
-        self._create_table(schema=SCHEMA_WITH_MULTIPLE_COLUMNS)
+        self._create_table(chunk_format=chunk_format, schema=SCHEMA_WITH_MULTIPLE_COLUMNS)
         self._setup_for_value_dictionary_compression("//tmp/t")
-        if enable_hash_chunk_index:
+        if enable_hash_chunk_index and chunk_format == "table_versioned_simple":
             self._enable_hash_chunk_index("//tmp/t")
         if enable_data_node_lookup:
             self._enable_data_node_lookup("//tmp/t")
@@ -4727,7 +4999,16 @@ class TestHunkValuesDictionaryCompression(TestSortedDynamicTablesHunks):
         sync_flush_table("//tmp/t")
 
         self._wait_value_dictionaries_built("//tmp/t", 1)
+        if enable_hash_chunk_index and chunk_format == "table_versioned_columnar":
+            self._enable_hash_chunk_index("//tmp/t")
+            remount_table("//tmp/t")
         self._perform_forced_compaction("//tmp/t", "compaction")
+        if enable_hash_chunk_index:
+            chunk_formats = {
+                get(f"#{chunk_id}/@chunk_format")
+                for chunk_id in self._get_store_chunk_ids("//tmp/t")
+            }
+            assert chunk_formats == {"table_versioned_indexed"}
 
         keys = [{"key": i} for i in range(100)]
         assert_items_equal(lookup_rows("//tmp/t", keys), rows)
@@ -4768,9 +5049,10 @@ class TestHunkValuesDictionaryCompression(TestSortedDynamicTablesHunks):
         wait(lambda: _check_statistics())
 
     @authors("akozhikhov")
-    def test_value_compression_mixed_hunk_read_data_weight(self):
+    @pytest.mark.parametrize("chunk_format", CHUNK_FORMATS)
+    def test_value_compression_mixed_hunk_read_data_weight(self, chunk_format):
         sync_create_cells(1)
-        self._create_table(max_inline_hunk_size=1)
+        self._create_table(chunk_format=chunk_format, max_inline_hunk_size=1)
         self._setup_for_value_dictionary_compression("//tmp/t")
         set("//tmp/t/@hunk_chunk_reader/max_hunk_count_per_read", 10)
         set("//tmp/t/@hunk_chunk_reader/max_total_hunk_length_per_read", 10000)
@@ -4825,9 +5107,10 @@ class TestHunkValuesDictionaryCompression(TestSortedDynamicTablesHunks):
         assert hunk_data_weight.get_delta() == expected_data_weight
 
     @authors("akozhikhov")
-    def test_value_compression_external_hunk_store_data_weight(self):
+    @pytest.mark.parametrize("chunk_format", CHUNK_FORMATS)
+    def test_value_compression_external_hunk_store_data_weight(self, chunk_format):
         sync_create_cells(1)
-        self._create_table(max_inline_hunk_size=1)
+        self._create_table(chunk_format=chunk_format, max_inline_hunk_size=1)
         self._setup_for_value_dictionary_compression("//tmp/t")
         set("//tmp/t/@min_compaction_store_count", 100)
         set("//tmp/t/@max_compaction_store_count", 200)
@@ -4883,9 +5166,10 @@ class TestHunkValuesDictionaryCompression(TestSortedDynamicTablesHunks):
         assert get("#{}/@data_weight".format(new_store_chunk_id)) == expected_store_data_weight
 
     @authors("akozhikhov")
-    def test_value_compression_dictionary_cache(self):
+    @pytest.mark.parametrize("chunk_format", CHUNK_FORMATS)
+    def test_value_compression_dictionary_cache(self, chunk_format):
         sync_create_cells(1)
-        self._create_table()
+        self._create_table(chunk_format=chunk_format)
         self._setup_for_value_dictionary_compression("//tmp/t")
         sync_mount_table("//tmp/t")
 
@@ -4922,9 +5206,10 @@ class TestHunkValuesDictionaryCompression(TestSortedDynamicTablesHunks):
         assert_items_equal(lookup_rows("//tmp/t", keys), rows)
 
     @authors("akozhikhov")
-    def test_value_compression_build_from_multiple_blocks(self):
+    @pytest.mark.parametrize("chunk_format", CHUNK_FORMATS)
+    def test_value_compression_build_from_multiple_blocks(self, chunk_format):
         sync_create_cells(1)
-        self._create_table()
+        self._create_table(chunk_format=chunk_format)
         self._setup_for_value_dictionary_compression("//tmp/t")
         set("//tmp/t/@chunk_writer", {"block_size": 25})
         sync_mount_table("//tmp/t")
@@ -4949,7 +5234,8 @@ class TestHunkValuesDictionaryCompression(TestSortedDynamicTablesHunks):
         assert_items_equal(lookup_rows("//tmp/t", keys), rows)
 
     @authors("akozhikhov")
-    def test_value_compression_build_after_schema_alter(self):
+    @pytest.mark.parametrize("chunk_format", CHUNK_FORMATS)
+    def test_value_compression_build_after_schema_alter(self, chunk_format):
         SCHEMA_WITH_MULTIPLE_KEY_COLUMNS = [
             {"name": "key", "type": "int64", "sort_order": "ascending"},
             {"name": "key1", "type": "int64", "sort_order": "ascending"},
@@ -4957,7 +5243,7 @@ class TestHunkValuesDictionaryCompression(TestSortedDynamicTablesHunks):
         ]
 
         sync_create_cells(1)
-        self._create_table()
+        self._create_table(chunk_format=chunk_format)
         self._setup_for_value_dictionary_compression("//tmp/t")
         sync_mount_table("//tmp/t")
 
@@ -4982,9 +5268,10 @@ class TestHunkValuesDictionaryCompression(TestSortedDynamicTablesHunks):
         assert_items_equal(lookup_rows("//tmp/t", keys), rows)
 
     @authors("akozhikhov")
-    def test_value_compression_read_from_map(self):
+    @pytest.mark.parametrize("chunk_format", CHUNK_FORMATS)
+    def test_value_compression_read_from_map(self, chunk_format):
         sync_create_cells(1)
-        self._create_table()
+        self._create_table(chunk_format=chunk_format)
         self._setup_for_value_dictionary_compression("//tmp/t")
         sync_mount_table("//tmp/t")
 
@@ -5005,8 +5292,142 @@ class TestHunkValuesDictionaryCompression(TestSortedDynamicTablesHunks):
         )
         assert read_table("//tmp/t_out") == rows
 
+    @authors("pavook")
+    def test_filter_input_node_directory_hunks_and_dictionary_compression(self):
+        update_nodes_dynamic_config(
+            value=True,
+            path="exec_node/job_controller/job_common/filter_input_node_directory",
+        )
+        banned_nodes = []
+        try:
+            sync_create_cells(1)
+            self._create_table(chunk_format="table_versioned_simple", replication_factor=1)
+            self._setup_for_value_dictionary_compression("//tmp/t")
+            sync_mount_table("//tmp/t")
+
+            hunk_rows = [{"key": i, "value": "value" + str(i) + "x" * 100} for i in range(100)]
+            insert_rows("//tmp/t", hunk_rows)
+            sync_flush_table("//tmp/t")
+
+            self._wait_value_dictionaries_built("//tmp/t", 1)
+            self._perform_forced_compaction("//tmp/t", "compaction")
+
+            store_chunk_ids = self._get_store_chunk_ids("//tmp/t")
+            data_hunk_chunk_ids = self._find_data_hunk_chunks("//tmp/t")
+            dictionary_chunk_ids = self._find_referenced_dictionary_hunk_chunks("//tmp/t", 2)
+            assert len(store_chunk_ids) >= 1
+            assert len(data_hunk_chunk_ids) >= 1
+            assert len(dictionary_chunk_ids) == 2
+
+            sync_unmount_table("//tmp/t")
+
+            prefetched_hunk_chunk_ids = {
+                ref["chunk_id"]
+                for cid in store_chunk_ids
+                for ref in get(f"#{cid}/@hunk_chunk_refs")
+            }
+            assert len(prefetched_hunk_chunk_ids) >= 1
+
+            create("table", "//tmp/t_prefix", attributes={
+                "replication_factor": 1,
+                "chunk_writer": {"block_size": 4096},
+            })
+            prefix_rows = [{"key": 1000 + i, "value": "p" * 1024} for i in range(256)]
+            write_table("//tmp/t_prefix", prefix_rows)
+            prefix_chunk_ids = get("//tmp/t_prefix/@chunk_ids")
+
+            def replicas_of(chunk_ids):
+                return {str(r) for cid in chunk_ids for r in get(f"#{cid}/@stored_replicas")}
+
+            expected_spec_chunk_ids = {
+                *prefix_chunk_ids,
+                *store_chunk_ids,
+                *prefetched_hunk_chunk_ids,
+            }
+            all_chunk_ids = expected_spec_chunk_ids | {*data_hunk_chunk_ids, *dictionary_chunk_ids}
+            for cid in all_chunk_ids:
+                wait(lambda: len(replicas_of([cid])) >= 1)
+
+            expected_spec_addresses = replicas_of(expected_spec_chunk_ids)
+            initial_replicas = replicas_of(all_chunk_ids)
+            exec_node = next(n for n in ls("//sys/cluster_nodes") if n not in initial_replicas)
+
+            create("table", "//tmp/t_out")
+            op = map(
+                track=False,
+                in_=["//tmp/t_prefix", "//tmp/t"],
+                out="//tmp/t_out",
+                command=with_breakpoint("BREAKPOINT; cat"),
+                spec={
+                    "ordered": True,
+                    "job_count": 1,
+                    "max_failed_job_count": 1,
+                    "scheduling_tag_filter": exec_node,
+                    "mapper": {"enable_input_table_index": False},
+                    "job_io": {
+                        "table_reader": {
+                            "fail_on_unresolved_node_id": True,
+                            "window_size": 1024,
+                            "group_size": 1024,
+                            "max_buffer_size": 2048,
+                            "max_parallel_readers": 1,
+                        },
+                    },
+                },
+            )
+
+            (job_id,) = wait_breakpoint(op)
+
+            job_spec = yson.loads(get_job_spec(job_id, omit_node_directory=False))
+            hunk_chunk_specs_count = sum(
+                len(ts.get("hunk_chunk_specs", []))
+                for ts in job_spec["job_spec_ext"]["input_table_specs"]
+            )
+            assert hunk_chunk_specs_count == len(prefetched_hunk_chunk_ids)
+
+            items = job_spec["job_spec_ext"]["input_node_directory"]["items"]
+            assert len(items) == len({item["node_id"] for item in items})
+            spec_addresses = {
+                entry["address"]
+                for item in items
+                for entry in item["node_descriptor"]["addresses"]["entries"]
+                if entry["network"] == "default"
+            }
+            assert spec_addresses == expected_spec_addresses
+            assert len(spec_addresses) < self.NUM_NODES
+            assert exec_node not in spec_addresses
+
+            target_rf = len(initial_replicas) + 2
+            set("//tmp/t_prefix/@replication_factor", target_rf)
+            set("//tmp/t/@replication_factor", target_rf)
+            for cid in all_chunk_ids:
+                wait(lambda: len(replicas_of([cid]) - initial_replicas) >= 2)
+
+            for node in initial_replicas:
+                set_node_banned(node, True)
+                banned_nodes.append(node)
+
+            for cid in all_chunk_ids:
+                wait(lambda: replicas_of([cid]).isdisjoint(initial_replicas))
+
+            release_breakpoint()
+            op.track()
+
+            assert_items_equal(read_table("//tmp/t_out"), prefix_rows + hunk_rows)
+        finally:
+            for node in banned_nodes:
+                set_node_banned(node, False)
+            for node in banned_nodes:
+                wait(lambda: get(f"//sys/cluster_nodes/{node}/@state") == "online")
+            wait(lambda: get("//sys/tablet_cell_bundles/default/@health") == "good")
+            update_nodes_dynamic_config(
+                value=False,
+                path="exec_node/job_controller/job_common/filter_input_node_directory",
+            )
+
     @authors("akozhikhov")
-    def test_value_compression_column_filter(self):
+    @pytest.mark.parametrize("chunk_format", CHUNK_FORMATS)
+    def test_value_compression_column_filter(self, chunk_format):
         SCHEMA_WITH_MULTIPLE_COLUMNS = [
             {"name": "key", "type": "int64", "sort_order": "ascending"},
             {"name": "key1", "type": "int64", "sort_order": "ascending"},
@@ -5014,7 +5435,7 @@ class TestHunkValuesDictionaryCompression(TestSortedDynamicTablesHunks):
             {"name": "value1", "type": "string", "max_inline_hunk_size": 50},
         ]
         sync_create_cells(1)
-        self._create_table(schema=SCHEMA_WITH_MULTIPLE_COLUMNS)
+        self._create_table(chunk_format=chunk_format, schema=SCHEMA_WITH_MULTIPLE_COLUMNS)
         self._setup_for_value_dictionary_compression("//tmp/t")
         sync_mount_table("//tmp/t")
 
@@ -5033,9 +5454,10 @@ class TestHunkValuesDictionaryCompression(TestSortedDynamicTablesHunks):
             [{"key1": 4, "value1": "y"}])
 
     @authors("akozhikhov")
-    def test_value_compression_empty_strings(self):
+    @pytest.mark.parametrize("chunk_format", CHUNK_FORMATS)
+    def test_value_compression_empty_strings(self, chunk_format):
         sync_create_cells(1)
-        self._create_table()
+        self._create_table(chunk_format=chunk_format)
         self._setup_for_value_dictionary_compression("//tmp/t")
         sync_mount_table("//tmp/t")
 
@@ -5050,9 +5472,10 @@ class TestHunkValuesDictionaryCompression(TestSortedDynamicTablesHunks):
         assert_items_equal(lookup_rows("//tmp/t", keys + [{"key": 100}]), rows + [{"key": 100, "value": ""}])
 
     @authors("akozhikhov")
-    def test_value_compression_multiple_chunks_compaction(self):
+    @pytest.mark.parametrize("chunk_format", CHUNK_FORMATS)
+    def test_value_compression_multiple_chunks_compaction(self, chunk_format):
         sync_create_cells(1)
-        self._create_table()
+        self._create_table(chunk_format=chunk_format)
         self._setup_for_value_dictionary_compression("//tmp/t")
         set("//tmp/t/@chunk_writer", {"desired_chunk_weight": 750})
         set("//tmp/t/@mount_config/value_dictionary_compression/elect_random_policy", True)
@@ -5073,9 +5496,10 @@ class TestHunkValuesDictionaryCompression(TestSortedDynamicTablesHunks):
         self._perform_forced_compaction("//tmp/t", "compaction")
 
     @authors("akozhikhov")
-    def test_value_compression_partitioning(self):
+    @pytest.mark.parametrize("chunk_format", CHUNK_FORMATS)
+    def test_value_compression_partitioning(self, chunk_format):
         sync_create_cells(1)
-        self._create_table()
+        self._create_table(chunk_format=chunk_format)
         self._setup_for_value_dictionary_compression("//tmp/t")
         set("//tmp/t/@mount_config/value_dictionary_compression/elect_random_policy", True)
         set("//tmp/t/@chunk_writer", {"block_size": 64, "testing_delay_before_chunk_close": 1000})
@@ -5119,14 +5543,15 @@ class TestHunkValuesDictionaryCompression(TestSortedDynamicTablesHunks):
         assert len(_get_eden_chunk_ids()) == 0
 
     @authors("coteeq", "akozhikhov")
-    def test_value_compression_merge_with_filter(self):
+    @pytest.mark.parametrize("chunk_format", CHUNK_FORMATS)
+    def test_value_compression_merge_with_filter(self, chunk_format):
         sync_create_cells(1)
         schema = [
             {"name": "key", "type": "int64", "sort_order": "ascending"},
             {"name": "value1", "type": "string", "max_inline_hunk_size": 10},
             {"name": "value2", "type": "string", "max_inline_hunk_size": 10},
         ]
-        self._create_table(schema=schema)
+        self._create_table(chunk_format=chunk_format, schema=schema)
         self._setup_for_value_dictionary_compression("//tmp/t")
         sync_mount_table("//tmp/t")
 
@@ -5174,9 +5599,10 @@ class TestHunkValuesDictionaryCompression(TestSortedDynamicTablesHunks):
         _run_merge_with_column_subset(["value2"])
 
     @authors("akozhikhov")
-    def test_value_compression_select_with_key_filter(self):
+    @pytest.mark.parametrize("chunk_format", CHUNK_FORMATS)
+    def test_value_compression_select_with_key_filter(self, chunk_format):
         sync_create_cells(1)
-        self._create_table(schema=[
+        self._create_table(chunk_format=chunk_format, schema=[
             {"name": "key", "type": "int64", "sort_order": "ascending"},
             {"name": "value1", "type": "string", "max_inline_hunk_size": 10},
             {"name": "value2", "type": "string", "max_inline_hunk_size": 10},
@@ -5677,6 +6103,18 @@ class TestHunksInStaticTable(TestSortedDynamicTablesBase):
         statistics = get(f"#{hunk_root_chunk_list_id}/@statistics")
         assert statistics["referenced_regular_disk_space"] == 340
         assert statistics["chunk_count"] == 1
+
+        assert get("//tmp/t/@hunk_reference_statistics") == {
+            "hunk_chunk_count": 1,
+            "local_referenced_data_weight": 260,
+            "local_referenced_data_size": 340,
+            "local_referenced_regular_disk_space": 340,
+            "local_referenced_erasure_disk_space": 0,
+            "global_referenced_regular_disk_space": 340,
+            "global_referenced_erasure_disk_space": 0,
+            "regular_disk_space": statistics["regular_disk_space"],
+            "erasure_disk_space": 0,
+        }
 
         # Hunk sealing statistics reach the native cell asynchronously.
         wait(lambda: get("//tmp/t/@snapshot_statistics")["chunk_count"] == 2)

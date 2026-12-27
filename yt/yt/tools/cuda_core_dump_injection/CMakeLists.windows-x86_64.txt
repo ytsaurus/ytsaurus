@@ -18,7 +18,7 @@ add_shared_library(cuda_core_dump_injection)
 target_link_libraries(cuda_core_dump_injection PUBLIC
   contrib-libs-cxxsupp
   yutil
-  build-cow-on
+  build-cow-off
 )
 
 target_sources(cuda_core_dump_injection PRIVATE

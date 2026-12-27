@@ -50,8 +50,9 @@ struct TTableSourceParameters
     // By default it is extracted from table creation_time attribute.
     TTableTimestampLocatorSpecPtr SystemTimestampLocator;
 
-    // Use the planned row read time for both message timestamps.
-    bool UsePlannedTimestamps = false;
+    EPlannedTimestampOverride PlannedTimestampOverride = EPlannedTimestampOverride::Disabled;
+
+    std::optional<std::string> TableMetaColumn;
 
     // Ignore symlinks, so they do not process and count.
     bool IgnoreSymlinks = false;
@@ -80,7 +81,6 @@ DEFINE_REFCOUNTED_TYPE(TTableSourceParameters);
 struct TDynamicTableSourceParameters
     : public TOrderedSourceBase::TDynamicParameters
 {
-    TDuration CatchupLagThreshold;
     double CatchupSpeedupMultiplier{};
 
     // All the table needs to be read in this time.
@@ -101,7 +101,8 @@ struct TDynamicTableSourceParameters
     // Ignore current processing progress if previous start/restart was earlier than RestartInstant.
     TInstant RestartInstant;
 
-    bool AllowV1Migration{};
+    // Ignored legacy parameter retained for compatibility with saved dynamic specs.
+    bool LegacyAllowV1Migration = true;
 
     // Do not override parameters below if you are not sure.
 
@@ -141,7 +142,6 @@ struct TDynamicTableSourcePartitionSpec
 
     TSystemTimestamp PlannedTimestamp;
     TDuration PlannedReadDuration;
-    bool UsePlannedTimestamps{};
 
     // Desired speed of reading. Can be updated by controller during work.
     double RowsPerSecond{};

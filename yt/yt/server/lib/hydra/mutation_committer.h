@@ -187,6 +187,7 @@ private:
     bool RotatingChangelog_ = false;
 
     TInstant SnapshotBuildDeadline_ = TInstant::Max();
+    TInstant PreviousChangelogAcquireTime_ = TInstant::Zero();
 
     struct TSnapshotInfo
     {
@@ -280,7 +281,7 @@ public:
     i64 GetLoggedSequenceNumber() const;
     i64 GetExpectedSequenceNumber() const;
     i64 GetCommittedSequenceNumber() const;
-    void SetSequenceNumber(i64 number);
+    void SetSequenceNumber(i64 appliedSequenceNumber, i64 loggedSequenceNumber);
 
     void BuildMonitoring(NYTree::TFluentMap fluent);
 

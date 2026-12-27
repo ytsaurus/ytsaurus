@@ -825,27 +825,6 @@ ENodeType TMapNodeImpl<TChild>::GetNodeType() const
 }
 
 template <class TChild>
-void TMapNodeImpl<TChild>::Save(NCellMaster::TSaveContext& context) const
-{
-    TCompositeCypressNode::Save(context);
-
-    using NYT::Save;
-    Save(context, ChildCountDelta_);
-    Save(context, Children_);
-}
-
-template <class TChild>
-void TMapNodeImpl<TChild>::Load(NCellMaster::TLoadContext& context)
-{
-    TCompositeCypressNode::Load(context);
-
-    using NYT::Load;
-
-    Load(context, ChildCountDelta_);
-    Load(context, Children_);
-}
-
-template <class TChild>
 int TMapNodeImpl<TChild>::GetGCWeight() const
 {
     if constexpr (TChildren::ChildIsPointer) {
@@ -890,6 +869,12 @@ bool TMapNodeImpl<TChild>::IsNull(TChild child) noexcept
 // Explicit instantiations.
 template class TMapNodeImpl<TCypressNodeRawPtr>;
 template class TMapNodeImpl<TNodeId>;
+
+PHOENIX_DEFINE_TEMPLATE_TYPE(TMapNodeImpl, (TCypressNodeRawPtr));
+
+////////////////////////////////////////////////////////////////////////////////
+
+PHOENIX_DEFINE_TEMPLATE_TYPE(TScalarNode, (i64));
 
 ////////////////////////////////////////////////////////////////////////////////
 
@@ -1245,37 +1230,6 @@ void TSequoiaMapNodeTypeHandlerImpl<TImpl>::DoMerge(
     originatingNode->ChildCountDelta() += branchedNode->ChildCountDelta();
 
     branchedNode->Children_.Reset();
-}
-
-template <class TImpl>
-void TSequoiaMapNodeTypeHandlerImpl<TImpl>::DoClone(
-    TImpl* sourceNode,
-    TImpl* clonedTrunkNode,
-    IAttributeDictionary* inheritedAttributes,
-    ICypressNodeFactory* factory,
-    ENodeCloneMode mode,
-    TAccount* account)
-{
-    TBase::DoClone(sourceNode, clonedTrunkNode, inheritedAttributes, factory, mode, account);
-
-    auto* transaction = factory->GetTransaction();
-
-    const auto& cypressManager = this->GetBootstrap()->GetCypressManager();
-
-    TKeyToCypressNodeId keyToChildMapStorage;
-    const auto& keyToChildMap = GetMapNodeChildMap(
-        cypressManager,
-        sourceNode->GetTrunkNode()->template As<TSequoiaMapNode>(),
-        transaction,
-        &keyToChildMapStorage);
-    auto keyToChildList = SortHashMapByKeys(keyToChildMap);
-
-    auto& clonedChildren = clonedTrunkNode->MutableChildren();
-
-    for (const auto& [key, trunkChildNode] : keyToChildList) {
-        clonedChildren.Insert(key, trunkChildNode);
-        ++clonedTrunkNode->ChildCountDelta();
-    }
 }
 
 template <class TImpl>

@@ -30,6 +30,8 @@
 
 {% include [_](./NYT_NChaosClient_TWatchedReplicationCardCacheConfig.md) %}
 
+{% include [_](./NYT_NChunkClient_EChunkAvailabilityPolicy.md) %}
+
 {% include [_](./NYT_NClient_NCache_TClientsCacheConfig.md) %}
 
 {% include [_](./NYT_NCodegen_EOptimizationLevel.md) %}
@@ -64,17 +66,27 @@
 
 {% include [_](./NYT_NFlow_EFlowStateTarget.md) %}
 
+{% include [_](./NYT_NFlow_EFramingFormat.md) %}
+
+{% include [_](./NYT_NFlow_EInputDeduplication.md) %}
+
 {% include [_](./NYT_NFlow_EJobBalancerType.md) %}
 
 {% include [_](./NYT_NFlow_EKafkaDeliveryGuarantee.md) %}
 
 {% include [_](./NYT_NFlow_EMalformedKafkaMessagePolicy.md) %}
 
+{% include [_](./NYT_NFlow_EMalformedYdbMessagePolicy.md) %}
+
 {% include [_](./NYT_NFlow_EPipelineState.md) %}
 
 {% include [_](./NYT_NFlow_EProcessingMode.md) %}
 
+{% include [_](./NYT_NFlow_EProgressMode.md) %}
+
 {% include [_](./NYT_NFlow_EQueueTabletIndexRoutingHashPolicy.md) %}
+
+{% include [_](./NYT_NFlow_EThrottlerMode.md) %}
 
 {% include [_](./NYT_NFlow_ETimeType.md) %}
 
@@ -85,6 +97,8 @@
 {% include [_](./NYT_NFlow_EUnavailableSourcePolicy.md) %}
 
 {% include [_](./NYT_NFlow_EWorkerCoefMode.md) %}
+
+{% include [_](./NYT_NFlow_EYdbAuthMode.md) %}
 
 {% include [_](./NYT_NFlow_NCompanion_TCompanionConfig.md) %}
 
@@ -100,9 +114,13 @@
 
 {% include [_](./NYT_NFlow_NFileStorage_TFileStorageConfig.md) %}
 
+{% include [_](./NYT_NFlow_NStaticTableConnector_EPlannedTimestampOverride.md) %}
+
 {% include [_](./NYT_NFlow_NStaticTableConnector_TTableTimestampLocatorSpec.md) %}
 
 {% include [_](./NYT_NFlow_NWorker_TWorkerConfig.md) %}
+
+{% include [_](./NYT_NFlow_TAdaptiveThrottlerConfig.md) %}
 
 {% include [_](./NYT_NFlow_TAtMostOnceStrategyDynamicParameters.md) %}
 
@@ -124,6 +142,8 @@
 
 {% include [_](./NYT_NFlow_TDirectControllerCommandsConfig.md) %}
 
+{% include [_](./NYT_NFlow_TDynamicAsyncProcessorSpec.md) %}
+
 {% include [_](./NYT_NFlow_TDynamicBufferStateManagerSpec.md) %}
 
 {% include [_](./NYT_NFlow_TDynamicBufferStateManagerSpec_TOneSideBufferSpec.md) %}
@@ -137,6 +157,8 @@
 {% include [_](./NYT_NFlow_TDynamicExternalStateJoinerSpec.md) %}
 
 {% include [_](./NYT_NFlow_TDynamicExternalStateManagerSpec.md) %}
+
+{% include [_](./NYT_NFlow_TDynamicFailureHandlerSpec.md) %}
 
 {% include [_](./NYT_NFlow_TDynamicFileProviderSpec.md) %}
 
@@ -250,7 +272,25 @@
 
 {% include [_](./NYT_NFlow_TDynamicUnitedParameters_NYT_NFlow_TSwiftPassthroughOrderedSourceComputation.md) %}
 
+{% include [_](./NYT_NFlow_TDynamicUnitedParameters_NYT_NFlow_TSwiftStableBatchSourceComputation.md) %}
+
 {% include [_](./NYT_NFlow_TDynamicUnitedParameters_NYT_NFlow_TSyncQueueSink.md) %}
+
+{% include [_](./NYT_NFlow_TDynamicUnitedParameters_NYT_NFlow_TYdbAtLeastOnceFramingSink.md) %}
+
+{% include [_](./NYT_NFlow_TDynamicUnitedParameters_NYT_NFlow_TYdbAtLeastOnceSink.md) %}
+
+{% include [_](./NYT_NFlow_TDynamicUnitedParameters_NYT_NFlow_TYdbFramingSink.md) %}
+
+{% include [_](./NYT_NFlow_TDynamicUnitedParameters_NYT_NFlow_TYdbFramingSource.md) %}
+
+{% include [_](./NYT_NFlow_TDynamicUnitedParameters_NYT_NFlow_TYdbMultiLineSource.md) %}
+
+{% include [_](./NYT_NFlow_TDynamicUnitedParameters_NYT_NFlow_TYdbSink.md) %}
+
+{% include [_](./NYT_NFlow_TDynamicUnitedParameters_NYT_NFlow_TYdbSource.md) %}
+
+{% include [_](./NYT_NFlow_TDynamicUnitedParameters_NYT_NFlow_TYdbTwoPhaseCommitSink.md) %}
 
 {% include [_](./NYT_NFlow_TEvenLoadThresholds.md) %}
 
@@ -259,6 +299,8 @@
 {% include [_](./NYT_NFlow_TExternalStateJoinerSpec.md) %}
 
 {% include [_](./NYT_NFlow_TExternalStateManagerSpec.md) %}
+
+{% include [_](./NYT_NFlow_TExternalStateTimestampSpec.md) %}
 
 {% include [_](./NYT_NFlow_TFailureHandlerSpec.md) %}
 
@@ -338,9 +380,13 @@
 
 {% include [_](./NYT_NFlow_TSourceSpec.md) %}
 
+{% include [_](./NYT_NFlow_TStateCacheConfig.md) %}
+
 {% include [_](./NYT_NFlow_TStateJoinSpec.md) %}
 
 {% include [_](./NYT_NFlow_TStateJoinerSpec.md) %}
+
+{% include [_](./NYT_NFlow_TStateName.md) %}
 
 {% include [_](./NYT_NFlow_TStaticTableKeyVisitorJoinerSpec.md) %}
 
@@ -357,6 +403,8 @@
 {% include [_](./NYT_NFlow_TThrottlerId.md) %}
 
 {% include [_](./NYT_NFlow_TThroughputSpec.md) %}
+
+{% include [_](./NYT_NFlow_TTimerCondition.md) %}
 
 {% include [_](./NYT_NFlow_TTimerSerializer.md) %}
 
@@ -422,7 +470,25 @@
 
 {% include [_](./NYT_NFlow_TUnitedParameters_NYT_NFlow_TSwiftPassthroughOrderedSourceComputation.md) %}
 
+{% include [_](./NYT_NFlow_TUnitedParameters_NYT_NFlow_TSwiftStableBatchSourceComputation.md) %}
+
 {% include [_](./NYT_NFlow_TUnitedParameters_NYT_NFlow_TSyncQueueSink.md) %}
+
+{% include [_](./NYT_NFlow_TUnitedParameters_NYT_NFlow_TYdbAtLeastOnceFramingSink.md) %}
+
+{% include [_](./NYT_NFlow_TUnitedParameters_NYT_NFlow_TYdbAtLeastOnceSink.md) %}
+
+{% include [_](./NYT_NFlow_TUnitedParameters_NYT_NFlow_TYdbFramingSink.md) %}
+
+{% include [_](./NYT_NFlow_TUnitedParameters_NYT_NFlow_TYdbFramingSource.md) %}
+
+{% include [_](./NYT_NFlow_TUnitedParameters_NYT_NFlow_TYdbMultiLineSource.md) %}
+
+{% include [_](./NYT_NFlow_TUnitedParameters_NYT_NFlow_TYdbSink.md) %}
+
+{% include [_](./NYT_NFlow_TUnitedParameters_NYT_NFlow_TYdbSource.md) %}
+
+{% include [_](./NYT_NFlow_TUnitedParameters_NYT_NFlow_TYdbTwoPhaseCommitSink.md) %}
 
 {% include [_](./NYT_NFlow_TVanillaConfig.md) %}
 
@@ -441,6 +507,8 @@
 {% include [_](./NYT_NFlow_TWatermarkStrategySpec.md) %}
 
 {% include [_](./NYT_NFlow_TWorkerGroupId.md) %}
+
+{% include [_](./NYT_NFlow_TYdbTopicDriverConfig.md) %}
 
 {% include [_](./NYT_NHttp_TClientConfig.md) %}
 
@@ -531,6 +599,14 @@
 {% include [_](./NYT_NTCMalloc_TTCMallocConfig.md) %}
 
 {% include [_](./NYT_NTableClient_EOptimizeFor.md) %}
+
+{% include [_](./NYT_NTableClient_ESamplingMode.md) %}
+
+{% include [_](./NYT_NTableClient_EUnavailableChunkStrategy.md) %}
+
+{% include [_](./NYT_NTableClient_TTableReaderConfig.md) %}
+
+{% include [_](./NYT_NTabletClient_TRetryingRemoteDynamicStoreReaderConfig.md) %}
 
 {% include [_](./NYT_NTracing_TJaegerTracerConfig.md) %}
 

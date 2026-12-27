@@ -12,7 +12,7 @@ Process function выносит пользовательскую логику в
 
 Сама process function напрямую не запускается — её исполняет встроенный `Computation`-адаптер, который указывается в спеке в поле `computation_class_name` (см. [Регистрация](#registration)). Адаптер даёт функции ровно ту же среду, что и обычный `Computation`: ту же спеку, те же сторы и стейты, ту же логику обработки эпохи. Поэтому пайплайн с process function даёт [те же гарантии обработки](../../../flow/concepts/guarantees.md) (в том числе exactly-once), что и написанный вручную `Computation`.
 
-Адаптер же задаёт режим исполнения функции. Встроенных адаптеров четыре:
+Адаптер же задаёт режим исполнения функции. Встроенных адаптеров пять:
 
 | `computation_class_name` | Режим |
 | --- | --- |
@@ -20,6 +20,7 @@ Process function выносит пользовательскую логику в
 | `NYT::NFlow::TProcessFunctionSwiftMapComputation` | swift-map |
 | `NYT::NFlow::TProcessFunctionSourceComputation` | source |
 | `NYT::NFlow::TProcessFunctionTransformOrderedSourceComputation` | [ordered source с материализацией выхода и стейтом](../../../flow/cpp/computation.md#ttransformorderedsourcecomputation) |
+| `NYT::NFlow::TSwiftStableBatchSourceComputation` | [ordered source со стабильными батчами](#stable-batch-aggregation) |
 
 Одну и ту же функцию можно запускать под разными адаптерами, не пересобирая бинарь.
 
@@ -78,7 +79,7 @@ classDiagram
 - `IKeyedBatchProcessFunction` — обработка по ключу group-by, для keyed-режимов (swift map и transform). Воркер группирует вход эпохи по ключу и вызывает `ProcessKey` для каждого ключа:
     - `ProcessKey(input, output, context)` — весь вход одного ключа (сообщения, таймеры и визиты вместе), по умолчанию no-op. Переопределяйте, когда логика опирается на весь батч ключа сразу (например, согласует сообщения и таймеры через общий стейт ключа).
 - `ISyncProcessFunction` — необязательный mix-in для функций, которые в конце эпохи фиксируют побочные эффекты в отдельной sync-фазе; от него наследуются дополнительно к интерфейсу гранулярности:
-    - `Sync(transaction, context)` — фиксация побочных эффектов в транзакции `transaction`; `context` даёт доступ к рантайм-аксессорам. Метод обязателен к реализации. Вызывается только `Computation`-адаптером, у которого есть sync-фаза — из встроенных адаптеров это `TProcessFunctionComputation` (transform) и `TProcessFunctionTransformOrderedSourceComputation` (ordered source). Соответствие проверяется при валидации спеки: функцию с `Sync` нельзя повесить на `Computation` без sync-фазы.
+    - `Sync(transaction, context)` — фиксация побочных эффектов в транзакции `transaction`; `context` даёт доступ к рантайм-аксессорам. Метод обязателен к реализации. Вызывается только `Computation`-адаптером, у которого есть sync-фаза — из встроенных адаптеров это `TProcessFunctionComputation` (transform), `TProcessFunctionTransformOrderedSourceComputation` (ordered source) и `TSwiftStableBatchSourceComputation`. Соответствие проверяется при валидации спеки: функцию с `Sync` нельзя повесить на `Computation` без sync-фазы.
 
 В `Process` (`IBatchProcessFunction`) и `ProcessKey` у `output` не проставлены родительские сообщения — проставляйте их сами через `output->SetParents(...)`; в поэлементных методах `IProcessFunction` (`ProcessMessage` / `ProcessTimer` / `ProcessVisit`) они уже проставлены на соответствующую сущность.
 
@@ -119,6 +120,37 @@ Process function — `TRefCounted`, поэтому создавать её вс�
 
 {% endnote %}
 
+### Агрегация чтения источника {#stable-batch-aggregation}
+
+Адаптер `NYT::NFlow::TSwiftStableBatchSourceComputation` передаёт функции каждое чтение источника целиком, одним вызовом, и при повторе после рестарта читает ровно те же группы (см. [Swift](../../../flow/concepts/swift.md#swift-stable-batch-source)). Поэтому функция может агрегировать сообщения чтения по ключу и выпускать одно сообщение на ключ: так нагрузка горячего ключа на потребителя падает без потери exactly-once. Удобнее всего `IBatchProcessFunction`. Задавайте родителей каждого агрегата через `SetParents` — тогда message id ключа сохраняет порядок от группы к группе и переживает удаление данных из начала источника. Итерируйте ключи в детерминированном порядке:
+
+```cpp
+class TAggregateByKey
+    : public IBatchProcessFunction
+{
+public:
+    void Process(
+        const IInputContextPtr& input,
+        const IOutputCollectorPtr& output,
+        const IRuntimeContextPtr& context) override
+    {
+        // Упорядоченный контейнер делает порядок выхода детерминированным.
+        std::map<ui64, std::vector<TInputMessageConstPtr>> messagesByKey;
+        for (const auto& message : input->GetMessages()) {
+            messagesByKey[GetColumnValue<ui64>(message, "key")].push_back(message);
+        }
+        for (const auto& [key, messages] : messagesByKey) {
+            auto builder = context->MakeOutputMessageBuilder();
+            builder.Payload().SetValue(MakeUnversionedUint64Value(key), "key");
+            builder.Payload().SetValue(MakeUnversionedInt64Value(std::ssize(messages)), "count");
+            output->SetParents(messages, {}, {})->AddMessage(builder.Finish());
+        }
+    }
+};
+```
+
+Поддерживаются также `IProcessFunction` (один выход на сообщение) и `IKeyedBatchProcessFunction`: у сообщений источника один ключ — ключ партиции, поэтому `ProcessKey` получает всё чтение. Функция с `ISyncProcessFunction` может сохранять побочные эффекты в одной транзакции эпохи с метаданными группы чтения. При повторном чтении закоммиченной группы `Process` и `Sync` могут вызываться повторно. Если `Process` вызывается, он получает сохранённый системный таймстемп выходных сообщений. `Sync` может вызываться без предшествующего вызова `Process` в этой эпохе: например, если `skip_if_expression` отфильтровал все входные сообщения. Пользовательские записи должны учитывать повторное выполнение: например, обновлять строки по стабильному ключу или дедуплицировать повторные добавления. Полный пример — [tests/swift_stable_batch_source]({{source-root}}/yt/yt/flow/tests/swift_stable_batch_source).
+
 ## IRuntimeContext
 
 `context` (типа `IRuntimeContext`, `common/runtime_context.h`) — это интерфейс, который собирает всё, что `Computation` обычно читает из `this`:
@@ -126,6 +158,7 @@ Process function — `TRefCounted`, поэтому создавать её вс�
 | Метод | Описание |
 | --- | --- |
 | `GetWatermark(streamId)` / `GetInputEventWatermark()` | Event-time [вотермарки](../../../flow/concepts/glossary.md#timestamps-and-watermarks) |
+| `GetOutputSystemTimestamp()` | Общий `SystemTimestamp` выходных сообщений текущего вызова; см. ниже |
 | `GetSpec()` / `GetStreamSpecs()` / `GetKeySchema()` | Спека и схемы потоков |
 | `MakeOutputMessageBuilder(streamId)` | Построитель выходного сообщения |
 | `ConvertToOutputMessage(message, streamId)` | Привести сообщение к схеме выходного потока |
@@ -134,6 +167,49 @@ Process function — `TRefCounted`, поэтому создавать её вс�
 | `MakeTimer(key, streamId, trigger, event)` | Создать [таймер](../../../flow/concepts/glossary.md#timer) |
 | `GetThrottlerOrThrow(throttlerId)` | Получить distributed throttler |
 | `TryGetThrottler(throttlerId)` | То же, но `nullptr`, если троттлер не объявлен |
+
+`GetOutputSystemTimestamp()` доступен во время `Process` в режимах transform, Swift stable batch source и transform ordered source без `read_delays`. Он возвращает таймстемп, который фреймворк назначит всем выходам этого вызова, в том числе при replay. В режиме Swift stable batch source геттер ожидает генерацию таймстемпа только если она ещё не завершилась. Пользовательская обработка выполняется параллельно с генерацией до вызова геттера или назначения таймстемпа выходам фреймворком. В других режимах, при выполнении в companion, в `Sync` и после возврата из `Process` метод бросает исключение. Смысл `GetCurrentTimestamp()` сохраняется: это текущий таймстемп контроллера, который может отличаться от таймстемпа выходов.
+
+В графе функций метод возвращает таймстемп выходов компьютейшена, который исполняет граф; метаданные внутренних потоков формируются по правилам графа. 
+
+Функция может запомнить этот таймстемп в `Process` и сохранить свои записи в `Sync`. Для очистки по системному GC watermark удаляйте только записи с таймстемпом строго меньше watermark; доставку этой границы в пользовательскую таблицу нужно организовать отдельно.
+
+### Измерение времени части эпохи {#epoch-part-tracing}
+
+Когда C++ process function работает внутри вычисления в воркере, метод `GetComputationTracer()` возвращает трассировщик этого вычисления. Он доступен при инициализации и обработке сообщений, в том числе в контекстах инициализации с префиксом и в узлах графа. Если вы пишете обёртку над контекстом, передайте вызов `GetComputationTracer()` исходному контексту, чтобы функция получила его трассировщик. В C++-компаньоне, синке экспорта статических таблиц и тестовых контекстах без вычисления метод по умолчанию возвращает `nullptr`.
+
+Чтобы измерить время операции в синхронном обработчике, подключите `yt/yt/flow/library/cpp/common/computation_tracer.h` и `yt/yt/core/tracing/trace_context.h` и вызовите у трассировщика `CreateEpochPartTraceContext`. Передайте полученный контекст в `NTracing::TTraceContextGuard` и сохраняйте этот объект до конца операции. Начинайте и завершайте измерение в последовательном обработчике вычисления в пределах одной активной эпохи. Если трассировщик отсутствует, продолжайте обработку входных данных как обычно.
+
+Выберите постоянное имя части эпохи. В поле `epoch_part_times` статуса вычисления по этому имени доступно накопленное время активности в секундах. Вклад более ранних измерений экспоненциально убывает, поэтому во время простоя этой части значение уменьшается.
+
+В [тесте `NodeSharesHostComputationTracer`]({{source-root}}/yt/yt/flow/library/cpp/process_function/unittests/graph_ut.cpp) узел графа регистрирует часть эпохи, а вычисление находит её в своей статистике.
+
+### Трейсинг сообщений {#message-tracing}
+
+Нативный C++-хост отключает запись спанов на время обработки батча и при входе в стартовый колбэк и обработчик результата асинхронного процессора. Это распространяется на обработку сообщений, таймеров, визитов, ключей, батчей и графов. Static-table export применяет то же правило для своей функции обработки. Контекст с отключённой записью сохраняет внешний контекст для учёта CPU и наследует его теги. Колбэк, который захватил собственный контекст через `BIND`, по-прежнему использует его. `Init` и `Sync` выполняются в контексте runtime.
+
+Подключите `yt/yt/flow/library/cpp/common/message_trace_context.h` и передайте W3C-строку `traceparent` из сообщения в `TryCreateMessageTraceContext()`. Функция возвращает обычный `NTracing::TTraceContextPtr`. Режим по умолчанию `RespectParent` создаёт спан для валидного семплированного родителя. Режим `EMessageTraceSampling::Force` также семплирует несемплированного родителя или создаёт семплированный корневой спан при пустом контексте. Неактивный или некорректный контекст возвращает `nullptr`. Параметр `tracer.trace_probability` управляет семплированием трейсов эпох независимо от спанов сообщения.
+
+Если нужен только контекст на время обработки, вызовите `TryCreateMessageTraceContextGuard()` с теми же аргументами. Функция возвращает `std::optional<NTracing::TTraceContextGuard>`, сразу устанавливает контекст сообщения, а при уничтожении гарда завершает его и восстанавливает прежний контекст. Пустой optional оставляет текущий контекст без изменений.
+
+```cpp
+auto guard = TryCreateMessageTraceContextGuard("ProcessMessage", w3cTraceParent);
+{
+    NTracing::TChildTraceContextGuard childGuard("DecodePayload");
+    DecodePayload(message);
+}
+```
+
+Дочерний гард ничего не создаёт, пока текущий контекст выключен. Используйте фабрику указателей, когда нужен сам спан, например для передачи его контекста:
+
+```cpp
+auto span = TryCreateMessageTraceContext("ProcessMessage", w3cTraceParent);
+auto outgoingTraceParent = span ? NTracing::FormatTraceParent(span->GetSpanContext()) : std::string{};
+```
+
+Фабрика наследует profiling-, allocation- и logging-теги текущего контекста и сохраняет локальную цепочку учёта CPU. Она не устанавливает и не завершает новый контекст. Используйте существующий `NTracing::TTraceContextGuard`, чтобы установить спан, завершить его при уничтожении гарда и восстановить прежний контекст. Создавайте такой гард только для непустого спана: нулевой аргумент может привести к завершению текущего контекста. Держите дочерние гарды внутри области родительского гарда на том же файбере.
+
+Для асинхронного процессора скопируйте `NTracing::FormatTraceParent(span->GetSpanContext())` в данные задачи, если спан непустой, или пустую строку в противном случае. Вызывайте фабрику и устанавливайте отдельный гард в каждом колбэке, включая обработчик результата. Если трейс нужно продолжить после перезапуска джоба, сохраняйте контекст вместе с восстанавливаемыми данными задачи. [Пример трейсинга сообщений](../../../flow/cpp/examples/message_tracing.md)
 
 ## Стейты
 

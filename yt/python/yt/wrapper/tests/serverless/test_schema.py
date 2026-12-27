@@ -63,6 +63,19 @@ def test_column_schema():
     assert a_group.to_yson_type() == {"name": "a", "type_v3": "int64", "group": "group_1"}
     assert ColumnSchema.from_yson_type(a_group.to_yson_type()) == a_group
 
+    for size in (128, 2**63 - 1):
+        column_yson = {"name": "value", "type_v3": "string", "max_inline_hunk_size": size}
+        column = ColumnSchema.from_yson_type(column_yson)
+        assert column.to_yson_type() == column_yson
+        assert column != ColumnSchema("value", typing.String)
+
+    renamed_yson = {"name": "value", "type_v3": "string", "stable_name": "original_value"}
+    renamed = ColumnSchema.from_yson_type(renamed_yson)
+    assert renamed.to_yson_type() == renamed_yson
+    assert renamed == ColumnSchema("value", typing.String, stable_name="original_value")
+    assert renamed != ColumnSchema("value", typing.String)
+    assert ColumnSchema("value", typing.String, stable_name="value") == ColumnSchema("value", typing.String)
+
 
 @authors("levysotsky")
 def test_table_schema():
@@ -97,6 +110,14 @@ def test_table_schema():
 
     assert TableSchema.from_yson_type(t1_yson) == t1
     assert TableSchema.from_yson_type(t1_strict_yson) == t1_strict
+
+    history = [{"stable_name": "old_b"}, {"stable_name": "old_a"}]
+    with_history = copy.deepcopy(t1_yson)
+    with_history.attributes["deleted_columns"] = history
+    restored = TableSchema.from_yson_type(with_history)
+    assert restored.to_yson_type().attributes["deleted_columns"] == history
+    assert restored != t1
+    assert restored.build_schema_sorted_by("a").deleted_columns == ["old_b", "old_a"]
 
     t1_same = TableSchema(t1_columns, unique_keys=False, strict=False)
     assert t1 == t1

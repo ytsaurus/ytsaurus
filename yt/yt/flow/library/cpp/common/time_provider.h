@@ -3,6 +3,7 @@
 #include "public.h"
 
 #include <yt/yt/flow/library/cpp/misc/versioned_value.h>
+#include <yt/yt/flow/library/cpp/status_profiler/public.h>
 
 #include <yt/yt/client/api/public.h>
 

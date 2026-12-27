@@ -831,6 +831,7 @@ def read_table(
 
     table = TablePath(table, client=client)
     format = _prepare_command_format(format, raw, client)
+    format.prepare_for_read(table, client=client)
     if client_config["yamr_mode"]["treat_unexisting_as_empty"] and not exists(table, client=client):
         return ResponseStreamWithReadRow(get_response=lambda: None,
                                          iter_content=iter(EmptyResponseStream()),

@@ -28,6 +28,21 @@ public:
         THROW_ERROR_EXCEPTION_UNLESS(secret == "5",
             "YT_MY_SECRET is not visible in the vanilla job (got %Qv)",
             secret);
+
+        auto cpuLimit = GetEnv("YTFLOW_CPU_LIMIT");
+        auto cpuFactor = GetEnv("YTFLOW_CPU_TO_VCPU_FACTOR");
+
+        if (cpuLimit != GetEnv("EXPECTED_YTFLOW_CPU_LIMIT")) {
+            THROW_ERROR_EXCEPTION("Unexpected YTFLOW_CPU_LIMIT in the vanilla job: expected %Qv, actual %Qv",
+                GetEnv("EXPECTED_YTFLOW_CPU_LIMIT"),
+                cpuLimit);
+        }
+
+        if (cpuFactor != GetEnv("EXPECTED_YTFLOW_CPU_TO_VCPU_FACTOR")) {
+            THROW_ERROR_EXCEPTION("Unexpected YTFLOW_CPU_TO_VCPU_FACTOR in the vanilla job: expected %Qv, actual %Qv",
+                GetEnv("EXPECTED_YTFLOW_CPU_TO_VCPU_FACTOR"),
+                cpuFactor);
+        }
     }
 };
 

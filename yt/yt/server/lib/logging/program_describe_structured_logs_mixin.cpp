@@ -26,8 +26,9 @@ TProgramDescribeStructuredLogsMixin::TProgramDescribeStructuredLogsMixin(NLastGe
 void TProgramDescribeStructuredLogsMixin::Handle()
 {
     if (DescribeStructuredLogsFlag_) {
-        TYsonWriter writer(&Cout, EYsonFormat::Pretty);
+        TBufferedYsonWriter writer(&Cout, EYsonFormat::Pretty);
         TStructuredCategoryRegistry::Get()->DumpCategories(&writer);
+        writer.Flush();
         Cout << Endl;
         Exit(EProcessExitCode::OK);
     }

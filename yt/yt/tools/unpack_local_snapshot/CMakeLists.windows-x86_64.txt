@@ -18,7 +18,7 @@ add_executable(unpack-local-snapshot)
 target_link_libraries(unpack-local-snapshot PUBLIC
   contrib-libs-cxxsupp
   yutil
-  build-cow-on
+  build-cow-off
   library-cpp-cpuid_check
   yt-yt-core
   yt-library-program

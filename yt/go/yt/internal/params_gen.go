@@ -683,6 +683,22 @@ func logLinkNodeOptions(o *yt.LinkNodeOptions) []log.Field {
 	return fields
 }
 
+func writeConcatenateOptions(w *yson.Writer, o *yt.ConcatenateOptions) {
+	if o == nil {
+		return
+	}
+	writeTransactionOptions(w, o.TransactionOptions)
+}
+
+func logConcatenateOptions(o *yt.ConcatenateOptions) []log.Field {
+	if o == nil {
+		return nil
+	}
+	fields := []log.Field{}
+	fields = append(fields, logTransactionOptions(o.TransactionOptions)...)
+	return fields
+}
+
 func writeStartTxOptions(w *yson.Writer, o *yt.StartTxOptions) {
 	if o == nil {
 		return
@@ -1057,6 +1073,10 @@ func writeReadTablePartitionOptions(w *yson.Writer, o *yt.ReadTablePartitionOpti
 		w.MapKeyString("output_format")
 		w.Any(o.Format)
 	}
+	if o.ControlAttributes != nil {
+		w.MapKeyString("control_attributes")
+		w.Any(o.ControlAttributes)
+	}
 	writeTransactionOptions(w, o.TransactionOptions)
 	writeAccessTrackingOptions(w, o.AccessTrackingOptions)
 }
@@ -1069,8 +1089,59 @@ func logReadTablePartitionOptions(o *yt.ReadTablePartitionOptions) []log.Field {
 	if o.Format != nil {
 		fields = append(fields, log.Any("output_format", o.Format))
 	}
+	if o.ControlAttributes != nil {
+		fields = append(fields, log.Any("control_attributes", o.ControlAttributes))
+	}
 	fields = append(fields, logTransactionOptions(o.TransactionOptions)...)
 	fields = append(fields, logAccessTrackingOptions(o.AccessTrackingOptions)...)
+	return fields
+}
+
+func writeGetTableColumnarStatisticsOptions(w *yson.Writer, o *yt.GetTableColumnarStatisticsOptions) {
+	if o == nil {
+		return
+	}
+	if o.FetcherMode != nil {
+		w.MapKeyString("fetcher_mode")
+		w.Any(o.FetcherMode)
+	}
+	if o.MaxChunksPerNodeFetch != nil {
+		w.MapKeyString("max_chunks_per_node_fetch")
+		w.Any(o.MaxChunksPerNodeFetch)
+	}
+	if o.EnableEarlyFinish != nil {
+		w.MapKeyString("enable_early_finish")
+		w.Any(o.EnableEarlyFinish)
+	}
+	if o.EnableReadSizeEstimation != nil {
+		w.MapKeyString("enable_read_size_estimation")
+		w.Any(o.EnableReadSizeEstimation)
+	}
+	writeTransactionOptions(w, o.TransactionOptions)
+	writeTimeoutOptions(w, o.TimeoutOptions)
+	writeReadRetryOptions(w, o.ReadRetryOptions)
+}
+
+func logGetTableColumnarStatisticsOptions(o *yt.GetTableColumnarStatisticsOptions) []log.Field {
+	if o == nil {
+		return nil
+	}
+	fields := []log.Field{}
+	if o.FetcherMode != nil {
+		fields = append(fields, log.Any("fetcher_mode", o.FetcherMode))
+	}
+	if o.MaxChunksPerNodeFetch != nil {
+		fields = append(fields, log.Any("max_chunks_per_node_fetch", o.MaxChunksPerNodeFetch))
+	}
+	if o.EnableEarlyFinish != nil {
+		fields = append(fields, log.Any("enable_early_finish", o.EnableEarlyFinish))
+	}
+	if o.EnableReadSizeEstimation != nil {
+		fields = append(fields, log.Any("enable_read_size_estimation", o.EnableReadSizeEstimation))
+	}
+	fields = append(fields, logTransactionOptions(o.TransactionOptions)...)
+	fields = append(fields, logTimeoutOptions(o.TimeoutOptions)...)
+	fields = append(fields, logReadRetryOptions(o.ReadRetryOptions)...)
 	return fields
 }
 
@@ -3941,6 +4012,57 @@ func (p *LinkNodeParams) PrerequisiteOptions() **yt.PrerequisiteOptions {
 	return &p.options.PrerequisiteOptions
 }
 
+type ConcatenateParams struct {
+	verb        Verb
+	sources     []ypath.YPath
+	destination ypath.YPath
+	options     *yt.ConcatenateOptions
+}
+
+func NewConcatenateParams(
+	sources []ypath.YPath,
+	destination ypath.YPath,
+	options *yt.ConcatenateOptions,
+) *ConcatenateParams {
+	if options == nil {
+		options = &yt.ConcatenateOptions{}
+	}
+	optionsCopy := *options
+	return &ConcatenateParams{
+		Verb("concatenate"),
+		sources,
+		destination,
+		&optionsCopy,
+	}
+}
+
+func (p *ConcatenateParams) HTTPVerb() Verb {
+	return p.verb
+}
+func (p *ConcatenateParams) YPath() (ypath.YPath, bool) {
+	return nil, false
+}
+func (p *ConcatenateParams) Log() []log.Field {
+	fields := []log.Field{
+		log.Any("sources", p.sources),
+		log.Any("destination", p.destination),
+	}
+	fields = append(fields, logConcatenateOptions(p.options)...)
+	return fields
+}
+
+func (p *ConcatenateParams) MarshalHTTP(w *yson.Writer) {
+	w.MapKeyString("source_paths")
+	w.Any(p.sources)
+	w.MapKeyString("destination_path")
+	w.Any(p.destination)
+	writeConcatenateOptions(w, p.options)
+}
+
+func (p *ConcatenateParams) TransactionOptions() **yt.TransactionOptions {
+	return &p.options.TransactionOptions
+}
+
 type StartTxParams struct {
 	verb    Verb
 	options *yt.StartTxOptions
@@ -4557,9 +4679,7 @@ func (p *ReadTablePartitionParams) YPath() (ypath.YPath, bool) {
 	return nil, false
 }
 func (p *ReadTablePartitionParams) Log() []log.Field {
-	fields := []log.Field{
-		log.Any("cookie", p.cookie),
-	}
+	fields := []log.Field{}
 	fields = append(fields, logReadTablePartitionOptions(p.options)...)
 	return fields
 }
@@ -4576,6 +4696,59 @@ func (p *ReadTablePartitionParams) TransactionOptions() **yt.TransactionOptions 
 
 func (p *ReadTablePartitionParams) AccessTrackingOptions() **yt.AccessTrackingOptions {
 	return &p.options.AccessTrackingOptions
+}
+
+type GetTableColumnarStatisticsParams struct {
+	verb    Verb
+	paths   []ypath.YPath
+	options *yt.GetTableColumnarStatisticsOptions
+}
+
+func NewGetTableColumnarStatisticsParams(
+	paths []ypath.YPath,
+	options *yt.GetTableColumnarStatisticsOptions,
+) *GetTableColumnarStatisticsParams {
+	if options == nil {
+		options = &yt.GetTableColumnarStatisticsOptions{}
+	}
+	optionsCopy := *options
+	return &GetTableColumnarStatisticsParams{
+		Verb("get_table_columnar_statistics"),
+		paths,
+		&optionsCopy,
+	}
+}
+
+func (p *GetTableColumnarStatisticsParams) HTTPVerb() Verb {
+	return p.verb
+}
+func (p *GetTableColumnarStatisticsParams) YPath() (ypath.YPath, bool) {
+	return nil, false
+}
+func (p *GetTableColumnarStatisticsParams) Log() []log.Field {
+	fields := []log.Field{
+		log.Any("paths", p.paths),
+	}
+	fields = append(fields, logGetTableColumnarStatisticsOptions(p.options)...)
+	return fields
+}
+
+func (p *GetTableColumnarStatisticsParams) MarshalHTTP(w *yson.Writer) {
+	w.MapKeyString("paths")
+	w.Any(p.paths)
+	writeGetTableColumnarStatisticsOptions(w, p.options)
+}
+
+func (p *GetTableColumnarStatisticsParams) TransactionOptions() **yt.TransactionOptions {
+	return &p.options.TransactionOptions
+}
+
+func (p *GetTableColumnarStatisticsParams) TimeoutOptions() **yt.TimeoutOptions {
+	return &p.options.TimeoutOptions
+}
+
+func (p *GetTableColumnarStatisticsParams) ReadRetryOptions() **yt.ReadRetryOptions {
+	return &p.options.ReadRetryOptions
 }
 
 type StartOperationParams struct {

@@ -10,6 +10,8 @@
 #include <yt/yt/core/misc/protobuf_helpers.h>
 #include <yt/yt/core/yson/protobuf_helpers.h>
 
+#include <yt/yt/core/ytree/ypath_client.h>
+
 namespace NYT::NApi::NNative {
 
 using namespace NRpcProxy;
@@ -36,8 +38,14 @@ TQueryId TClient::DoStartQuery(EQueryEngine engine, const std::string& query, co
 
     auto* rpcRequest = req->mutable_rpc_proxy_request();
     rpcRequest->set_query_tracker_stage(options.QueryTrackerStage);
-    if (options.Settings) {
-        rpcRequest->set_settings(ToProto(ConvertToYsonString(options.Settings)));
+    auto settings = options.Settings;
+    const auto& clusterName = Connection_->GetClusterName();
+    if (settings && clusterName && !settings->AsMap()->FindChild("cluster")) {
+        settings = CloneNode(settings);
+    }
+    settings = AddDefaultClusterToQuerySettings(std::move(settings), clusterName);
+    if (settings) {
+        rpcRequest->set_settings(ToProto(ConvertToYsonString(settings)));
     }
     if (options.Annotations) {
         rpcRequest->set_annotations(ToProto(ConvertToYsonString(options.Annotations)));
@@ -121,6 +129,7 @@ TQueryResult TClient::DoGetQueryResult(TQueryId queryId, i64 resultIndex, const 
     req->SetUser(*Options_.User);
 
     auto* rpcRequest = req->mutable_rpc_proxy_request();
+    rpcRequest->set_use_raw_result(options.UseRawResult);
     rpcRequest->set_query_tracker_stage(options.QueryTrackerStage);
     ToProto(rpcRequest->mutable_query_id(), queryId);
     rpcRequest->set_result_index(resultIndex);
@@ -151,6 +160,7 @@ IUnversionedRowsetPtr TClient::DoReadQueryResult(TQueryId queryId, i64 resultInd
     req->SetUser(*Options_.User);
 
     auto* rpcRequest = req->mutable_rpc_proxy_request();
+    rpcRequest->set_use_raw_result(options.UseRawResult);
     rpcRequest->set_query_tracker_stage(options.QueryTrackerStage);
     ToProto(rpcRequest->mutable_query_id(), queryId);
     rpcRequest->set_result_index(resultIndex);
@@ -334,6 +344,7 @@ TGetQueryTrackerInfoResult TClient::DoGetQueryTrackerInfo(const TGetQueryTracker
             supportedFeraturesMap->AddChild("declare_params_on_proxies", ConvertToNode(true));
             supportedFeraturesMap->AddChild("tutorials_on_proxies", ConvertToNode(true));
             supportedFeraturesMap->AddChild("progress_v2_on_proxies", ConvertToNode(true));
+            supportedFeraturesMap->AddChild("issues_on_proxies", ConvertToNode(true));
             mergedSupportedFeatures = ConvertToYsonString(supportedFeraturesMap);
         }
     }

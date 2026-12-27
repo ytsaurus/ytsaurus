@@ -33,6 +33,12 @@ Source: [yt/yt/flow/library/cpp/common/spec.h]({{source-root}}/yt/yt/flow/librar
 
 
 #|
+|| `offer_recalculation_period_multiplier` | **Type**: `int`
+**Default value**: `3`
+After `send_queue_batch_duration × offer_recalculation_period_multiplier`, the receiver recalculates connection grants on the next offer for the input stream. The regular offer count threshold can trigger a recalculation sooner. Slow RPCs can trigger time-based recalculations even when all senders are active. If `send_queue_batch_duration` is zero, every offer triggers a recalculation. Valid values range from 1 to 2147483647. ||
+|| `offer_gc_timeout_multiplier` | **Type**: `int`
+**Default value**: `2`
+When recalculating grants, the receiver removes a connection record if it has been idle for longer than `(send_queue_batch_duration + push_messages_timeout) × offer_gc_timeout_multiplier` on that input stream. Each nonempty offer or newly accepted message resets the inactivity period for that connection and input stream. Valid values range from 1 to 2147483647. ||
 || `max_processed_batch_size` | **Type**: `long`
 **Default value**: `500000`
 Maximum number of completed messages that a worker reports in a single `PushMessages` response. ||

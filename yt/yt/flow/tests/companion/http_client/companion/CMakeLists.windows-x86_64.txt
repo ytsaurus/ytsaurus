@@ -22,7 +22,7 @@ set_property(TARGET yt-flow-tests-companion-http_client-companion PROPERTY OUTPU
 target_link_libraries(yt-flow-tests-companion-http_client-companion PUBLIC
   contrib-libs-cxxsupp
   yutil
-  build-cow-on
+  build-cow-off
   library-cpp-cpuid_check
   cpp-companion-server
   yt-core-http

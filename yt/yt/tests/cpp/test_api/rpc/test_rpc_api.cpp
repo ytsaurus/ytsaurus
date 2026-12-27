@@ -1445,6 +1445,12 @@ TEST_F(TFormatReaderTest, FormattedTableTest)
 
     auto data = formatStream->ReadAll();
 
+    auto statistics = formatStream->GetTimingStatistics();
+    ASSERT_TRUE(statistics.DataReadTiming);
+    EXPECT_EQ(statistics.DataReadTiming->GetTotalTime(), statistics.TotalTime);
+    EXPECT_TRUE(statistics.Remote);
+    EXPECT_FALSE(statistics.DecodeTime);
+
     auto dataList = ConvertToNode(TYsonString(data.ToStringBuf(), EYsonType::ListFragment))->AsList();
     EXPECT_EQ(dataList->GetChildCount(), 10);
 
@@ -1502,6 +1508,12 @@ TEST_F(TFormatReaderTest, FormattedPartitionTableTest)
         .ValueOrThrow();
 
     auto data = formatStream->ReadAll();
+
+    auto statistics = formatStream->GetTimingStatistics();
+    ASSERT_TRUE(statistics.DataReadTiming);
+    EXPECT_EQ(statistics.DataReadTiming->GetTotalTime(), statistics.TotalTime);
+    EXPECT_FALSE(statistics.Remote);
+    EXPECT_FALSE(statistics.DecodeTime);
 
     auto dataList = ConvertToNode(TYsonString(data.ToStringBuf(), EYsonType::ListFragment))->AsList();
     EXPECT_EQ(dataList->GetChildCount(), 10);

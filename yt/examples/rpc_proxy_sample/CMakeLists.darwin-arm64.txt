@@ -18,7 +18,7 @@ add_executable(rpc_proxy_example)
 target_link_libraries(rpc_proxy_example PUBLIC
   contrib-libs-cxxsupp
   yutil
-  build-cow-on
+  build-cow-off
   yt-yt-core
   yt-yt-client
   yt-library-program

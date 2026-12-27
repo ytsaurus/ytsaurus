@@ -18,11 +18,12 @@ add_executable(unittester-experiments-logslice)
 target_link_libraries(unittester-experiments-logslice PUBLIC
   contrib-libs-cxxsupp
   yutil
-  build-cow-on
+  build-cow-off
   library-cpp-cpuid_check
   cpp-testing-gtest
   cpp-testing-gtest_main
   cpp-streams-zstd
+  yt-library-log_parser
   tools-logslice-lib
   yt-yt-core
   yt-core-test_framework

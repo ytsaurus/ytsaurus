@@ -25,7 +25,7 @@ set_property(TARGET yt-flow-examples-cpp-retryable_async_request PROPERTY OUTPUT
 target_link_libraries(yt-flow-examples-cpp-retryable_async_request PUBLIC
   contrib-libs-cxxsupp
   yutil
-  build-cow-on
+  build-cow-off
   library-cpp-cpuid_check
   cpp-retryable_async_request-lib
   cpp-process_function-host

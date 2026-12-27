@@ -45,9 +45,11 @@
 #include <yt/yt/client/signature/signature.h>
 
 #include <yt/yt/client/table_client/check_schema_compatibility.h>
+#include <yt/yt/client/table_client/columnar_data_weight.h>
 #include <yt/yt/client/table_client/helpers.h>
 #include <yt/yt/client/table_client/logical_type.h>
 #include <yt/yt/client/table_client/name_table.h>
+#include <yt/yt/client/table_client/row_batch.h>
 #include <yt/yt/client/table_client/row_buffer.h>
 #include <yt/yt/client/table_client/table_upload_options.h>
 #include <yt/yt/client/table_client/timestamped_schema_helpers.h>
@@ -62,6 +64,7 @@
 #include <util/generic/cast.h>
 #include <util/generic/ylimits.h>
 
+#include <array>
 #include <utility>
 
 namespace NYT::NTableClient {
@@ -125,6 +128,44 @@ void ValidateKeyWeight(i64 weight, const TChunkWriterConfigPtr& config, const TC
         .With("key_weight", weight)
         .With("key_weight_limit", config->MaxKeyWeight);
 }
+
+////////////////////////////////////////////////////////////////////////////////
+
+namespace {
+
+////////////////////////////////////////////////////////////////////////////////
+
+void ValidateColumnarWriteSchema(
+    const TTableSchemaPtr& schema,
+    const TChunkWriterOptionsPtr& options)
+{
+    if (!schema->IsStrict() || schema->HasComputedColumns() ||
+        schema->HasHunkColumns() || options->EnableSkynetSharing ||
+        options->SchemaModification != ETableSchemaModification::None ||
+        options->VersionedWriteOptions.WriteMode != EVersionedIOMode::Default ||
+        options->GetEffectiveChunkFormat(/*versioned*/ false) != EChunkFormat::TableUnversionedColumnar)
+    {
+        THROW_ERROR_EXCEPTION("Unsupported schema or mode for columnar writes");
+    }
+}
+
+////////////////////////////////////////////////////////////////////////////////
+
+TUnversionedOwningRow MaterializeRow(
+    TRange<const IUnversionedColumnarRowBatch::TColumn*> columns,
+    int rowIndex)
+{
+    TUnversionedOwningRowBuilder builder;
+    for (const auto* column : columns) {
+        builder.AddValue(ReadColumnarValue(*column, rowIndex));
+    }
+
+    return builder.FinishRow();
+}
+
+////////////////////////////////////////////////////////////////////////////////
+
+} // namespace
 
 ////////////////////////////////////////////////////////////////////////////////
 
@@ -335,6 +376,84 @@ protected:
         ColumnarStatistics_.Update(rows);
     }
 
+    TRange<i64> GetOrComputeColumnarRowWeights(
+        const IUnversionedColumnarRowBatchPtr& batch,
+        TRange<const IUnversionedColumnarRowBatch::TColumn*> columns,
+        std::vector<i64>* fallbackWeights)
+    {
+        auto rowCount = batch->GetRowCount();
+        if (rowCount > 0) {
+            ValidateKeyWeight(/*weight*/ 1, Config_, Options_);
+        }
+
+        if (const auto* weights = batch->FindDataWeights()) {
+            if (weights->MaxValueWeight > MaxStringValueLength) {
+                IsCompatibleWithDynamicTableConstraints_ = false;
+            }
+            return weights->RowWeights;
+        }
+
+        fallbackWeights->assign(rowCount, 1);
+        auto weights = TMutableRange(*fallbackWeights);
+        for (const auto* column : columns) {
+            i64 maxWeight;
+            AccumulateColumnarDataWeights(*column, weights, &maxWeight);
+            if (maxWeight > MaxStringValueLength) {
+                IsCompatibleWithDynamicTableConstraints_ = false;
+            }
+        }
+        return weights;
+    }
+
+    void CaptureColumnarBoundaryKeys(
+        TRange<const IUnversionedColumnarRowBatch::TColumn*> columns,
+        int startIndex,
+        int endIndex)
+    {
+        if (!IsSorted() || startIndex == endIndex) {
+            return;
+        }
+
+        auto keyColumns = columns.Slice(0, Schema_->GetKeyColumnCount());
+        auto firstKey = MaterializeRow(keyColumns, startIndex);
+        auto lastKey = MaterializeRow(keyColumns, endIndex - 1);
+        std::array<TUnversionedRow, 2> rows{firstKey, lastKey};
+        CaptureBoundaryKeys(rows);
+    }
+
+    TColumnarStatisticsAccumulator CreateColumnarStatisticsAccumulator()
+    {
+        return TColumnarStatisticsAccumulator(&ColumnarStatistics_);
+    }
+
+    void EmitColumnarSamples(
+        TRange<const IUnversionedColumnarRowBatch::TColumn*> columns,
+        int rowCount)
+    {
+        if (rowCount == 0) {
+            return;
+        }
+        TUnversionedRowBuilder builder(columns.Size());
+        auto makeSample = [&] (int rowIndex) -> TUnversionedRow {
+            builder.Reset();
+            for (const auto* column : columns) {
+                builder.AddValue(ReadColumnarValue(*column, rowIndex));
+            }
+            return builder.GetRow();
+        };
+        for (int rowIndex = 0; rowIndex < rowCount; ++rowIndex) {
+            if (RandomGenerator_.Generate<ui64>() < SamplingThreshold_) {
+                EmitSample(makeSample(rowIndex));
+            }
+        }
+        if (SamplesExtSize_ == 0 && !Sample_) {
+            Sample_ = TUnversionedOwningRow(makeSample(0));
+        }
+        if (SamplesExtSize_ > 0 && Sample_) {
+            Sample_ = TUnversionedOwningRow();
+        }
+    }
+
     virtual void PrepareChunkMeta()
     {
         auto& miscExt = EncodingChunkWriter_->MiscExt();
@@ -456,6 +575,11 @@ protected:
             }
             weight += valueWeight;
         }
+        return UpdateDataWeight(weight);
+    }
+
+    i64 UpdateDataWeight(i64 weight)
+    {
         ValidateRowWeight(weight, Config_, Options_);
 
         if (weight > MaxClientVersionedRowDataWeight) {
@@ -647,6 +771,7 @@ private:
 
 class TColumnUnversionedChunkWriter
     : public TUnversionedChunkWriterBase
+    , public IColumnarUnversionedWriter
 {
 public:
     TColumnUnversionedChunkWriter(
@@ -707,7 +832,9 @@ public:
                 columnIndex,
                 columnSchema,
                 getBlockWriter(columnSchema),
-                Options_->MemoryUsageTracker));
+                Options_->MemoryUsageTracker,
+                /*serializeFloatsAsDoubles*/ false,
+                Config_->MaxSegmentValueCount));
         }
 
         if (!Schema_->IsStrict() || BlockWriters_.empty()) {
@@ -722,6 +849,35 @@ public:
         }
 
         YT_VERIFY(BlockWriters_.size() > 0);
+    }
+
+    bool Write(IUnversionedColumnarRowBatchPtr batch) override
+    {
+        TCurrentTraceContextGuard traceGuard(TraceContext_);
+        auto columns = batch->MaterializeColumns();
+        auto rowCount = batch->GetRowCount();
+        ValidateColumnarBatch(columns, rowCount);
+        auto statistics = CreateColumnarStatisticsAccumulator();
+        std::vector<i64> fallbackWeights;
+        auto weights = GetOrComputeColumnarRowWeights(batch, columns, &fallbackWeights);
+
+        int startIndex = 0;
+        while (startIndex < rowCount) {
+            i64 weight = 0;
+            int endIndex = startIndex;
+            while (endIndex < rowCount && weight < DataToBlockFlush_) {
+                weight += UpdateDataWeight(weights[endIndex++]);
+            }
+
+            WriteColumnarRange(columns, startIndex, endIndex - startIndex, &statistics);
+            CaptureColumnarBoundaryKeys(columns, startIndex, endIndex);
+            RowCount_.fetch_add(endIndex - startIndex, std::memory_order::relaxed);
+            startIndex = endIndex;
+            TryFlushBlock(LastKey_.Get());
+        }
+        statistics.Finish(rowCount);
+        EmitColumnarSamples(columns, rowCount);
+        return EncodingChunkWriter_->IsReady();
     }
 
     bool Write(TRange<TUnversionedRow> rows) override
@@ -777,6 +933,60 @@ private:
     std::vector<std::unique_ptr<IValueColumnWriter>> ValueColumnWriters_;
 
     i64 DataToBlockFlush_;
+
+    void ValidateColumnarBatch(
+        TRange<const IUnversionedColumnarRowBatch::TColumn*> columns,
+        int rowCount) const
+    {
+        ValidateColumnarWriteSchema(Schema_, Options_);
+        YT_VERIFY(rowCount >= 0);
+        YT_VERIFY(std::ssize(columns) == Schema_->GetColumnCount());
+        for (int columnIndex = 0; columnIndex < std::ssize(columns); ++columnIndex) {
+            YT_VERIFY(columns[columnIndex]);
+            YT_VERIFY(columns[columnIndex]->Id == columnIndex);
+            ValidateColumnForWrite(*columns[columnIndex], rowCount);
+        }
+    }
+
+    void WriteColumnarRange(
+        TRange<const IUnversionedColumnarRowBatch::TColumn*> columns,
+        i64 startIndex,
+        i64 valueCount,
+        TColumnarStatisticsAccumulator* statistics)
+    {
+        if (columns.Empty()) {
+            // The constructor creates a schemaless writer for an empty strict schema.
+            // Write empty rows to it so the chunk retains its row count.
+            YT_VERIFY(ValueColumnWriters_.size() == 1);
+            ValueColumnWriters_.front()->WriteColumnarValues(
+                IUnversionedColumnarRowBatch::TColumn{},
+                startIndex,
+                valueCount,
+                [] (TUnversionedValue) { YT_ABORT(); });
+            return;
+        }
+
+        const auto& schemaColumns = Schema_->Columns();
+        auto validateAnyIsValidYson = Options_->ValidateAnyIsValidYson;
+        for (int columnIndex = 0; columnIndex < std::ssize(columns); ++columnIndex) {
+            const auto& columnSchema = schemaColumns[columnIndex];
+            auto onValue = [&] (TUnversionedValue value) {
+                ValidateStaticValue(value);
+                ValidateValueType(
+                    value,
+                    columnSchema,
+                    /*typeAnyAcceptsAllValues*/ true,
+                    /*ignoreRequired*/ false,
+                    validateAnyIsValidYson);
+                statistics->Update(value);
+            };
+            ValueColumnWriters_[columnIndex]->WriteColumnarValues(
+                *columns[columnIndex],
+                startIndex,
+                valueCount,
+                onValue);
+        }
+    }
 
     EChunkFormat GetChunkFormat() const override
     {
@@ -1023,6 +1233,92 @@ DEFINE_REFCOUNTED_TYPE(TPartitionChunkWriter)
 
 ////////////////////////////////////////////////////////////////////////////////
 
+namespace {
+
+////////////////////////////////////////////////////////////////////////////////
+
+class TReorderedColumnarRowBatch
+    : public IUnversionedColumnarRowBatch
+{
+public:
+    TReorderedColumnarRowBatch(
+        IUnversionedColumnarRowBatchPtr input,
+        const TTableSchemaPtr& schema,
+        TRange<const TColumn*> orderedColumns,
+        bool castAnyToComposite,
+        bool castCompositeToAny)
+        : Input_(std::move(input))
+        , Columns_(orderedColumns.size())
+        , Dictionaries_(orderedColumns.size())
+    {
+        ColumnPointers_.reserve(orderedColumns.size());
+
+        for (int index = 0; index < std::ssize(Columns_); ++index) {
+            auto& column = Columns_[index];
+            const auto& columnSchema = schema->Columns()[index];
+            if (orderedColumns[index]) {
+                column = *orderedColumns[index];
+                auto type = GetWireType(column.Type);
+                if ((castAnyToComposite && type == EValueType::Any &&
+                     IsV3Composite(columnSchema.LogicalType())) ||
+                    (castCompositeToAny && type == EValueType::Composite &&
+                     columnSchema.GetWireType() == EValueType::Any))
+                {
+                    column.Type = columnSchema.LogicalType();
+                    if (column.Dictionary) {
+                        Dictionaries_[index] = *column.Dictionary->ValueColumn;
+                        Dictionaries_[index].Type = column.Type;
+                        column.Dictionary->ValueColumn = &Dictionaries_[index];
+                    }
+                }
+            } else {
+                column.StartIndex = 0;
+                column.ValueCount = Input_->GetRowCount();
+                column.Type = columnSchema.LogicalType();
+            }
+            column.Id = index;
+            ColumnPointers_.push_back(&column);
+        }
+    }
+
+    int GetRowCount() const override
+    {
+        return Input_->GetRowCount();
+    }
+
+    const TRowBatchDataWeights* FindDataWeights() const override
+    {
+        return Input_->FindDataWeights();
+    }
+
+    TRange<const TColumn*> MaterializeColumns() override
+    {
+        return ColumnPointers_;
+    }
+
+    TSharedRange<TUnversionedRow> MaterializeRows() override
+    {
+        THROW_ERROR_EXCEPTION("Reordered columnar batches cannot be materialized as rows");
+    }
+
+    TRange<TDictionaryId> GetRetiringDictionaryIds() const override
+    {
+        return Input_->GetRetiringDictionaryIds();
+    }
+
+private:
+    const IUnversionedColumnarRowBatchPtr Input_;
+    std::vector<TColumn> Columns_;
+    std::vector<TColumn> Dictionaries_;
+    std::vector<const TColumn*> ColumnPointers_;
+};
+
+////////////////////////////////////////////////////////////////////////////////
+
+} // namespace
+
+////////////////////////////////////////////////////////////////////////////////
+
 struct TSchemalessChunkWriterTag {};
 
 class TSchemalessMultiChunkWriterBase
@@ -1045,7 +1341,8 @@ public:
         TTrafficMeterPtr trafficMeter,
         IThroughputThrottlerPtr throttler,
         IBlockCachePtr blockCache,
-        TCallback<void(TKey, TKey)> boundaryKeysProcessor = {})
+        TCallback<void(TKey, TKey)> boundaryKeysProcessor = {},
+        TUnderlyingChunkWriterFactory underlyingChunkWriterFactory = {})
         : TNontemplateMultiChunkWriterBase(
             config,
             options,
@@ -1057,7 +1354,8 @@ public:
             parentChunkListId,
             std::move(trafficMeter),
             std::move(throttler),
-            std::move(blockCache))
+            std::move(blockCache),
+            std::move(underlyingChunkWriterFactory))
         , Config_(std::move(config))
         , Options_(std::move(options))
         , NameTable_(std::move(nameTable))
@@ -1099,6 +1397,13 @@ public:
         }
     }
 
+    TFuture<void> Close() override
+    {
+        return Error_.IsOK()
+            ? TNontemplateMultiChunkWriterBase::Close()
+            : MakeFuture(Error_);
+    }
+
     TFuture<void> GetReadyEvent() override
     {
         if (Error_.IsOK()) {
@@ -1132,6 +1437,49 @@ protected:
     void ResetIdMapping()
     {
         IdMapping_.clear();
+    }
+
+    // Even schema-ordered Arrow batches use consumer name-table IDs and may omit columns.
+    // Map IDs through stable names to chunk-schema order; the wrapper fills missing columns
+    // with nulls and applies the enabled Any/Composite casts.
+    IUnversionedColumnarRowBatchPtr ReorderColumns(IUnversionedColumnarRowBatchPtr batch)
+    {
+        ValidateColumnarWriteSchema(Schema_, Options_);
+        if (Options_->ComputeDigest) {
+            THROW_ERROR_EXCEPTION("Row digests are not supported for columnar writes");
+        }
+        ValidateColumnCount(Schema_->GetColumnCount());
+
+        auto rowCount = batch->GetRowCount();
+        YT_VERIFY(rowCount >= 0);
+
+        std::vector<const IUnversionedColumnarRowBatch::TColumn*> ordered(
+            Schema_->GetColumnCount());
+        for (const auto* column : batch->MaterializeColumns()) {
+            YT_VERIFY(column);
+            ValidateColumnForWrite(*column, rowCount);
+            const auto& name = NameTable_->GetNameOrThrow(column->Id);
+            auto stableName = Schema_->GetNameMapping().NameToStableName(name);
+            auto id = GetChunkNameTable()->GetIdOrRegisterName(stableName.Underlying());
+            if (id >= std::ssize(ordered)) {
+                THROW_ERROR_EXCEPTION("Unknown column in strict schema")
+                    .With("column", name);
+            }
+            if (ordered[id]) {
+                THROW_ERROR_EXCEPTION("Duplicate column in columnar batch")
+                    .With("column", name);
+            }
+            ordered[id] = column;
+        }
+        auto result = New<TReorderedColumnarRowBatch>(
+            std::move(batch),
+            Schema_,
+            ordered,
+            Options_->CastAnyToComposite,
+            Options_->CastCompositeToAny);
+        ProcessColumnarKeys(result);
+
+        return result;
     }
 
     std::vector<TUnversionedRow> ReorderAndValidateRows(TRange<TUnversionedRow> rows)
@@ -1334,7 +1682,79 @@ private:
 
     void ValidateSortOrderAndUniqueness(const std::vector<TUnversionedRow>& rows)
     {
-        if (!Options_->ValidateSorted || rows.empty()) {
+        ValidateSortOrderAndUniqueness(std::ssize(rows), [&] (int index) {
+            return rows[index];
+        });
+    }
+
+    void ProcessColumnarKeys(const IUnversionedColumnarRowBatchPtr& batch)
+    {
+        ValidateColumnarKeys(batch);
+
+        if (BoundaryKeysProcessor_ && Schema_->IsSorted() && !batch->IsEmpty()) {
+            auto keyColumns = batch->MaterializeColumns().Slice(0, Schema_->GetKeyColumnCount());
+            auto firstKey = MaterializeRow(keyColumns, /*rowIndex*/ 0);
+            auto lastKey = MaterializeRow(keyColumns, batch->GetRowCount() - 1);
+            BoundaryKeysProcessor_(TKey::FromRow(firstKey), TKey::FromRow(lastKey));
+        }
+    }
+
+    void ValidateColumnarKeys(const IUnversionedColumnarRowBatchPtr& batch)
+    {
+        if ((!Options_->ValidateSorted && !Options_->ValidateKeyWeight) ||
+            !Schema_->IsSorted() || batch->IsEmpty())
+        {
+            return;
+        }
+
+        auto columns = batch->MaterializeColumns();
+        auto keyColumnCount = Schema_->GetKeyColumnCount();
+        auto buffer = New<TRowBuffer>();
+
+        // Comparisons of rows (0, 1), (1, 2), etc. share a key.
+        // Store each key in slot rowIndex % 2, so consecutive rows use different slots.
+        // When moving to the next pair, overwrite the older key and keep the shared key.
+        // Check the cached row index to avoid reading and validating a key twice.
+        std::array keyRows{
+            buffer->AllocateUnversioned(keyColumnCount),
+            buffer->AllocateUnversioned(keyColumnCount),
+        };
+        std::array<int, 2> cachedIndexes{-1, -1};
+        auto getAndValidateRow = [&] (int rowIndex) {
+            auto slot = rowIndex % 2;
+            if (cachedIndexes[slot] != rowIndex) {
+                i64 keyWeight = 1;
+                for (int index = 0; index < keyColumnCount; ++index) {
+                    auto value = ReadColumnarValue(*columns[index], rowIndex);
+                    ValidateStaticValue(value);
+                    ValidateValueType(
+                        value,
+                        Schema_->Columns()[index],
+                        /*typeAnyAcceptsAllValues*/ true,
+                        /*ignoreRequired*/ false,
+                        Options_->ValidateAnyIsValidYson);
+                    keyRows[slot][index] = value;
+                    keyWeight += GetDataWeight(value);
+                }
+                ValidateKeyWeight(keyWeight, Config_, Options_);
+
+                cachedIndexes[slot] = rowIndex;
+            }
+
+            return TUnversionedRow(keyRows[slot]);
+        };
+        if (Options_->ValidateSorted) {
+            ValidateSortOrderAndUniqueness(batch->GetRowCount(), getAndValidateRow);
+        } else {
+            for (int rowIndex = 0; rowIndex < batch->GetRowCount(); ++rowIndex) {
+                getAndValidateRow(rowIndex);
+            }
+        }
+    }
+
+    void ValidateSortOrderAndUniqueness(int rowCount, const NMpl::CInvocable<TUnversionedRow(int)> auto& getRow)
+    {
+        if (!Options_->ValidateSorted || rowCount == 0) {
             return;
         }
 
@@ -1350,7 +1770,7 @@ private:
             }
 
             if (tableSchema->IsSorted()) {
-                auto firstKey = TKey::FromRow(rows.front(), tableSchema->GetKeyColumnCount());
+                auto firstKey = TKey::FromRow(getRow(0), tableSchema->GetKeyColumnCount());
                 ValidateSortOrderAndUniqueness(
                     *LastKey_,
                     firstKey,
@@ -1360,7 +1780,7 @@ private:
         } else if (LastKey_) {
             YT_VERIFY(!IsFirstRow_);
             if (Schema_->IsSorted()) {
-                auto firstKey = TKey::FromRow(rows.front(), Schema_->GetKeyColumnCount());
+                auto firstKey = TKey::FromRow(getRow(0), Schema_->GetKeyColumnCount());
                 ValidateSortOrderAndUniqueness(
                     *LastKey_,
                     firstKey,
@@ -1370,17 +1790,18 @@ private:
         }
 
         if (Schema_->IsSorted()) {
-            for (int rowIndex = 0; rowIndex + 1 < std::ssize(rows); ++rowIndex) {
-                auto currentKey = TKey::FromRow(rows[rowIndex], Schema_->GetKeyColumnCount());
-                auto nextKey = TKey::FromRow(rows[rowIndex + 1], Schema_->GetKeyColumnCount());
+            auto comparator = Schema_->ToComparator();
+            for (int rowIndex = 0; rowIndex + 1 < rowCount; ++rowIndex) {
+                auto currentKey = TKey::FromRow(getRow(rowIndex), Schema_->GetKeyColumnCount());
+                auto nextKey = TKey::FromRow(getRow(rowIndex + 1), Schema_->GetKeyColumnCount());
                 ValidateSortOrderAndUniqueness(
                     currentKey,
                     nextKey,
-                    Schema_->ToComparator(),
+                    comparator,
                     Schema_->IsUniqueKeys());
             }
 
-            const auto& lastKey = rows.back();
+            auto lastKey = getRow(rowCount - 1);
             for (int keyColumnIndex = 0; keyColumnIndex < Schema_->GetKeyColumnCount(); ++keyColumnIndex) {
                 KeyBuilder_.AddValue(lastKey[keyColumnIndex]);
             }
@@ -1712,6 +2133,7 @@ ISchemalessMultiChunkWriterPtr CreatePartitionMultiChunkWriter(
 
 class TSchemalessMultiChunkWriter
     : public TSchemalessMultiChunkWriterBase
+    , public IColumnarUnversionedWriter
 {
 public:
     TSchemalessMultiChunkWriter(
@@ -1730,7 +2152,8 @@ public:
         TTrafficMeterPtr trafficMeter,
         IThroughputThrottlerPtr throttler,
         IBlockCachePtr blockCache,
-        TCallback<void(TKey, TKey)> boundaryKeysProcessor)
+        TCallback<void(TKey, TKey)> boundaryKeysProcessor,
+        TUnderlyingChunkWriterFactory underlyingChunkWriterFactory)
         : TSchemalessMultiChunkWriterBase(
             std::move(config),
             std::move(options),
@@ -1746,12 +2169,36 @@ public:
             std::move(trafficMeter),
             std::move(throttler),
             std::move(blockCache),
-            std::move(boundaryKeysProcessor))
+            std::move(boundaryKeysProcessor),
+            std::move(underlyingChunkWriterFactory))
         , CreateChunkWriter_(std::move(createChunkWriter))
     { }
 
+    bool Write(IUnversionedColumnarRowBatchPtr batch) override
+    {
+        if (!Error_.IsOK()) {
+            return false;
+        }
+        YT_VERIFY(!SwitchingSession_.load());
+
+        try {
+            auto reorderedBatch = ReorderColumns(std::move(batch));
+            auto* columnarWriter = VerifyDynamicCast<IColumnarUnversionedWriter*>(
+                CurrentWriter_.Get());
+            bool readyForMore = columnarWriter->Write(std::move(reorderedBatch));
+            bool switched = TrySwitchSession();
+            return readyForMore && !switched;
+        } catch (const std::exception& ex) {
+            Error_ = TError(ex);
+            return false;
+        }
+    }
+
     bool Write(TRange<TUnversionedRow> rows) override
     {
+        if (!Error_.IsOK()) {
+            return false;
+        }
         YT_VERIFY(!SwitchingSession_.load());
 
         try {
@@ -1810,7 +2257,8 @@ public:
         TTrafficMeterPtr trafficMeter,
         IThroughputThrottlerPtr throttler,
         IBlockCachePtr blockCache,
-        TCallback<void(TKey, TKey)> boundaryKeysProcessor)
+        TCallback<void(TKey, TKey)> boundaryKeysProcessor,
+        TUnderlyingChunkWriterFactory underlyingChunkWriterFactory)
         : TSchemalessMultiChunkWriterBase(
             std::move(config),
             std::move(options),
@@ -1826,7 +2274,8 @@ public:
             std::move(trafficMeter),
             std::move(throttler),
             std::move(blockCache),
-            std::move(boundaryKeysProcessor))
+            std::move(boundaryKeysProcessor),
+            std::move(underlyingChunkWriterFactory))
         , RowBuffer_(New<TRowBuffer>(
             TTag(),
             TChunkedMemoryPool::DefaultStartChunkSize,
@@ -1912,7 +2361,8 @@ public:
         TTrafficMeterPtr trafficMeter,
         IThroughputThrottlerPtr throttler,
         IBlockCachePtr blockCache,
-        TCallback<void(TKey, TKey)> boundaryKeysProcessor)
+        TCallback<void(TKey, TKey)> boundaryKeysProcessor,
+        TUnderlyingChunkWriterFactory underlyingChunkWriterFactory)
         : TVersionedSchemalessMultiChunkWriterBase<TUnversionedUpdateMultiChunkWriterTag>(
             std::move(config),
             std::move(options),
@@ -1930,7 +2380,8 @@ public:
             std::move(trafficMeter),
             std::move(throttler),
             std::move(blockCache),
-            std::move(boundaryKeysProcessor))
+            std::move(boundaryKeysProcessor),
+            std::move(underlyingChunkWriterFactory))
     { }
 
 private:
@@ -2121,7 +2572,8 @@ public:
         TTrafficMeterPtr trafficMeter,
         IThroughputThrottlerPtr throttler,
         IBlockCachePtr blockCache,
-        TCallback<void(TKey, TKey)> boundaryKeysProcessor)
+        TCallback<void(TKey, TKey)> boundaryKeysProcessor,
+        TUnderlyingChunkWriterFactory underlyingChunkWriterFactory)
         : TVersionedSchemalessMultiChunkWriterBase<TLatestTimestampMultiChunkWriterTag>(
             std::move(config),
             std::move(options),
@@ -2139,7 +2591,8 @@ public:
             std::move(trafficMeter),
             std::move(throttler),
             std::move(blockCache),
-            std::move(boundaryKeysProcessor))
+            std::move(boundaryKeysProcessor),
+            std::move(underlyingChunkWriterFactory))
     { }
 
 private:
@@ -2208,7 +2661,8 @@ ISchemalessMultiChunkWriterPtr CreateSchemalessMultiChunkWriter(
     TTrafficMeterPtr trafficMeter,
     IThroughputThrottlerPtr throttler,
     IBlockCachePtr blockCache,
-    TCallback<void(TKey, TKey)> boundaryKeysProcessor)
+    TCallback<void(TKey, TKey)> boundaryKeysProcessor,
+    TUnderlyingChunkWriterFactory underlyingChunkWriterFactory)
 {
     auto createSuitableSchemalessMultiChunkWriter = [&] <class TWriter> (auto createChunkWriter) {
         return New<TWriter>(
@@ -2227,7 +2681,8 @@ ISchemalessMultiChunkWriterPtr CreateSchemalessMultiChunkWriter(
             std::move(trafficMeter),
             std::move(throttler),
             std::move(blockCache),
-            std::move(boundaryKeysProcessor));
+            std::move(boundaryKeysProcessor),
+            std::move(underlyingChunkWriterFactory));
     };
 
     switch (options->VersionedWriteOptions.WriteMode) {

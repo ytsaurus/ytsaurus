@@ -341,8 +341,6 @@ struct TLayerLocationConfig
     //! (If not initialized then indicates to occupy all available space on drive).
     std::optional<i64> Quota;
 
-    bool LocationIsAbsolute;
-
     bool ResidesOnTmpfs;
 
     //! Number of concurrent layer imports served by this location's dedicated Porto
@@ -640,6 +638,8 @@ struct TIOThroughputMeterConfig
 
     // Max allowed overall testing duration.
     TDuration TestingTimeHardLimit;
+
+    bool UseDeviceIOStats;
 
     REGISTER_YSON_STRUCT(TIOThroughputMeterConfig);
 
@@ -1060,7 +1060,8 @@ struct TDataNodeConfig
     //! Maximum amount of data simultaneously read by IO requests in one read session.
     i64 MaxInFlightReadDataSize;
 
-    //! If |true| then if error occuried during chunk's blocks reading, already read blocks are returned.
+    //! If |true| then blocks read so far are returned when the read session fails.
+    //! If no block has data, the session error is returned instead.
     bool ReturnBlocksIfSessionFails;
 
     //! If |true| then read session will be failed if it is not completed before deadline.
@@ -1217,6 +1218,7 @@ struct TDataNodeDynamicConfig
     //! Desired number of bytes per disk write in a blob chunks.
     std::optional<i64> BytesPerWrite;
 
+    //! Frequent updates can produce noisy read/write rates.
     TDuration IOStatisticsUpdateTimeout;
 
     std::optional<double> ReadMetaTimeoutFraction;

@@ -18,7 +18,7 @@ add_executable(versioned_block_format)
 target_link_libraries(versioned_block_format PUBLIC
   contrib-libs-cxxsupp
   yutil
-  build-cow-on
+  build-cow-off
   library-cpp-cpuid_check
   cpp-testing-gbenchmark
   yt-yt-ytlib

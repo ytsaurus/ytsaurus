@@ -18,7 +18,7 @@ add_executable(unittester-library-pipe-io)
 target_link_libraries(unittester-library-pipe-io PUBLIC
   contrib-libs-cxxsupp
   yutil
-  build-cow-on
+  build-cow-off
   library-cpp-cpuid_check
   cpp-testing-gtest
   cpp-testing-gtest_main

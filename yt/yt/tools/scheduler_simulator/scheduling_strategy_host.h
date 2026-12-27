@@ -116,7 +116,7 @@ private:
     NScheduler::TJobResources TotalResourceLimits_;
     mutable THashMap<NScheduler::TSchedulingTagFilter, NScheduler::TJobResources> FilterToAllocationResources_;
     mutable THashMap<NScheduler::TSchedulingTagFilter, NScheduler::TMemoryDistribution> FilterToMemoryDistribution_;
-    std::optional<NYson::TYsonWriter> LocalEventLogWriter_;
+    std::optional<NYson::TBufferedYsonWriter> LocalEventLogWriter_;
 
     NEventLog::IEventLogWriterPtr RemoteEventLogWriter_;
     std::unique_ptr<NYson::IYsonConsumer> RemoteEventLogConsumer_;

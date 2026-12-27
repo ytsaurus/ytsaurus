@@ -2,7 +2,6 @@
 #include <yt/yt/flow/library/cpp/computation/swift_ordered_source_computation.h>
 #include <yt/yt/flow/library/cpp/computation/transform_computation.h>
 
-#include <yt/yt/flow/library/cpp/common/payload.h>
 #include <yt/yt/flow/library/cpp/common/registry.h>
 #include <yt/yt/flow/library/cpp/common/spec.h>
 
@@ -70,9 +69,7 @@ public:
 
         auto externalState = ExternalStateClient_.GetState(message->Key);
         i64 count = externalState->GetColumnValue<std::optional<i64>>("count").value_or(0);
-        TPayloadBuilder builder(externalState->Schema);
-        builder.Set(count + 1, "count");
-        externalState->Payload = builder.Finish();
+        externalState->SetColumnValue("count", count + 1);
     }
 
 private:

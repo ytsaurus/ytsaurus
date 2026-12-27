@@ -3,5 +3,16 @@
 <!-- Before using doc generation tool check readme: yt/yt/flow/yandex/tools/generate_yson_struct_doc/README.md -->
 Source: [yt/yt/flow/library/cpp/common/spec.h]({{source-root}}/yt/yt/flow/library/cpp/common/spec.h)
 
-**This structure has no main parameters.**
+#|
+|| **Parameter** | **Description** ||
+|| `table_request` | **Type**: `NYT::TIntrusivePtr<`[NYT::NFlow::TDynamicTableRequestSpec](./all_yson_structs#NYT_NFlow_TDynamicTableRequestSpec)`>`
+**Default value**: `{}`
+Read limits for frontier deduplication. Queries to the `frontier_deduplication_ranges` directory use row count limits. When reading the states of multiple partitions from `frontier_deduplication`, Flow also applies `select_max_data_weight`. These reads count toward the worker’s shared load limit, `job_tracker.load_throughput_throttler`. ||
+|| `state_codec` | **Type**: [NYT::NCompression::ECodec](./all_yson_structs#NYT_NCompression_ECodec)
+**Default value**: `zstd_1`
+Compression codec for the partition’s own frontier state. References to predecessor rows are stored uncompressed. ||
+|| `retired_frontier_deduplication_delay` | **Type**: [TDuration](./all_yson_structs#TDuration)
+**Default value**: `1h`
+Extra retention time for a retired partition’s frontiers. Flow can delete the row once the system watermark passes the latest system timestamp in the row plus this delay. ||
+|#
 

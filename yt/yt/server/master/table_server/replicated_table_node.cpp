@@ -5,6 +5,11 @@
 
 #include <yt/yt/server/lib/tablet_server/config.h>
 
+#include <yt/yt/server/master/cell_master/serialize.h>
+
+#include <yt/yt/core/phoenix/type_def.h>
+#include <yt/yt/core/phoenix/yson_def.h>
+
 namespace NYT::NTableServer {
 
 using namespace NObjectClient;
@@ -19,22 +24,13 @@ TReplicatedTableNode::TReplicatedTableNode(TVersionedNodeId id)
     , ReplicatedTableOptions_(New<TReplicatedTableOptions>())
 { }
 
-void TReplicatedTableNode::Save(TSaveContext& context) const
+void TReplicatedTableNode::RegisterMetadata(auto&& registrar)
 {
-    TTableNode::Save(context);
+    registrar.template BaseType<TTableNode>();
 
-    using NYT::Save;
-    Save(context, Replicas_);
-    Save(context, *ReplicatedTableOptions_);
-}
-
-void TReplicatedTableNode::Load(TLoadContext& context)
-{
-    TTableNode::Load(context);
-
-    using NYT::Load;
-    Load(context, Replicas_);
-    Load(context, *ReplicatedTableOptions_);
+    PHOENIX_REGISTER_FIELD(1, Replicas_);
+    PHOENIX_REGISTER_FIELD(2, ReplicatedTableOptions_,
+        .template Serializer<TDerefSerializer<>>());
 }
 
 const TReplicatedTableNode::TReplicaSet& TReplicatedTableNode::Replicas() const
@@ -49,6 +45,9 @@ TReplicatedTableNode::TReplicaSet& TReplicatedTableNode::Replicas()
     }
     return Replicas_;
 }
+
+PHOENIX_DEFINE_TYPE(TReplicatedTableNode);
+PHOENIX_DEFINE_YSON_DUMPABLE_TYPE_MIXIN(TReplicatedTableNode);
 
 ////////////////////////////////////////////////////////////////////////////////
 

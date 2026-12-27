@@ -9,6 +9,8 @@ items:
     href: resources.md
   - name: Running in a companion
     href: companion.md
+  - name: Move a function from the worker into a companion
+    href: move-to-companion.md
   - name: Testing
     href: testing.md
   - name: Process function

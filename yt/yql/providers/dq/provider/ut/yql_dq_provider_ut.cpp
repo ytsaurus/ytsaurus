@@ -26,7 +26,7 @@
 
 #include <yql/essentials/core/cbo/simple/cbo_simple.h>
 #include <yql/essentials/core/facade/yql_facade.h>
-#include <yql/essentials/core/file_storage/file_storage.h>
+#include <yql/essentials/core/file_storage/impl/file_storage.h>
 #include <yql/essentials/core/file_storage/proto/file_storage.pb.h>
 #include <yql/essentials/core/services/mounts/yql_mounts.h>
 #include <yql/essentials/minikql/comp_nodes/mkql_factories.h>

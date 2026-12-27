@@ -13,6 +13,7 @@ using NCompanion::ECompanionResponseStatus;
 
 class TPipeline;
 
+DECLARE_REFCOUNTED_CLASS(TBatchCallbacks);
 DECLARE_REFCOUNTED_CLASS(TCompanionMonitoring);
 DECLARE_REFCOUNTED_CLASS(TCompanionProfiler);
 DECLARE_REFCOUNTED_CLASS(TComputationCounters);

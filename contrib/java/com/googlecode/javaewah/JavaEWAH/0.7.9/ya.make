@@ -1,0 +1,13 @@
+JAVA_CONTRIB()
+
+VERSION(0.7.9)
+
+LICENSE(Apache-2.0)
+
+JAR_RESOURCE(91921732)
+
+SRC_RESOURCE(91922016)
+
+ORIGINAL_SOURCE(scm:git:git@github.com:lemire/javaewah.git)
+
+END()

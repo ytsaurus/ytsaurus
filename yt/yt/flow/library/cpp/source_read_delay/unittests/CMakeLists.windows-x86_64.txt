@@ -22,7 +22,7 @@ set_property(TARGET yt-flow-library-cpp-source_read_delay-unittests PROPERTY OUT
 target_link_libraries(yt-flow-library-cpp-source_read_delay-unittests PUBLIC
   contrib-libs-cxxsupp
   yutil
-  build-cow-on
+  build-cow-off
   library-cpp-cpuid_check
   cpp-testing-gtest
   cpp-testing-gtest_main

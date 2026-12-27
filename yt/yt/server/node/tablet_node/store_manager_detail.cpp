@@ -6,6 +6,7 @@
 #include "ordered_dynamic_store.h"
 #include "private.h"
 #include "serialize.h"
+#include "sorted_dynamic_store.h"
 #include "store.h"
 #include "structured_logger.h"
 #include "tablet.h"
@@ -69,8 +70,10 @@ TStoreManagerBase::TStoreManagerBase(
 
 bool TStoreManagerBase::HasActiveLocks() const
 {
-    const auto* activeStore = GetActiveStore();
-    if (activeStore && activeStore->GetLockCount() > 0) {
+    auto* activeStore = GetActiveStore();
+    if (activeStore && activeStore->IsSorted() &&
+        activeStore->AsSortedDynamic()->GetLockCount() > 0)
+    {
         return true;
     }
 
@@ -228,6 +231,26 @@ void TStoreManagerBase::DiscardAllStores()
         RemoveStore(store);
     }
 
+    // COMPAT(akozhikhov).
+    if (GetCurrentMutationEffectiveReign() >= ETabletReign::DiscardHunkChunksOnOverwrite) {
+        for (auto policy : TEnumTraits<EDictionaryCompressionPolicy>::GetDomainValues()) {
+            Tablet_->ResetCompressionDictionary(policy);
+        }
+
+        std::vector<THunkChunkPtr> hunkChunksToRemove;
+        hunkChunksToRemove.reserve(Tablet_->HunkChunkMap().size());
+        for (const auto& [chunkId, hunkChunk] : Tablet_->HunkChunkMap()) {
+            hunkChunksToRemove.push_back(hunkChunk);
+        }
+
+        for (const auto& hunkChunk : hunkChunksToRemove) {
+            RemoveHunkChunk(hunkChunk);
+        }
+
+        Tablet_->RuntimeData()->Errors.BackgroundErrors[ETabletBackgroundActivity::HunkChunkSweep]
+            .Store(TError());
+    }
+
     const auto* context = GetCurrentMutationContext();
 
     TVersion version = context->GetVersion();
@@ -247,6 +270,13 @@ void TStoreManagerBase::RemoveStore(IStorePtr store)
     store->SetStoreState(EStoreState::Removed);
     StructuredLogger_->OnStoreStateChanged(store);
     Tablet_->RemoveStore(store);
+}
+
+void TStoreManagerBase::RemoveHunkChunk(const THunkChunkPtr& hunkChunk)
+{
+    hunkChunk->SetState(EHunkChunkState::Removed);
+    StructuredLogger_->OnHunkChunkStateChanged(hunkChunk);
+    Tablet_->RemoveHunkChunk(hunkChunk);
 }
 
 void TStoreManagerBase::BackoffStoreRemoval(IStorePtr store)
@@ -521,11 +551,21 @@ void TStoreManagerBase::Mount(
 void TStoreManagerBase::Remount(const TTableSettings& settings)
 {
     auto oldMountConfig = Tablet_->GetSettings().MountConfig;
+    auto oldCompressionLevel = Tablet_->GetSettings().HunkReaderConfig->CompressionLevel;
 
     Tablet_->SetSettings(settings);
 
     if (oldMountConfig->DynamicStoreAutoFlushPeriod != settings.MountConfig->DynamicStoreAutoFlushPeriod) {
         ResetLastPeriodicRotationTime();
+    }
+
+    // COMPAT(akozhikhov).
+    if (settings.HunkReaderConfig->CompressionLevel != oldCompressionLevel &&
+        GetCurrentMutationEffectiveReign() >= ETabletReign::ResetCompressionDictionariesOnLevelChange)
+    {
+        for (auto policy : TEnumTraits<EDictionaryCompressionPolicy>::GetDomainValues()) {
+            Tablet_->ResetCompressionDictionary(policy);
+        }
     }
 
     InvalidateCachedChunkReaders();
@@ -676,15 +716,15 @@ void TStoreManagerBase::Rotate(bool createNewStore, EStoreRotationReason reason,
             .With("TimestampCount", activeStore->GetTimestampCount())
             .With("AllowEmptyStore", allowEmptyStore);
 
-        if (activeStore->GetLockCount() > 0) {
+        if (activeStore->IsSorted() && activeStore->AsSortedDynamic()->GetLockCount() > 0) {
             YT_TLOG_INFO("Active store is locked and will be kept")
                 .With("StoreId", activeStore->GetId())
-                .With("LockCount", activeStore->GetLockCount());
+                .With("LockCount", activeStore->AsSortedDynamic()->GetLockCount());
             YT_VERIFY(LockedStores_.insert(IStorePtr(activeStore)).second);
         } else {
             YT_TLOG_INFO("Active store is not locked and will be dropped")
                 .With("StoreId", activeStore->GetId())
-                .With("LockCount", activeStore->GetLockCount());
+                .With("LockCount", 0);
         }
 
         OnActiveStoreRotated();
@@ -881,7 +921,7 @@ TDynamicStoreId TStoreManagerBase::GenerateDynamicStoreId()
     }
 }
 
-void TStoreManagerBase::CheckForUnlockedStore(IDynamicStore* store)
+void TStoreManagerBase::CheckForUnlockedStore(TSortedDynamicStore* store)
 {
     if (store == GetActiveStore() || store->GetLockCount() > 0) {
         return;

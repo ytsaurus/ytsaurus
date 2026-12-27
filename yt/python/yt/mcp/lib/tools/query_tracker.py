@@ -268,19 +268,12 @@ IMPORTANT NOTES:
                 result_index=result_index,
                 stage=stage,
             )
-            rows = list(
-                yt_client.read_query_result(
-                    query_id=query_id,
-                    result_index=result_index,
-                    stage=stage,
-                )
+            rows = yt_client.read_query_result(
+                query_id=query_id,
+                result_index=result_index,
+                stage=stage,
             )
+            # Let the runner enforce its read budget before materializing rows.
+            return self.runner.return_structured(rows, metadata=meta)
         except Exception as ex:
             self.helper_process_common_exception(ex)
-
-        return self.runner.return_structured(
-            {
-                "meta": meta,
-                "rows": rows,
-            }
-        )

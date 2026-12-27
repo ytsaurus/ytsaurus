@@ -5,12 +5,20 @@
 
 #include <yt/yt/server/master/cell_master/serialize.h>
 
+#include <yt/yt/core/phoenix/type_def.h>
+#include <yt/yt/core/phoenix/yson_def.h>
+
 namespace NYT::NNodeTrackerServer {
 
 using namespace NCellMaster;
 using namespace NYTree;
 
 ////////////////////////////////////////////////////////////////////////////////
+
+std::string_view THost::GetNameView() const
+{
+    return Name_;
+}
 
 std::string THost::GetLowercaseObjectName() const
 {
@@ -27,24 +35,13 @@ TYPath THost::GetObjectPath() const
     return Format("//sys/hosts/%v", NYPath::ToYPathLiteral(GetName()));
 }
 
-void THost::Save(TSaveContext& context) const
+void THost::RegisterMetadata(auto&& registrar)
 {
-    TObject::Save(context);
+    registrar.template BaseType<TObject>();
 
-    using NYT::Save;
-    Save(context, Name_);
-    Save(context, Rack_);
-    Save(context, Nodes_);
-}
-
-void THost::Load(TLoadContext& context)
-{
-    TObject::Load(context);
-
-    using NYT::Load;
-    Load(context, Name_);
-    Load(context, Rack_);
-    Load(context, Nodes_);
+    PHOENIX_REGISTER_FIELD(1, Name_);
+    PHOENIX_REGISTER_FIELD(2, Rack_);
+    PHOENIX_REGISTER_FIELD(3, Nodes_);
 }
 
 void THost::AddNode(TNode* node)
@@ -70,6 +67,9 @@ TCompactVector<TNode*, 1> THost::GetNodesWithFlavor(ENodeFlavor flavor) const
 
     return result;
 }
+
+PHOENIX_DEFINE_TYPE(THost);
+PHOENIX_DEFINE_YSON_DUMPABLE_TYPE_MIXIN(THost);
 
 ////////////////////////////////////////////////////////////////////////////////
 

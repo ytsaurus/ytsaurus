@@ -35,7 +35,7 @@ target_link_libraries(yt-flow-library-cpp-common-benchmarks PUBLIC
   linux-headers-generic::linux-headers-generic
   contrib-libs-cxxsupp
   yutil
-  build-cow-on
+  build-cow-off
   cpp-testing-gbenchmark
   library-cpp-common
   library-query-engine

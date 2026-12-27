@@ -39,7 +39,8 @@ TString PrepareTaskRunnerPorto(
     options->EnablePortoAnonLimitRaiseBeforeDestroy = config.GetEnablePortoAnonLimitRaiseBeforeDestroy();
     options->ContainerName = "Outer";
     options->PortoLayer.clear();
-    options->UseJobRoot = config.GetPortoLayer().empty() && !config.GetOperationLayer().empty();
+    options->UseJobRoot = config.GetPortoLayer().empty() &&
+        (options->UseJobRoot || !config.GetOperationLayer().empty());
 
     if (!options->EnablePorto) {
         return {};

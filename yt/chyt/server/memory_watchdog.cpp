@@ -13,8 +13,8 @@
 
 #include <library/cpp/yt/system/exit.h>
 
-#include <Common/MemoryTracker.h>
 #include <Common/CurrentMetrics.h>
+#include <Common/MemoryTracker.h>
 
 #include <util/system/yield.h>
 

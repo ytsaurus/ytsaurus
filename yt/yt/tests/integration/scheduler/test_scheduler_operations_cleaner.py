@@ -26,6 +26,7 @@ import time
 
 CLEANER_ORCHID = "//sys/scheduler/orchid/scheduler/operations_cleaner"
 CLEANER_CONFIG = "//sys/scheduler/config/operations_cleaner"
+LONG_MAX_OPERATION_AGE_MS = 6 * 60 * 60 * 1000
 
 
 def _try_track(op, expect_fail=False):
@@ -156,6 +157,7 @@ class TestSchedulerOperationsCleaner(YTEnvSetup):
             self.Env.create_native_client(), override_tablet_cell_bundle="default"
         )
 
+        update_scheduler_config("operations_cleaner/max_operation_age", LONG_MAX_OPERATION_AGE_MS)
         ops = _run_maps_parallel(7, "cat")
 
         wait(lambda: len(self._get_removed_operations(ops)) == 4)
@@ -242,11 +244,11 @@ class TestSchedulerOperationsCleaner(YTEnvSetup):
         wait(lambda: get_operation(op.id, attributes=["brief_progress"], include_runtime=True)
              .get("brief_progress", {}).get("jobs", {}).get("running") == 1)
 
-        assert not exists(get_operation_cypress_path(op.id) + "/@brief_progress")
+        brief_progress_path = get_operation_cypress_path(op.id) + "/@brief_progress"
+        assert not exists(brief_progress_path)
 
         op.abort()
-        # TODO(bystrovserg): Re-enable this check after final brief progress is rebuilt and flushed to Cypress on operation abort.
-        # wait(lambda: get(get_operation_cypress_path(op.id) + "/@brief_progress/state") == "aborted", ignore_exceptions=True)
+        wait(lambda: get(brief_progress_path + "/state") == "aborted", ignore_exceptions=True)
 
     @authors("bystrovserg")
     def test_incomplete_archivation_sensor(self):
@@ -289,6 +291,9 @@ class TestSchedulerOperationsCleaner(YTEnvSetup):
     def test_operations_archive_is_not_initialized(self):
         incomplete_info_counter = profiler_factory().at_scheduler().counter(
             "operations_cleaner/operations_archived_with_incomplete_info")
+
+        # Exercise count-based retention without expiring operations by age.
+        update_scheduler_config("operations_cleaner/max_operation_age", LONG_MAX_OPERATION_AGE_MS)
 
         ops = _run_maps_parallel(7, "cat")
 
@@ -397,7 +402,7 @@ class TestSchedulerOperationsCleaner(YTEnvSetup):
             self.Env.create_native_client(), override_tablet_cell_bundle="default"
         )
 
-        update_scheduler_config("operations_cleaner/max_operation_age", 1000000)
+        update_scheduler_config("operations_cleaner/max_operation_age", LONG_MAX_OPERATION_AGE_MS)
 
         _run_maps_parallel(7, "cat")
 
@@ -413,6 +418,8 @@ class TestSchedulerOperationsCleaner(YTEnvSetup):
         init_operations_archive.create_tables_latest_version(
             self.Env.create_native_client(), override_tablet_cell_bundle="default"
         )
+
+        update_scheduler_config("operations_cleaner/max_operation_age", LONG_MAX_OPERATION_AGE_MS)
         ops = _run_maps_parallel(5, "false", expect_fail=True)
         wait(lambda: len(self._get_removed_operations(ops)) == 2)
 
@@ -507,7 +514,7 @@ class TestSchedulerOperationsCleaner(YTEnvSetup):
 
         config = {
             "analysis_period": 1 * 1000,
-            "max_operation_age": 1000 * 1000,
+            "max_operation_age": LONG_MAX_OPERATION_AGE_MS,
             "min_archivation_retry_sleep_delay": 1 * 1000,
             "max_archivation_retry_sleep_delay": 2 * 1000,
             "max_removal_sleep_delay": 1 * 1000,
@@ -564,21 +571,24 @@ class TestSchedulerOperationsCleaner(YTEnvSetup):
 
             "remove_batch_size": 3,
             "remove_batch_timeout": 1000 * 1000,
+            "lock_count_fetch_subbatch_size": 1,
         }
         update_scheduler_config("operations_cleaner", config)
 
         transaction_id = start_transaction(timeout=300 * 1000)
+        unlocked_op = run_test_vanilla("sleep 1")
+        wait(lambda: get(CLEANER_ORCHID + "/remove_pending") == 1)
+
         op = run_test_vanilla("sleep 1")
         lock(
             op.get_path(),
             mode="shared",
             transaction_id=transaction_id,
         )
-        run_test_vanilla("sleep 1")
-
         wait(lambda: get(CLEANER_ORCHID + "/remove_pending") == 2 and get(CLEANER_ORCHID + "/remove_pending_locked") == 0)
         run_test_vanilla("sleep 1")
         wait(lambda: get(CLEANER_ORCHID + "/remove_pending") == 1 and get(CLEANER_ORCHID + "/remove_pending_locked") == 1)
+        wait(lambda: exists(op.get_path()) and not exists(unlocked_op.get_path()))
 
         unlock(
             op.get_path(),

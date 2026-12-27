@@ -22,7 +22,7 @@ set_property(TARGET yt-flow-tests-companion-resource-cpp-companion PROPERTY OUTP
 target_link_libraries(yt-flow-tests-companion-resource-cpp-companion PUBLIC
   contrib-libs-cxxsupp
   yutil
-  build-cow-on
+  build-cow-off
   library-cpp-cpuid_check
   cpp-companion-server
   library-cpp-resources

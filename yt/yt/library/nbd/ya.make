@@ -14,6 +14,7 @@ SRCS(
 PEERDIR(
     yt/yt/client
     yt/yt/core
+    yt/yt/library/erasure/impl
 )
 
 END()

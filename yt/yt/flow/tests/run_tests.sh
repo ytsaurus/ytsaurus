@@ -267,13 +267,19 @@ export FLOW_EXECUTE_TEST_FLOW_CORE_TARGET=1
 # python_files additionally matches plain test.py, which several flow test
 # dirs use (ya-make lists TEST_SRCS explicitly, so the name never mattered).
 run_pytest() {
+    local session="$1"
+    shift
+    local report_args=()
+    if [ -n "${YT_CMAKE_TEST_REPORTS_DIR:-}" ]; then
+        report_args=(--junitxml="${YT_CMAKE_TEST_REPORTS_DIR}/pytest-flow-${session}.xml")
+    fi
     python3 -m pytest -s -v \
         --rootdir="${SOURCE_ROOT}" \
         --confcutdir="${FLOW_SRC}" \
         --import-mode=importlib \
         -o "python_files=test_*.py test.py" \
         -p flow_os_test_env \
-        "$@"
+        "${report_args[@]}" "$@"
 }
 
 run_cpp_unittests() {
@@ -297,7 +303,11 @@ run_cpp_unittests() {
             continue
         fi
         binary_name=$(basename "${binary_path}")
-        "${binary_path}" --gtest_output="xml:${TESTS_SANDBOX}/${binary_name}.xml" || status=$?
+        local report="${TESTS_SANDBOX}/${binary_name}.xml"
+        if [ -n "${YT_CMAKE_TEST_REPORTS_DIR:-}" ]; then
+            report="${YT_CMAKE_TEST_REPORTS_DIR}/junit-flow-${relative_dir//\//-}-${binary_name}.xml"
+        fi
+        "${binary_path}" --gtest_output="xml:${report}" || status=$?
     done
 }
 
@@ -308,7 +318,7 @@ if [ -n "${CPP_UNITTEST_ROOTS}" ]; then
     run_cpp_unittests
 fi
 if [ -n "${PYTHON_UNITTEST_ROOTS}" ]; then
-    run_pytest ${PYTHON_UNITTEST_ROOTS} || status=$?
+    run_pytest unit ${PYTHON_UNITTEST_ROOTS} || status=$?
 fi
 
 if [ -n "${INTEGRATION_ROOTS}" ]; then
@@ -360,7 +370,7 @@ with open(recipe_info_path, "w") as recipe_info_file:
     json.dump(recipe_info, recipe_info_file)
 ' "${TESTS_SANDBOX}/yt_recipe_info.json" "${BUILD_ROOT}/yt/python/yt/local/bin/yt_local"
 
-    run_pytest ${INTEGRATION_ROOTS} || status=$?
+    run_pytest integration ${INTEGRATION_ROOTS} || status=$?
 
     flow_recipe stop --cluster-names "${YT_CLUSTER_NAMES}" || true
 fi

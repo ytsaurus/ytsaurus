@@ -120,6 +120,25 @@ func TestSchemaSnapshotsTable(t *testing.T) {
 	require.True(t, *s.Table().Strict)
 }
 
+func (p Payload) toMap() map[string]any {
+	result := make(map[string]any)
+	for _, v := range p.Row() {
+		if v.Type == wire.TypeNull {
+			continue
+		}
+		name, ok := p.schema.ColumnName(int(v.ID))
+		if !ok {
+			continue
+		}
+		value, err := goValue(v)
+		if err != nil {
+			continue
+		}
+		result[name] = value
+	}
+	return result
+}
+
 func TestZeroSchemaIsEmpty(t *testing.T) {
 	var s Schema
 
@@ -204,11 +223,78 @@ func TestPayloadOwnsByteSlices(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, []byte("blob"), read)
 
+	value, ok := p.Value("blob")
+	require.True(t, ok)
+	value.Bytes()[0] = 'V'
+	read, err = p.Bytes("blob")
+	require.NoError(t, err)
+	require.Equal(t, []byte("blob"), read)
+
 	row := p.Row()
 	row[1].Bytes()[0] = 'Z'
 	read, err = p.Bytes("blob")
 	require.NoError(t, err)
 	require.Equal(t, []byte("blob"), read)
+}
+
+func TestPayloadProject(t *testing.T) {
+	columns := []schema.Column{
+		{Name: "count", Type: schema.TypeInt64},
+		{Name: "blob", Type: schema.TypeBytes},
+		{Name: "extra", Type: schema.TypeAny},
+		{Name: "list", ComplexType: schema.List{Item: schema.TypeInt64}},
+	}
+	original := wire.Row{
+		wire.NewNull(0),
+		wire.NewBytes(1, []byte("data")),
+		wire.NewAny(2, []byte("{a=1}")),
+		wire.NewComposite(3, []byte("[1;2]")),
+	}
+	p := NewPayload(original, NewSchema(schema.Schema{Columns: columns}))
+	target := NewSchema(schema.Schema{Columns: []schema.Column{columns[1], columns[2], columns[3], columns[0]}})
+
+	projected, err := p.Project(target)
+	require.NoError(t, err)
+	require.Equal(t, wire.Row{
+		wire.NewBytes(0, []byte("data")),
+		wire.NewAny(1, []byte("{a=1}")),
+		wire.NewComposite(2, []byte("[1;2]")),
+		wire.NewNull(3),
+	}, projected.Row())
+
+	for _, cell := range projected.row {
+		if data := cell.Bytes(); len(data) > 0 {
+			data[0] = 'X'
+		}
+	}
+	require.Equal(t, original, p.Row())
+
+	_, err = p.Project(testSchema())
+	require.ErrorIs(t, err, ErrColumnNotFound)
+
+	wrongType := NewSchema(schema.Schema{Columns: []schema.Column{{Name: "blob", Type: schema.TypeInt64}}})
+	_, err = p.Project(wrongType)
+	require.ErrorIs(t, err, ErrTypeMismatch)
+}
+
+func BenchmarkPayload(b *testing.B) {
+	p, err := NewPayloadBuilder(messageSchema()).Set("word", make([]byte, 4096)).Finish()
+	require.NoError(b, err)
+
+	b.Run("Has", func(b *testing.B) {
+		b.ReportAllocs()
+		for b.Loop() {
+			p.Has("word")
+		}
+	})
+	b.Run("Project", func(b *testing.B) {
+		b.ReportAllocs()
+		for b.Loop() {
+			if _, err := p.Project(p.Schema()); err != nil {
+				b.Fatal(err)
+			}
+		}
+	})
 }
 
 func TestPayloadUnknownColumn(t *testing.T) {
@@ -225,20 +311,27 @@ func TestPayloadUnknownColumn(t *testing.T) {
 }
 
 func TestPayloadNullAndMissingCells(t *testing.T) {
-	full := finish(t, NewPayloadBuilder(testSchema()).Set("count", 1).Set("word", nil))
+	full := finish(t, NewPayloadBuilder(testSchema()).Set("count", 0).Set("word", nil))
+	short := NewPayload(wire.Row{wire.NewInt64(2, 0)}, testSchema())
 
-	short := NewPayload(wire.Row{wire.NewInt64(2, 1)}, testSchema())
+	cell, ok := full.Value("word")
+	require.True(t, ok)
+	require.Equal(t, wire.TypeNull, cell.Type)
+	_, ok = short.Value("word")
+	require.False(t, ok)
 
 	for name, p := range map[string]Payload{"explicit_null": full, "missing_cell": short} {
 		t.Run(name, func(t *testing.T) {
+			require.True(t, p.Has("count"))
 			require.False(t, p.Has("word"))
 			require.False(t, p.Has("ratio"))
 
 			_, err := p.String("word")
 			require.ErrorIs(t, err, ErrNullValue)
+			require.ErrorIs(t, p.Any("word", &struct{}{}), ErrNullValue)
 
 			require.Equal(t, []string{"count"}, p.Columns())
-			require.Equal(t, map[string]any{"count": int64(1)}, p.toMap())
+			require.Equal(t, map[string]any{"count": int64(0)}, p.toMap())
 		})
 	}
 }
@@ -283,6 +376,17 @@ func TestPayloadAnyColumn(t *testing.T) {
 	require.True(t, ok)
 	copied := finish(t, NewPayloadBuilder(testSchema()).Set("extra", value.Bytes()))
 	require.Equal(t, p.Row(), copied.Row())
+}
+
+func TestPayloadAnyDecodesCompositeColumn(t *testing.T) {
+	s := NewSchema(schema.Schema{Columns: []schema.Column{
+		{Name: "counts", ComplexType: schema.List{Item: schema.TypeInt64}},
+	}})
+	p := finish(t, NewPayloadBuilder(s).Set("counts", []int64{1, 2}))
+
+	var counts []int64
+	require.NoError(t, p.Any("counts", &counts))
+	require.Equal(t, []int64{1, 2}, counts)
 }
 
 func TestPayloadConvertTo(t *testing.T) {

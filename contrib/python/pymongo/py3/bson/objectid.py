@@ -22,7 +22,7 @@ import struct
 import threading
 import time
 from random import SystemRandom
-from typing import Any, NoReturn, Optional, Union
+from typing import Any, NoReturn
 
 from bson.datetime_ms import _datetime_to_millis
 from bson.errors import InvalidId
@@ -59,7 +59,7 @@ class ObjectId:
 
     _type_marker = 7
 
-    def __init__(self, oid: Optional[Union[str, ObjectId, bytes]] = None) -> None:
+    def __init__(self, oid: str | ObjectId | bytes | None = None) -> None:
         """Initialize a new ObjectId.
 
         An ObjectId is a 12-byte unique identifier consisting of:
@@ -112,6 +112,10 @@ class ObjectId:
                     self.__id = bytes.fromhex(oid)
                 except (TypeError, ValueError):
                     _raise_invalid_id(oid)
+                # bytes.fromhex() skips ASCII whitespace, so a 24-character
+                # string can decode to fewer than 12 bytes.
+                if len(self.__id) != 12:
+                    _raise_invalid_id(oid)
             else:
                 _raise_invalid_id(oid)
         elif isinstance(oid, ObjectId):
@@ -154,7 +158,7 @@ class ObjectId:
 
     @classmethod
     def is_valid(cls: type[ObjectId], oid: Any) -> bool:
-        """Checks if a `oid` string is valid or not.
+        """Check if a `oid` string is valid or not.
 
         :param oid: the object id to validate
 
@@ -185,24 +189,23 @@ class ObjectId:
 
     @property
     def generation_time(self) -> datetime.datetime:
-        """A :class:`datetime.datetime` instance representing the time of
-        generation for this :class:`ObjectId`.
+        """A :class:`datetime.datetime` instance for this :class:`ObjectId`.
 
-        The :class:`datetime.datetime` is timezone aware, and
-        represents the generation time in UTC. It is precise to the
-        second.
+        The :class:`datetime.datetime` is timezone aware, and represents
+        the generation time in UTC. It is precise to the second.
         """
         timestamp = _UNPACK_INT(self.__id[0:4])[0]
         return datetime.datetime.fromtimestamp(timestamp, utc)
 
     def __getstate__(self) -> bytes:
         """Return value of object for pickling.
-        needed explicitly because __slots__() defined.
+
+        Needed explicitly because ``__slots__`` is defined.
         """
         return self.__id
 
     def __setstate__(self, value: Any) -> None:
-        """Explicit state set from pickling"""
+        """Explicit state set from pickling."""
         # Provide backwards compatibility with OIDs
         # pickled with pymongo-1.9 or older.
         if isinstance(value, dict):
@@ -223,12 +226,12 @@ class ObjectId:
     def __repr__(self) -> str:
         return f"ObjectId('{self!s}')"
 
-    def __eq__(self, other: Any) -> bool:
+    def __eq__(self, other: object) -> bool:
         if isinstance(other, ObjectId):
             return self.__id == other.binary
         return NotImplemented
 
-    def __ne__(self, other: Any) -> bool:
+    def __ne__(self, other: object) -> bool:
         if isinstance(other, ObjectId):
             return self.__id != other.binary
         return NotImplemented

@@ -37,8 +37,7 @@ const std::vector<NYPath::TYPath> ParameterizedBalancingAttributes = {
     "/performance_counters"
 };
 
-
-/////////////////////////////////////////////////////////////////////////////////
+////////////////////////////////////////////////////////////////////////////////
 
 double ExtractMetricValue(
     const NTableClient::TUnversionedValue& value,
@@ -342,9 +341,9 @@ template <int MetricSize>
 std::unique_ptr<TParameterizedMetricsCalculator<MetricSize>> CreateReplicaMetricsCalculator(
     std::vector<std::string> metrics,
     std::vector<std::string> performanceCountersKeys,
-    NTableClient::TTableSchemaPtr performanceCountersTableSchema,
-    THashMap<TClusterName, NTableClient::TTableSchemaPtr> perClusterPerformanceCountersTableSchemas,
-    const NLogging::TLogger& logger,
+    TTableSchemaPtr performanceCountersTableSchema,
+    THashMap<TClusterName, TTableSchemaPtr> perClusterPerformanceCountersTableSchemas,
+    const TLogger& logger,
     bool enableVerboseLogging)
 {
     if (enableVerboseLogging) {

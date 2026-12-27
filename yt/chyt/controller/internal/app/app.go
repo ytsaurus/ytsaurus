@@ -98,7 +98,7 @@ func New(config *Config, options *Options, cfs map[string]strawberry.ControllerF
 
 	app.locations = make([]*Location, 0)
 
-	var agentInfos []strawberry.AgentInfo
+	var clusterAPIConfigs []api.APIConfig
 	controllerConfigs := make(map[string]map[string]yson.RawValue)
 	healthCheckers := make(map[string]monitoring.HealthChecker)
 	var monitoredClusters []string
@@ -125,11 +125,6 @@ func New(config *Config, options *Options, cfs map[string]strawberry.ControllerF
 			l.Fatal("error creating YT client", log.Error(err), log.String("proxy", proxy))
 		}
 
-		// COMPAT(buyval01): Remove after migrating agent settings to location_overrides.
-		aCfg := config.Strawberry.ApplyOverrides(config.LocationStrawberryOverrides[proxy])
-		aCfg = aCfg.ApplyOverrides(config.LocationOverrides[proxy].Agent)
-		aCfg.BaseACL = config.BaseACL
-
 		ctlDefaultSpeclet := config.LocationControllerDefaultSpeclet[proxy]
 		controllerConfigs[proxy] = make(map[string]yson.RawValue)
 
@@ -147,6 +142,11 @@ func New(config *Config, options *Options, cfs map[string]strawberry.ControllerF
 			l := loc.l.WithName(family)
 			l.Debug("instantiating controller for location", log.String("location", proxy), log.String("family", family))
 
+			aCfg, err := config.agentConfig(proxy, family)
+			if err != nil {
+				l.Fatal("failed to apply agent config", log.Error(err))
+			}
+
 			cCfg := cf.Config
 			// COMPAT(buyval01): Remove after migrating default speclets to location_overrides.
 			if defaultSpeclet := ctlDefaultSpeclet[family]; len(defaultSpeclet) > 0 {
@@ -157,13 +157,13 @@ func New(config *Config, options *Options, cfs map[string]strawberry.ControllerF
 				cCfg = newCfg
 			}
 
-			cCfg, err = strawberry.ApplyControllerConfigOverrides(cCfg, config.LocationOverrides[proxy].Controllers[family])
+			cCfg, err = strawberry.MergeConfigYSON(cCfg, config.LocationOverrides[proxy].Controllers[family])
 			if err != nil {
 				l.Fatal("failed to apply controller overrides for location", log.Error(err))
 			}
 			controllerConfigs[proxy][family] = cCfg
 
-			c := cf.Ctor(l.WithName("c"), loc.ytc, config.Strawberry.RootOrDefault().Child(family), proxy, cCfg)
+			c := cf.Ctor(l.WithName("c"), loc.ytc, aCfg.RootOrDefault().Child(family), proxy, cCfg)
 			subRegistry := metricsRegistry.WithTags(map[string]string{
 				"family": family,
 				"stage":  aCfg.Stage,
@@ -172,6 +172,12 @@ func New(config *Config, options *Options, cfs map[string]strawberry.ControllerF
 			agentMetrics := agent.NewAgentMetrics(subRegistry, aCfg.MetricsConfigOrDefault())
 			a := agent.NewAgent(proxy, config.Token, loc.ytc, l.WithName("a"), c, &aCfg, agentMetrics)
 			loc.as[family] = a
+			clusterAPIConfigs = append(clusterAPIConfigs, api.APIConfig{
+				AgentInfo:                 a.GetAgentInfo(),
+				BaseACL:                   aCfg.BaseACL,
+				RobotUsername:             aCfg.RobotUsername,
+				AssignAdministerToCreator: aCfg.AssignAdministerToCreatorOrDefault(),
+			})
 		}
 
 		// TODO(max42): extend for generic controllers.
@@ -181,9 +187,6 @@ func New(config *Config, options *Options, cfs map[string]strawberry.ControllerF
 		}
 
 		app.locations = append(app.locations, loc)
-		for _, a := range loc.as {
-			agentInfos = append(agentInfos, a.GetAgentInfo())
-		}
 
 		l.Debug("location ready")
 	}
@@ -191,14 +194,9 @@ func New(config *Config, options *Options, cfs map[string]strawberry.ControllerF
 	if config.HTTPAPIEndpoint != nil {
 		l.Info("initializing HTTP API")
 		var apiConfig = api.HTTPAPIConfig{
-			BaseAPIConfig: api.APIConfig{
-				ControllerFactories:       cfs,
-				ControllerMappings:        config.HTTPControllerMappings,
-				BaseACL:                   config.BaseACL,
-				RobotUsername:             config.Strawberry.RobotUsername,
-				AssignAdministerToCreator: config.Strawberry.AssignAdministerToCreatorOrDefault(),
-			},
-			ClusterInfos:              agentInfos,
+			ControllerFactories:       cfs,
+			ControllerMappings:        config.HTTPControllerMappings,
+			ClusterConfigs:            clusterAPIConfigs,
 			LocationAliases:           config.HTTPLocationAliases,
 			LocationControllerConfigs: controllerConfigs,
 			Token:                     config.Token,

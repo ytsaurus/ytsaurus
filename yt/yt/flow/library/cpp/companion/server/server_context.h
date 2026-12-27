@@ -19,6 +19,7 @@ struct TCompanionServerContext
 {
     //! Fiber-capable invoker of the companion thread pool.
     IInvokerPtr Invoker;
+    size_t MaxBatchRpcSize = NCompanion::MaxCompanionBatchRpcSize;
     NConcurrency::IPollerPtr HttpPoller;
     NHttp::IClientPtr HttpClient;
     NHttp::IClientPtr HttpsClient;

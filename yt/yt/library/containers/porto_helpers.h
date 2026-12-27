@@ -19,6 +19,9 @@ constexpr const char* AnyContainer = "***";
 
 ////////////////////////////////////////////////////////////////////////////////
 
+//! Encode an absolute path in the calling container for Porto volume and layer requests.
+std::string MakePortoPlacePath(const std::string& path);
+
 TError CheckPortoContainerNameComponent(TStringBuf component);
 void ValidatePortoContainerNameComponent(TStringBuf component);
 

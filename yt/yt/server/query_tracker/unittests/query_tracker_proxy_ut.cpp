@@ -1,6 +1,7 @@
 #include <yt/yt/server/query_tracker/config.h>
 #include <yt/yt/server/query_tracker/helpers.h>
 #include <yt/yt/server/query_tracker/query_tracker_proxy.h>
+#include <yt/yt/server/query_tracker/yql_engine.h>
 
 #include <yt/yt/ytlib/query_tracker_client/records/query.record.h>
 
@@ -12,6 +13,9 @@
 #include <yt/yt/core/concurrency/action_queue.h>
 
 #include <yt/yt/core/test_framework/framework.h>
+
+#include <yt/yt/core/ytree/convert.h>
+#include <yt/yt/core/ytree/ypath_client.h>
 
 namespace NYT::NQueryTracker {
 namespace {
@@ -133,6 +137,12 @@ public:
             .WillOnce(Return(MakeFuture((ITransactionPtr)MockTransaction)));
     }
 
+    void ExpectUserExists()
+    {
+        EXPECT_CALL(*MockClient, GetNode(TYPath("//sys/users/user/@member_of_closure"), _))
+            .WillOnce(Return(MakeFuture(EmptyList)));
+    }
+
     void ExpectAcosExist(const std::vector<std::string>& acos)
     {
         for (const auto& aco : acos) {
@@ -146,6 +156,50 @@ public:
     TIntrusivePtr<TStrictMockTransaction> MockTransaction;
     TQueryTrackerProxyPtr Proxy;
 };
+
+////////////////////////////////////////////////////////////////////////////////
+
+TEST(TYqlProgressTest, ReadTaskInfoFromActiveAndFinishedQueries)
+{
+    const TYsonString taskInfo(TStringBuf(R"({Write=[{Tasks=[{
+        Category=ytflow;
+        Cluster=pythia;
+        TaskId="//home/music/pipelines/features";
+        Url="/pythia/flows/graph?path=%2F%2Fhome%2Fmusic%2Fpipelines%2Ffeatures";
+        Flow={Cluster=pythia;PipelinePath="//home/music/pipelines/features"};
+    }]}]})"));
+    auto client = New<TStrictMockClient>();
+    auto queryId = TQueryId::Create();
+    auto options = ConvertToNode(TYsonString(TStringBuf("{progress_parts=[yql_task_info];after_main_revision=42}")))->AsMap();
+    std::vector<TQueryProgressPartial> rows = {{
+        .Key = {.QueryId = queryId, .PartName = "yql_task_info", .SubPartName = {}},
+        .Revision = 43,
+        .PartValue = Compress(taskInfo.ToString()),
+        .Ttl = 60'000,
+    }};
+    for (bool active : {true, false}) {
+        auto table = active ? "/active_query_progresses" : "/finished_query_progresses";
+        EXPECT_CALL(*client, SelectRows(::testing::HasSubstr(table), _))
+            .WillOnce(Return(MakeQueryResult<TSelectRowsResult, TQueryProgressDescriptor>(rows)));
+        auto read = active ? GetYqlProgressFromParts<true> : GetYqlProgressFromParts<false>;
+        auto progress = ConvertToNode(read(queryId, client, StateRoot, TTimestamp(1), options))->AsMap();
+        EXPECT_EQ(progress->GetChildValueOrThrow<ui32>("main_revision"), 43u);
+        EXPECT_TRUE(AreNodesEqual(progress->GetChildOrThrow("yql_task_info"), ConvertToNode(taskInfo)));
+    }
+}
+
+////////////////////////////////////////////////////////////////////////////////
+
+TEST(TQueryTrackerAccessControlTest, MissingUserWithAco)
+{
+    auto client = New<TStrictMockClient>();
+    EXPECT_CALL(*client, GetNode(TYPath("//sys/users/user/@member_of_closure"), _))
+        .WillOnce(Return(MakeFuture<TYsonString>(TError(NYTree::EErrorCode::ResolveError, "No such user"))));
+
+    EXPECT_THROW_WITH_SUBSTRING(
+        CheckAccessControl("user", ConvertToYsonString(std::vector<std::string>{"aco"}), client, EPermission::Use, AdminsGroup),
+        "request access to an access control object (ACO)");
+}
 
 ////////////////////////////////////////////////////////////////////////////////
 
@@ -224,6 +278,7 @@ TEST_F(TQueryTrackerProxyTest, StartDraftQuery)
     EXPECT_CALL(*MockTransaction, WriteRows(TYPath("//sys/query_tracker/search_meta"), _, _, _, _));
     EXPECT_CALL(*MockTransaction, Commit(_)).WillOnce(Return(MakeFuture(TTransactionCommitResult{})));
 
+    ExpectUserExists();
     ExpectAcosExist({"aco1", "aco2"});
 
     auto queryId = TQueryId::Create();
@@ -236,6 +291,30 @@ TEST_F(TQueryTrackerProxyTest, StartDraftQuery)
             .AccessControlObjects = std::vector<std::string>{"aco1", "aco2"},
         },
         "user");
+}
+
+TEST_F(TQueryTrackerProxyTest, StartQueryWithoutAcoDoesNotRequireUser)
+{
+    EXPECT_CALL(*MockTransaction, WriteRows(_, _, _, _, _)).Times(AnyNumber());
+    EXPECT_CALL(*MockTransaction, Commit(_)).WillOnce(Return(MakeFuture(TTransactionCommitResult{})));
+
+    auto queryId = TQueryId::Create();
+    EXPECT_EQ(Proxy->StartQuery(queryId, EQueryEngine::Mock, "query", TStartQueryOptions{}, "missing_user"), queryId);
+}
+
+TEST_F(TQueryTrackerProxyTest, StartQueryWithAcoRequiresUser)
+{
+    EXPECT_CALL(*MockClient, GetNode(TYPath("//sys/users/user/@member_of_closure"), _))
+        .WillOnce(Return(MakeFuture<TYsonString>(TError(NYTree::EErrorCode::ResolveError, "No such user"))));
+
+    EXPECT_THROW_WITH_SUBSTRING(
+        Proxy->StartQuery(
+            TQueryId::Create(),
+            EQueryEngine::Mock,
+            "query",
+            TStartQueryOptions{.AccessControlObjects = std::vector<std::string>{"aco"}},
+            "user"),
+        "request access to an access control object (ACO)");
 }
 
 TEST_F(TQueryTrackerProxyTest, StartQueryWithMutationId)
@@ -334,6 +413,7 @@ TEST_F(TQueryTrackerProxyTest, AlterAnnotationAndAcoInFinishedQuery)
     EXPECT_CALL(*MockTransaction, WriteRows(TYPath("//sys/query_tracker/search_meta"), _, _, _, _));
     EXPECT_CALL(*MockTransaction, Commit(_)).WillOnce(Return(MakeFuture(TTransactionCommitResult{})));
 
+    ExpectUserExists();
     ExpectAcosExist({"aco2", "aco3"});
 
     Proxy->AlterQuery(
@@ -423,6 +503,7 @@ TEST_F(TQueryTrackerProxyTest, AlterAcoInFinishedQuery)
     EXPECT_CALL(*MockTransaction, WriteRows(TYPath("//sys/query_tracker/search_meta"), _, _, _, _));
     EXPECT_CALL(*MockTransaction, Commit(_)).WillOnce(Return(MakeFuture(TTransactionCommitResult{})));
 
+    ExpectUserExists();
     ExpectAcosExist({"aco2", "aco3"});
 
     Proxy->AlterQuery(
@@ -550,9 +631,10 @@ TEST_F(TListQueryTrackerProxyTest, ListQueries)
     ASSERT_TRUE(result.Incomplete);
 }
 
-TEST_F(TListQueryTrackerProxyTest, ListQueriesWithoutAco)
+TEST_F(TListQueryTrackerProxyTest, ListQueriesWithoutUser)
 {
-    ExpectListQueriesGetAcoCalls(/*everyoneAcoExists*/ false);
+    EXPECT_CALL(*MockClient, GetNode(TYPath("//sys/users/user/@member_of_closure"), _))
+        .WillOnce(Return(MakeFuture<TYsonString>(TError(NYTree::EErrorCode::ResolveError, "No such user"))));
 
     TQueryId queryId[4];
     i64 startTime[4];

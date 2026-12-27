@@ -1,0 +1,1 @@
+{% include [Quick Start](../../../_includes/user-guide/data-processing/flyt/flink-connector-ytsaurus-quickstart.md) %}

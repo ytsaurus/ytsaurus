@@ -78,10 +78,6 @@ protected:
     DECLARE_YPATH_SERVICE_METHOD(NCypressClient::NProto, CalculateInheritedAttributes);
     DECLARE_YPATH_SERVICE_METHOD(NCypressClient::NProto, AssembleTreeCopy);
 
-    // COMPAT(h0pless): IntroduceNewPipelineForCrossCellCopy.
-    DECLARE_YPATH_SERVICE_METHOD(NCypressClient::NProto, BeginCopy);
-    DECLARE_YPATH_SERVICE_METHOD(NCypressClient::NProto, EndCopy);
-
     class TCustomAttributeDictionary
         : public NYTree::IAttributeDictionary
     {
@@ -289,6 +285,14 @@ private:
         const TContextPtr& context,
         const TClonedTreeBuilder& clonedTreeBuilder,
         bool inplace = false);
+
+    void LogClonedSubtree(
+        const TCtxCopyPtr& context,
+        ENodeCloneMode mode,
+        NYPath::TYPathBuf sourcePath,
+        NYPath::TYPathBuf destinationPath,
+        TNodeId clonedRootNodeId,
+        THashMap<TNodeId, TNodeId> clonedNodeIdToSourceNodeId) const;
 
     void ValidateAccessTransaction();
 };

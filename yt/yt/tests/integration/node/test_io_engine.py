@@ -5,11 +5,10 @@ from yt_helpers import profiler_factory, is_uring_supported, is_uring_disabled
 import pytest
 import errno
 import threading
+from concurrent.futures import ThreadPoolExecutor
 import os
 import tempfile
 import time
-
-import yt
 
 from yt_commands import (
     authors, wait, read_table, get, ls, create, write_table, set,
@@ -1297,18 +1296,10 @@ class TestRpcDecoderMemoryTracking(BaseTestRpcMemoryTracking):
         ys = [{"key": "x" * (1024 * 1024)}]
         node = nodes[0]
 
-        responses = []
-
         def write(index):
-            yw = yt.wrapper.YtClient(proxy=self.Env.get_proxy_address())
+            yw = self.Env.create_native_client()
             for _ in range(4):
                 yw.write_table("//tmp/test{}".format(index), ys)
-
-        for i in range(4):
-            responses.append(threading.Thread(target=write, args=i))
-
-        for response in responses:
-            response.start()
 
         def check_node_with_rct(node, value=32768):
             # 32768 = 16384 + 16384 = ReadBufferSize + WriteBufferSize, see yt/core/bus/tcp/connection.cpp
@@ -1334,7 +1325,7 @@ class TestRpcDecoderMemoryTracking(BaseTestRpcMemoryTracking):
 
             rct_write_bytes_alive = 0 if rct_write is None else rct_write['bytes_alive']
             rct_read_bytes_alive = 0 if rct_read is None else rct_read['bytes_alive']
-            rct_decoder_bytes_alive = 0 if rct_decoder is None else rct_read['bytes_alive']
+            rct_decoder_bytes_alive = 0 if rct_decoder is None else rct_decoder['bytes_alive']
 
             used = self.get_rpc_memory_used(node)
 
@@ -1343,7 +1334,8 @@ class TestRpcDecoderMemoryTracking(BaseTestRpcMemoryTracking):
 
             return connections * value == rct_read_bytes_alive + rct_write_bytes_alive and used >= rct_write_bytes_alive + rct_read_bytes_alive
 
-        wait(lambda: check_node_with_rct(node))
-
-        for response in responses:
-            response.join()
+        with ThreadPoolExecutor(max_workers=4) as executor:
+            futures = [executor.submit(write, index) for index in range(4)]
+            wait(lambda: check_node_with_rct(node))
+            for future in futures:
+                future.result()

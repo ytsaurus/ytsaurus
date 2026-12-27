@@ -19,6 +19,11 @@ namespace NYT::NYqlAgent {
 
 ////////////////////////////////////////////////////////////////////////////////
 
+//! Polling and completion must serialize every progress field supplied by the plugin.
+NYqlClient::NProto::TYqlResponse BuildYqlProgress(const NYqlPlugin::TQueryResult& result);
+
+////////////////////////////////////////////////////////////////////////////////
+
 struct IYqlAgent
     : public TRefCounted
 {

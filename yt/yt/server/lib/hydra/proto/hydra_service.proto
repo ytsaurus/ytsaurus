@@ -122,6 +122,9 @@ message TReqAcceptMutations
 
     optional TSnapshoRequest snapshot_request = 6;
 
+    // Highest logged sequence number received from this follower in the current epoch.
+    optional int64 acknowledged_sequence_number = 7;
+
     // Records data is passed via attachments.
 }
 

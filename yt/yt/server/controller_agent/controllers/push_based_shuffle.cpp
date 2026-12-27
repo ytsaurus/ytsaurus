@@ -53,6 +53,7 @@ IDistributedChunkSessionPoolPtr CreateSessionPool(
         shuffleOptions->SessionPoolConfig,
         std::move(controllerConfig),
         parameters.TransactionId,
+        parameters.CellTags,
         parameters.PartitionCount,
         std::move(writerOptions),
         shuffleOptions->JournalWriterConfig,

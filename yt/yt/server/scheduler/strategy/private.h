@@ -30,6 +30,7 @@ DECLARE_REFCOUNTED_CLASS(TStrategyOperationState)
 DEFINE_ENUM(ESchedulableStatus,
     (Normal)
     (BelowFairShare)
+    (BelowPromisedGuaranteeShare)
 );
 
 DEFINE_ENUM(EResourceTreeIncreaseResult,

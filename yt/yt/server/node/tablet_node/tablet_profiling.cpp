@@ -53,11 +53,9 @@ TLookupCounters::TLookupCounters(
     , RowCount(profiler.Counter("/lookup/row_count"))
     , MissingRowCount(profiler.Counter("/lookup/missing_row_count"))
     , DataWeight(profiler.Counter("/lookup/data_weight"))
-    , UnmergedRowCount(profiler.Counter("/lookup/unmerged_row_count"))
-    , UnmergedMissingRowCount(profiler.Counter("/lookup/unmerged_missing_row_count"))
-    , UnmergedDataWeight(profiler.Counter("/lookup/unmerged_data_weight"))
     , WastedUnmergedDataWeight(profiler.Counter("/lookup/wasted_unmerged_data_weight"))
     , CpuTime(profiler.TimeCounter("/lookup/cpu_time"))
+    , WastedCpuTime(profiler.TimeCounter("/lookup/wasted_cpu_time"))
     , DecompressionCpuTime(profiler.TimeCounter("/lookup/decompression_cpu_time"))
     , LookupDuration(profiler.TimeHistogram(
         "/lookup/duration",
@@ -70,7 +68,13 @@ TLookupCounters::TLookupCounters(
     , HunkChunkReaderCounters(mediumProfiler.WithPrefix("/lookup/hunks"), schema)
     , KeyFilterCounters(profiler.WithPrefix("/lookup/key_filter"))
     , WaitOnBlockedRowDuration(profiler.Timer("/lookup/wait_on_blocked_row_duration"))
-{ }
+{
+    for (auto dataSource : TEnumTraits<EDataSource>::GetDomainValues()) {
+        auto storeProfiler = profiler.WithTag("store_type", dataSource == EDataSource::DynamicStore ? "dynamic" : "chunk");
+        UnmergedRowCount[dataSource] = storeProfiler.Counter("/lookup/unmerged_row_count");
+        UnmergedDataWeight[dataSource] = storeProfiler.Counter("/lookup/unmerged_data_weight");
+    }
+}
 
 ////////////////////////////////////////////////////////////////////////////////
 
@@ -89,7 +93,6 @@ TSelectRowsCounters::TSelectRowsCounters(
     , MissingRowCount(profiler.Counter("/select/missing_row_count"))
     , DataWeight(profiler.Counter("/select/data_weight"))
     , UnmergedRowCount(profiler.Counter("/select/unmerged_row_count"))
-    , UnmergedMissingRowCount(profiler.Counter("/select/unmerged_missing_row_count"))
     , UnmergedDataWeight(profiler.Counter("/select/unmerged_data_weight"))
     , WastedUnmergedDataWeight(profiler.Counter("/select/wasted_unmerged_data_weight"))
     , ConcurrentStoreRotateErrors(profiler.Counter("/select/concurrent_store_rotate_errors"))

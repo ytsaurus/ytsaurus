@@ -1,4 +1,6 @@
 #include "dynamic_spec.h"
+#include "flow_core_build_info.h"
+#include "internal_urls.h"
 #include "spec.h"
 
 #include <yt/yt/client/api/flow_client.h>
@@ -36,7 +38,17 @@ void TDynamicSpecPatch::Register(TRegistrar registrar)
     registrar.Parameter("changes", &TThis::Changes);
     registrar.Parameter("comment", &TThis::Comment)
         .Default();
+    registrar.Parameter("author", &TThis::Author)
+        .Default();
+    registrar.Parameter("commit_hash", &TThis::CommitHash)
+        .Default()
+        .DontSerializeDefault();
+    registrar.Parameter("revision", &TThis::Revision)
+        .Default();
     registrar.Parameter("timestamp", &TThis::Timestamp);
+    registrar.Parameter("zero_diff", &TThis::ZeroDiff)
+        .Default()
+        .DontSerializeDefault();
 }
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -86,7 +98,7 @@ void ForEachChange(const TDynamicSpecPatchPtr& patch, const auto& callback)
 void ApplyPatch(const INodePtr& root, const std::string& path, const INodePtr& value)
 {
     auto tokens = ParsePath(path);
-    YT_VERIFY(!tokens.empty());
+    THROW_ERROR_EXCEPTION_IF(tokens.empty(), "DynamicSpec patch path must not be empty");
     auto parent = root->AsMap();
     for (int index = 0; index + 1 < std::ssize(tokens); ++index) {
         auto child = parent->FindChild(tokens[index]);
@@ -110,6 +122,48 @@ TDynamicPipelineSpecPtr BuildEffectiveSpec(const TVersionedDynamicPipelineSpec& 
     auto spec = ConvertTo<TDynamicPipelineSpecPtr>(node);
     ValidateDynamicPipelineSpec(spec);
     return spec;
+}
+
+INodePtr NormalizeDynamicSpecForComparison(const INodePtr& spec)
+{
+    try {
+        return ConvertToNode(ConvertTo<TDynamicPipelineSpecPtr>(spec));
+    } catch (const std::exception&) {
+        // Unparsable specs must remain readable for recovery.
+        return spec;
+    }
+}
+
+bool IsDynamicSpecPatchZeroDiff(const INodePtr& base, const TDynamicSpecPatchPtr& patch)
+{
+    if (base->GetType() != ENodeType::Map) {
+        return false;
+    }
+
+    try {
+        auto patched = ApplyDynamicSpecPatches(base, {patch});
+
+        return AreNodesEqual(base, NormalizeDynamicSpecForComparison(patched));
+    } catch (const std::exception&) {
+        // Keep patches readable even when their paths cannot be applied.
+        return false;
+    }
+}
+
+bool RefreshPatchZeroDiff(const TVersionedDynamicPipelineSpecPtr& state)
+{
+    if (state->Patches.empty()) {
+        return false;
+    }
+
+    auto base = ConvertToNode(state->GetBaseSpec());
+    bool changed = false;
+    for (const auto& patch : state->Patches) {
+        auto zeroDiff = IsDynamicSpecPatchZeroDiff(base, patch);
+        changed |= patch->ZeroDiff != zeroDiff;
+        patch->ZeroDiff = zeroDiff;
+    }
+    return changed;
 }
 
 void RefreshEffectiveSpec(const TVersionedDynamicPipelineSpecPtr& state)
@@ -263,18 +317,29 @@ TVersionedDynamicPipelineSpecPtr ApplyDynamicSpecPatch(
             THROW_ERROR_EXCEPTION_IF(patchRequest.PatchVersion && existing == state->Patches.end(),
                 "DynamicSpec patch %v does not exist",
                 *patchRequest.PatchVersion);
-            std::optional<std::string> existingComment;
+            TDynamicSpecPatchPtr record;
             if (existing != state->Patches.end()) {
-                existingComment = (*existing)->Comment;
+                record = *existing;
                 state->Patches.erase(existing);
+            } else {
+                record = New<TDynamicSpecPatch>();
+                const auto& buildInfo = GetFlowCoreBuildInfo();
+                record->CommitHash = buildInfo->CommitHash;
+                if (buildInfo->BaseSvnRevision > 0) {
+                    record->Revision = buildInfo->BaseSvnRevision;
+                }
             }
             BumpState(state, versionProvider);
-            auto patchId = patchRequest.PatchVersion.value_or(state->GetVersion());
-            auto record = New<TDynamicSpecPatch>();
-            record->Version = patchId;
+            record->Version = patchRequest.PatchVersion.value_or(state->GetVersion());
             record->Changes = std::move(changes);
-            record->Comment = patchRequest.Comment ? patchRequest.Comment : existingComment;
+            if (patchRequest.Comment) {
+                record->Comment = patchRequest.Comment;
+            }
+            if (patchRequest.Author) {
+                record->Author = patchRequest.Author;
+            }
             record->Timestamp = state->GetLastUpdate();
+            record->ZeroDiff = IsDynamicSpecPatchZeroDiff(ConvertToNode(state->GetBaseSpec()), record);
             state->Patches.push_back(record);
             break;
         }
@@ -332,8 +397,12 @@ TVersionedDynamicPipelineSpecPtr UpdateDynamicSpecBase(
     ValidateNesting(base);
     auto spec = ConvertTo<TDynamicPipelineSpecPtr>(base);
     ValidateDynamicPipelineSpec(spec);
-    if (state->TrySetValue(std::move(spec), versionProvider)) {
+    auto baseChanged = state->TrySetValue(std::move(spec), versionProvider);
+    if (baseChanged) {
         RefreshEffectiveSpec(state);
+    }
+    if (RefreshPatchZeroDiff(state) && !baseChanged) {
+        BumpState(state, versionProvider);
     }
     ValidatePersistedDynamicSpecSize(state);
     ValidateNesting(state);
@@ -351,21 +420,50 @@ TVersionedDynamicPipelineSpecPtr UpdateDynamicSpecTargetState(
         base->TargetState = targetState;
         state->TrySetValue(std::move(base), versionProvider);
         RefreshEffectiveSpec(state);
+        RefreshPatchZeroDiff(state);
     }
     ValidatePersistedDynamicSpecSize(state);
     ValidateNesting(state);
     return state;
 }
 
-INodePtr BuildDynamicSpecPatchesSnapshot(
+TVersionedDynamicPipelineSpecPtr RefreshDynamicSpecPatchZeroDiff(
+    const TVersionedDynamicPipelineSpecPtr& current,
+    const IVersionProviderPtr& versionProvider)
+{
+    if (current->Patches.empty()) {
+        return current;
+    }
+
+    auto state = NormalizeDynamicSpecState(current);
+    if (RefreshPatchZeroDiff(state)) {
+        BumpState(state, versionProvider);
+        ValidatePersistedDynamicSpecSize(state);
+        ValidateNesting(state);
+    }
+    return state;
+}
+
+INodePtr BuildDynamicSpecPatchesResponse(
     const TVersionedDynamicPipelineSpecPtr& current,
     std::optional<TVersion> patchId)
 {
-    auto state = NormalizeDynamicSpecState(current);
-    std::vector<TDynamicSpecPatchPtr> patches;
-    for (const auto& patch : state->Patches) {
+    std::vector<INodePtr> patches;
+    for (const auto& patch : current->Patches) {
         if (!patchId || patch->Version == *patchId) {
-            patches.push_back(patch);
+            auto patchNode = ConvertToNode(patch)->AsMap();
+            patchNode->RemoveChild("commit_hash");
+            patchNode->RemoveChild("revision");
+            if (!patch->ZeroDiff) {
+                patchNode->AddChild("zero_diff", ConvertToNode(false));
+            }
+            if (auto url = NInternalUrls::CommitUrl(patch->CommitHash)) {
+                patchNode->AddChild("commit_url", ConvertToNode(*url));
+            }
+            if (auto url = NInternalUrls::RevisionUrl(patch->Revision)) {
+                patchNode->AddChild("revision_url", ConvertToNode(*url));
+            }
+            patches.push_back(std::move(patchNode));
         }
     }
     // clang-format off
@@ -375,7 +473,7 @@ INodePtr BuildDynamicSpecPatchesSnapshot(
     // clang-format off
     return ConvertToNode(BuildYsonStringFluently()
         .BeginMap()
-            .Item("version").Value(state->GetVersion())
+            .Item("version").Value(current->GetVersion())
             .Item("patches").Value(patches)
         .EndMap());
     // clang-format on
@@ -401,6 +499,9 @@ INodePtr BuildDynamicSpecBlameSnapshot(const TVersionedDynamicPipelineSpecPtr& c
                 .BeginMap()
                     .Item("patch_id").Value(patch->Version)
                     .Item("comment").Value(patch->Comment)
+                    .Item("author").Value(patch->Author)
+                    .OptionalItem("commit_url", NInternalUrls::CommitUrl(patch->CommitHash))
+                    .OptionalItem("revision_url", NInternalUrls::RevisionUrl(patch->Revision))
                     .Item("timestamp").Value(patch->Timestamp)
                 .EndMap();
             // clang-format on

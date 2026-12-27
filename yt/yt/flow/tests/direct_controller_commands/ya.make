@@ -1,11 +1,13 @@
 PY3TEST()
 
-# Local YT with native-protocol TLS (as in Managed YTsaurus): the proxies dial every other
-# service with TLS required, the Flow controller included, which is what breaks the proxy path
-# to the controller that this suite works around.
+# Local YT requires TLS for native-protocol connections, including those to the Flow controller.
 SET(YT_CONFIG_PATCH {rpc_proxy_count=1;node_count=3;scheduler_count=1;jobs_user_slot_count=3;queue_agent_state_target_version=7;enable_tls=%true;})
 
 INCLUDE(${ARCADIA_ROOT}/yt/yt/flow/library/python/integration_test_base/recipe.inc)
+
+IF (YT_RECIPE_BUILD_FROM_SOURCE)
+    ENV(DIRECT_CONTROLLER_COMMANDS_PROXY_TLS_SUPPORTED=1)
+ENDIF()
 
 TEST_SRCS(
     test_direct_controller_commands.py

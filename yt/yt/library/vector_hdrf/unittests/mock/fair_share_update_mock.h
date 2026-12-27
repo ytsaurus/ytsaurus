@@ -132,7 +132,7 @@ public:
     bool IsFifoChildrenReorderingForGuaranteeUtilizationEnabled() const override;
     bool CanAcceptFreeVolume() const override;
     bool ShouldDistributeFreeVolumeAmongChildren() const override;
-    bool ShouldComputePromisedGuaranteeFairShare() const override;
+    bool IsPromisedGuaranteeFairShareComputationEnabled() const override;
     bool IsPriorityStrongGuaranteeAdjustmentEnabled() const override;
     bool IsPriorityStrongGuaranteeAdjustmentDonorshipEnabled() const override;
 
@@ -197,8 +197,17 @@ public:
 
     void SetGangFlag(bool value);
 
+    TInstant GetOperationStartTime() const override;
+    void SetStartTime(TInstant startTime);
+
+    std::optional<std::vector<TDiscreteDemandStep>> GetDiscreteDemandSteps() const override;
+
+    void SetDiscreteDemandSteps(std::optional<std::vector<TDiscreteDemandStep>> steps);
+
 private:
     bool IsGang_ = false;
+    TInstant StartTime_;
+    std::optional<std::vector<TDiscreteDemandStep>> DiscreteDemandSteps_;
 };
 
 using TOperationElementMockPtr = TIntrusivePtr<TOperationElementMock>;
@@ -223,16 +232,19 @@ struct TTestFairShareUpdateOptions
     TInstant Now = TInstant::Now();
     std::optional<TInstant> PreviousUpdateTime;
     bool EnableStepFunctionForGangOperations = false;
+    bool EnableDiscreteFairShareRedistribution = false;
     bool EnableFifoChildrenReorderingForGuaranteeUtilization = false;
     bool EnableImprovedFairShareByFitFactorComputation = false;
     // TODO(ignat): delete this option if no necessity will be found on production clusters.
     bool EnableImprovedFairShareByFitFactorComputationDistributionGap = false;
     bool EnableFastFifoFairShareByFitFactorComputation = false;
+    bool EnablePromisedGuaranteeFairShareForLeafPoolsComputation = false;
 };
 
 ////////////////////////////////////////////////////////////////////////////////
 
 void ResetFairShareFunctionsRecursively(TCompositeElementMock* compositeElement);
+void ResetDiscreteDemandRecursively(TElement* element);
 
 ////////////////////////////////////////////////////////////////////////////////
 

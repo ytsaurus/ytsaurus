@@ -170,7 +170,9 @@ std::vector<NJournalClient::TChunkReplicaDescriptor> GetChunkReplicaDescriptors(
 
 void SerializeMediumDirectory(
     NChunkClient::NProto::TMediumDirectory* protoMediumDirectory,
-    const IChunkManagerPtr& chunkManager);
+    const IChunkManagerPtr& chunkManager,
+    const NChunkClient::NProto::TMediumDirectoryFilter* filter = nullptr,
+    const TNode* node = nullptr);
 
 void SerializeMediumOverrides(
     TNode* node,
@@ -181,7 +183,7 @@ void SerializeLocationIndexes(
     const std::vector<TChunkLocationUuid>& locationUuids,
     NChunkClient::NProto::TLocationIndexes* protoLocationIndexes);
 
-i8 GetChunkShardIndex(TChunkId chunkId);
+int GetChunkShardIndex(TChunkId chunkId);
 
 NSequoiaClient::NRecords::TChunkReplicasKey BuildChunkReplicasRecordKey(TChunkId chunkId);
 

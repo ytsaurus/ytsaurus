@@ -109,7 +109,6 @@ public:
     bool PrintDiagnostics = false;
     int Verbosity = TLOG_ERR;
     bool ShowLog = false;
-    bool WithFinalIssues = false;
     bool ValidateResultFormat = false;
 
     IOutputStream* TraceOptStream = nullptr;
@@ -119,10 +118,12 @@ public:
     IOutputStream* ExprStream = nullptr;
     IOutputStream* ResultStream = nullptr;
     IOutputStream* StatStream = nullptr;
+    TString FlexibleStatsFile;
 
     NYql::TUserDataTable DataTable;
     TVector<TString> UdfsPaths;
     TString Params;
+    TProjectSettings ProjectSettings;
     TString YsonAttrs;
     NUdf::EValidateMode ValidateMode = NUdf::EValidateMode::Greedy;
     TCredentials::TPtr Credentials = MakeIntrusive<TCredentials>();
@@ -245,6 +246,8 @@ protected:
     virtual TProgram::TStatus DoRunProgram(TProgramPtr program);
 
 private:
+    int ExecuteProgram(const TProgramPtr& program);
+
     TString Name_;
     std::vector<std::function<NFS::IDownloaderPtr()>> FsDownloadFactories_;
     std::vector<std::function<TDataProviderInitializer()>> ProviderFactories_;

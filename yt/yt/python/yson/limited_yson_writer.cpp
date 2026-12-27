@@ -24,8 +24,9 @@ public:
         , Writer_(&OutputStream_, ysonFormat)
     { }
 
-    const TString& GetResult() const
+    const TString& GetResult()
     {
+        Writer_.Flush();
         return Result_;
     }
 
@@ -188,22 +189,21 @@ private:
 
     TString Result_;
     TStringOutput OutputStream_;
-    TYsonWriter Writer_;
+    TBufferedYsonWriter Writer_;
 
-    i64 FlushAndGetOutputSize()
+    i64 GetOutputSize() const
     {
-        Writer_.Flush();
-        return std::ssize(Result_);
+        return std::ssize(Result_) + Writer_.GetBufferedSize();
     }
 
     i64 GetRemainingOutputSize()
     {
-        return std::max<i64>(Limit_ - FlushAndGetOutputSize(), 0);
+        return std::max<i64>(Limit_ - GetOutputSize(), 0);
     }
 
     bool IsLimitReached()
     {
-        return FlushAndGetOutputSize() >= Limit_;
+        return GetOutputSize() >= Limit_;
     }
 
     void Postprocess()

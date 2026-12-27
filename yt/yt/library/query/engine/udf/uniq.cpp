@@ -58,7 +58,7 @@ extern "C" void uniq_merge(
     }
 
     auto rightBufferSize = rightUniqState->GetBufferSize();
-    for (ui32 index = 0; index < rightBufferSize; ++index) {
+    for (int index = 0; index < rightBufferSize; ++index) {
         auto hash = rightUniqState->Buffer[index];
         if (hash != TUniqState::SentinelHash && leftUniqState->IsGood(hash)) {
             leftUniqState->InsertImpl(hash);

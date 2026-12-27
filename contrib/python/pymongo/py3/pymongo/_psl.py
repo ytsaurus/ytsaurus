@@ -17,9 +17,28 @@
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Optional
 
-_PUBLIC_SUFFIXES: Optional[tuple[set[str], set[str], set[str]]] = None
+_PUBLIC_SUFFIXES: tuple[set[str], set[str], set[str]] | None = None
+
+# Single labels that srvAllowedHostsSuffix may be set to. See the
+# srvAllowedHostsSuffix section of the Initial DNS Seedlist Discovery spec.
+SPECIAL_USE_LABELS = frozenset(
+    [
+        # RFC 6761 special use names.
+        "test",
+        "localhost",
+        "invalid",
+        "example",
+        # RFC 6762 multicast DNS.
+        "local",
+        # Reserved by ICANN for private use.
+        "internal",
+        # Not officially reserved by ICANN but commonly used privately.
+        "corp",
+        "home",
+        "mail",
+    ]
+)
 
 
 def _to_punycode(string: str) -> str:
@@ -28,7 +47,7 @@ def _to_punycode(string: str) -> str:
         return string.encode("idna").decode("ascii")
     except UnicodeError:
         # Not every input is a valid IDNA label (e.g. empty or over-long
-        # labels). Leave it as-is and let the caller reject it.
+        # labels). Return it unchanged -- SRV host will fail verification.
         return string
 
 
@@ -68,6 +87,6 @@ def is_public_suffix(domain: str) -> bool:
     parts = domain.split(".")
     # this logic is to handle the wildcard rule, the domain could still be a public suffix if:
     # - either `parts` is a single label, and thus it is a public suffix list (per the `*`) rule
-    # - or another wildcard rule such as *.xyz exists (stored as just xyz in `wildcards`), thus we check
-    #   if `parts[1:]` is in the list of wildcard rules.
+    # - or another wildcard rule such as *.xyz exists (stored as just xyz in `wildcards`), thus we
+    #   check if `parts[1:]` is in the list of wildcard rules.
     return len(parts) == 1 or (len(parts) > 1 and ".".join(parts[1:]) in wildcards)

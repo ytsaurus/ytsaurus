@@ -36,7 +36,7 @@ struct TQueueSourceParameters
     : public TOrderedSourceBase::TParameters
     , public TQueueInfoSpec
 {
-    NYPath::TRichYPath ConsumerPath;
+    std::optional<NYPath::TRichYPath> ConsumerPath;
 
     bool TryParseFlowQueueMeta{};
     std::string FlowQueueMetaColumn;

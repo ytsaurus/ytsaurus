@@ -154,15 +154,11 @@ void TOrderedStoreManager::UpdateCommittedStoreRowCount()
     }
 }
 
-TOrderedDynamicRowRef TOrderedStoreManager::WriteRow(
+void TOrderedStoreManager::WriteRow(
     TUnversionedRow row,
     TWriteContext* context)
 {
-    auto dynamicRow = ActiveStore_->WriteRow(row, context);
-    return TOrderedDynamicRowRef(
-        ActiveStore_.Get(),
-        this,
-        dynamicRow);
+    ActiveStore_->WriteRow(row, context);
 }
 
 i64 TOrderedStoreManager::ComputeStartingRowIndex() const

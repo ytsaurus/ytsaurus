@@ -5,7 +5,7 @@
 #include <yt/yt/flow/library/cpp/tables/partition_states.h>
 #include <yt/yt/flow/library/cpp/tables/state.h>
 
-#include <yt/yt/flow/library/cpp/misc/load_throughput_throttler.h>
+#include <yt/yt/flow/library/cpp/tables/tests/lib/helpers.h>
 
 #include <yt/yt/flow/library/cpp/serializer/public.h>
 #include <yt/yt/flow/library/cpp/serializer/state.h>
@@ -13,7 +13,6 @@
 #include <yt/yt/core/test_framework/framework.h>
 
 #include <yt/yt/core/concurrency/action_queue.h>
-#include <yt/yt/core/concurrency/throughput_throttler.h>
 
 #include <yt/yt/core/ypath/helpers.h>
 
@@ -60,7 +59,7 @@ protected:
 
         WaitFor(Client_->CreateNode(GetPipelinePath(), EObjectType::Pipeline))
             .ThrowOnError();
-        WaitUntilTableMounted(YPathJoin(GetPipelinePath(), "partition_states"));
+        NTables::NTesting::WaitUntilTableMounted(Client_, YPathJoin(GetPipelinePath(), "partition_states"));
     }
 
     void TearDown() override
@@ -76,29 +75,9 @@ protected:
         return "//pipeline_partition_states";
     }
 
-    void WaitUntilTableMounted(const TYPath& tablePath)
-    {
-        WaitForPredicate(
-            [&] {
-                auto state = WaitFor(Client_->GetNode(tablePath + "/@tablet_state")).ValueOrThrow();
-                return NYTree::ConvertTo<std::string>(state) == "mounted";
-            },
-            /*iterationCount*/ 100,
-            /*period*/ TDuration::MilliSeconds(500));
-    }
-
     NTables::TContextPtr PrepareTablesContext()
     {
-        auto context = New<NTables::TContext>();
-        context->Client = Client_;
-        context->PipelinePath = GetPipelinePath();
-        context->LoadThroughputThrottler = New<TLoadThroughputThrottler>(
-            CreateNamedUnlimitedThroughputThrottler("test", NProfiling::TProfiler()),
-            Logger(),
-            NProfiling::TProfiler());
-        context->Logger = Logger();
-        context->Profiler = NProfiling::TProfiler();
-        return context;
+        return NTables::NTesting::CreateTablesContext(Client_, GetPipelinePath(), Logger());
     }
 
     // Builds a minimal TUpdateMutation with null state columns (required by YT dynamic tables).
@@ -124,10 +103,9 @@ protected:
         const NTables::TPartitionStates::TTableKey& key,
         const NYsonSerializer::TStateMutation& mutation)
     {
-        auto tx = WaitFor(Client_->StartTransaction(NTransactionClient::ETransactionType::Tablet))
-            .ValueOrThrow();
-        table->Write(tx, key, mutation);
-        WaitFor(tx->Commit()).ThrowOnError();
+        NTables::NTesting::CommitTabletTransaction(Client_, [&] (const auto& tx) {
+            table->Write(tx, key, mutation);
+        });
     }
 
     // Commits an Erase() call inside a dynamic table transaction.
@@ -135,10 +113,9 @@ protected:
         const NTables::TPartitionStatesPtr& table,
         const THashSet<NTables::TPartitionStates::TTableKey>& keys)
     {
-        auto tx = WaitFor(Client_->StartTransaction(NTransactionClient::ETransactionType::Tablet))
-            .ValueOrThrow();
-        table->Erase(tx, keys);
-        WaitFor(tx->Commit()).ThrowOnError();
+        NTables::NTesting::CommitTabletTransaction(Client_, [&] (const auto& tx) {
+            table->Erase(tx, keys);
+        });
     }
 };
 

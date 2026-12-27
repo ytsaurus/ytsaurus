@@ -4,9 +4,13 @@
 
 #include <yt/yt/flow/library/cpp/pipeline_helpers/pipeline.h>
 
+#include <yt/yt/flow/library/cpp/vanilla/spec.h>
+
 #include <yt/yt/client/cache/public.h>
 
 #include <yt/yt/client/security_client/acl.h>
+
+#include <yt/yt/client/transaction_client/public.h>
 
 #include <yt/yt/client/ypath/rich.h>
 
@@ -16,6 +20,7 @@
 #include <util/datetime/base.h>
 #include <util/generic/hash.h>
 
+#include <functional>
 #include <optional>
 #include <string>
 #include <vector>
@@ -47,8 +52,9 @@ struct TVanillaTaskConfig
     //! When positive, the task requests this many YT-allocated ports (exposed as YT_PORT_<i>),
     //! overriding the fixed ports from the node config. Needed on a shared-network host
     //! (e.g. local tests) where fixed ports of co-located jobs would collide, so when the
-    //! launch has no network project it defaults to 2 (controller) / 3 (worker); an explicit
-    //! 0 keeps the fixed ports.
+    //! launch has no network project it defaults to 2 (controller) / 4 (worker). A controller
+    //! hosting a companion gets 3 ports when only 1 or 2 were requested. An explicit 0 keeps
+    //! the fixed ports.
     std::optional<int> PortCount;
 
     //! Extra files delivered into the task sandbox: sandbox file name -> path.
@@ -134,13 +140,12 @@ DEFINE_REFCOUNTED_TYPE(TVanillaConfig)
 
 ////////////////////////////////////////////////////////////////////////////////
 
-//! Builds a TFlowNodeConfig with defaults appropriate for ephemeral
-//! vanilla jobs: stderr logging, OS-picked ports, lenient option parsing.
-//! |workerPortCount| is the worker task's `port_count`.
+//! Builds the default config for vanilla jobs. A positive |portCount| omits
+//! fixed companion ports so jobs sharing a network do not collide.
 TFlowNodeConfigPtr BuildDefaultVanillaNodeConfig(
     const NYPath::TRichYPath& pipelinePath,
     std::optional<std::string> proxyRole,
-    std::optional<int> workerPortCount);
+    std::optional<int> portCount);
 
 //! Applies a node config |patch| to |nodeConfig|.
 //!
@@ -205,7 +210,7 @@ struct TFlowVanillaOptions
     int MaxFailedJobCount = 10000;
     //! Number of jobs whose stderr the scheduler retains after they finish.
     int MaxStderrCount = DefaultMaxStderrCount;
-    //! Optional operation `description` annotation.
+    //! Optional operation `description` annotation. An installed pipeline UI link provider owns its `Flow UI` entry.
     NYTree::IMapNodePtr Description;
     //! Cluster to run the operation on; defaults to the node config's cluster.
     std::optional<std::string> RuntimeCluster;
@@ -216,11 +221,62 @@ struct TFlowVanillaOptions
     //! Proxy URL aliasing rules propagated into the job environment; when empty, the launcher's own
     //! YT_PROXY_URL_ALIASING_CONFIG environment variable is propagated instead.
     THashMap<std::string, std::string> ProxyUrlAliasingRules;
+    //! User transaction controlling the lifetime of the operation, if any.
+    NTransactionClient::TTransactionId TransactionId;
 };
 
 //! Builds and starts a Flow vanilla operation (controller + worker) via StartOperation, uploading the
 //! job binary and files through the runtime cluster's file cache. Returns the new operation id.
 std::string StartFlowVanillaOperation(const TFlowVanillaOptions& options);
+
+////////////////////////////////////////////////////////////////////////////////
+
+namespace NDetail {
+
+////////////////////////////////////////////////////////////////////////////////
+
+void ApplyVanillaPortsFromEnvironment(TFlowNodeConfig* config);
+
+std::optional<int> GetVanillaControllerPortCount(
+    std::optional<int> portCount,
+    const TPipelineSpecPtr& pipelineSpec);
+
+struct TVanillaNodeConfigs
+{
+    TFlowNodeConfigPtr Common;
+    std::optional<std::string> FixedTaskOverride;
+};
+
+TVanillaNodeConfigs BuildVanillaNodeConfigs(
+    const NYPath::TRichYPath& pipelinePath,
+    const std::optional<std::string>& proxyRole,
+    const TVanillaConfigPtr& vanillaConfig);
+
+struct TJobSharedLibrary
+{
+    std::string FileName;
+    std::string LocalPath;
+};
+
+std::vector<TJobSharedLibrary> SelectJobSharedLibraries(const std::vector<std::string>& loadedObjectNames);
+
+using TResolveJobFile = std::function<NYPath::TYPath(const std::string& fileName, const std::string& localPath, bool executable)>;
+
+TVanillaTaskSpec BuildVanillaTaskSpec(
+    const std::string& name,
+    const std::string& flowMode,
+    const TFlowVanillaTask& task,
+    const std::optional<std::string>& networkProject,
+    const std::string& nodeConfigPath,
+    const std::optional<std::string>& localBinaryPath,
+    const std::vector<TJobSharedLibrary>& sharedLibraries,
+    const TResolveJobFile& resolveFile);
+
+NYTree::IMapNodePtr BuildFlowVanillaOperationSpec(const TFlowVanillaOptions& options, std::vector<TVanillaTaskSpec> tasks);
+
+////////////////////////////////////////////////////////////////////////////////
+
+} // namespace NDetail
 
 ////////////////////////////////////////////////////////////////////////////////
 

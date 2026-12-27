@@ -4,6 +4,8 @@
 
 #include "sink.h"
 
+#include <yt/yt/flow/library/cpp/status_profiler/public.h>
+
 #include <util/generic/size_literals.h>
 
 #include <functional>

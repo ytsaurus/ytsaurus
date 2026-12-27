@@ -545,6 +545,7 @@
     XX(SharedToSkynet, shared_to_skynet) \
     XX(SkipFreezing, skip_freezing) \
     XX(SnapshotAccountViolatedResourceLimits, snapshot_account_violated_resource_limits) \
+    XX(SnapshotDump, snapshot_dump) \
     XX(SnapshotStatistics, snapshot_statistics) \
     XX(Sorted, sorted) \
     XX(SortedBy, sorted_by) \
@@ -647,6 +648,7 @@
     XX(Version, version) \
     XX(VersionedResourceUsage, versioned_resource_usage) \
     XX(ViolatedResourceLimits, violated_resource_limits) \
+    XX(ViolatedResourceLimitsPerCell, violated_resource_limits_per_cell) \
     XX(Virtual, virtual) \
     XX(Vital, vital) \
     XX(VitalQueueConsumer, vital_queue_consumer) \

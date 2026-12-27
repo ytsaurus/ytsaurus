@@ -12,6 +12,8 @@ public:
 
     ~TSession();
 
+    void Close();
+
     const TString& GetUsername() const {
         return Username;
     }
@@ -22,6 +24,7 @@ public:
 
 private:
     TMutex Mutex;
+    bool Closed = false;
     const TString Username;
     NActors::TActorSystem* ActorSystem;
     THashMap<NActors::TActorId, uint64_t> ActorId2QueryNo;

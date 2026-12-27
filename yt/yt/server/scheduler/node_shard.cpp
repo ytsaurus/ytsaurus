@@ -617,19 +617,21 @@ void TNodeShard::DoProcessHeartbeat(const TScheduler::TCtxNodeHeartbeatPtr& cont
 
     auto node = GetOrRegisterNode(nodeId, descriptor, ENodeState::Online);
 
-    if (request->has_job_reporter_queue_is_too_large()) {
-        auto oldValue = node->GetJobReporterQueueIsTooLarge();
-        auto newValue = request->job_reporter_queue_is_too_large();
-        if (oldValue && !newValue) {
-            --JobReporterQueueIsTooLargeNodeCount_;
+    auto maybePauseHeartbeat = [&] (bool beforeStateCheck) {
+        auto isPaused = [&] {
+            return beforeStateCheck
+                ? Config_->TestingOptions->PauseNodeHeartbeatsBeforeStateCheck
+                : Config_->TestingOptions->PauseNodeHeartbeatsAfterStateCheck;
+        };
+        if (isPaused()) {
+            node->SetHeartbeatPaused(true);
+            auto guard = Finally([&] { node->SetHeartbeatPaused(false); });
+            while (isPaused()) {
+                TDelayedExecutor::WaitForDuration(TDuration::MilliSeconds(10));
+            }
         }
-        if (!oldValue && newValue) {
-            ++JobReporterQueueIsTooLargeNodeCount_;
-        }
-        YT_TLOG_DEBUG_IF(newValue, "Job reporter queue is too large")
-            .With("NodeAddress", descriptor.GetDefaultAddress());
-        node->SetJobReporterQueueIsTooLarge(newValue);
-    }
+    };
+    maybePauseHeartbeat(/*beforeStateCheck*/ true);
 
     if (node->GetSchedulerState() == ENodeState::Online) {
         // NB: Resource limits and usage of node should be updated even if
@@ -673,6 +675,20 @@ void TNodeShard::DoProcessHeartbeat(const TScheduler::TCtxNodeHeartbeatPtr& cont
             return;
         }
 
+        if (request->has_job_reporter_queue_is_too_large()) {
+            auto oldValue = node->GetJobReporterQueueIsTooLarge();
+            auto newValue = request->job_reporter_queue_is_too_large();
+            if (oldValue && !newValue) {
+                --JobReporterQueueIsTooLargeNodeCount_;
+            }
+            if (!oldValue && newValue) {
+                ++JobReporterQueueIsTooLargeNodeCount_;
+            }
+            YT_TLOG_DEBUG_IF(newValue, "Job reporter queue is too large")
+                .With("NodeAddress", descriptor.GetDefaultAddress());
+            node->SetJobReporterQueueIsTooLarge(newValue);
+        }
+
         int schedulingHeartbeatComplexity = strategyProxy->GetSchedulingHeartbeatComplexity();
         node->SetSchedulingHeartbeatComplexity(schedulingHeartbeatComplexity);
 
@@ -696,6 +712,8 @@ void TNodeShard::DoProcessHeartbeat(const TScheduler::TCtxNodeHeartbeatPtr& cont
         }
     });
 
+    maybePauseHeartbeat(/*beforeStateCheck*/ false);
+
     if (resourceLimits.GetUserSlots() > 0) {
         MaybeDelay(Config_->TestingOptions->NodeHeartbeatProcessingDelay);
     }
@@ -712,22 +730,24 @@ void TNodeShard::DoProcessHeartbeat(const TScheduler::TCtxNodeHeartbeatPtr& cont
             &hasWaitingAllocations);
     }
 
-    bool skipScheduleAllocations = false;
+    std::optional<ESchedulingSkipReason> schedulingSkipReason;
     if (hasWaitingAllocations) {
         YT_TLOG_DEBUG("Waiting allocations found")
             .With("NodeAddress", node->GetDefaultAddress())
             .With("SuppressingScheduling", Config_->DisableSchedulingOnNodeWithWaitingAllocations);
         if (Config_->DisableSchedulingOnNodeWithWaitingAllocations) {
-            skipScheduleAllocations = true;
+            schedulingSkipReason = ESchedulingSkipReason::WaitingAllocations;
         }
     }
     if (isThrottlingActive) {
         YT_TLOG_DEBUG("Throttling is active, suppressing new allocations scheduling")
             .With("NodeAddress", node->GetDefaultAddress());
-        skipScheduleAllocations = true;
+        schedulingSkipReason = ESchedulingSkipReason::Throttling;
     }
 
+    bool skipScheduleAllocations = schedulingSkipReason.has_value();
     response->set_scheduling_skipped(skipScheduleAllocations);
+    YT_OPTIONAL_SET_PROTO(response, scheduling_skipped_reason, schedulingSkipReason);
 
     if (Config_->EnableAllocationAbortOnZeroUserSlots && node->ResourceLimits().GetUserSlots() == 0) {
         // Abort all allocations on node immediately, if it has no user slots.
@@ -986,6 +1006,12 @@ std::vector<TError> TNodeShard::HandleNodesAttributes(const std::vector<std::pai
         }
 
         auto execNode = IdToNode_[nodeId];
+        execNode->SetLastReportedMasterState(newState);
+
+        if (newState == NNodeTrackerClient::ENodeState::Online && execNode->GetHasPendingUnregistration()) {
+            // Finish unregistering the node before registering it in the strategy again.
+            continue;
+        }
 
         if (execNode->GetSchedulerState() == ENodeState::Offline &&
             newState == NNodeTrackerClient::ENodeState::Online &&
@@ -1031,11 +1057,20 @@ std::vector<TError> TNodeShard::HandleNodesAttributes(const std::vector<std::pai
             // State change must happen before aborting allocations.
             UpdateNodeState(execNode, newState, execNode->GetSchedulerState());
 
-            AbortAllAllocationsAtNode(execNode, EAbortReason::NodeOffline);
+            UnregisterNode(execNode);
             ++nodeChangesCount;
             continue;
         } else if (oldState != newState) {
             UpdateNodeState(execNode, newState, execNode->GetSchedulerState());
+        }
+
+        if (newState != NNodeTrackerClient::ENodeState::Online) {
+            // Offline nodes must not be registered in the strategy when their tags change.
+            if (execNode->Tags() != tags) {
+                execNode->SetTags(std::move(tags));
+                ++nodeChangesCount;
+            }
+            continue;
         }
 
         if ((oldState != NNodeTrackerClient::ENodeState::Online && newState == NNodeTrackerClient::ENodeState::Online) || execNode->Tags() != tags || !execNode->GetRegistrationError().IsOK()) {
@@ -1726,6 +1761,8 @@ void TNodeShard::UnregisterNode(const TExecNodePtr& node)
 
 void TNodeShard::DoUnregisterNode(const TExecNodePtr& node)
 {
+    node->SetHasPendingUnregistration(false);
+
     if (node->GetMasterState() == NNodeTrackerClient::ENodeState::Online && node->GetSchedulerState() == ENodeState::Online) {
         SubtractNodeResources(node);
     }
@@ -1734,6 +1771,7 @@ void TNodeShard::DoUnregisterNode(const TExecNodePtr& node)
 
     if (node->GetJobReporterQueueIsTooLarge()) {
         --JobReporterQueueIsTooLargeNodeCount_;
+        node->SetJobReporterQueueIsTooLarge(false);
     }
 
     node->SetSchedulerState(ENodeState::Offline);
@@ -1985,12 +2023,12 @@ TAllocationPtr TNodeShard::ProcessAllocationHeartbeat(
                 break;
 
             case EAllocationState::Running:
-                AddAllocationToAbort(response, {allocationId, /*AbortReason*/ std::nullopt});
+                AddAllocationToAbort(response, {allocationId, EAbortReason::JobNotKnown});
                 YT_TLOG_DEBUG("Unknown allocation is running, abort it");
                 break;
 
             case EAllocationState::Waiting:
-                AddAllocationToAbort(response, {allocationId, /*AbortReason*/ std::nullopt});
+                AddAllocationToAbort(response, {allocationId, EAbortReason::JobNotKnown});
                 YT_TLOG_DEBUG("Unknown allocation is waiting, abort it");
                 break;
 

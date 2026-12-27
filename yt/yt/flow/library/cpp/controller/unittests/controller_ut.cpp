@@ -3,6 +3,7 @@
 #include <yt/yt/flow/library/cpp/controller/controller_service.h>
 #include <yt/yt/flow/library/cpp/controller/flow_executor.h>
 #include <yt/yt/flow/library/cpp/controller/flow_executor_runtime.h>
+#include <yt/yt/flow/library/cpp/controller/state_access.h>
 #include <yt/yt/flow/library/cpp/controller/state_manager.h>
 #include <yt/yt/flow/library/cpp/controller/worker_tracker_service.h>
 
@@ -17,13 +18,20 @@
 
 #include <yt/yt/flow/library/cpp/common/checksum.h>
 #include <yt/yt/flow/library/cpp/common/flow_view.h>
+#include <yt/yt/flow/library/cpp/common/job_status.h>
 #include <yt/yt/flow/library/cpp/common/registry.h>
 #include <yt/yt/flow/library/cpp/common/unittests/mock/authenticator.h>
+
+#include <yt/yt/flow/library/cpp/computation/external_state_manager_base.h>
+#include <yt/yt/flow/library/cpp/computation/universal_controller.h>
 
 #include <yt/yt/flow/library/cpp/connectors/common/ordered_batching_async_sink_base.h>
 #include <yt/yt/flow/library/cpp/connectors/common/sink_controller_base.h>
 
-#include <yt/yt/flow/library/cpp/misc/status_profiler.h>
+#include <yt/yt/flow/library/cpp/resources/resource_base.h>
+#include <yt/yt/flow/library/cpp/resources/resource_controller_base.h>
+
+#include <yt/yt/flow/library/cpp/status_profiler/status_profiler.h>
 
 #include <yt/yt/client/cache/cache.h>
 #include <yt/yt/client/table_client/name_table.h>
@@ -41,11 +49,14 @@
 #include <yt/yt/core/concurrency/action_queue.h>
 #include <yt/yt/core/concurrency/fair_share_action_queue.h>
 #include <yt/yt/core/concurrency/fair_share_thread_pool.h>
+#include <yt/yt/core/concurrency/scheduler_api.h>
 
+#include <yt/yt/core/misc/collection_helpers.h>
 #include <yt/yt/core/misc/protobuf_helpers.h>
 
 #include <yt/yt/core/rpc/local_channel.h>
 #include <yt/yt/core/rpc/local_server.h>
+#include <yt/yt/core/rpc/null_channel.h>
 #include <yt/yt/core/rpc/server.h>
 #include <yt/yt/core/rpc/service.h>
 #include <yt/yt/core/test_framework/framework.h>
@@ -56,8 +67,12 @@
 
 #include <util/system/type_name.h>
 
+#include <array>
+
 namespace NYT::NFlow::NController {
 namespace {
+
+using NYT::ToProto;
 
 using namespace NApi;
 using namespace NClient::NCache;
@@ -128,6 +143,40 @@ public:
 YT_FLOW_DEFINE_SINK(TControllerTestSink);
 
 ////////////////////////////////////////////////////////////////////////////////
+
+std::atomic<int> ResourceControllerCreationCount = 0;
+std::atomic<bool> StopResourceControllerOnNextIteration = false;
+
+class TRecoveringResourceController
+    : public TResourceControllerBase
+{
+public:
+    TRecoveringResourceController(TResourceControllerContextPtr context, TDynamicResourceControllerContextPtr dynamicContext)
+        : TResourceControllerBase(std::move(context), std::move(dynamicContext))
+    {
+        ++ResourceControllerCreationCount;
+    }
+
+protected:
+    void DoCollectStatuses(
+        const THashMap<std::string, TWorkerResourceStatusPtr>& /*workerStatuses*/,
+        const TWorkerResourceStatusPtr& /*controllerStatus*/) override
+    {
+        if (StopResourceControllerOnNextIteration.exchange(false)) {
+            GetCancelableContext()->Cancel(TError(TErrorCode(12345), "Injected fatal controller failure"));
+        }
+    }
+};
+
+class TRecoveringResource
+    : public TResourceBase
+{
+public:
+    using TResourceBase::TResourceBase;
+    using TController = TRecoveringResourceController;
+};
+
+YT_FLOW_DEFINE_RESOURCE(TRecoveringResource);
 
 struct TTestDatabaseRow
 {
@@ -246,6 +295,7 @@ struct TPersistedStateManagerLocalState
     }
 
     TSpinLock Lock;
+    int RecoveryCount = 0;
     TTestDatabase Database;
     TIntrusivePtr<TStorageHandler> StorageHandler = New<TStorageHandler>(Database);
     TPersistedStateControlPtr<std::string> PersistedMasterControl = New<TPersistedStateControl<std::string>>(StorageHandler);
@@ -325,6 +375,7 @@ public:
             .WillRepeatedly(
                 [state = PersistedStateManagerLocalState] () {
                     auto guard = Guard(state->Lock);
+                    ++state->RecoveryCount;
                     auto flowState = CloneYsonStruct(state->FlowView->State);
                     state->PersistedMasterControl = New<TPersistedStateControl<std::string>>(state->StorageHandler);
                     flowState->AttachToControl(state->PersistedMasterControl);
@@ -415,6 +466,7 @@ public:
         EXPECT_CALL(*YTConnector, StartTransaction(_, _))
             .WillRepeatedly(Return(MakeFuture<NApi::ITransactionPtr>(transaction)));
         auto client = New<StrictMock<NApi::TMockClient>>();
+        Client = client;
         auto timestampProvider = New<StrictMock<NTransactionClient::TMockTimestampProvider>>();
         auto currentTimestamp = std::make_shared<std::atomic<ui64>>(
             NTransactionClient::TimestampFromUnixTime(InitialClockUnixTime).Underlying());
@@ -427,6 +479,14 @@ public:
         client->SetTimestampProvider(timestampProvider);
         EXPECT_CALL(*client, AttachTransaction(_, _))
             .WillRepeatedly(Return(NApi::ITransactionPtr(transaction)));
+        auto leaderLeaseId = TLeaseId(TGuid::Create());
+        EXPECT_CALL(*YTConnector, GetPrerequisiteId())
+            .WillRepeatedly(Return(leaderLeaseId));
+        auto leaderLease = New<StrictMock<NApi::TMockTransaction>>();
+        EXPECT_CALL(*client, AttachTransaction(leaderLeaseId, _))
+            .WillRepeatedly(Return(NApi::ITransactionPtr(leaderLease)));
+        EXPECT_CALL(*leaderLease, Ping(_))
+            .WillRepeatedly(Return(OKFuture));
         EXPECT_CALL(*client, StartTransaction(_, _))
             .WillRepeatedly(Return(MakeFuture<NApi::ITransactionPtr>(transaction)));
         EXPECT_CALL(*YTConnector, GetClient())
@@ -476,6 +536,11 @@ public:
 
     void SetUp() override
     {
+        SetUpController(/*ignoreSingletonsDynamicConfig*/ false);
+    }
+
+    void SetUpController(bool ignoreSingletonsDynamicConfig)
+    {
         ControllerConfig = New<TControllerConfig>();
         ControllerConfig->Postprocess();
 
@@ -493,9 +558,8 @@ public:
         EXPECT_CALL(*authenticator, CreateYTControllerRpcAuthenticator())
             .WillRepeatedly(Return(nullptr));
 
-        // Every committed scheduling iteration reports the end of leader recovery, carrying the
-        // epoch it read when it started leading; the fixture is strict, so both calls need an
-        // expectation even though no test asserts on them.
+        // Every committed scheduling iteration reports the end of recovery with the epoch
+        // captured at leadership start. The strict mock needs expectations for both calls.
         EXPECT_CALL(*YTConnector, GetLeadershipEpoch())
             .WillRepeatedly(Return(0));
         EXPECT_CALL(*YTConnector, OnLeaderRecoveryFinished(_))
@@ -517,7 +581,7 @@ public:
             PersistedStateManager,
             authenticator,
             /*httpClient*/ nullptr,
-            /*ignoreSingletonsDynamicConfig*/ false,
+            ignoreSingletonsDynamicConfig,
             /*clockClusterTag*/ NObjectClient::InvalidCellTag,
             RootStatusProfiler);
 
@@ -618,6 +682,8 @@ public:
     TMockYTConnectorPtr YTConnector;
     //! The transaction every mocked start and attach hands out; job leases are built on it.
     TIntrusivePtr<StrictMock<NApi::TMockTransaction>> Transaction;
+    //! The client every mocked connector call hands out.
+    TIntrusivePtr<StrictMock<NApi::TMockClient>> Client;
     TControlActionQueuePtr ControlActionQueue;
     NConcurrency::IFairShareThreadPoolPtr ControllerThreadPool;
 
@@ -647,6 +713,370 @@ void AddStreamProducer(const TPipelineSpecPtr& spec, const TStreamId& streamId)
 }
 
 ////////////////////////////////////////////////////////////////////////////////
+
+class TStateAccessExternalStateManager
+    : public TExternalStateManagerBase<i64>
+{
+public:
+    using TExternalStateManagerBase::TExternalStateManagerBase;
+
+    TPromise<void> PreloadStarted = NewPromise<void>();
+    TFuture<void> FuturePreloadResult = OKFuture;
+    IStateHolderPtr State;
+
+    IResourcePtr GetResource(const TResourceId& resourceId) const
+    {
+        return GetOrCrash(GetContext()->StaticResources, resourceId);
+    }
+
+    IStateHolderPtr GetState(const TKey& /*key*/) override
+    {
+        return State;
+    }
+
+    TFuture<void> PreloadKeyStates(const THashSet<TKey>& /*keys*/) override
+    {
+        PreloadStarted.TrySet();
+        return FuturePreloadResult;
+    }
+
+    void Sync(IRetryableTransactionPtr /*transaction*/) override
+    { }
+};
+
+YT_FLOW_DEFINE_EXTERNAL_STATE_MANAGER(TStateAccessExternalStateManager);
+
+class TStateAccessExternalStateJoiner
+    : public TExternalStateJoinerBase<i64>
+{
+public:
+    using TExternalStateJoinerBase::TExternalStateJoinerBase;
+
+    IResourcePtr GetResource(const TResourceId& resourceId) const
+    {
+        return GetOrCrash(GetContext()->StaticResources, resourceId);
+    }
+
+    IStateHolderPtr GetState(const TKey& /*key*/) override
+    {
+        return nullptr;
+    }
+
+    TFuture<void> PreloadKeyStates(const THashSet<TKey>& /*keys*/) override
+    {
+        return OKFuture;
+    }
+
+    void Reset() override
+    { }
+};
+
+YT_FLOW_DEFINE_EXTERNAL_STATE_JOINER(TStateAccessExternalStateJoiner);
+
+////////////////////////////////////////////////////////////////////////////////
+
+TEST_F(TControllerTest, ExternalStateAccessReusesResourcesOnlyForMatchingStaticSpec)
+{
+    ControllerConfig->WarmUpTime = TDuration::Zero();
+    ControllerConfig->SchedulerPeriod = TDuration::MilliSeconds(10);
+
+    auto spec = New<TPipelineSpec>();
+    auto stream = New<TStreamSpec>();
+    stream->Schema = New<NTableClient::TTableSchema>(std::vector{
+        NTableClient::TColumnSchema("hash", NTableClient::EValueType::Uint64).SetRequired(true),
+    });
+    spec->Streams["output"] = stream;
+    AddStreamProducer(spec, "output");
+    auto& computation = GetOrCrash(spec->Computations, "producer");
+    auto resource = New<TResourceSpec>();
+    resource->ResourceClassName = TypeName<TRecoveringResource>();
+    spec->Resources["resource"] = resource;
+    auto description = New<TResourceDescription>();
+    description->Alias = TResourceId("alias");
+    computation->RequiredResourceIds["resource"] = description;
+    auto external = New<TExternalStateManagerSpec>();
+    external->ExternalStateManagerClassName = TypeName<TStateAccessExternalStateManager>();
+    computation->ExternalStateManagers["/state"] = external;
+    auto joiner = New<TExternalStateJoinerSpec>();
+    joiner->ExternalStateJoinerClassName = TypeName<TStateAccessExternalStateJoiner>();
+    computation->ExternalStateJoiners["/joined"] = joiner;
+
+    const auto& state = PersistedStateManagerLocalState;
+    state->Spec->TrySetValue(spec, TestStateVersionProvider);
+    state->FlowView->State->ExecutionSpec->PipelineSpec = CloneYsonStruct(state->Spec);
+    SeedPersistedDynamicSpec("{target_state=paused;computations={producer={};};}");
+    Prepare();
+
+    ExecuteViaControlQueue([&] {
+        StartLeadingAndWaitReady();
+        auto stop = Finally([&] {
+            StopLeading();
+        });
+        const auto version = state->Spec->GetVersion();
+        ASSERT_TRUE(WaitForCondition([&] {
+            return Controller->FindComputationResources("producer", version).has_value();
+        }));
+        auto loaded = Controller->FindComputationResources("producer", version);
+        ASSERT_TRUE(loaded);
+        auto resources = std::move(loaded->ResourceManager);
+        auto view = Controller->GetFlowViewKeeper()->GetFlowView();
+        auto buildBundle = [&] {
+            return BuildControllerExternalStateBundle(
+                view,
+                "producer",
+                YTConnector->GetClientsCache(),
+                YTConnector->GetPipelinePath(),
+                /*authenticator*/ nullptr,
+                RootStatusProfiler,
+                /*profiler*/ {},
+                /*converterCache*/ nullptr,
+                Logger(),
+                Controller);
+        };
+        auto first = buildBundle();
+        auto second = buildBundle();
+        EXPECT_EQ(first.ResourceManager, resources);
+        EXPECT_EQ(second.ResourceManager, resources);
+        EXPECT_NE(first.StateCache, second.StateCache);
+        EXPECT_NE(GetOrCrash(first.Managers, "/state").Manager, GetOrCrash(second.Managers, "/state").Manager);
+        EXPECT_NE(GetOrCrash(first.Joiners, "/joined").Joiner, GetOrCrash(second.Joiners, "/joined").Joiner);
+        auto getManager = [] (const TControllerExternalStateBundle& bundle) {
+            return DynamicPointerCast<TStateAccessExternalStateManager>(GetOrCrash(bundle.Managers, "/state").Manager);
+        };
+        for (const auto* bundle : {&first, &second}) {
+            auto manager = getManager(*bundle);
+            auto joiner = DynamicPointerCast<TStateAccessExternalStateJoiner>(GetOrCrash(bundle->Joiners, "/joined").Joiner);
+            ASSERT_TRUE(manager);
+            ASSERT_TRUE(joiner);
+            EXPECT_EQ(manager->GetResource("alias"), resources->Get("resource"));
+            EXPECT_EQ(joiner->GetResource("alias"), resources->Get("resource"));
+        }
+
+        auto futureResourceDestroyed = resources->Get("resource")->GetDestroyedFuture();
+        resources.Reset();
+        // The controller must release the old resource even if the backing store ignores cancellation.
+        auto blocked = NewPromise<void>();
+        auto unblock = Finally([&] {
+            blocked.TrySet();
+        });
+        auto startRequest = [&] (TControllerExternalStateBundle bundle, bool read) {
+            auto manager = getManager(bundle);
+            manager->FuturePreloadResult = blocked.ToFuture().ToUncancelable();
+            auto futureRequest = BIND([bundle = std::move(bundle), read] {
+                std::vector<TExternalStateFilter> filters = {{.Name = "/state", .ExactKey = MakeKey(ui64(7))}};
+                if (read) {
+                    return ReadExternalStates("producer", bundle, filters, /*limit*/ 1, Logger()).Errors;
+                }
+                return DeleteExternalStates("producer", bundle, filters, /*client*/ nullptr, /*commit*/ false, Logger()).Errors;
+            })
+                .AsyncVia(GetCurrentInvoker())
+                .Run();
+            WaitFor(manager->PreloadStarted.ToFuture().WithTimeout(TDuration::Seconds(5)))
+                .ThrowOnError();
+            return futureRequest;
+        };
+        auto futureRead = startRequest(std::move(first), /*read*/ true);
+        auto futurePreview = startRequest(std::move(second), /*read*/ false);
+
+        {
+            auto guard = Guard(state->Lock);
+            state->Spec->Bump(TestStateVersionProvider);
+        }
+        const auto newVersion = state->Spec->GetVersion();
+        ASSERT_TRUE(WaitForCondition([&] {
+            return Controller->FindComputationResources("producer", newVersion).has_value();
+        }));
+        for (const auto& futureRequest : {futureRead, futurePreview}) {
+            auto errors = WaitFor(futureRequest.WithTimeout(TDuration::Seconds(5)))
+                .ValueOrThrow();
+            EXPECT_THAT(errors, ::testing::ElementsAre(::testing::HasSubstr("Job manager destroyed")));
+        }
+        WaitFor(futureResourceDestroyed.WithTimeout(TDuration::Seconds(5)))
+            .ThrowOnError();
+        EXPECT_FALSE(blocked.IsSet());
+        EXPECT_THROW_WITH_SUBSTRING(buildBundle(), "not ready for static spec version");
+    });
+}
+
+TEST_F(TControllerTest, ExternalStateDeleteWaitsForSubmittedCommitAfterControllerStops)
+{
+    ExecuteViaControlQueue([] {
+        for (bool failCommit : {false, true}) {
+            SCOPED_TRACE(failCommit);
+            auto context = New<TExternalStateManagerContext>();
+            context->ExternalStateManagerSpec = New<TExternalStateManagerSpec>();
+            context->ExternalStateManagerSpec->ExternalStateManagerClassName = TypeName<TStateAccessExternalStateManager>();
+            auto dynamicContext = New<TDynamicExternalStateManagerContext>();
+            dynamicContext->DynamicExternalStateManagerSpec = New<TDynamicExternalStateManagerSpec>();
+            auto manager = New<TStateAccessExternalStateManager>(context, dynamicContext);
+            manager->State = New<TStateHolder<i64>>(42);
+
+            TControllerExternalStateBundle bundle;
+            bundle.Managers["/state"].Manager = manager;
+            bundle.ResourceLifetime = New<TCancelableContext>();
+
+            auto client = New<StrictMock<NApi::TMockClient>>();
+            auto transaction = New<StrictMock<NApi::TMockTransaction>>();
+            EXPECT_CALL(*client, StartTransaction(NTransactionClient::ETransactionType::Tablet, _))
+                .WillOnce(Return(MakeFuture<NApi::ITransactionPtr>(transaction)));
+            auto commitStarted = NewPromise<void>();
+            auto commitResult = NewPromise<TTransactionCommitResult>();
+            EXPECT_CALL(*transaction, Commit(_))
+                .WillOnce([commitStarted, commitResult] (const TTransactionCommitOptions&) {
+                    commitStarted.Set();
+                    return commitResult.ToFuture();
+                });
+
+            auto futureDelete = BIND([bundle, client] {
+                std::vector<TExternalStateFilter> filters = {{.Name = "/state", .ExactKey = MakeKey(ui64(7))}};
+                return DeleteExternalStates("producer", bundle, filters, client, /*commit*/ true, Logger());
+            })
+                .AsyncVia(GetCurrentInvoker())
+                .Run();
+
+            WaitFor(commitStarted.ToFuture().WithTimeout(TDuration::Seconds(5)))
+                .ThrowOnError();
+            bundle.ResourceLifetime->Cancel(TError("Controller stopped"));
+            NConcurrency::Yield();
+            EXPECT_FALSE(futureDelete.IsSet());
+            EXPECT_FALSE(commitResult.IsCanceled());
+
+            if (failCommit) {
+                EXPECT_TRUE(commitResult.TrySet(TError("Injected commit failure")));
+            } else {
+                EXPECT_TRUE(commitResult.TrySet(TTransactionCommitResult{}));
+            }
+            auto result = WaitFor(futureDelete.WithTimeout(TDuration::Seconds(5)))
+                .ValueOrThrow();
+            if (failCommit) {
+                EXPECT_THAT(result.Errors, ::testing::ElementsAre(::testing::HasSubstr("Injected commit failure")));
+                EXPECT_EQ(result.Matched.Total, 0);
+            } else {
+                EXPECT_TRUE(result.Errors.empty());
+                ASSERT_EQ(result.Matched.Total, 1);
+                EXPECT_EQ(GetOrCrash(GetOrCrash(result.Matched.Details, "producer"), "/state"), 1);
+            }
+        }
+    });
+}
+
+TEST_F(TControllerTest, ExternalStateAccessSkipsLookupForWorkerOnlyResources)
+{
+    auto view = New<TFlowView>();
+    auto computation = New<TComputationSpec>();
+    auto description = New<TResourceDescription>();
+    description->Controller = false;
+    computation->RequiredResourceIds["worker_only"] = description;
+    view->CurrentSpec->GetValue()->Computations["computation"] = computation;
+    view->CurrentDynamicSpec->GetValue()->Computations["computation"] = New<TDynamicComputationSpec>();
+
+    ExecuteViaControlQueue([&] {
+        auto bundle = BuildControllerExternalStateBundle(
+            view,
+            "computation",
+            /*clientsCache*/ nullptr,
+            NYPath::TRichYPath("//pipeline"),
+            /*authenticator*/ nullptr,
+            RootStatusProfiler,
+            /*profiler*/ {},
+            /*converterCache*/ nullptr,
+            Logger(),
+            Controller);
+        EXPECT_FALSE(bundle.ResourceManager);
+        EXPECT_TRUE(bundle.StateCache);
+    });
+}
+
+TEST_F(TControllerTest, ExternalStateResourcesReceivePipelinePathAndClientsCache)
+{
+    auto view = New<TFlowView>();
+    const auto& spec = view->CurrentSpec->GetValue();
+    auto computation = New<TComputationSpec>();
+    computation->RequiredResourceIds["resource"] = New<TResourceDescription>();
+    spec->Computations["computation"] = computation;
+    auto resource = New<TResourceSpec>();
+    resource->ResourceClassName = TypeName<TRecoveringResource>();
+    spec->Resources["resource"] = resource;
+    const auto& dynamicSpec = view->CurrentDynamicSpec->GetValue();
+    dynamicSpec->Computations["computation"] = New<TDynamicComputationSpec>();
+    dynamicSpec->Resources["resource"] = New<TDynamicResourceSpec>();
+
+    auto clientsCache = New<TFixedClientCache>(nullptr);
+    auto pipelinePath = NYPath::TRichYPath("<cluster=primary>//pipeline");
+    ExecuteViaControlQueue([&] {
+        auto bundle = BuildControllerExternalStateBundle(
+            view,
+            "computation",
+            clientsCache,
+            pipelinePath,
+            /*authenticator*/ nullptr,
+            RootStatusProfiler,
+            /*profiler*/ {},
+            /*converterCache*/ nullptr,
+            Logger(),
+            /*controller*/ nullptr);
+        auto context = bundle.ResourceManager->Get("resource")->As<TRecoveringResource>()->GetContext();
+        EXPECT_EQ(context->PipelinePath, pipelinePath);
+        EXPECT_EQ(context->ClientsCache, clientsCache);
+
+        auto controller = New<StrictMock<TMockController>>();
+        EXPECT_CALL(*controller, FindComputationResources(TComputationId("computation"), view->CurrentSpec->GetVersion()))
+            .WillOnce(Return(TComputationResources{
+                .ResourceManager = bundle.ResourceManager,
+                .CancelableContext = New<TCancelableContext>(),
+            }));
+        bundle.ResourceManager->Get("resource")->Stop(TError("Injected resource failure"));
+        EXPECT_THROW_WITH_SUBSTRING(
+            BuildControllerExternalStateBundle(
+                view,
+                "computation",
+                clientsCache,
+                pipelinePath,
+                /*authenticator*/ nullptr,
+                RootStatusProfiler,
+                /*profiler*/ {},
+                /*converterCache*/ nullptr,
+                Logger(),
+                controller),
+            "Injected resource failure");
+    });
+}
+
+TEST_F(TControllerTest, FatalResourceControllerFailureRecreatesJobManager)
+{
+    ControllerConfig->WarmUpTime = TDuration::Zero();
+    ControllerConfig->SchedulerPeriod = TDuration::MilliSeconds(10);
+    ResourceControllerCreationCount = 0;
+    StopResourceControllerOnNextIteration = false;
+
+    auto spec = New<TPipelineSpec>();
+    auto resourceSpec = New<TResourceSpec>();
+    resourceSpec->ResourceClassName = TypeName<TRecoveringResource>();
+    spec->Resources[TResourceId("resource")] = resourceSpec;
+    const auto& state = PersistedStateManagerLocalState;
+    state->Spec->TrySetValue(spec, TestStateVersionProvider);
+    state->FlowView->State->ExecutionSpec->PipelineSpec = CloneYsonStruct(state->Spec);
+    SeedPersistedDynamicSpec("{target_state=paused;}");
+    Prepare();
+
+    ExecuteViaControlQueue([&] {
+        StartLeadingAndWaitReady();
+        const bool created = WaitForCondition([] {
+            return ResourceControllerCreationCount.load() > 0;
+        });
+        if (!created) {
+            StopLeading();
+            FAIL() << "Initial resource controller was not created";
+        }
+        const auto initialCount = ResourceControllerCreationCount.load();
+        StopResourceControllerOnNextIteration = true;
+        const bool recreated = WaitForCondition([&] {
+            return ResourceControllerCreationCount.load() > initialCount;
+        });
+        StopLeading();
+        EXPECT_TRUE(recreated);
+    });
+}
 
 TEST_F(TControllerTest, FailedPersistenceRetriesSinkTopologyRecreation)
 {
@@ -745,6 +1175,150 @@ TEST_F(TControllerTest, FailedPersistenceRetriesSinkTopologyRecreation)
 
 ////////////////////////////////////////////////////////////////////////////////
 
+TEST_F(TControllerTest, InputMessagesWatermarkRequiresCurrentReportAfterPersistenceFailure)
+{
+    ControllerConfig->WarmUpTime = TDuration::Zero();
+    ControllerConfig->SchedulerPeriod = TDuration::MilliSeconds(10);
+    ControllerConfig->FeedbackPeriod = TDuration::MilliSeconds(10);
+    SeedPersistedSpec(R"({
+        experimental_progress_mode = inflight_windows;
+        computations = {producer = {
+            computation_class_name = "NYT::NFlow::TSwiftPassthroughOrderedSourceComputation";
+            source_streams = {source = {source_class_name = "NYT::NFlow::TRandomSource";};};
+            output_stream_ids = [output];
+        };};
+        streams = {output = {schema = [];};};
+    })");
+    SeedPersistedDynamicSpec(R"({
+        target_state = working;
+        computations = {producer = {source_streams = {source = {parameters = {partition_count = 1;};};};};};
+    })");
+    SetPersistedPipelineState(EPipelineState::Working);
+
+    const auto& local = PersistedStateManagerLocalState;
+    const auto& state = local->FlowView->State;
+    state->AttachToControl(local->PersistedMasterControl);
+    local->PersistedMasterControl->Recover();
+    auto partition = New<TPartition>();
+    partition->PartitionId = TPartitionId(TGuid::Create());
+    partition->ComputationId = TComputationId("producer");
+    partition->SourceKey = MakeUniversalPartitionKey("source", MakeKey(0));
+    partition->StateTimestamp = TInstant::Now();
+    auto job = New<TJob>();
+    job->JobId = TJobId(TGuid::Create());
+    job->PartitionId = partition->PartitionId;
+    job->WorkerAddress = "worker";
+    job->WorkerIncarnationId = TIncarnationId(TGuid::Create());
+    state->StartMutation();
+    state->ExecutionSpec->Layout->CreatePartition(partition);
+    state->ExecutionSpec->Layout->CreateJob(job);
+    state->CommitMutation();
+    Prepare();
+    EXPECT_CALL(*YTConnector, GetLeadershipPublishTime())
+        .WillRepeatedly(Return(TInstant::Zero()));
+    EXPECT_CALL(*Transaction, GetId())
+        .WillRepeatedly(Return(TGuid::Create()));
+    EXPECT_CALL(*Transaction, SubscribeAborted(_))
+        .Times(AnyNumber());
+    EXPECT_CALL(*Transaction, Abort(_))
+        .WillRepeatedly(Return(OKFuture));
+
+    const auto failedAt = NewPromise<TSystemTimestamp>();
+    const auto retry = NewPromise<void>();
+    const auto firstCandidate = ::testing::Truly([] (const TFlowStatePtr& candidate) {
+        return candidate->Progress && candidate->Progress->InputSystemWatermark == TSystemTimestamp(100);
+    });
+    EXPECT_CALL(*PersistedStateManager, PersistFlowState(firstCandidate, _))
+        .WillOnce([failedAt, retry] (const TFlowStatePtr& candidate, const TPipelineImportantVersionsPtr&) {
+            failedAt.Set(candidate->CurrentTimestamp);
+            WaitFor(retry.ToFuture())
+                .ThrowOnError();
+            THROW_ERROR_EXCEPTION(NFlow::EErrorCode::SpecVersionMismatch, "Injected persistence failure");
+        });
+
+    const auto advanced = NewPromise<void>();
+    EXPECT_CALL(*PersistedStateManager, AdvanceInputMessagesWatermark(_))
+        .WillRepeatedly([local, advanced] (TSystemTimestamp watermark) {
+            EXPECT_EQ(watermark, TSystemTimestamp(200));
+            auto guard = Guard(local->Lock);
+            const auto& persisted = local->FlowView->State->Progress;
+            ASSERT_TRUE(persisted);
+            EXPECT_EQ(persisted->InputSystemWatermark, watermark);
+            advanced.TrySet();
+        });
+
+    ExecuteViaControlQueue([&] {
+        StartLeadingAndWaitReady();
+        auto stop = Finally([&] {
+            retry.TrySet();
+            StopLeading();
+        });
+
+        auto view = [&] {
+            return Controller->GetFlowViewKeeper()->GetFlowView();
+        };
+        ASSERT_TRUE(WaitForCondition([&] {
+            return view()->EphemeralState->TraverseUncoveredComputations.contains(partition->ComputationId);
+        }));
+        const auto epoch = view()->State->ExecutionSpec->GetEpoch();
+        auto report = New<TJobStatus>();
+        ToProto(report->mutable_job_id(), job->JobId);
+        report->set_epoch(epoch);
+        for (const auto& streamId : {TStreamId("source"), TStreamId("output")}) {
+            GetOrCreateJobStream(report->mutable_stream_reports(), streamId.Underlying()).mutable_inflight_metrics();
+        }
+        auto heartbeat = [&] {
+            report->set_update_time(TInstant::Now().MicroSeconds());
+            Controller->RegisterJobStatus(job->JobId, New<TJobStatus>(*report));
+        };
+        heartbeat();
+        ASSERT_TRUE(WaitForCondition([&] {
+            return !view()->EphemeralState->TraverseUncoveredComputations.contains(partition->ComputationId);
+        }));
+
+        // Date both commits after the controller first observed the source partition.
+        const auto coveredAt = view()->State->CurrentTimestamp;
+        ASSERT_TRUE(WaitForCondition([&] {
+            return view()->State->CurrentTimestamp > coveredAt;
+        }));
+        auto setCommit = [&] (TSystemTimestamp time, TSystemTimestamp watermark) {
+            auto point = New<TInflightPoint>();
+            point->Epoch = epoch;
+            point->CommitTimestamp = NTransactionClient::TimestampFromUnixTime(time.Underlying());
+            auto* streams = report->mutable_stream_reports();
+            for (int index = 0; index < streams->ids_size(); ++index) {
+                point->Bounds[TStreamId(streams->ids(index))].MinSystemTimestamp = watermark;
+                streams->mutable_values(index)->set_system_watermark(watermark.Underlying());
+            }
+            return point;
+        };
+        SetInflightHistory(report.Get(), std::array{setCommit(view()->State->CurrentTimestamp, TSystemTimestamp(100))});
+        heartbeat();
+        ASSERT_TRUE(WaitForCondition([&] {
+            return failedAt.IsSet();
+        }));
+        const auto failedTime = WaitFor(failedAt.ToFuture())
+            .ValueOrThrow();
+
+        // The owner cannot identify its current commit while the controller retries persistence.
+        const auto second = setCommit(failedTime, TSystemTimestamp(200));
+        SetInflightHistory(report.Get(), {});
+        heartbeat();
+        retry.Set();
+        ASSERT_TRUE(WaitForCondition([&] {
+            return view()->State->CurrentTimestamp > failedTime;
+        }));
+        EXPECT_EQ(view()->State->Progress->InputSystemWatermark, ZeroSystemTimestamp);
+        EXPECT_FALSE(advanced.IsSet());
+
+        SetInflightHistory(report.Get(), std::array{second});
+        heartbeat();
+        EXPECT_TRUE(WaitForCondition([&] {
+            return advanced.IsSet();
+        }));
+    });
+}
+
 TEST_F(TControllerTest, KeyCountLatestStatusSurvivesPersistenceRetry)
 {
     ControllerConfig->WarmUpTime = TDuration::Zero();
@@ -819,7 +1393,8 @@ TEST_F(TControllerTest, KeyCountLatestStatusSurvivesPersistenceRetry)
         .WillRepeatedly([local, failNext, failed, retry] (const TFlowStatePtr& flowState, const TPipelineImportantVersionsPtr& expected) {
             if (failNext->exchange(false)) {
                 failed.Set();
-                WaitFor(retry.ToFuture()).ThrowOnError();
+                WaitFor(retry.ToFuture())
+                    .ThrowOnError();
                 THROW_ERROR_EXCEPTION(NFlow::EErrorCode::SpecVersionMismatch, "Injected persistence failure");
             }
             auto guard = Guard(local->Lock);
@@ -850,45 +1425,45 @@ TEST_F(TControllerTest, KeyCountLatestStatusSurvivesPersistenceRetry)
         const auto observedAt = TInstant::Now();
         const THashMap<TKey, TInstant> keys{{MakeKey(17u), observedAt}, {MakeKey(18u), observedAt}};
         auto report = New<TJobStatus>();
-        report->JobId = job->JobId;
-        report->Epoch = 1;
-        report->UpdateTime = observedAt;
-        report->ObservedKeys = THashMap<TKey, TInstant>{{MakeKey(17u), observedAt}};
+        ToProto(report->mutable_job_id(), job->JobId);
+        report->set_epoch(1);
+        report->set_update_time(observedAt.MicroSeconds());
+        ToProto(report->mutable_observed_keys(), THashMap<TKey, TInstant>{{MakeKey(17u), observedAt}});
         Controller->RegisterJobStatus(job->JobId, report);
-        auto heartbeat = CloneYsonStruct(report);
-        heartbeat->UpdateTime += TDuration::MicroSeconds(1);
+        auto heartbeat = New<TJobStatus>(*report);
+        heartbeat->set_update_time(heartbeat->update_time() + 1);
         Controller->RegisterJobStatus(job->JobId, heartbeat);
         auto waitForHeartbeat = [&] {
             return waitFor([&] {
                 auto view = Controller->GetFlowViewKeeper()->GetFlowView();
                 const auto* feedback = view->Feedback->PartitionJobStatuses.FindPtr(partition->PartitionId);
                 return feedback && (*feedback)->CurrentJobStatus &&
-                    (*feedback)->CurrentJobStatus->UpdateTime == heartbeat->UpdateTime &&
-                    (*feedback)->CurrentJobStatus->ObservedKeys == heartbeat->ObservedKeys;
+                    (*feedback)->CurrentJobStatus->update_time() == heartbeat->update_time() &&
+                    (*feedback)->CurrentJobStatus->observed_keys().SerializeAsString() == heartbeat->observed_keys().SerializeAsString();
             });
         };
         ASSERT_TRUE(waitForHeartbeat());
-        heartbeat = CloneYsonStruct(heartbeat);
-        heartbeat->UpdateTime += TDuration::MicroSeconds(1);
+        heartbeat = New<TJobStatus>(*heartbeat);
+        heartbeat->set_update_time(heartbeat->update_time() + 1);
         Controller->RegisterJobStatus(job->JobId, heartbeat);
         ASSERT_TRUE(waitForHeartbeat());
 
         auto stale = New<TJobStatus>();
-        stale->JobId = TJobId(TGuid::Create());
-        stale->ObservedKeys = THashMap<TKey, TInstant>{{MakeKey(99u), observedAt}};
-        Controller->RegisterJobStatus(stale->JobId, stale);
+        ToProto(stale->mutable_job_id(), TJobId(TGuid::Create()));
+        ToProto(stale->mutable_observed_keys(), THashMap<TKey, TInstant>{{MakeKey(99u), observedAt}});
+        Controller->RegisterJobStatus(NYT::FromProto<TJobId>(stale->job_id()), stale);
 
         auto terminal = New<TJobStatus>();
-        terminal->JobId = job->JobId;
-        terminal->IsFinished = true;
-        terminal->Epoch = 1;
-        terminal->UpdateTime = TInstant::Now();
-        terminal->ObservedKeys = keys;
+        ToProto(terminal->mutable_job_id(), job->JobId);
+        terminal->set_is_finished(true);
+        terminal->set_epoch(1);
+        terminal->set_update_time(TInstant::Now().MicroSeconds());
+        ToProto(terminal->mutable_observed_keys(), keys);
         Controller->RegisterJobStatus(job->JobId, terminal);
         ASSERT_TRUE(waitFor([&] {
             auto view = Controller->GetFlowViewKeeper()->GetFlowView();
             const auto* feedback = view->Feedback->PartitionJobStatuses.FindPtr(partition->PartitionId);
-            return feedback && (*feedback)->CurrentJobStatus && (*feedback)->CurrentJobStatus->IsFinished;
+            return feedback && (*feedback)->CurrentJobStatus && (*feedback)->CurrentJobStatus->is_finished();
         }));
         retry.Set();
         ASSERT_TRUE(waitFor([&] {
@@ -904,6 +1479,133 @@ TEST_F(TControllerTest, KeyCountLatestStatusSurvivesPersistenceRetry)
             const auto saved = ConvertTo<NPartitioning::TPartitioningCoordinatorStatePtr>(*value);
             return GetOrCrash(saved->Computations, TComputationId("computation"))->KeyCountPartitioning->ObservedKeys == keys;
         }));
+    });
+}
+
+class TGracefulMoveTest
+    : public TControllerTest
+{
+    void SetUp() override
+    {
+        SetUpController(/*ignoreSingletonsDynamicConfig*/ true);
+    }
+};
+
+TEST_F(TGracefulMoveTest, ResumeSchedulesInNewWorkerGroupAfterInterruptedGracefulMove)
+{
+    ControllerConfig->WarmUpTime = TDuration::Zero();
+    ControllerConfig->SchedulerPeriod = TDuration::MilliSeconds(10);
+    auto spec = New<TPipelineSpec>();
+    auto stream = New<TStreamSpec>();
+    stream->Schema = New<NTableClient::TTableSchema>(std::vector{
+        NTableClient::TColumnSchema("hash", NTableClient::EValueType::Uint64).SetRequired(true),
+    });
+    spec->Streams["output"] = stream;
+    AddStreamProducer(spec, "output");
+    const auto& local = PersistedStateManagerLocalState;
+    local->Spec->TrySetValue(spec, TestStateVersionProvider);
+    local->FlowView->State->ExecutionSpec->PipelineSpec = CloneYsonStruct(local->Spec);
+    constexpr int PartitionCount = 3;
+    SeedPersistedDynamicSpec(Format(R"({
+        target_state=completed;
+        job_manager={
+            async_balancing=%%false;
+            graceful_move=%%true;
+            disable_even_load_gate=%%true;
+            rebalance_sync_period="50ms";
+            rebalance_action_min_time="0ms";
+            rebalance_action_max_time="50ms";
+        };
+        computations={producer={source_streams={source={parameters={partition_count=%v;};};};};};
+    })",
+        PartitionCount));
+    SetPersistedPipelineState(EPipelineState::Working);
+    Prepare();
+
+    auto makeWorker = [] (const std::string& address) {
+        TWorkerInfo worker;
+        worker.RpcAddress = address;
+        worker.IncarnationId = TIncarnationId(TGuid::Create());
+        worker.State = EWorkerState::Registered;
+        return worker;
+    };
+    auto source = makeWorker("source");
+    auto target = makeWorker("target");
+    auto replacement = makeWorker("replacement");
+    replacement.Groups.emplace_back("new-group");
+    auto registerTarget = std::make_shared<std::atomic<bool>>(false);
+    EXPECT_CALL(*WorkerTracker, GetWorkers())
+        .WillRepeatedly([=] {
+            std::vector<TWorkerInfo> workers{source, replacement};
+            if (registerTarget->load()) {
+                workers.push_back(target);
+            }
+            return workers;
+        });
+    EXPECT_CALL(*Transaction, GetId()).WillRepeatedly(Return(TGuid::Create()));
+    auto aborted = std::make_shared<ITransaction::TAbortedHandler>();
+    EXPECT_CALL(*Transaction, SubscribeAborted(_)).WillRepeatedly(SaveArg<0>(aborted.get()));
+    EXPECT_CALL(*Transaction, Abort(_)).WillRepeatedly([aborted] (const TTransactionAbortOptions&) {
+        (*aborted)(TError("Lease aborted"));
+        return OKFuture;
+    });
+
+    ExecuteViaControlQueue([&] {
+        StartLeadingAndWaitReady();
+        auto stop = Finally([&] {
+            StopLeading();
+        });
+        const auto keeper = Controller->GetFlowViewKeeper();
+        ASSERT_TRUE(WaitForCondition([&] {
+            return keeper->GetFlowView()->State->ExecutionSpec->Layout->Jobs.size() == PartitionCount;
+        }));
+        registerTarget->store(true);
+        ASSERT_TRUE(WaitForCondition([&] {
+            const auto view = keeper->GetFlowView();
+            for (const auto& [_, state] : view->EphemeralState->Partitions) {
+                if (state->PendingGracefulRebalanceWorkerAddress == target.RpcAddress) {
+                    return true;
+                }
+            }
+            return false;
+        }));
+
+        WaitFor(ControllerServiceProxy->PausePipeline()->Invoke())
+            .ThrowOnError();
+        ASSERT_TRUE(WaitForCondition([&] {
+            return keeper->GetFlowView()->State->ExecutionSpec->PipelineState->GetValue() == EPipelineState::Paused;
+        }));
+        auto updated = CloneYsonStruct(spec);
+        GetOrCrash(updated->Computations, TComputationId("producer"))->WorkerGroup = TWorkerGroupId("new-group");
+        TSetPipelineSpecsArg update;
+        update.Spec = ConvertToNode(updated);
+        update.AllowSpecUpdateWithoutStop = true;
+        CreateTestFlowExecutor()->SetPipelineSpecs(update);
+        WaitFor(ControllerServiceProxy->StartPipeline()->Invoke())
+            .ThrowOnError();
+
+        auto jobsAssignedToNewGroup = [&] (const TFlowViewPtr& view) {
+            if (!view || view->State->ExecutionSpec->PipelineState->GetValue() != EPipelineState::Working) {
+                return false;
+            }
+            auto& jobs = view->State->ExecutionSpec->Layout->Jobs;
+            for (const auto& [_, job] : jobs) {
+                if (job->WorkerAddress != replacement.RpcAddress) {
+                    return false;
+                }
+            }
+            return jobs.size() == PartitionCount;
+        };
+        ASSERT_TRUE(WaitForCondition([&] {
+            return jobsAssignedToNewGroup(keeper->TryGetFlowView());
+        }));
+        const auto resumedAt = keeper->GetFlowView()->State->CurrentTimestamp;
+        ASSERT_TRUE(WaitForCondition([&] {
+            const auto view = keeper->TryGetFlowView();
+            return jobsAssignedToNewGroup(view) && view->State->CurrentTimestamp > resumedAt;
+        }));
+        auto guard = Guard(local->Lock);
+        EXPECT_EQ(local->RecoveryCount, 1);
     });
 }
 
@@ -970,11 +1672,11 @@ TEST_F(TControllerTest, StaleJobStatusIsIgnoredAfterReassignment)
 
         const auto feedbackUpdateTime = Controller->GetFlowViewKeeper()->GetFlowView()->Feedback->UpdateTime;
         auto staleStatus = New<TJobStatus>();
-        staleStatus->JobId = oldJobId;
-        staleStatus->IsFinished = true;
-        staleStatus->ObservedKeys = THashMap<TKey, TInstant>{{MakeKey(1u), TInstant::Now()}};
-        staleStatus->Epoch = 100;
-        staleStatus->UpdateTime = TInstant::Now();
+        ToProto(staleStatus->mutable_job_id(), oldJobId);
+        staleStatus->set_is_finished(true);
+        ToProto(staleStatus->mutable_observed_keys(), THashMap<TKey, TInstant>{{MakeKey(1u), TInstant::Now()}});
+        staleStatus->set_epoch(100);
+        staleStatus->set_update_time(TInstant::Now().MicroSeconds());
         Controller->RegisterJobStatus(oldJobId, staleStatus);
 
         waitForFeedback([&] {
@@ -1061,7 +1763,7 @@ TEST_F(TControllerTest, WaitPersist)
                     auto setReq = ControllerServiceProxy->SetSpec();
                     setReq->set_expected_version(getRsp->version());
                     // Just random option.
-                    setReq->set_spec(R"({"binary_version"="random_version";})");
+                    setReq->set_spec("{failure_handler={enabled=%true;};}");
                     auto setRsp = WaitFor(setReq->Invoke()).ValueOrThrow();
                     ASSERT_GT(setRsp->version(), getRsp->version());
                     targetVersion = setRsp->version();
@@ -1160,7 +1862,7 @@ TEST_F(TControllerTest, SetSpecFailsWhenFlowCoreTargetMismatches)
 
             auto setReq = ControllerServiceProxy->SetSpec();
             setReq->set_expected_version(getRsp->version());
-            setReq->set_spec(R"({"binary_version"="random_version";})");
+            setReq->set_spec("{failure_handler={enabled=%true;};}");
             auto setResult = WaitFor(setReq->Invoke());
 
             ASSERT_FALSE(setResult.IsOK());
@@ -1231,7 +1933,7 @@ TEST_F(TControllerTest, SetSpecDoesNotRetryOnFlowCoreTargetMismatch)
             GetSyncInvoker());
 
         TSetPipelineSpecsArg arg;
-        arg.Spec = ConvertToNode(TYsonStringBuf(TStringBuf(R"({"binary_version"="random_version";})")));
+        arg.Spec = ConvertToNode(TYsonStringBuf("{failure_handler={enabled=%true;};}"));
 
         // PersistSpecs must never be reached: the pre-check should throw before it.
         EXPECT_CALL(*executorPersistedStateManager, PersistSpecs(_, _, _, _))
@@ -1274,7 +1976,7 @@ TEST_F(TControllerTest, SetSpecOnDesyncedFlowView)
 
         ASSERT_TRUE(Controller->GetFlowViewKeeper()->GetFlowView()->IsSynced());
 
-        constexpr TStringBuf firstSpec = R"({"binary_version"="first_version";})";
+        constexpr TStringBuf firstSpec = "{failure_handler={enabled=%true;};}";
 
         i64 firstVersion = -1;
         {
@@ -1301,7 +2003,7 @@ TEST_F(TControllerTest, SetSpecOnDesyncedFlowView)
             // previous one: the true pipeline state is unknown and may be Working.
             auto setReq = ControllerServiceProxy->SetSpec();
             setReq->set_expected_version(firstVersion);
-            setReq->set_spec(R"({"binary_version"="second_version";})");
+            setReq->set_spec("{failure_handler={enabled=%false;};}");
             auto setResult = WaitFor(setReq->Invoke());
 
             ASSERT_FALSE(setResult.IsOK());
@@ -1314,11 +2016,13 @@ TEST_F(TControllerTest, SetSpecOnDesyncedFlowView)
 
 ////////////////////////////////////////////////////////////////////////////////
 
-TSetPipelineSpecsArg MakeSetPipelineSpecsArg(std::optional<TStringBuf> binaryVersion, std::optional<i64> controllerWaitTimeout)
+TSetPipelineSpecsArg MakeSetPipelineSpecsArg(std::optional<bool> failureHandlerEnabled, std::optional<i64> controllerWaitTimeout)
 {
     TSetPipelineSpecsArg argument;
-    if (binaryVersion) {
-        argument.Spec = ConvertToNode(TYsonStringBuf(Format("{binary_version=%Qv;}", *binaryVersion)));
+    if (failureHandlerEnabled.has_value()) {
+        auto spec = New<TPipelineSpec>();
+        spec->FailureHandler->Enabled = *failureHandlerEnabled;
+        argument.Spec = ConvertToNode(spec);
     }
 
     if (controllerWaitTimeout) {
@@ -1347,6 +2051,7 @@ struct TPipelineStateGateCase
     std::optional<EPipelineState> State;
     bool StaticUpdateAllowed = false;
     bool StaticUpdateAllowedWithForce = false;
+    bool ForcedUpdateRequiresFlowCoreTarget = false;
     bool DynamicOnlyUpdateAllowed = false;
     bool FlowCoreTargetUpdateAllowed = false;
     bool ReadsFlowView = true;
@@ -1390,6 +2095,8 @@ TEST(TPipelineStateGateContractTest, PipelineStateGateContract)
             .Replica = "{version=5;value=stopped;}",
             .FlowView = "{execution_spec={pipeline_state={version=7;value=working;};};}",
             .State = EPipelineState::Working,
+            .StaticUpdateAllowedWithForce = true,
+            .ForcedUpdateRequiresFlowCoreTarget = true,
             .DynamicOnlyUpdateAllowed = true,
         },
         {
@@ -1398,6 +2105,24 @@ TEST(TPipelineStateGateContractTest, PipelineStateGateContract)
             .FlowView = "{execution_spec={pipeline_state={version=3;value=paused;};};}",
             .State = EPipelineState::Paused,
             .StaticUpdateAllowedWithForce = true,
+            .DynamicOnlyUpdateAllowed = true,
+        },
+        {
+            .Name = "Draining",
+            .ImportantVersions = "{pipeline_spec_versions=10;pipeline_state_versions=3;flow_core_target_version=0;}",
+            .FlowView = "{execution_spec={pipeline_state={version=3;value=draining;};};}",
+            .State = EPipelineState::Draining,
+            .StaticUpdateAllowedWithForce = true,
+            .ForcedUpdateRequiresFlowCoreTarget = true,
+            .DynamicOnlyUpdateAllowed = true,
+        },
+        {
+            .Name = "Pausing",
+            .ImportantVersions = "{pipeline_spec_versions=10;pipeline_state_versions=3;flow_core_target_version=0;}",
+            .FlowView = "{execution_spec={pipeline_state={version=3;value=pausing;};};}",
+            .State = EPipelineState::Pausing,
+            .StaticUpdateAllowedWithForce = true,
+            .ForcedUpdateRequiresFlowCoreTarget = true,
             .DynamicOnlyUpdateAllowed = true,
         },
         {
@@ -1482,6 +2207,7 @@ TEST(TPipelineStateGateContractTest, PipelineStateGateContract)
         },
     };
 
+    const auto flowCoreTarget = TFlowCoreTarget("target");
     auto isAllowed = [] (auto&& check) {
         try {
             check();
@@ -1530,17 +2256,22 @@ TEST(TPipelineStateGateContractTest, PipelineStateGateContract)
         EXPECT_TRUE(observed.Synced);
         EXPECT_EQ(
             isAllowed([&] {
-                ValidatePipelineSafeForSpecUpdate(observed, /*staticSpecChanged*/ true, /*force*/ false);
+                ValidatePipelineSafeForSpecUpdate(observed, /*staticSpecChanged*/ true, /*force*/ false, flowCoreTarget);
             }),
             testCase.StaticUpdateAllowed);
         EXPECT_EQ(
             isAllowed([&] {
-                ValidatePipelineSafeForSpecUpdate(observed, /*staticSpecChanged*/ true, /*force*/ true);
+                ValidatePipelineSafeForSpecUpdate(observed, /*staticSpecChanged*/ true, /*force*/ true, flowCoreTarget);
             }),
             testCase.StaticUpdateAllowedWithForce);
         EXPECT_EQ(
             isAllowed([&] {
-                ValidatePipelineSafeForSpecUpdate(observed, /*staticSpecChanged*/ false, /*force*/ false);
+                ValidatePipelineSafeForSpecUpdate(observed, /*staticSpecChanged*/ true, /*force*/ true, TFlowCoreTarget());
+            }),
+            testCase.StaticUpdateAllowedWithForce && !testCase.ForcedUpdateRequiresFlowCoreTarget);
+        EXPECT_EQ(
+            isAllowed([&] {
+                ValidatePipelineSafeForSpecUpdate(observed, /*staticSpecChanged*/ false, /*force*/ false, flowCoreTarget);
             }),
             testCase.DynamicOnlyUpdateAllowed);
         EXPECT_EQ(
@@ -1573,12 +2304,12 @@ struct TEmbeddedSpecRepairCase
 // Only embedded specs that fail to parse are replaced; validation errors are reported by the controller.
 TEST(TRepairEmbeddedPipelineSpecsTest, RepairEmbeddedPipelineSpecsContract)
 {
-    const std::string validSpec = "{version=5;value={binary_version=embedded;};}";
+    const std::string validSpec = "{version=5;value={failure_handler={enabled=%false;};};}";
     const std::string unparsableSpec = "{version=5;value={computations=legacy_invalid;};}";
     const std::string invalidSpec = Format("{version=5;value=%v;}", InvalidPipelineSpecValue);
     const std::string validDynamicSpec = "{version=5;value={};}";
     const std::string unparsableDynamicSpec = "{version=5;value={computations=legacy_invalid;};}";
-    const std::string canonicalSpec = "{version=7;value={binary_version=canonical;};}";
+    const std::string canonicalSpec = "{version=7;value={failure_handler={enabled=%true;};};}";
     const std::string canonicalDynamicSpec = "{version=7;value={controller_connector={controller_wait_timeout=1234;};};}";
 
     const std::vector<TEmbeddedSpecRepairCase> cases = {
@@ -1643,7 +2374,7 @@ TEST(TRepairEmbeddedPipelineSpecsTest, RepairEmbeddedPipelineSpecsContract)
             .Name = "CanonicalSpecNotNewerThanUnparsable",
             .EmbeddedSpec = unparsableSpec,
             .EmbeddedDynamicSpec = validDynamicSpec,
-            .CanonicalSpec = "{version=5;value={binary_version=canonical;};}",
+            .CanonicalSpec = "{version=5;value={failure_handler={enabled=%true;};};}",
             .Throws = true,
         },
         {
@@ -1726,7 +2457,7 @@ TEST_F(TControllerTest, PipelineStateCommandsWithoutFlowView)
     ControllerConfig->SchedulerPeriod = TDuration::MilliSeconds(10);
 
     const auto& state = PersistedStateManagerLocalState;
-    SeedPersistedSpec("{binary_version=legacy;}");
+    SeedPersistedSpec("{failure_handler={enabled=%true;};}");
     state->FlowCoreTarget->TrySetValue(TFlowCoreTarget(std::string("legacy_target")), TestStateVersionProvider);
     SetPersistedPipelineState(EPipelineState::Stopped);
     // The canonical spec row cannot be parsed by this controller.
@@ -1761,12 +2492,12 @@ TEST_F(TControllerTest, PipelineStateCommandsWithoutFlowView)
             EXPECT_EQ(state->FlowCoreTarget->GetValue(), TFlowCoreTarget());
         }
 
-        auto specsResult = executor->SetPipelineSpecs(MakeSetPipelineSpecsArg("repaired", 1234));
+        auto specsResult = executor->SetPipelineSpecs(MakeSetPipelineSpecsArg(false, 1234));
         {
             auto guard = Guard(state->Lock);
             EXPECT_GT(state->Spec->GetVersion(), legacySpecVersion);
             EXPECT_EQ(state->Spec->GetVersion(), specsResult.SpecVersion);
-            EXPECT_EQ(state->Spec->GetValue()->BinaryVersion, "repaired");
+            EXPECT_FALSE(state->Spec->GetValue()->FailureHandler->Enabled);
             EXPECT_EQ(state->DynamicSpec->GetVersion(), specsResult.DynamicSpecVersion);
         }
 
@@ -1786,7 +2517,7 @@ TEST_F(TControllerTest, SetTargetPipelineStateWithoutFlowView)
 {
     ControllerConfig->SchedulerPeriod = TDuration::MilliSeconds(10);
 
-    SeedPersistedSpec("{binary_version=legacy;}");
+    SeedPersistedSpec("{failure_handler={enabled=%true;};}");
     SetPersistedPipelineState(EPipelineState::Stopped);
 
     Prepare();
@@ -1823,7 +2554,7 @@ TEST_F(TControllerTest, SetPipelineSpecsRejectsUnparsableRequestedSpec)
 {
     ControllerConfig->SchedulerPeriod = TDuration::MilliSeconds(10);
 
-    SeedPersistedSpec("{binary_version=legacy;}");
+    SeedPersistedSpec("{failure_handler={enabled=%true;};}");
     SetPersistedPipelineState(EPipelineState::Stopped);
 
     Prepare();
@@ -1849,7 +2580,7 @@ TEST_F(TControllerTest, SetPipelineSpecsRejectsUnparsableRequestedSpec)
         EXPECT_ANY_THROW(executor->SetPipelineSpecs(argument));
         EXPECT_EQ(getVersions(), versions);
         auto guard = Guard(state->Lock);
-        EXPECT_EQ(state->Spec->GetValue()->BinaryVersion, "legacy");
+        EXPECT_TRUE(state->Spec->GetValue()->FailureHandler->Enabled);
     });
 }
 
@@ -1859,7 +2590,7 @@ TEST_F(TControllerTest, BrokenSpecsCanBeViewedWithoutFlowView)
 {
     ControllerConfig->SchedulerPeriod = TDuration::MilliSeconds(10);
 
-    SeedPersistedSpec("{binary_version=legacy;}");
+    SeedPersistedSpec("{failure_handler={enabled=%true;};}");
     SeedPersistedDynamicSpec("{target_state=stopped;}");
     SetPersistedPipelineState(EPipelineState::Stopped);
 
@@ -1959,7 +2690,23 @@ TEST_F(TControllerTest, BrokenSpecsCanBeViewedWithoutFlowView)
             auto blame = effective->GetChildOrThrow("blame")->AsMap()->GetChildOrThrow("/controller_connector")->AsMap();
             EXPECT_EQ(blame->GetChildValueOrThrow<TVersion>("patch_id"), patch->Version);
             auto patches = ConvertTo<IMapNodePtr>(ExecuteCommand(executor, "get-pipeline-dynamic-spec-patches", "{}"));
-            EXPECT_TRUE(AreNodesEqual(patches->GetChildOrThrow("patches"), ConvertToNode(std::vector{patch})));
+            auto expectedPatch = ConvertToNode(patch)->AsMap();
+            expectedPatch->AddChild("zero_diff", ConvertToNode(false));
+            EXPECT_TRUE(AreNodesEqual(patches->GetChildOrThrow("patches"), ConvertToNode(std::vector{expectedPatch})));
+        }
+
+        {
+            auto guard = Guard(state->Lock);
+            state->DynamicSpecNode->AsMap()->RemoveChild("value");
+        }
+        {
+            SCOPED_TRACE("Patches remain readable when the base value is omitted");
+            auto patches = ConvertTo<IMapNodePtr>(ExecuteCommand(executor, "get-pipeline-dynamic-spec-patches", "{}"));
+            EXPECT_EQ(patches->GetChildValueOrThrow<TVersion>("version"), rawVersion);
+            auto entries = patches->GetChildOrThrow("patches")->AsList();
+            ASSERT_EQ(entries->GetChildCount(), 1);
+            EXPECT_EQ(entries->GetChildOrThrow(0)->AsMap()->GetChildValueOrThrow<TVersion>("patch_id"), patch->Version);
+            EXPECT_FALSE(entries->GetChildOrThrow(0)->AsMap()->GetChildValueOrThrow<bool>("zero_diff"));
         }
 
         // The status-only description carries the recovery error; the full one needs the FlowView.
@@ -1974,6 +2721,176 @@ TEST_F(TControllerTest, BrokenSpecsCanBeViewedWithoutFlowView)
 }
 
 ////////////////////////////////////////////////////////////////////////////////
+
+TEST_F(TControllerTest, DynamicSpecAdvancesEpochPastNewerStateAndSurvivesRecovery)
+{
+    ControllerConfig->WarmUpTime = TDuration::Zero();
+    ControllerConfig->SchedulerPeriod = TDuration::MilliSeconds(10);
+    SeedPersistedSpec("{failure_handler={enabled=%true;};}");
+    const auto& state = PersistedStateManagerLocalState;
+    const auto previous = state->FlowView->State->ExecutionSpec;
+    previous->ExtendedPipelineSpec->TrySetValue(BuildExtendedPipelineSpec(state->Spec->GetValue()), TestStateVersionProvider);
+    SeedPersistedDynamicSpec("{target_state=stopped;}");
+    ASSERT_TRUE(state->DynamicSpec->TrySetValue(
+        ConvertTo<TDynamicPipelineSpecPtr>(TYsonStringBuf("{target_state=stopped;message_distributor={offer_recalculation_period_multiplier=7;};}")),
+        TestStateVersionProvider));
+    SetPersistedPipelineState(EPipelineState::Stopped);
+    const auto dynamicVersion = state->DynamicSpec->GetVersion();
+    ASSERT_LT(previous->DynamicPipelineSpec->GetVersion(), dynamicVersion);
+    ASSERT_LT(dynamicVersion, previous->PipelineState->GetVersion());
+    Prepare();
+
+    EXPECT_CALL(*YTConnector, GetLeadershipEpoch())
+        .WillOnce(Return(1))
+        .WillOnce(Return(2));
+    auto expectRecovery = [&] (ui64 epoch) {
+        auto recovered = NewPromise<void>();
+        EXPECT_CALL(*YTConnector, OnLeaderRecoveryFinished(epoch))
+            .WillRepeatedly([recovered] (ui64) {
+                recovered.TrySet();
+            });
+        return recovered.ToFuture();
+    };
+    auto firstRecovery = expectRecovery(1);
+    auto secondRecovery = expectRecovery(2);
+
+    ExecuteViaControlQueue([&] {
+        auto runLeader = [&] (const TFuture<void>& recovery) {
+            StartLeading();
+            auto stopLeading = Finally([&] {
+                StopLeading();
+            });
+            WaitFor(recovery.WithTimeout(TDuration::Seconds(30)))
+                .ThrowOnError();
+            return Controller->GetFlowViewKeeper()->GetFlowView()->State->ExecutionSpec;
+        };
+
+        auto applied = runLeader(firstRecovery);
+        EXPECT_EQ(applied->DynamicPipelineSpec->GetVersion(), dynamicVersion);
+        EXPECT_EQ(applied->PipelineState->GetVersion(), previous->PipelineState->GetVersion());
+        EXPECT_EQ(applied->Layout->GetVersion(), previous->Layout->GetVersion());
+        EXPECT_GT(applied->GetEpoch(), previous->GetEpoch());
+
+        auto recovered = runLeader(secondRecovery);
+        EXPECT_EQ(recovered->GetEpoch(), applied->GetEpoch());
+    });
+}
+
+TEST_F(TControllerTest, DynamicSpecPatchZeroDiffIsRefreshedOnRecovery)
+{
+    ControllerConfig->WarmUpTime = TDuration::Zero();
+    ControllerConfig->SchedulerPeriod = TDuration::MilliSeconds(10);
+    SeedPersistedDynamicSpec("{target_state=stopped;x=1;}");
+    SetPersistedPipelineState(EPipelineState::Stopped);
+    const auto& state = PersistedStateManagerLocalState;
+    for (int value : {1, 2}) {
+        TDynamicSpecPatchRequest request{
+            .Operation = EDynamicSpecPatchAction::Set,
+            .Path = "/x",
+            .Value = ConvertToNode(value),
+            .Comment = "Keep this value",
+            .ExpectedVersion = state->DynamicSpec->GetVersion(),
+        };
+        state->DynamicSpec = ApplyDynamicSpecPatch(state->DynamicSpec, request, TestStateVersionProvider);
+    }
+    auto original = CloneYsonStruct(state->DynamicSpec);
+    state->DynamicSpec->Patches[0]->ZeroDiff.reset();
+    state->DynamicSpec->Patches[1]->ZeroDiff = true;
+    const auto originalVersion = state->DynamicSpec->GetVersion();
+    Prepare();
+
+    // A concurrent base update wins the first CAS; recovery must re-read it.
+    EXPECT_CALL(*PersistedStateManager, PersistSpecs(_, _, _, _))
+        .WillOnce([&] (const auto&, const auto&, const auto&, const auto&) {
+            auto guard = Guard(state->Lock);
+            state->DynamicSpec->TrySetValue(
+                ConvertTo<TDynamicPipelineSpecPtr>(TYsonStringBuf("{target_state=stopped;x=2;}")),
+                Controller->GetVersionProvider());
+            THROW_ERROR_EXCEPTION(NFlow::EErrorCode::SpecVersionMismatch, "Injected concurrent base update");
+        })
+        .RetiresOnSaturation();
+
+    ExecuteViaControlQueue([&] {
+        StartLeadingAndWaitReady();
+        auto stopLeading = Finally([&] {
+            StopLeading();
+        });
+        ASSERT_TRUE(WaitForCondition([&] {
+            auto guard = Guard(state->Lock);
+            return state->DynamicSpec->GetVersion() > originalVersion &&
+                state->DynamicSpec->Patches[0]->ZeroDiff == false &&
+                state->DynamicSpec->Patches[1]->ZeroDiff == true;
+        }));
+        auto executor = CreateTestFlowExecutor(RootStatusProfiler);
+        auto response = ConvertToNode(ExecuteCommand(executor, "get-pipeline-dynamic-spec-patches", "{}"));
+        EXPECT_FALSE(ConvertTo<bool>(GetNodeByYPath(response, "/patches/0/zero_diff")));
+        EXPECT_TRUE(ConvertTo<bool>(GetNodeByYPath(response, "/patches/1/zero_diff")));
+        auto guard = Guard(state->Lock);
+        EXPECT_EQ(ConvertTo<int>(GetNodeByYPath(ConvertToNode(state->DynamicSpec->GetBaseSpec()), "/x")), 2);
+        for (int index = 0; index < 2; ++index) {
+            EXPECT_EQ(state->DynamicSpec->Patches[index]->Version, original->Patches[index]->Version);
+            EXPECT_EQ(state->DynamicSpec->Patches[index]->Timestamp, original->Patches[index]->Timestamp);
+            EXPECT_EQ(state->DynamicSpec->Patches[index]->Comment, original->Patches[index]->Comment);
+        }
+    });
+
+    TVersion refreshedVersion;
+    {
+        auto guard = Guard(state->Lock);
+        refreshedVersion = state->DynamicSpec->GetVersion();
+    }
+    EXPECT_CALL(*PersistedStateManager, PersistSpecs(_, _, _, _))
+        .Times(0);
+    auto recovered = NewPromise<void>();
+    EXPECT_CALL(*YTConnector, OnLeaderRecoveryFinished(_))
+        .WillRepeatedly([recovered] (auto) {
+            recovered.TrySet();
+        });
+    ExecuteViaControlQueue([&] {
+        StartLeadingAndWaitReady();
+        auto stopLeading = Finally([&] {
+            StopLeading();
+        });
+        ASSERT_TRUE(WaitForCondition([&] {
+            return recovered.IsSet();
+        }));
+        auto guard = Guard(state->Lock);
+        EXPECT_EQ(state->DynamicSpec->GetVersion(), refreshedVersion);
+    });
+}
+
+TEST_F(TControllerTest, DynamicSpecPatchListingReturnsPersistedFlags)
+{
+    Prepare();
+
+    {
+        auto guard = Guard(PersistedStateManagerLocalState->Lock);
+        PersistedStateManagerLocalState->DynamicSpecNode = ConvertToNode(TYsonStringBuf(R"({
+            version=7;
+            value={controller_connector={controller_wait_timeout=567;};};
+            patches=[
+                {patch_id=1;zero_diff=%true;changes=[{path="/controller_connector/controller_wait_timeout";value=567;}];timestamp="2026-11-26T12:00:00Z";};
+                {patch_id=2;zero_diff=%false;changes=[{path="/controller_connector/controller_wait_timeout";value=568;}];timestamp="2026-11-26T12:01:00Z";};
+                {patch_id=3;zero_diff=%true;changes=[{path="/job_manager";value={};}];timestamp="2026-11-26T12:02:00Z";};
+            ];
+        })"));
+    }
+
+    ExecuteViaControlQueue([&] {
+        StartLeadingWithoutFlowView();
+        auto stopLeading = Finally([&] {
+            StopLeading();
+        });
+        auto executor = CreateTestFlowExecutor(RootStatusProfiler);
+        auto patches = ConvertTo<IMapNodePtr>(ExecuteCommand(executor, "get-pipeline-dynamic-spec-patches", "{}"));
+        EXPECT_EQ(patches->GetChildValueOrThrow<TVersion>("version"), TVersion(7));
+        auto entries = patches->GetChildOrThrow("patches")->AsList();
+        ASSERT_EQ(entries->GetChildCount(), 3);
+        EXPECT_TRUE(entries->GetChildOrThrow(0)->AsMap()->GetChildValueOrThrow<bool>("zero_diff"));
+        EXPECT_FALSE(entries->GetChildOrThrow(1)->AsMap()->GetChildValueOrThrow<bool>("zero_diff"));
+        EXPECT_TRUE(entries->GetChildOrThrow(2)->AsMap()->GetChildValueOrThrow<bool>("zero_diff"));
+    });
+}
 
 TEST_F(TControllerTest, PipelineStateCommandsWithoutFlowViewRejectUnsafeStates)
 {
@@ -1997,7 +2914,7 @@ TEST_F(TControllerTest, PipelineStateCommandsWithoutFlowViewRejectUnsafeStates)
         auto expectRejected = [&] (int attempt) {
             auto versions = getVersions();
             EXPECT_THROW_WITH_SUBSTRING(
-                executor->SetPipelineSpecs(MakeSetPipelineSpecsArg(Format("v%v", attempt), attempt)),
+                executor->SetPipelineSpecs(MakeSetPipelineSpecsArg(true, attempt)),
                 "Cannot modify pipeline spec");
             TSetFlowCoreTargetArg flowCoreTargetArgument;
             flowCoreTargetArgument.FlowCoreTarget = TFlowCoreTarget(Format("target%v", attempt));
@@ -2051,7 +2968,7 @@ TEST_F(TControllerTest, DynamicOnlySpecUpdateReplacesUnparsableDynamicSpec)
     ControllerConfig->SchedulerPeriod = TDuration::MilliSeconds(10);
 
     const auto& state = PersistedStateManagerLocalState;
-    SeedPersistedSpec("{binary_version=legacy;}");
+    SeedPersistedSpec("{failure_handler={enabled=%true;};}");
     SetPersistedPipelineState(EPipelineState::Working);
     // The canonical dynamic spec row cannot be parsed, and its version differs from the typed one.
     auto legacyDynamicSpec = New<TVersionedDynamicPipelineSpec>();
@@ -2089,9 +3006,10 @@ TEST_F(TControllerTest, DynamicOnlySpecUpdateReplacesUnparsableDynamicSpec)
         EXPECT_EQ(state->DynamicSpec->GetVersion(), result.DynamicSpecVersion);
         EXPECT_EQ(state->DynamicSpec->GetBaseSpec()->ControllerConnector->ControllerWaitTimeout, TDuration::MilliSeconds(4321));
         EXPECT_EQ(state->DynamicSpec->GetValue()->ControllerConnector->ControllerWaitTimeout, TDuration::MilliSeconds(7777));
+        patch->ZeroDiff = false;
         EXPECT_TRUE(AreNodesEqual(ConvertToNode(state->DynamicSpec->Patches), ConvertToNode(std::vector{patch})));
         EXPECT_EQ(state->Spec->GetVersion(), specVersion);
-        EXPECT_EQ(state->Spec->GetValue()->BinaryVersion, "legacy");
+        EXPECT_TRUE(state->Spec->GetValue()->FailureHandler->Enabled);
     });
 }
 
@@ -2129,7 +3047,7 @@ TEST_F(TControllerTest, SpecUpdateGateIsTransactional)
         });
 
         EXPECT_THROW_WITH_SUBSTRING(
-            CreateTestFlowExecutor()->SetPipelineSpecs(MakeSetPipelineSpecsArg("new", std::nullopt)),
+            CreateTestFlowExecutor()->SetPipelineSpecs(MakeSetPipelineSpecsArg(true, std::nullopt)),
             "Cannot modify pipeline spec while pipeline is \"working\"");
         EXPECT_EQ(observeCount->load(), 2);
         auto guard = Guard(state->Lock);
@@ -2160,7 +3078,7 @@ TEST_F(TControllerTest, DynamicOnlySpecUpdateOnWorkingPipeline)
         const auto dynamicSpecVersion = state->DynamicSpec->GetVersion();
         // A request that also changes the static spec is rejected as a whole.
         EXPECT_THROW_WITH_SUBSTRING(
-            executor->SetPipelineSpecs(MakeSetPipelineSpecsArg("new", 1234)),
+            executor->SetPipelineSpecs(MakeSetPipelineSpecsArg(true, 1234)),
             "Cannot modify pipeline spec while pipeline is \"working\"");
         {
             auto guard = Guard(state->Lock);
@@ -2211,13 +3129,45 @@ TEST_F(TControllerTest, ValidationOnlySpecErrorPausesPipeline)
 
         TSetPipelineSpecsArg argument;
         argument.Spec = ConvertToNode(TYsonStringBuf("{}"));
-        argument.AllowSpecUpdateOnPause = true;
+        argument.AllowSpecUpdateWithoutStop = true;
         CreateTestFlowExecutor()->SetPipelineSpecs(argument);
 
         EXPECT_TRUE(WaitForCondition([&] {
             return GetPersistedPipelineState() == EPipelineState::Working;
         }));
         EXPECT_FALSE(hasSpecValidationError());
+    });
+}
+
+TEST_F(TControllerTest, PausesRecoveredWindowPipelineWithMissingProducer)
+{
+    ControllerConfig->WarmUpTime = TDuration::Zero();
+    ControllerConfig->SchedulerPeriod = TDuration::MilliSeconds(10);
+    SeedPersistedSpec(R"({
+        experimental_progress_mode = inflight_windows;
+        computations = {consumer = {
+            computation_class_name = "NYT::NFlow::TSwiftPassthroughComputation";
+            input_stream_ids = [input];
+            output_stream_ids = [output];
+            streams_dependency = {output = [input];};
+        };};
+        streams = {input = {schema = [];}; output = {schema = [];};};
+    })");
+    SeedPersistedDynamicSpec("{target_state=working;}");
+    SetPersistedPipelineState(EPipelineState::Working);
+    Prepare();
+
+    ExecuteViaControlQueue([&] {
+        StartLeadingAndWaitReady();
+        auto stop = Finally([&] {
+            StopLeading();
+        });
+        ASSERT_TRUE(WaitForCondition([&] {
+            return GetPersistedPipelineState() == EPipelineState::Paused;
+        }));
+        const auto errors = RootStatusProfiler->GetStatus().Errors;
+        ASSERT_TRUE(errors.contains("/spec_validation"));
+        EXPECT_THAT(ToString(GetOrCrash(errors, "/spec_validation")), ::testing::HasSubstr("does not have producer"));
     });
 }
 
@@ -2492,11 +3442,9 @@ INSTANTIATE_TEST_SUITE_P(
 
 ////////////////////////////////////////////////////////////////////////////////
 
-TEST_F(TControllerTest, WorkerIncarnationsJobsSurviveLateWorkerRegistration)
+//! Persists a Working pipeline running a passthrough computation "computation" and returns its spec.
+TPipelineSpecPtr SeedWorkingPassthroughPipeline(const TIntrusivePtr<TPersistedStateManagerLocalState>& state)
 {
-    ControllerConfig->WarmUpTime = TDuration::Zero();
-    ControllerConfig->SchedulerPeriod = TDuration::MilliSeconds(10);
-
     auto schema = New<NTableClient::TTableSchema>(std::vector<NTableClient::TColumnSchema>{
         NTableClient::TColumnSchema("hash", NTableClient::EValueType::Uint64).SetRequired(true)});
     auto spec = New<TPipelineSpec>();
@@ -2519,7 +3467,6 @@ TEST_F(TControllerTest, WorkerIncarnationsJobsSurviveLateWorkerRegistration)
     dynamicSpec->Computations["computation"] = New<TDynamicComputationSpec>();
 
     auto versionProvider = New<TFakeVersionProvider>(/*unixTime*/ 1);
-    const auto& state = PersistedStateManagerLocalState;
     state->FlowView->State->AttachToControl(state->PersistedMasterControl);
     state->PersistedMasterControl->Recover();
     state->Spec->TrySetValue(spec, versionProvider);
@@ -2533,6 +3480,37 @@ TEST_F(TControllerTest, WorkerIncarnationsJobsSurviveLateWorkerRegistration)
         EPipelineState::Working,
         versionProvider);
 
+    return spec;
+}
+
+//! Adds an executing partition of "computation" with a job on |worker| to the mutated |state|.
+TJobPtr CreateExecutingJob(const TFlowStatePtr& state, const TWorkerInfo& worker, TLeaseId leaseId = NullLeaseId)
+{
+    auto partition = New<TPartition>();
+    partition->PartitionId = TPartitionId(TGuid::Create());
+    partition->ComputationId = TComputationId("computation");
+    partition->State = EPartitionState::Executing;
+    partition->StateTimestamp = TInstant::Now();
+    state->ExecutionSpec->Layout->CreatePartition(partition);
+
+    auto job = New<TJob>();
+    job->JobId = TJobId(TGuid::Create());
+    job->PartitionId = partition->PartitionId;
+    job->WorkerAddress = worker.RpcAddress;
+    job->WorkerIncarnationId = worker.IncarnationId;
+    job->LeaseId = leaseId;
+    state->ExecutionSpec->Layout->CreateJob(job);
+    return job;
+}
+
+TEST_F(TControllerTest, WorkerIncarnationsJobsSurviveLateWorkerRegistration)
+{
+    ControllerConfig->WarmUpTime = TDuration::Zero();
+    ControllerConfig->SchedulerPeriod = TDuration::MilliSeconds(10);
+
+    const auto& state = PersistedStateManagerLocalState;
+    SeedWorkingPassthroughPipeline(state);
+
     TWorkerInfo earlyWorker;
     earlyWorker.RpcAddress = "early-worker.net:81";
     earlyWorker.State = EWorkerState::Registered;
@@ -2543,25 +3521,9 @@ TEST_F(TControllerTest, WorkerIncarnationsJobsSurviveLateWorkerRegistration)
     lateWorker.State = EWorkerState::Registered;
     lateWorker.IncarnationId = TIncarnationId(TGuid::Create());
 
-    auto createJob = [&] (const TWorkerInfo& worker) {
-        auto partition = New<TPartition>();
-        partition->PartitionId = TPartitionId(TGuid::Create());
-        partition->ComputationId = TComputationId("computation");
-        partition->State = EPartitionState::Executing;
-        partition->StateTimestamp = TInstant::Now();
-        state->FlowView->State->ExecutionSpec->Layout->CreatePartition(partition);
-
-        auto job = New<TJob>();
-        job->JobId = TJobId(TGuid::Create());
-        job->PartitionId = partition->PartitionId;
-        job->WorkerAddress = worker.RpcAddress;
-        job->WorkerIncarnationId = worker.IncarnationId;
-        state->FlowView->State->ExecutionSpec->Layout->CreateJob(job);
-        return job->JobId;
-    };
     state->FlowView->State->StartMutation();
-    const auto earlyJobId = createJob(earlyWorker);
-    const auto lateJobId = createJob(lateWorker);
+    const auto earlyJobId = CreateExecutingJob(state->FlowView->State, earlyWorker)->JobId;
+    const auto lateJobId = CreateExecutingJob(state->FlowView->State, lateWorker)->JobId;
     state->FlowView->State->CommitMutation();
 
     Prepare();
@@ -2636,6 +3598,219 @@ TEST_F(TControllerTest, WorkerIncarnationsJobsSurviveLateWorkerRegistration)
 
 ////////////////////////////////////////////////////////////////////////////////
 
+//! A working passthrough pipeline with one job on a registered worker, under a controller whose
+//! version matches the FlowCoreTarget, as a forced update of a working pipeline requires.
+class TForcedSpecUpdateTest
+    : public TControllerTest
+{
+protected:
+    TPipelineSpecPtr Spec;
+    TWorkerInfo Worker;
+    TJobPtr Job;
+
+    void PrepareWorkingPipeline()
+    {
+        ControllerConfig->WarmUpTime = TDuration::Zero();
+        ControllerConfig->SchedulerPeriod = TDuration::MilliSeconds(10);
+
+        const auto& state = PersistedStateManagerLocalState;
+        Spec = SeedWorkingPassthroughPipeline(state);
+        const std::string flowCoreVersion = "flow-core";
+        Controller->GetNodeInfo()->FlowCoreVersion = flowCoreVersion;
+        state->FlowCoreTarget->TrySetValue(TFlowCoreTarget(flowCoreVersion), New<TFakeVersionProvider>(/*unixTime*/ 1));
+
+        Worker.RpcAddress = "worker.net:81";
+        Worker.State = EWorkerState::Registered;
+        Worker.FlowCoreVersion = flowCoreVersion;
+        Worker.IncarnationId = TIncarnationId(TGuid::Create());
+
+        state->FlowView->State->StartMutation();
+        Job = CreateExecutingJob(state->FlowView->State, Worker);
+        state->FlowView->State->CommitMutation();
+
+        Prepare();
+
+        // The warm-up holds job management off while the job exists, so only the spec update can
+        // drop it.
+        EXPECT_CALL(*YTConnector, GetLeadershipPublishTime())
+            .WillRepeatedly(Return(TInstant::Zero()));
+        EXPECT_CALL(*WorkerTracker, GetWorkers())
+            .WillRepeatedly(Return(std::vector<TWorkerInfo>{Worker}));
+        EXPECT_CALL(*Transaction, GetId())
+            .WillRepeatedly(Return(TGuid::Create()));
+        // An aborted lease reports itself through the handler, as a real one does.
+        auto abortedHandler = std::make_shared<NApi::ITransaction::TAbortedHandler>();
+        EXPECT_CALL(*Transaction, SubscribeAborted(_))
+            .WillRepeatedly(SaveArg<0>(abortedHandler.get()));
+        EXPECT_CALL(*Transaction, Abort(_))
+            .WillRepeatedly([abortedHandler] (const NApi::TTransactionAbortOptions& /*options*/) {
+                (*abortedHandler)(TError("Lease aborted"));
+                return OKFuture;
+            });
+    }
+
+    //! The keeper's view holds the job layout; the persisted mock copy drops it.
+    TFlowViewPtr GetCurrentFlowView() const
+    {
+        return Controller->GetFlowViewKeeper()->GetFlowView();
+    }
+
+    //! Waits until iterations with the registered worker have committed.
+    bool WaitForWorker() const
+    {
+        return WaitForCondition([&] {
+            return GetCurrentFlowView()->State->Workers.contains(Worker.RpcAddress);
+        });
+    }
+};
+
+TEST_F(TForcedSpecUpdateTest, UpdateOfWorkingPipelineStopsJobs)
+{
+    PrepareWorkingPipeline();
+
+    ExecuteViaControlQueue([&] {
+        StartLeadingAndWaitReady();
+        auto stopLeading = Finally([&] {
+            StopLeading();
+        });
+
+        ASSERT_TRUE(WaitForWorker());
+        {
+            auto flowView = GetCurrentFlowView();
+            ASSERT_TRUE(flowView->State->ExecutionSpec->Layout->Jobs.contains(Job->JobId));
+            ASSERT_EQ(flowView->State->ExecutionSpec->PipelineState->GetValue(), EPipelineState::Working);
+        }
+
+        // The new spec no longer has the computation of the running job.
+        auto newSpec = CloneYsonStruct(Spec);
+        newSpec->FailureHandler->Enabled = !Spec->FailureHandler->Enabled;
+        newSpec->Computations.erase("computation");
+        newSpec->Streams.erase("output_stream");
+        TSetPipelineSpecsArg argument;
+        argument.Spec = ConvertToNode(newSpec);
+
+        // Without force, a running pipeline keeps its spec.
+        EXPECT_THROW_WITH_SUBSTRING(
+            CreateTestFlowExecutor()->SetPipelineSpecs(argument),
+            "Cannot modify pipeline spec while pipeline is \"working\"");
+
+        argument.AllowSpecUpdateWithoutStop = true;
+        auto result = CreateTestFlowExecutor()->SetPipelineSpecs(argument);
+
+        ASSERT_TRUE(WaitForCondition([&] {
+            return GetCurrentFlowView()->State->ExecutionSpec->PipelineSpec->GetVersion() == result.SpecVersion;
+        }));
+        auto flowView = GetCurrentFlowView();
+        const auto& executionSpec = flowView->State->ExecutionSpec;
+        EXPECT_EQ(executionSpec->PipelineSpec->GetValue()->FailureHandler->Enabled, newSpec->FailureHandler->Enabled);
+        EXPECT_FALSE(executionSpec->Layout->Jobs.contains(Job->JobId));
+        EXPECT_EQ(executionSpec->PipelineState->GetValue(), EPipelineState::Working);
+    });
+}
+
+TEST_F(TForcedSpecUpdateTest, CompatibleUpdateRestartsJobs)
+{
+    PrepareWorkingPipeline();
+
+    ExecuteViaControlQueue([&] {
+        StartLeadingAndWaitReady();
+        auto stopLeading = Finally([&] {
+            StopLeading();
+        });
+
+        ASSERT_TRUE(WaitForWorker());
+
+        // The computation stays, so the partition must get a new job under the new spec.
+        auto newSpec = CloneYsonStruct(Spec);
+        newSpec->FailureHandler->Enabled = !Spec->FailureHandler->Enabled;
+        TSetPipelineSpecsArg argument;
+        argument.Spec = ConvertToNode(newSpec);
+        argument.AllowSpecUpdateWithoutStop = true;
+        auto result = CreateTestFlowExecutor()->SetPipelineSpecs(argument);
+
+        ASSERT_TRUE(WaitForCondition([&] {
+            auto flowView = GetCurrentFlowView();
+            const auto& executionSpec = flowView->State->ExecutionSpec;
+            const auto& partition = GetOrCrash(executionSpec->Layout->Partitions, Job->PartitionId);
+            return executionSpec->PipelineSpec->GetVersion() == result.SpecVersion &&
+                partition->CurrentJobId &&
+                *partition->CurrentJobId != Job->JobId;
+        }));
+        auto flowView = GetCurrentFlowView();
+        EXPECT_FALSE(flowView->State->ExecutionSpec->Layout->Jobs.contains(Job->JobId));
+        EXPECT_EQ(flowView->State->ExecutionSpec->PipelineState->GetValue(), EPipelineState::Working);
+    });
+}
+
+TEST_F(TControllerTest, PendingForcedSpecUpdateRevokesUnattachedJobLease)
+{
+    ControllerConfig->WarmUpTime = TDuration::Zero();
+    ControllerConfig->SchedulerPeriod = TDuration::MilliSeconds(10);
+
+    const auto& state = PersistedStateManagerLocalState;
+    auto spec = SeedWorkingPassthroughPipeline(state);
+
+    TWorkerInfo worker;
+    worker.RpcAddress = "worker.net:81";
+    worker.State = EWorkerState::Registered;
+    worker.IncarnationId = TIncarnationId(TGuid::Create());
+
+    // The job holds a lease this leader has not attached yet.
+    const auto leaseId = TLeaseId(TGuid::Create());
+    state->FlowView->State->StartMutation();
+    auto job = CreateExecutingJob(state->FlowView->State, worker, leaseId);
+    state->FlowView->State->CommitMutation();
+
+    // A forced update persisted before this leader took over, so its first iteration applies it.
+    auto newSpec = CloneYsonStruct(spec);
+    newSpec->FailureHandler->Enabled = !spec->FailureHandler->Enabled;
+    state->Spec->TrySetValue(newSpec, New<TFakeVersionProvider>(/*unixTime*/ 2));
+    const auto newSpecVersion = state->Spec->GetVersion();
+
+    Prepare();
+
+    EXPECT_CALL(*YTConnector, GetLeadershipPublishTime())
+        .WillRepeatedly(Return(TInstant::Zero()));
+    EXPECT_CALL(*WorkerTracker, GetWorkers())
+        .WillRepeatedly(Return(std::vector<TWorkerInfo>{worker}));
+    EXPECT_CALL(*Transaction, GetId())
+        .WillRepeatedly(Return(TGuid::Create()));
+    EXPECT_CALL(*Transaction, SubscribeAborted(_))
+        .Times(AnyNumber());
+
+    auto lease = New<StrictMock<NApi::TMockTransaction>>();
+    EXPECT_CALL(*Client, AttachTransaction(leaseId, _))
+        .WillOnce(Return(NApi::ITransactionPtr(lease)));
+    EXPECT_CALL(*lease, GetId())
+        .WillRepeatedly(Return(leaseId));
+    auto abortedHandler = std::make_shared<NApi::ITransaction::TAbortedHandler>();
+    EXPECT_CALL(*lease, SubscribeAborted(_))
+        .WillOnce(SaveArg<0>(abortedHandler.get()));
+    auto leaseAborted = std::make_shared<std::atomic<bool>>(false);
+    EXPECT_CALL(*lease, Abort(_))
+        .WillOnce([abortedHandler, leaseAborted] (const NApi::TTransactionAbortOptions& /*options*/) {
+            leaseAborted->store(true);
+            (*abortedHandler)(TError("Lease aborted"));
+            return OKFuture;
+        });
+
+    ExecuteViaControlQueue([&] {
+        StartLeadingAndWaitReady();
+        auto stopLeading = Finally([&] {
+            StopLeading();
+        });
+
+        ASSERT_TRUE(WaitForCondition([&] {
+            return Controller->GetFlowViewKeeper()->GetFlowView()->State->ExecutionSpec->PipelineSpec->GetVersion() == newSpecVersion;
+        }));
+        auto flowView = Controller->GetFlowViewKeeper()->GetFlowView();
+        EXPECT_FALSE(flowView->State->ExecutionSpec->Layout->Jobs.contains(job->JobId));
+        EXPECT_TRUE(leaseAborted->load());
+    });
+}
+
+////////////////////////////////////////////////////////////////////////////////
+
 TEST(TWorkerTrackerServiceTest, HeartbeatDeliversDynamicSpecsOfLateWorkerJobs)
 {
     using NYT::FromProto;
@@ -2674,7 +3849,9 @@ TEST(TWorkerTrackerServiceTest, HeartbeatDeliversDynamicSpecsOfLateWorkerJobs)
 
         ephemeralState->WorkerIncarnationsJobs[worker->IncarnationId].insert(job->JobId);
         const auto& dynamicPartitionSpec = ephemeralState->GetPartitionState(partition->PartitionId)->DynamicPartitionSpec;
+        dynamicPartitionSpec->BlockedOutputStreams.insert(TStreamId("output"));
         dynamicPartitionSpec->FinishAfterCurrentEpoch = worker == lateWorker;
+        dynamicPartitionSpec->AvailabilityGroupUnavailable = worker == lateWorker;
         dynamicPartitionSpec->ComputationPartitionSpec = GetEphemeralNodeFactory()->CreateMap();
         dynamicPartitionSpec->ComputationPartitionSpec->AddChild("worker_address", ConvertToNode(worker->RpcAddress));
         return job->JobId;
@@ -2690,15 +3867,14 @@ TEST(TWorkerTrackerServiceTest, HeartbeatDeliversDynamicSpecsOfLateWorkerJobs)
     auto controller = New<StrictMock<TMockController>>();
     EXPECT_CALL(*controller, GetFlowViewKeeper())
         .WillRepeatedly(Return(flowViewKeeper));
-    EXPECT_CALL(*controller, RegisterWorkerStatus(_, _))
-        .Times(AnyNumber());
+    EXPECT_CALL(*controller, RegisterWorkerStatus(TStringBuf(lateWorker->RpcAddress), _)).Times(1);
+    EXPECT_CALL(*controller, RegisterJobStatus(lateJobId, _)).Times(1);
 
-    TWorkerInfo lateWorkerInfo;
-    static_cast<TNodeInfoBase&>(lateWorkerInfo) = static_cast<const TNodeInfoBase&>(*lateWorker);
-    lateWorkerInfo.State = EWorkerState::Registered;
-    auto workerTracker = New<StrictMock<TMockWorkerTracker>>();
-    EXPECT_CALL(*workerTracker, HandleWorkerHeartbeat(lateWorker->RpcAddress, _, _))
-        .WillOnce(Return(lateWorkerInfo));
+    auto controlQueue = CreateEnumIndexedFairShareActionQueue<EControlQueue>("HeartbeatTracker");
+    auto connector = New<StrictMock<TMockYTConnector>>();
+    EXPECT_CALL(*connector, ValidateLeader()).Times(AnyNumber());
+    auto workerTracker = CreateWorkerTracker(controlQueue, connector, New<TNodeInfo>());
+    const auto connection = workerTracker->RegisterWorker(*lateWorker, {}, {}).ConnectionIncarnationId;
 
     auto authenticator = New<StrictMock<TMockPipelineAuthenticator>>();
     EXPECT_CALL(*authenticator, CreateSelfRpcAuthenticator())
@@ -2717,26 +3893,102 @@ TEST(TWorkerTrackerServiceTest, HeartbeatDeliversDynamicSpecsOfLateWorkerJobs)
     server->Start();
 
     TWorkerTrackerServiceProxy proxy(NRpc::CreateLocalChannel(server));
-    auto request = proxy.Heartbeat();
-    request->set_worker_rpc_address(lateWorker->RpcAddress);
-    ToProto(request->mutable_connection_incarnation_id(), NWorker::TIncarnationId(TGuid::Create()));
-    request->set_heartbeat_seq_no(1);
-    request->set_execution_spec_versions(ToProto(ConvertToYsonString(New<TExecutionSpecVersions>())));
-    request->set_worker_status(ToProto(ConvertToYsonString(New<TWorkerStatus>())));
-    auto response = WaitFor(request->Invoke())
+    auto sendHeartbeat = [&] (NWorker::TIncarnationId incarnation, ui64 seqNo) {
+        auto request = proxy.Heartbeat();
+        request->set_worker_rpc_address(lateWorker->RpcAddress);
+        ToProto(request->mutable_connection_incarnation_id(), incarnation);
+        request->set_heartbeat_seq_no(seqNo);
+        request->set_execution_spec_versions(ToProto(ConvertToYsonString(New<TExecutionSpecVersions>())));
+        request->set_worker_status(ToProto(ConvertToYsonString(New<TWorkerStatus>())));
+        auto* job = request->add_running_jobs();
+        ToProto(job->mutable_job_id(), lateJobId);
+        return WaitFor(request->Invoke());
+    };
+    auto response = sendHeartbeat(connection, 2)
         .ValueOrThrow();
 
     ASSERT_EQ(response->jobs_dynamic_computation_partition_specs_size(), 1);
     const auto& jobSpec = response->jobs_dynamic_computation_partition_specs(0);
     EXPECT_EQ(FromProto<TJobId>(jobSpec.job_id()), lateJobId);
     auto deliveredSpec = ConvertTo<TDynamicPartitionSpecPtr>(TYsonStringBuf(jobSpec.spec()));
+    EXPECT_EQ(deliveredSpec->BlockedOutputStreams, THashSet<TStreamId>{TStreamId("output")});
     EXPECT_TRUE(deliveredSpec->FinishAfterCurrentEpoch);
+    EXPECT_TRUE(deliveredSpec->AvailabilityGroupUnavailable);
     ASSERT_TRUE(deliveredSpec->ComputationPartitionSpec);
     EXPECT_EQ(
         deliveredSpec->ComputationPartitionSpec->GetChildValueOrThrow<std::string>("worker_address"),
         lateWorker->RpcAddress);
 
+    EXPECT_CALL(*controller, RegisterJobStatus(lateJobId, _))
+        .WillOnce([] (const TJobId&, TJobStatusPtr) {
+            THROW_ERROR_EXCEPTION("Cannot collect job statistics");
+        });
+    EXPECT_CALL(*controller, RegisterWorkerStatus(TStringBuf(lateWorker->RpcAddress), _))
+        .WillOnce([] (TStringBuf, TWorkerStatusPtr) {
+            THROW_ERROR_EXCEPTION("Cannot collect worker statistics");
+        });
+    EXPECT_CALL(*controller, EnsureIsLeader()).Times(2);
+    auto degraded = sendHeartbeat(connection, 3)
+        .ValueOrThrow();
+    EXPECT_EQ(degraded->jobs_dynamic_computation_partition_specs_size(), 1);
+
+    EXPECT_THROW_WITH_SUBSTRING(
+        sendHeartbeat(connection, 1)
+            .ThrowOnError(),
+        "Wrong heartbeat seq no");
+    workerTracker->RegisterWorker(*lateWorker, {}, {});
+    EXPECT_THROW_WITH_SUBSTRING(
+        sendHeartbeat(connection, 3)
+            .ThrowOnError(),
+        "Wrong worker connection incarnation id");
+
     YT_UNUSED_FUTURE(server->Stop());
+}
+
+TEST(TWorkerTrackerServiceTest, HeartbeatCloneOwnsItsArena)
+{
+    using NYT::FromProto;
+    using NYT::ToProto;
+
+    TWorkerTrackerServiceProxy proxy(NRpc::CreateNullChannel("worker"));
+    auto request = proxy.Heartbeat();
+    request->set_worker_rpc_address("worker");
+    ToProto(request->mutable_connection_incarnation_id(), TGuid::Create());
+    request->set_heartbeat_seq_no(1);
+
+    auto jobId = TJobId(TGuid::Create());
+    auto status = CreateWorkerJobStatus(request->GetSharedArena());
+    ToProto(status->mutable_job_id(), jobId);
+    GetOrCreateJobStream(status->mutable_stream_reports(), "out").mutable_inflight_metrics();
+    request->AddRunningJob(status);
+    ASSERT_EQ(&request->running_jobs(0), status.get());
+    status.reset();
+    ASSERT_TRUE(request->GetArena());
+    ASSERT_EQ(request->running_jobs(0).stream_reports().ids_size(), 1);
+    EXPECT_EQ(request->running_jobs(0).stream_reports().values(0).GetArena(), request->GetArena());
+
+    auto clone = DynamicPointerCast<TWorkerTrackerServiceProxy::TReqHeartbeat>(request->Clone());
+    ASSERT_TRUE(clone);
+    ASSERT_TRUE(clone->GetArena());
+    EXPECT_NE(clone->GetArena(), request->GetArena());
+    request.Reset();
+
+    ASSERT_EQ(clone->running_jobs_size(), 1);
+    EXPECT_EQ(clone->running_jobs(0).GetArena(), clone->GetArena());
+    TJobStatusPtr decoded;
+    {
+        NProto::TReqHeartbeat received;
+        ASSERT_TRUE(received.ParseFromString(clone->SerializeAsString()));
+        ASSERT_EQ(received.running_jobs_size(), 1);
+        auto& job = *received.mutable_running_jobs(0);
+        ASSERT_EQ(job.stream_reports().ids_size(), 1);
+        ValidateJobStatus(job);
+        const auto* stream = FindJobStream(job.stream_reports(), "out");
+        decoded = New<TJobStatus>(std::move(job));
+        EXPECT_EQ(FindJobStream(decoded->stream_reports(), "out"), stream);
+    }
+    EXPECT_EQ(FromProto<TJobId>(decoded->job_id()), jobId);
+    EXPECT_TRUE(FindJobStream(decoded->stream_reports(), "out"));
 }
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -2871,7 +4123,10 @@ TEST_F(TControllerTest, PausePublishesEmptyResourceLayoutWithoutWorkerAcknowledg
         while (current()->ExecutionSpec->PipelineState->GetValue() != EPipelineState::Paused && TInstant::Now() < deadline) {
             TDelayedExecutor::WaitForDuration(TDuration::MilliSeconds(10));
         }
-        EXPECT_EQ(current()->ExecutionSpec->PipelineState->GetValue(), EPipelineState::Paused);
+
+        auto executionSpec = current()->ExecutionSpec;
+        EXPECT_EQ(executionSpec->PipelineState->GetValue(), EPipelineState::Paused);
+        EXPECT_EQ(executionSpec->ExecutionConfigVersion, executionSpec->PipelineState->GetVersion());
         EXPECT_EQ(current()->ExecutionSpec->Layout->ResourceInstances.size(), 0u);
         EXPECT_EQ(current()->ExecutionSpec->Layout->Jobs.size(), 0u);
         EXPECT_EQ(current()->ExecutionSpec->Layout->WorkerSpecs.size(), 0u);

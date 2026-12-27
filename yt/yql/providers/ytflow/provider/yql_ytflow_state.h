@@ -8,6 +8,7 @@
 #include <util/generic/ptr.h>
 #include <util/generic/string.h>
 
+#include <vector>
 
 namespace NYql {
 
@@ -19,6 +20,9 @@ struct TYtflowState: public TThrRefBase {
 
     TTypeAnnotationContext* Types = nullptr;
     TYtflowConfiguration::TPtr Configuration;
+    std::vector<IYtflowGateway::TPipelineTask> PipelineTasks;
+
+    bool IsResultRun = false;
 };
 
 } // namespace NYql

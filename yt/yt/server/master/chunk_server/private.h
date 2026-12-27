@@ -174,10 +174,7 @@ constexpr TIncumbencyEpoch NullIncumbencyEpoch = 0;
 //! on any medium.
 constexpr TChunkRequisitionIndex EmptyChunkRequisitionIndex = 0;
 
-//! Refers to a requisition specifying default RF on default medium under the
-//! special migration account.
-// NB: After we've migrated to chunk-wise accounting, that account and this
-// index will be removed.
+// COMPAT(theevilbird): Remove all three below after 27.1.
 constexpr TChunkRequisitionIndex MigrationChunkRequisitionIndex = EmptyChunkRequisitionIndex + 1;
 
 //! Refers to a requisition specifying RF of 2 on default medium under the

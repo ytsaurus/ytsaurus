@@ -20,6 +20,8 @@
 
 #include <yt/yt/ytlib/cell_master_client/cell_directory.h>
 
+#include <yt/yt/ytlib/chaos_client/master_cache_channel.h>
+
 #include <yt/yt/ytlib/chunk_client/chunk_service_proxy.h>
 
 #include <yt/yt/ytlib/api/native/tablet_helpers.h>
@@ -187,6 +189,10 @@ TClient::TClient(
     TransactionManager_ = New<TTransactionManager>(
         Connection_,
         Options_.GetAuthenticatedUser());
+
+    if (const auto& chaosCacheConfig = Connection_->GetStaticConfig()->ReplicationCardCache) {
+        ChaosCacheChannel_ = NChaosClient::CreateChaosCacheChannel(Connection_, chaosCacheConfig);
+    }
 }
 
 NApi::IConnectionPtr TClient::GetConnection()
@@ -788,6 +794,7 @@ TClusterMeta TClient::DoGetClusterMeta(
     masterReq->set_populate_timestamp_provider_node_addresses(options.PopulateTimestampProviderAddresses);
     masterReq->set_populate_features(options.PopulateFeatures);
     masterReq->set_populate_user_directory(options.PopulateUserDirectory);
+    masterReq->set_populate_proxy_directory(options.PopulateProxyDirectory);
     SetCachingHeader(masterReq, options);
     batchReq->AddRequest(masterReq, "cluster_meta");
 
@@ -837,6 +844,10 @@ TClusterMeta TClient::DoGetClusterMeta(
     if (options.PopulateUserDirectory) {
         meta.UserDirectory = std::make_shared<NObjectClient::NProto::TUserDirectory>();
         meta.UserDirectory->Swap(masterRsp->mutable_user_directory());
+    }
+    if (options.PopulateProxyDirectory) {
+        meta.ProxyDirectory = ConvertTo<IMapNodePtr>(TYsonStringBuf(masterRsp->proxy_directory()));
+        meta.ProxyDirectoryVersion = masterRsp->proxy_directory_version();
     }
     return meta;
 }

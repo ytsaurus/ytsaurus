@@ -312,6 +312,7 @@ func (c *Config) ApplyOverrides(o ConfigOverrides) Config {
 	applyOverride(&overridedCfg.MinOpletPassTimeout, o.MinOpletPassTimeout)
 	applyOverride(&overridedCfg.OpletPassTimeoutFactor, o.OpletPassTimeoutFactor)
 	applyOverride(&overridedCfg.HealthCheckerToleranceFactor, o.HealthCheckerToleranceFactor)
+	applyOverride(&overridedCfg.DefaultNetworkProject, o.DefaultNetworkProject)
 	applyOverride(&overridedCfg.JobCheckerConfig, o.JobCheckerConfig)
 
 	return overridedCfg
@@ -331,6 +332,8 @@ type ConfigOverrides struct {
 	OpletPassTimeoutFactor *float64 `yson:"oplet_pass_timeout_factor"`
 
 	HealthCheckerToleranceFactor *float64 `yson:"health_checker_tolerance_factor"`
+
+	DefaultNetworkProject *string `yson:"default_network_project"`
 
 	JobCheckerConfig *JobCheckerConfig `yson:"job_checker_config"`
 }

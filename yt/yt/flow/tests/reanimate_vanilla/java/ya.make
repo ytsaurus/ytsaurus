@@ -22,6 +22,7 @@ DATA(arcadia/yt/yt/flow/tests/reanimate_vanilla/java/pipeline/src/main/resources
 REQUIREMENTS(
     cpu:4
     ram:32
+    ram_disk:13
 )
 
 # The sanitized binaries are too slow for this heavyweight integration scenario; the regular

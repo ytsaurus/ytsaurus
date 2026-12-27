@@ -5,7 +5,7 @@
 #endif
 
 #include <yt/yt/flow/library/cpp/common/flow_view.h>
-#include <yt/yt/flow/library/cpp/misc/status_profiler.h>
+#include <yt/yt/flow/library/cpp/status_profiler/status_profiler.h>
 
 #include <yt/yt/core/concurrency/delayed_executor.h>
 #include <yt/yt/core/concurrency/serialized_invoker.h>
@@ -158,7 +158,7 @@ TFuture<void> TFileResourceBase<TData>::Load(const THashMap<TResourceId, IResour
 template <class TData>
 void TFileResourceBase<TData>::OnLoadCanceled(const TError& error)
 {
-    Stop();
+    GetCancelableContext()->Cancel(TError(NYT::EErrorCode::Canceled, "File resource load canceled").With(error));
     InitialLoadPromise_.TrySet(TError(NYT::EErrorCode::Canceled, "File resource load canceled")
             .With(error));
 }

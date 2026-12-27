@@ -74,7 +74,7 @@ Compare the existing tables, schemas, and attributes with the objects required b
 
 {% if audience == "internal" %}
 
-For internal deployments, describe the required tables in [YtSync]({{yt-sync-docs}}/) and inspect its `dump-diff` before applying changes. Keep the table migration as a deliberate release step; the runner does not migrate user tables for you.
+For internal deployments, describe the required tables in [YtSync](../../../../ru/pando/index.md) and inspect its `dump-diff` before applying changes. Keep the table migration as a deliberate release step; the runner does not migrate user tables for you.
 
 {% endif %}
 

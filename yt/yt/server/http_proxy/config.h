@@ -6,6 +6,7 @@
 #include <yt/yt/server/http_proxy/clickhouse/public.h>
 
 #include <yt/yt/server/lib/misc/config.h>
+#include <yt/yt/server/lib/misc/versioned_blob_storage.h>
 
 #include <yt/yt/server/lib/cypress_registrar/public.h>
 
@@ -14,6 +15,8 @@
 #include <yt/yt/ytlib/api/native/public.h>
 
 #include <yt/yt/ytlib/cell_master_client/public.h>
+
+#include <yt/yt/ytlib/dynamic_table_access_log/public.h>
 
 #include <yt/yt/ytlib/node_tracker_client/public.h>
 
@@ -394,6 +397,10 @@ struct TProxyBootstrapConfig
 
     NDynamicConfig::TDynamicConfigManagerConfigPtr DynamicConfigManager;
 
+    std::optional<std::string> PersistentStatePath;
+    TDuration PersistentStateMasterCheckTimeout;
+    NServer::TVersionedBlobStorageConfigPtr VersionedBlobStorage;
+
     // COMPAT(gritukan): Drop it after migration to tagged configs.
     NYPath::TYPath DynamicConfigPath;
     bool UseTaggedDynamicConfig;
@@ -450,6 +457,8 @@ struct TProxyDynamicConfig
 
     TAccessCheckerDynamicConfigPtr AccessChecker;
 
+    NDynamicTableAccessLog::TAccessLoggerConfigPtr AccessLogger;
+
     NBus::NTcp::TBusServerDynamicConfigPtr BusServer;
 
     TMemoryLimitsConfigPtr MemoryLimits;
@@ -465,6 +474,8 @@ struct TProxyDynamicConfig
     //! Overrides the size of the heavy command thread pool.
     //! Has no effect unless the pool is enabled in the static config.
     std::optional<int> HeavyCommandThreadPoolSize;
+
+    NProfiling::TSolomonExporterDynamicConfigPtr SolomonExporter;
 
     REGISTER_YSON_STRUCT(TProxyDynamicConfig);
 

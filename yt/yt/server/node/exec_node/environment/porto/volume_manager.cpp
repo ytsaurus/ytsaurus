@@ -8,6 +8,7 @@
 #include <yt/yt/server/node/exec_node/volume_artifact.h>
 #include <yt/yt/server/node/exec_node/volume_counters.h>
 
+#include "job_fs_secretary.h"
 #include "slot_location.h"
 #include "volume_options.h"
 #include "layer_location.h"
@@ -66,6 +67,40 @@ using NControllerAgent::ELayerFilesystem;
 ////////////////////////////////////////////////////////////////////////////////
 
 constinit const auto Logger = ExecNodeLogger;
+
+////////////////////////////////////////////////////////////////////////////////
+
+namespace {
+
+////////////////////////////////////////////////////////////////////////////////
+
+TFuture<TVolumesPreparationResult> CollectVolumePreparationResults(
+    std::vector<TFuture<TVolumeResultPtr>> futures)
+{
+    return AllSet(std::move(futures))
+        .AsUnique()
+        .Apply(BIND([] (std::vector<TErrorOr<TVolumeResultPtr>>&& volumeResults) {
+            TVolumesPreparationResult result;
+            result.Volumes.reserve(volumeResults.size());
+            std::vector<TError> errors;
+            for (auto& volumeOrError : volumeResults) {
+                if (volumeOrError.IsOK()) {
+                    result.Volumes.push_back(std::move(volumeOrError.Value()));
+                } else {
+                    errors.push_back(volumeOrError);
+                }
+            }
+
+            if (!errors.empty()) {
+                result.Error = TError("Failed to prepare volumes").With(std::move(errors));
+            }
+            return result;
+        }));
+}
+
+////////////////////////////////////////////////////////////////////////////////
+
+} // namespace
 
 ////////////////////////////////////////////////////////////////////////////////
 
@@ -255,7 +290,7 @@ public:
             errorFutures.reserve(layerOptions.size());
             for (const auto& layerOption : layerOptions) {
                 errorFutures.push_back(MakeFuture<TOverlayData>(TError("Throw on prepare layers")
-                    .With("artifact_key", ToString(layerOption.ArtifactKey))));
+                    .With("artifact_key", ToStringViaBuilder(layerOption.ArtifactKey))));
             }
             return errorFutures;
         }
@@ -296,9 +331,10 @@ public:
     }
 
     //! Create overlayfs volume from pre-prepared overlay layer data.
-    TFuture<IVolumePtr> PrepareVolume(
+    TFuture<TVolumeResultPtr> PrepareVolume(
         std::vector<TOverlayData> overlayDataArray,
         TBaseVolumeParamsPtr volumeParams,
+        const TCallback<void(const TVolumeResultPtr&)>& onVolumeCreated,
         const TVolumePreparationContext& context,
         const TVolumePreparationOptions& options) override
     {
@@ -317,16 +353,21 @@ public:
             auto error = TError(NExecNode::EErrorCode::RootVolumePreparationFailed, "Throw on prepare volume");
             YT_TLOG_INFO("Failed to prepare root volume")
                 .With(error);
-            THROW_ERROR(error);
+            return MakeFuture<TVolumeResultPtr>(std::move(error));
         }
 
         auto jobId = options.JobId;
         if (volumeParams->VolumeType == EVolumeType::Nbd) {
+            auto result = New<TVolumeResult>(volumeParams->VolumeId, volumeParams->VolumeType, IVolumePtr());
+            auto registerVolume = BIND([result, onVolumeCreated] (const IVolumePtr& volume) {
+                result->Volume = volume;
+                onVolumeCreated.Run(result);
+            }).AsyncVia(GetCurrentInvoker());
             auto nbdVolumeParams = StaticPointerCast<TNbdDiskVolumeParams>(std::move(volumeParams));
             const auto& sandboxNbdRootVolumeSpec = nbdVolumeParams->SandboxNbdRootVolumeSpec;
             // Create NBD root volume separately and use it as the upper layer,
             // the same way tmpfs/disk upper layers are handled in PrepareNonRootVolumes().
-            return CreateRWNbdVolume(
+            return NbdVolumeFactory_->CreateVolume(
                 tag,
                 context,
                 TPrepareRWNbdVolumeOptions{
@@ -341,20 +382,21 @@ public:
                         [] (const TJournalNbdVolumeSpec& spec) -> TRWNbdVolumeBackendOptions {
                             return TJournalNbdVolumeOptions{.Spec = spec};
                         }),
-                })
-                .AsUnique()
+                },
+                std::move(registerVolume))
+                .AsVoid()
                 .Apply(BIND(
                     [
                         tag,
                         jobId,
                         Logger,
+                        result = std::move(result),
                         userSandboxOptions = std::move(userSandboxOptions),
                         overlayDataArray = std::move(overlayDataArray),
                         this,
                         this_ = MakeStrong(this)
-                    ] (IVolumePtr&& nbdVolume) mutable -> TFuture<TOverlayVolumePtr> {
-                        // See PORTO-460 for "//" prefix.
-                        TString placePath = "//" + nbdVolume->GetPath();
+                    ] () mutable {
+                        const auto& placePath = result->Volume->GetPath();
                         YT_TLOG_DEBUG("Place overlay volume in NBD volume")
                             .With("PortoPlace", placePath);
                         return DoCreateOverlayVolume(
@@ -362,12 +404,11 @@ public:
                             jobId,
                             userSandboxOptions.UserId,
                             placePath,
+                            /*slotPlacePath*/ std::nullopt,
                             std::move(overlayDataArray),
-                            /*volumeForUpperLayer*/ std::move(nbdVolume))
-                            .ToUncancelable();
+                            std::move(result));
                     })
-                    .AsyncVia(GetCurrentInvoker()))
-                .As<IVolumePtr>();
+                    .AsyncVia(GetCurrentInvoker()));
         } else {
             // Now we are ready to create overlay volume. It is a light
             // operation so we are allowed to make it uncancelable.
@@ -379,20 +420,68 @@ public:
                     .OverlayDataArray = std::move(overlayDataArray),
                     .RootVolumeParams = volumeParams
                 })
-                .ToUncancelable()
-                .As<IVolumePtr>();
+                .Apply(BIND([onVolumeCreated] (TVolumeResultPtr result) {
+                    onVolumeCreated.Run(result);
+                    return result;
+                }).AsyncVia(GetCurrentInvoker()))
+                .ToUncancelable();
         }
     }
 
-    TFuture<std::vector<TVolumeResultPtr>> PrepareNonRootVolumes(
-        const std::optional<std::string>& /*sandboxPath*/,
-        const TJobId& jobId,
+    TFuture<TVolumesPreparationResult> PrepareRootVolumes(
         const std::vector<TBaseVolumeParamsPtr>& volumes,
         std::vector<std::vector<TOverlayData>> perVolumeOverlayData,
-        const std::vector<TVolumeMountPtr>& /*volumeMounts*/,
-        const TVolumePreparationContext& /*context*/) override
+        const TPortoJobFSSecretaryPtr& fsSecretary,
+        const TVolumePreparationContext& context,
+        const TVolumePreparationOptions& options) override
     {
         YT_VERIFY(volumes.size() == perVolumeOverlayData.size());
+
+        auto onVolumeCreated = BIND(&TPortoJobFSSecretary::RegisterUnfinishedRootVolume, fsSecretary);
+        std::vector<TFuture<TVolumeResultPtr>> futures;
+        futures.reserve(volumes.size());
+        for (int i = 0; i < std::ssize(volumes); ++i) {
+            const auto& volume = volumes[i];
+
+            YT_TLOG_INFO("Preparing root volume")
+                .With("JobId", options.JobId)
+                .With("VolumeId", volume->VolumeId)
+                .With("LayerCount", perVolumeOverlayData[i].size());
+
+            auto volumeOptions = options;
+            volumeOptions.UserSandboxOptions.RootVolumeParams = volume;
+            auto volumeFuture = PrepareVolume(
+                std::move(perVolumeOverlayData[i]),
+                volume,
+                onVolumeCreated,
+                context,
+                volumeOptions);
+
+            futures.push_back(volumeFuture
+                .AsUnique()
+                .Apply(BIND([volume] (TErrorOr<TVolumeResultPtr>&& resultOrError) {
+                    if (!resultOrError.IsOK()) {
+                        THROW_ERROR_EXCEPTION("Failed to prepare root volume %Qv", volume->VolumeId)
+                            .With("volume_id", volume->VolumeId)
+                            .With(resultOrError);
+                    }
+                    return std::move(resultOrError.Value());
+                })));
+        }
+
+        return CollectVolumePreparationResults(std::move(futures));
+    }
+
+    TFuture<TVolumesPreparationResult> PrepareNonRootVolumes(
+        TJobId jobId,
+        const std::vector<TBaseVolumeParamsPtr>& volumes,
+        std::vector<std::vector<TOverlayData>> perVolumeOverlayData,
+        const TPortoJobFSSecretaryPtr& fsSecretary,
+        const TVolumePreparationContext& context) override
+    {
+        YT_VERIFY(volumes.size() == perVolumeOverlayData.size());
+
+        auto slotPlacePath = NFS::CombinePaths(context.SlotPath, GetSandboxRelPath(ESandboxKind::PortoPlace));
 
         // Create debug tag.
         auto tag = TGuid::Create();
@@ -400,54 +489,15 @@ public:
         std::vector<TFuture<TVolumeResultPtr>> futures;
         futures.reserve(volumes.size());
         for (int i = 0; i < std::ssize(volumes); ++i) {
-            const auto& volume = volumes[i];
-            auto overlayDataArray = std::move(perVolumeOverlayData[i]);
-
-            auto volumeFuture = [&] {
-                switch (volume->VolumeType) {
-                    case EVolumeType::Tmpfs:
-                        return CreateTmpfsVolume(tag, StaticPointerCast<TTmpfsVolumeParams>(volume));
-                    case EVolumeType::LocalDisk:
-                        return CreateLoopVolume(tag, StaticPointerCast<TLocalDiskVolumeParams>(volume));
-                    default:
-                        YT_ABORT();
-                }
-            }();
-
-            futures.push_back(volumeFuture
-                .AsUnique()
-                .Apply(BIND(
-                    [
-                        tag,
-                        jobId,
-                        overlayDataArray = std::move(overlayDataArray),
-                        volumeParams = volume,
-                        this,
-                        this_ = MakeStrong(this)
-                    ] (TVolumeResultPtr&& result) {
-                        if (overlayDataArray.empty()) {
-                            return MakeFuture(result);
-                        }
-
-                        auto placePath = "//" + NFS::JoinPaths(result->Volume->GetPath(), "place");
-                        // TODO(krasovav): If an exception is thrown here, then all volumes must be properly cleaned up.
-                        return DoCreateOverlayVolume(
-                            tag,
-                            jobId,
-                            volumeParams->UserId,
-                            placePath,
-                            overlayDataArray,
-                            /*volumeForUpperLayer*/ std::move(result->Volume))
-                            .AsUnique()
-                            .Apply(BIND([result = std::move(result)] (TOverlayVolumePtr&& volume) mutable -> TVolumeResultPtr {
-                                result->Volume = StaticPointerCast<IVolume>(std::move(volume));
-                                return result;
-                            }))
-                            .ToUncancelable();
-                    }))
-                .ToUncancelable());
+            futures.push_back(PrepareNonRootVolume(
+                tag,
+                jobId,
+                volumes[i],
+                std::move(perVolumeOverlayData[i]),
+                fsSecretary,
+                slotPlacePath));
         }
-        return AllSucceeded(std::move(futures));
+        return CollectVolumePreparationResults(std::move(futures));
     }
 
     TFuture<void> LinkVolumes(
@@ -463,12 +513,14 @@ public:
             if (volumeMount->MountPath == TAbsoluteNormalizedPath("/")) {
                 continue;
             }
-            auto volume = GetNonRootVolumeResultByVolumeId(volumeMount->VolumeId, volumes);
-            auto target = NFS::GetRealPath(NFS::JoinPaths(destinationDirectory, volumeMount->MountPath.Path().string()));
+            auto volume = GetVolumeResultByVolumeId(volumeMount->VolumeId, volumes);
+            auto mountPath = NFS::JoinPaths(destinationDirectory, volumeMount->MountPath.Path().string());
 
             future = future
                 .Apply(
-                    BIND([tag, volume, target] {
+                    BIND([tag, volume, mountPath = std::move(mountPath)] {
+                        // A parent mount may have covered a symlink in this path.
+                        auto target = NFS::GetRealPath(mountPath);
                         NFS::MakeDirRecursive(target);
                         return volume->Volume->Link(tag, target);
                     })
@@ -510,7 +562,11 @@ public:
         const IVolumePtr& volume,
         const std::string& slotPath) override
     {
-        auto location = LayerCache_->PickVolumeLocation();
+        auto locationOrError = LayerCache_->PickVolumeLocation();
+        if (!locationOrError.IsOK()) {
+            return MakeFuture<IVolumePtr>(TError(locationOrError));
+        }
+        auto location = std::move(locationOrError.Value());
         return location->RbindRootVolume(volume, slotPath);
     }
 
@@ -589,14 +645,6 @@ private:
             .As<TOverlayData>();
     }
 
-    TFuture<IVolumePtr> CreateRWNbdVolume(
-        TGuid tag,
-        const TVolumePreparationContext& context,
-        TPrepareRWNbdVolumeOptions options)
-    {
-        return NbdVolumeFactory_->CreateVolume(tag, context, std::move(options));
-    }
-
     TFuture<TOverlayData> GetOrCreateSquashFSVolume(
         TGuid tag,
         TPrepareSquashFSVolumeOptions options)
@@ -605,9 +653,66 @@ private:
             .As<TOverlayData>();
     }
 
+    TFuture<TVolumeResultPtr> PrepareNonRootVolume(
+        TGuid tag,
+        TJobId jobId,
+        TBaseVolumeParamsPtr volumeParams,
+        std::vector<TOverlayData> overlayDataArray,
+        const TPortoJobFSSecretaryPtr& fsSecretary,
+        const std::string& slotPlacePath)
+    {
+        TFuture<TVolumeResultPtr> volumeFuture;
+        switch (volumeParams->VolumeType) {
+            case EVolumeType::Tmpfs:
+                volumeFuture = CreateTmpfsVolume(tag, StaticPointerCast<TTmpfsVolumeParams>(volumeParams), slotPlacePath);
+                break;
+            case EVolumeType::LocalDisk:
+                volumeFuture = CreateLoopVolume(tag, StaticPointerCast<TLocalDiskVolumeParams>(volumeParams), slotPlacePath);
+                break;
+            default:
+                YT_ABORT();
+        }
+
+        return volumeFuture
+            .AsUnique()
+            .Apply(BIND(
+                [
+                    tag,
+                    jobId,
+                    slotPlacePath,
+                    fsSecretary,
+                    overlayDataArray = std::move(overlayDataArray),
+                    volumeParams = std::move(volumeParams),
+                    this,
+                    this_ = MakeStrong(this)
+                ] (TVolumeResultPtr&& result) mutable {
+                    fsSecretary->RegisterUnfinishedNonRootVolume(result);
+                    if (overlayDataArray.empty()) {
+                        return MakeFuture(std::move(result));
+                    }
+
+                    auto upperPlacePath = NFS::JoinPaths(result->Volume->GetPath(), "place");
+                    return DoCreateOverlayVolume(
+                        tag,
+                        jobId,
+                        volumeParams->UserId,
+                        upperPlacePath,
+                        slotPlacePath,
+                        std::move(overlayDataArray),
+                        std::move(result))
+                        .ToUncancelable();
+                }).AsyncVia(GetCurrentInvoker()))
+            .ToUncancelable()
+            .Apply(BIND([fsSecretary] (TVolumeResultPtr volume) {
+                fsSecretary->MarkNonRootVolumeReady(volume->VolumeId);
+                return volume;
+            }).AsyncVia(GetCurrentInvoker()));
+    }
+
     TFuture<TVolumeResultPtr> CreateTmpfsVolume(
         TGuid tag,
-        const TTmpfsVolumeParamsPtr& volumeParams)
+        const TTmpfsVolumeParamsPtr& volumeParams,
+        const std::string& placePath)
     {
         YT_TLOG_INFO("Creating tmpfs volume")
             .With("Tag", tag)
@@ -620,12 +725,17 @@ private:
             /*Cypress path*/ "n/a");
         TEventTimerGuard volumeCreateTimeGuard(TVolumeProfilerCounters::Get()->GetTimer(tagSet, "/create_time"));
 
-        auto location = LayerCache_->PickVolumeLocation();
+        auto locationOrError = LayerCache_->PickVolumeLocation();
+        if (!locationOrError.IsOK()) {
+            return MakeFuture<TVolumeResultPtr>(TError(locationOrError));
+        }
+        auto location = std::move(locationOrError.Value());
         auto future = location->CreateTmpfsVolume(
             tag,
             tagSet,
             std::move(volumeCreateTimeGuard),
-            volumeParams);
+            volumeParams,
+            placePath);
 
         return future
             .AsUnique()
@@ -650,7 +760,8 @@ private:
 
     TFuture<TVolumeResultPtr> CreateLoopVolume(
         TGuid tag,
-        const TLocalDiskVolumeParamsPtr& volumeParams)
+        const TLocalDiskVolumeParamsPtr& volumeParams,
+        const std::string& placePath)
     {
         YT_TLOG_INFO("Creating loop volume")
             .With("Tag", tag)
@@ -664,12 +775,17 @@ private:
             /*Cypress path*/ "n/a");
         TEventTimerGuard volumeCreateTimeGuard(TVolumeProfilerCounters::Get()->GetTimer(tagSet, "/create_time"));
 
-        auto location = LayerCache_->PickVolumeLocation();
+        auto locationOrError = LayerCache_->PickVolumeLocation();
+        if (!locationOrError.IsOK()) {
+            return MakeFuture<TVolumeResultPtr>(TError(locationOrError));
+        }
+        auto location = std::move(locationOrError.Value());
         auto future = location->CreateLoopVolume(
             tag,
             tagSet,
             std::move(volumeCreateTimeGuard),
-            volumeParams);
+            volumeParams,
+            placePath);
 
         return future
             .AsUnique()
@@ -691,16 +807,16 @@ private:
             .ToUncancelable();
     }
 
-    TFuture<TOverlayVolumePtr> DoCreateOverlayVolume(
+    TFuture<TVolumeResultPtr> DoCreateOverlayVolume(
         TGuid tag,
         TJobId jobId,
         int userId,
-        std::optional<std::string> placePath,
+        const std::optional<std::string>& storagePlacePath,
+        const std::optional<std::string>& slotPlacePath,
         std::vector<TOverlayData> overlayDataArray,
-        IVolumePtr volumeForUpperLayer = nullptr,
+        TVolumeResultPtr volumeResult,
         std::optional<i64> diskSpaceLimit = std::nullopt,
-        std::optional<i64> inodeLimit = std::nullopt,
-        bool placeInUserSlot = false)
+        std::optional<i64> inodeLimit = std::nullopt)
     {
         auto tagSet = TVolumeProfilerCounters::MakeTagSet(
             /*volume type*/ "overlay",
@@ -726,17 +842,21 @@ private:
             }
         }
 
-        auto location = LayerCache_->PickVolumeLocation();
+        auto locationOrError = LayerCache_->PickVolumeLocation();
+        if (!locationOrError.IsOK()) {
+            return MakeFuture<TVolumeResultPtr>(TError(locationOrError));
+        }
+        auto location = std::move(locationOrError.Value());
         auto volumeMetaFuture = location->CreateOverlayVolume(
             tag,
             tagSet,
             std::move(volumeCreateTimeGuard),
             userId,
-            placePath,
+            storagePlacePath,
+            slotPlacePath,
             diskSpaceLimit,
             inodeLimit,
-            overlayDataArray,
-            placeInUserSlot);
+            overlayDataArray);
 
         // This future is intentionally uncancellable: we don't want to interrupt volume creation.
         return volumeMetaFuture
@@ -747,26 +867,26 @@ private:
                     tagSet = std::move(tagSet),
                     location = std::move(location),
                     overlayDataArray = std::move(overlayDataArray),
-                    volumeForUpperLayer = std::move(volumeForUpperLayer)
-                ] (TVolumeMeta&& volumeMeta) {
+                    volumeResult = std::move(volumeResult)
+                ] (TVolumeMeta&& volumeMeta) mutable {
                     YT_TLOG_DEBUG("Created overlay volume");
-                    return New<TOverlayVolume>(
+                    // The result owns the upper volume until the overlay takes ownership.
+                    volumeResult->Volume = New<TOverlayVolume>(
                         std::move(tagSet),
                         std::move(volumeMeta),
                         std::move(location),
                         std::move(overlayDataArray),
-                        std::move(volumeForUpperLayer));
-                }))
+                        volumeResult->Volume);
+                    return std::move(volumeResult);
+                }).AsyncVia(GetCurrentInvoker()))
             .ToUncancelable();
     }
 
     //! Create rootfs overlay volume.
-    TFuture<TOverlayVolumePtr> CreateRootOverlayVolume(
+    TFuture<TVolumeResultPtr> CreateRootOverlayVolume(
         TGuid tag,
         TPrepareRootOverlayVolumeOptions options)
     {
-        bool placeInUserSlot = false;
-
         std::optional<std::string> placePath;
 
         const auto& userSandboxOptions = options.UserSandboxOptions;
@@ -778,8 +898,6 @@ private:
 
             YT_TLOG_DEBUG("Place overlay volume in user slot")
                 .With("PortoPlace", placePath);
-
-            placeInUserSlot = true;
         }
 
         YT_VERIFY(options.RootVolumeParams->VolumeType == EVolumeType::LocalDisk);
@@ -796,12 +914,12 @@ private:
             tag,
             options.JobId,
             userSandboxOptions.UserId,
-            placePath,
+            /*storagePlacePath*/ placePath,
+            /*slotPlacePath*/ placePath,
             std::move(options.OverlayDataArray),
-            /*volumeForUpperLayer*/ nullptr,
+            New<TVolumeResult>(options.RootVolumeParams->VolumeId, options.RootVolumeParams->VolumeType, IVolumePtr()),
             diskSpaceLimit,
-            inodeLimit,
-            placeInUserSlot);
+            inodeLimit);
     }
 
     void PopulateAlerts(std::vector<TError>* alerts)

@@ -11,6 +11,7 @@ INCLUDE(${ARCADIA_ROOT}/yt/opensource.inc)
 
 PEERDIR(
     yt/yt/tests/cpp/test_base
+    yt/yt/server/cypress_proxy
     yt/yt/ytlib
     yt/yt/core/test_framework
     yt/yt/library/named_value
@@ -29,6 +30,7 @@ TAG(
     ya:relwithdebinfo
     ya:dump_test_env
     ya:large_tests_on_single_slots
+    ya:strip_global_resources
 )
 
 

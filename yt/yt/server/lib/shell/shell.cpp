@@ -505,7 +505,7 @@ public:
             try {
                 TFile configFile(executorConfigPath, CreateAlways | WrOnly | Seq | CloseOnExec);
                 TUnbufferedFileOutput output(configFile);
-                NYson::TYsonWriter writer(&output, NYson::EYsonFormat::Pretty);
+                NYson::TBufferedYsonWriter writer(&output, NYson::EYsonFormat::Pretty);
                 Serialize(executorConfig, &writer);
                 writer.Flush();
             } catch (const std::exception& ex) {

@@ -283,6 +283,13 @@ class TestSimpleQueriesYqlWithQtWorker(test_simple.TestSimpleQueriesYql):
 
 
 @authors("ziganshinmr")
+class TestUserAffiliationWithQtWorker(TestUpdateYqlAgentQtWorkerDynamicConfigMixin, test_simple.TestUserAffiliation):
+    YQL_QTWORKER = True
+    # Skip the native GetUsedClusters preflight.
+    YQL_USE_TOKEN_RESOLVER = True
+
+
+@authors("ziganshinmr")
 class TestDynamicTokenResolutionWithQtWorker(test_simple.TestDynamicTokenResolution):
     YQL_QTWORKER = True
 
@@ -353,6 +360,11 @@ class TestGetOperationLinkWithQtWorker(test_simple.TestGetOperationLink):
 
 @authors("mpereskokova")
 class TestMetricsWithQtWorker(test_simple.TestMetrics):
+    YQL_QTWORKER = True
+
+
+@authors("mpereskokova")
+class TestIssuesWithQtWorker(test_simple.TestIssues):
     YQL_QTWORKER = True
 
 
@@ -673,6 +685,5 @@ class TestTaskDataFlavors(test_simple.TestQueriesYqlSimpleBase):
 
     @authors("mpereskokova")
     def test_unknown_flavor(self, query_tracker, yql_agent):
-        with raises_yt_error("No task data builder registered for flavor 'unknown-flavor'") as err:
+        with raises_yt_error("No gateways config is present for flavor 'unknown-flavor'"):
             self._run_simple_query("select 1", settings={"yql_flavor": "unknown-flavor"})
-        assert err[0].contains_text("default")

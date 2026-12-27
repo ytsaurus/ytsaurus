@@ -8,9 +8,9 @@ You must create all these objects in {{product-name}} before you [start the pipe
 
 {% if audience == "internal" %}
 
-You can use the [YtSync]({{yt-sync-docs}}/) library to create the objects. It lets you concisely describe the objects and their differences across various [environments](../../../../flow/concepts/glossary.md#environment) and perform create, update, and [migration](../../../../flow/concepts/glossary.md#migration) operations (in some cases).
+You can use the [YtSync](../../../../../ru/pando/index.md) library to create the objects. It lets you concisely describe the objects and their differences across various [environments](../../../../flow/concepts/glossary.md#environment) and perform create, update, and [migration](../../../../flow/concepts/glossary.md#migration) operations (in some cases).
 
-This example demonstrates the use of easy mode. You can find detailed documentation on it [here]({{yt-sync-docs}}/stages_specification).
+This example demonstrates the use of easy mode. You can find detailed documentation on it [here](../../../../../ru/pando/yt_sync/stages_specification.md).
 
 The example source code that uses `YtSync` is in [tools/yt_sync]({{source-root}}/yt/yt/flow/examples/cpp/wait_click_join/tools/yt_sync):
 

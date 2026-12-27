@@ -8,6 +8,35 @@
 
 **Релизы:**
 
+{% cut "**0.4.1**" %}
+
+**Дата релиза:** 2026-08-10
+
+
+**Страница релиза:** [0.4.1](https://github.com/ytsaurus/ytsaurus/releases/tag/docker/query-tracker/0.4.1)
+
+
+**Docker-образ:** [ghcr.io/ytsaurus/query-tracker:stable-0.4.1](https://github.com/orgs/ytsaurus/packages/container/query-tracker/1123897735?tag=stable-0.4.1)
+
+
+YQL:
+- Добавлена поддержка безопасности на уровне строк для таблиц YT.
+- Расширена функциональность `QLFilter`: добавлены логические типы, типы с плавающей точкой, строковые типы и типы UTF-8, а также активация для отдельных кластеров.
+- Добавлено частичное выполнение CBO.
+- Улучшены обработка сортировки по убыванию и совместимость со старыми таблицами при использовании прагмы yt.UseNativeDescSort.
+- Добавлена поддержка записи в динамические таблицы с помощью REPLACE INTO (https://ytsaurus.tech/docs/ru/yql/syntax/replace_into)
+- Исправлено поведение прагмы yt.FuseMapToMapReduce при горизонтальных соединениях.
+- Добавлена поддержка версии языка YQL 2025.05 (https://ytsaurus.tech/docs/ru/yql/changelog/2025.05)
+
+CHYT:
+- Исправлен запуск запросов CHYT с новыми клиентами YTsaurus
+
+Важно! Доступно только в YTsaurus server версии [25.4.0](https://github.com/ytsaurus/ytsaurus/releases/tag/docker%2Fytsaurus%2F25.4.0) и более поздних.
+
+{% endcut %}
+
+
+
 {% cut "**0.1.2**" %}
 
 **Дата релиза:** 2026-01-27

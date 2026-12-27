@@ -14,9 +14,9 @@ struct IInitContext
     : public TRefCounted
 {
     template <class TState_>
-    TFuture<TMutableStateClient<TState_>> CreateMutableStateClient(TStringBuf name) const
+    TFuture<TMutableStateClient<TState_>> CreateMutableStateClient(const TStateName& name) const
     {
-        return WithPrefix(name)->CreateMutableStateClient<TState_>();
+        return WithPrefix(name.Underlying())->CreateMutableStateClient<TState_>();
     }
 
     template <class TState_>
@@ -36,15 +36,15 @@ struct IInitContext
     }
 
     template <class TState_>
-    void InitClient(TMutableStateClient<TState_>& client, TStringBuf name) const
+    void InitClient(TMutableStateClient<TState_>& client, const TStateName& name) const
     {
-        WithPrefix(name)->InitClient<TState_>(client);
+        WithPrefix(name.Underlying())->InitClient<TState_>(client);
     }
 
     virtual TFuture<IMutableStateProviderPtr> CreateMutableStateProvider(std::function<IStateHolderPtr()> ctor) const = 0;
 
     virtual IInitContextPtr WithPrefix(TStringBuf prefix) const = 0;
-    virtual const std::string& GetPrefix() const = 0;
+    virtual const TStateName& GetPrefix() const = 0;
 };
 
 DEFINE_REFCOUNTED_TYPE(IInitContext);

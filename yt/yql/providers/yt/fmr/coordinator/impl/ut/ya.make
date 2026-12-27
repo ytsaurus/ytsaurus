@@ -30,6 +30,7 @@ PEERDIR(
     yql/essentials/minikql/comp_nodes/llvm16
     yql/essentials/minikql/invoke_builtins/llvm16
     yql/essentials/core/file_storage/proto
+    yql/essentials/core/file_storage/impl
     yql/essentials/public/udf/service/terminate_policy
     yql/essentials/sql/pg
     yql/essentials/utils/failure_injector

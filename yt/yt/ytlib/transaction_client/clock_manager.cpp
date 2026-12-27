@@ -88,6 +88,14 @@ public:
             .With("ClockClusterTag", clockClusterTag);
     }
 
+    void BuildOrchid(NYTree::TFluentAny fluent) override
+    {
+        fluent
+            .BeginMap()
+                .Item("clock_cluster_tag").Value(GetCurrentClockTag())
+            .EndMap();
+    }
+
 private:
     const TWeakPtr<IConnection> NativeConnection_;
     const TCellTag NativeCellTag_;

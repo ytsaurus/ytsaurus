@@ -18,7 +18,7 @@ add_executable(pass_table_as_file)
 target_link_libraries(pass_table_as_file PUBLIC
   contrib-libs-cxxsupp
   yutil
-  build-cow-on
+  build-cow-off
   library-cpp-cpuid_check
   cpp-mapreduce-client
 )

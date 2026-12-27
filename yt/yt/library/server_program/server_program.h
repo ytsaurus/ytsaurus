@@ -19,7 +19,7 @@ class TServerProgramBase
 protected:
     TServerProgramBase();
 
-    //! Typically invoked in the constructor of the dervied class to configure
+    //! Typically invoked in the constructor of the derived class to configure
     //! the name of the main thread.
     void SetMainThreadName(const std::string& name);
     const std::string& GetMainThreadName() const;

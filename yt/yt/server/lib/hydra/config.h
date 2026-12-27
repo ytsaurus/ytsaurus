@@ -226,6 +226,7 @@ struct TDynamicDistributedHydraManagerConfig
     std::optional<TDuration> SnapshotForkTimeout;
     std::optional<TDuration> SnapshotBuildPeriod;
     std::optional<TDuration> SnapshotBuildSplay;
+    std::optional<TDuration> MinSnapshotRotationPeriod;
 
     std::optional<int> MaxCommitBatchRecordCount;
     std::optional<TDuration> MutationSerializationPeriod;
@@ -345,6 +346,9 @@ struct TDistributedHydraManagerConfig
 
     //! Random splay for snapshot building.
     TDuration SnapshotBuildSplay;
+
+    //! Alerts if snapshot rotation period is lower than given period.
+    TDuration MinSnapshotRotationPeriod;
 
     //! Generic timeout for RPC calls during changelog download.
     TDuration ChangelogDownloadRpcTimeout;

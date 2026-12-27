@@ -93,16 +93,16 @@ TPartitionStates::TTagMetrics& TPartitionStates::GetOrCreateTagMetrics(const std
     auto& metrics = it->second;
     if (inserted) {
         auto profiler = Context_->Profiler.WithTag("tag", tag);
-        metrics.LookupRows = profiler.Counter("/lookup_rows");
-        metrics.LookupBytes = profiler.Counter("/lookup_bytes");
-        metrics.SelectRows = profiler.Counter("/select_rows");
-        metrics.SelectBytes = profiler.Counter("/select_bytes");
-        metrics.WriteRows = profiler.Counter("/write_rows");
-        metrics.WriteBytes = profiler.Counter("/write_bytes");
-        metrics.UpdateRows = profiler.Counter("/update_rows");
-        metrics.EraseRows = profiler.Counter("/erase_rows");
-        metrics.LookupTime = profiler.Timer("/lookup_time");
-        metrics.SelectTime = profiler.Timer("/select_time");
+        metrics.LookupRows = profiler.WithMemOnly().Counter("/lookup_rows");
+        metrics.LookupBytes = profiler.WithMemOnly().Counter("/lookup_bytes");
+        metrics.SelectRows = profiler.WithMemOnly().Counter("/select_rows");
+        metrics.SelectBytes = profiler.WithMemOnly().Counter("/select_bytes");
+        metrics.WriteRows = profiler.WithMemOnly().Counter("/write_rows");
+        metrics.WriteBytes = profiler.WithMemOnly().Counter("/write_bytes");
+        metrics.UpdateRows = profiler.WithMemOnly().Counter("/update_rows");
+        metrics.EraseRows = profiler.WithMemOnly().Counter("/erase_rows");
+        metrics.LookupTime = profiler.WithMemOnly().Timer("/lookup_time");
+        metrics.SelectTime = profiler.WithMemOnly().Timer("/select_time");
     }
     return metrics;
 }
@@ -152,7 +152,7 @@ TFuture<THashMap<TPartitionStates::TTableKey, NYsonSerializer::TStatePtr>> TPart
             for (const auto& row : rowset->GetRows()) {
                 if (row) {
                     const auto partitionId = FromUnversionedValue<TPartitionId>(row[partitionIdField]);
-                    const auto name = FromUnversionedValue<std::string>(row[nameField]);
+                    const auto name = FromUnversionedValue<TStateName>(row[nameField]);
                     states[TTableKey{partitionId, name}]->Init(row, mapping);
                     auto weight = GetDataWeight(row);
                     sizes.push_back(weight);
@@ -197,7 +197,7 @@ void TPartitionStates::Write(
         TUnversionedRowBuilder builder;
         const auto partitionId = ToString(tableKey.PartitionId);
         builder.AddValue(MakeUnversionedStringValue(partitionId, partitionIdField));
-        builder.AddValue(MakeUnversionedStringValue(tableKey.Name, nameField));
+        builder.AddValue(MakeUnversionedStringValue(tableKey.Name.Underlying(), nameField));
         if (const auto* update = std::get_if<NYsonSerializer::TUpdateMutation>(&mutation)) {
             for (const auto& value : *update) {
                 builder.AddValue(value);
@@ -264,7 +264,7 @@ TFuture<TPartitionStates::TListResult> TPartitionStates::List(TTableKeyFilter fi
             for (const auto& row : rowset->GetRows()) {
                 if (row) {
                     const auto partitionId = FromUnversionedValue<TPartitionId>(row[partitionIdField]);
-                    const auto name = FromUnversionedValue<std::string>(row[nameField]);
+                    const auto name = FromUnversionedValue<TStateName>(row[nameField]);
                     auto tableKey = TTableKey{partitionId, name};
                     result.Keys.push_back(tableKey);
                     auto weight = GetDataWeight(row);

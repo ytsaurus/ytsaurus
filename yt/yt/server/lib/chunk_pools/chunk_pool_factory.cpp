@@ -36,8 +36,12 @@ public:
     TPartitionTablesJobSizeConstraints(
         std::optional<i64> dataWeightPerPartition,
         std::optional<i64> compressedDataSizePerPartition,
-        std::optional<int> maxPartitionCount)
-        : DataWeightPerPartition_(dataWeightPerPartition)
+        std::optional<int> maxPartitionCount,
+        i64 inputDataWeight,
+        i64 inputCompressedDataSize)
+        : InputDataWeight_(inputDataWeight)
+        , InputCompressedDataSize_(inputCompressedDataSize)
+        , DataWeightPerPartition_(dataWeightPerPartition)
         , CompressedDataSizePerPartition_(compressedDataSizePerPartition)
         , MaxPartitionCount_(maxPartitionCount)
     { }
@@ -216,12 +220,19 @@ DEFINE_REFCOUNTED_TYPE(TPartitionTablesJobSizeConstraints)
 
 ////////////////////////////////////////////////////////////////////////////////
 
-IJobSizeConstraintsPtr CreateJobSizeConstraints(std::optional<i64> dataWeightPerPartition, std::optional<i64> compressedDataSizePerPartition, std::optional<int> maxPartitionCount)
+IJobSizeConstraintsPtr CreateJobSizeConstraints(
+    std::optional<i64> dataWeightPerPartition,
+    std::optional<i64> compressedDataSizePerPartition,
+    std::optional<int> maxPartitionCount,
+    i64 inputDataWeight,
+    i64 inputCompressedDataSize)
 {
     return New<TPartitionTablesJobSizeConstraints>(
         dataWeightPerPartition,
         compressedDataSizePerPartition,
-        maxPartitionCount);
+        maxPartitionCount,
+        inputDataWeight,
+        inputCompressedDataSize);
 }
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -233,9 +244,16 @@ IChunkPoolPtr CreateChunkPool(
     std::optional<i64> dataWeightPerPartition,
     std::optional<i64> compressedDataSizePerPartition,
     std::optional<int> maxPartitionCount,
+    i64 inputDataWeight,
+    i64 inputCompressedDataSize,
     TLogger logger)
 {
-    auto jobSizeConstraints = CreateJobSizeConstraints(dataWeightPerPartition, compressedDataSizePerPartition, maxPartitionCount);
+    auto jobSizeConstraints = CreateJobSizeConstraints(
+        dataWeightPerPartition,
+        compressedDataSizePerPartition,
+        maxPartitionCount,
+        inputDataWeight,
+        inputCompressedDataSize);
 
     switch (partitionMode) {
         case ETablePartitionMode::Ordered:

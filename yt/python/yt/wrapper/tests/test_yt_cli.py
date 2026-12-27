@@ -259,9 +259,36 @@ class TestYtBinary(object):
         assert yt_cli.check_output(["yt", "read", "//home/wrapper_test/output_table", "--format", "dsv"]) == b"value=x\n"
         os.remove(script_file_path)
 
+    @authors("denvr")
+    @pytest.mark.parametrize("trash_account", [None, "custom_account"])
+    def test_remove_to_trash(self, yt_cli: YtCli, trash_account):
+        name = "trash_test_" + uuid.uuid4().hex
+        source = "//home/wrapper_test/" + name
+        yt.create("table", source)
+        account = yt.get_attribute(source, "account")
+        owner = yt.get_attribute(source, "owner")
+        directory = "//tmp/trash/by-account/{}/{}".format(trash_account or account, owner)
+        command = ["yt", "remove", "--path", source]
+        if trash_account:
+            command.extend(["--trash-account", trash_account])
+        before = int(time.time())
+        yt_cli.check_output(command + ["--to-trash"])
+        after = int(time.time())
+        assert not yt.exists(source)
+        matches = [key for key in yt.list(directory) if key.startswith(name + "_")]
+        assert len(matches) == 1
+        destination = directory + "/" + matches[0]
+        try:
+            assert matches[0] in {name + "_" + str(ts) for ts in range(before, after + 1)}
+            assert yt.get_attribute(destination, "account") == account
+            assert yt.get_attribute(destination, "_restore_path") == source
+            assert yt.get_attribute(destination, "type") == "table"
+            yt_cli.check_output(["yt", "remove", "--to-trash", "-f", source])
+        finally:
+            yt.remove(destination)
+
     @authors("ilyaibraev")
     def test_copy_move_link(self, yt_cli: YtCli):
-
         yt_cli.check_output(["yt", "create", "table", "//home/wrapper_test/table"])
         assert yt_cli.check_output(["yt", "list", "//home/wrapper_test"]) == b"table\n"
 
@@ -871,3 +898,33 @@ class TestYtBinary(object):
             yt_cli.check_output(["yt", "execute", "foo", "{}"])
             assert "yt.common.YtError: Command \"foo\" is not supported by cluster" in ex.stderr
             assert ex.returncode == 1
+
+    @authors("denvr")  # author: https://github.com/besteady
+    def test_read_table_schemaful_dsv_without_columns(self, yt_cli: YtCli):
+        def decode_stdout(stdout: bytes):
+            return list(map(lambda x: list(x.split()), stdout.decode("utf-8").strip().split("\n")))
+
+        def decode(out):
+            return list(list(x.values()) for x in out)
+
+        table = "//home/wrapper_test/in_table_to_read_table_format"
+        yt_cli.check_output(["yt", "create", "table", table, "--attributes", "{schema=[{name=a;type=int64;};{name=b;type=int64;};{name=c;type=int64;}];}"])
+        values = "a=2\tb=1\tc=3\n" \
+                 "a=1\tb=2\tc=2\n" \
+                 "a=2\tb=2\tc=4\n" \
+                 "a=1\tb=1\tc=1\n"
+        yt_cli.check_output(["yt", "write-table", table, "--format", "<enable_string_to_all_conversion=%true>dsv"], stdin=values)
+        expected = [
+            ["a", "b", "c"],
+            ["2", "1", "3"],
+            ["1", "2", "2"],
+            ["2", "2", "4"],
+            ["1", "1", "1"],
+        ]
+        out_with_columns = yt.read_table(table, "<enable_column_names_header=%true;columns=[a;b;c]>schemaful_dsv")
+        out_without_columns = yt.read_table(table, "<enable_column_names_header=%true>schemaful_dsv")
+        stdout_with_columns = yt_cli.check_output(["yt", "read-table", table, "--format", "<enable_column_names_header=%true;columns=[a;b;c]>schemaful_dsv"])
+        stdout_without_columns = yt_cli.check_output(["yt", "read-table", table, "--format", "<enable_column_names_header=%true>schemaful_dsv"])
+        assert decode(out_with_columns) == decode(out_without_columns) == expected
+        assert decode_stdout(stdout_with_columns) == decode_stdout(stdout_without_columns) == expected
+        assert decode(yt.read_table(table, "schemaful_dsv")) == expected[1:]

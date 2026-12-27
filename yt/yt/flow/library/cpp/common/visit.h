@@ -16,6 +16,8 @@ struct TVisit
     : public TMessageMeta
 {
     TKey Key;
+    //! Inclusive timestamp bound used to select this key, in Unix seconds.
+    std::optional<TSystemTimestamp> TimestampUpperBound = std::nullopt;
 };
 
 void FormatValue(TStringBuilderBase* builder, const TVisit& visit, TStringBuf /*spec*/);

@@ -92,6 +92,21 @@ class ChaosTestBase(DynamicTablesBase):
             meta_cluster_names=meta_cluster_names,
             align_cell_tags=align_cell_tags)
 
+    def _sync_chaos_cell_peers(self, cell_id, peer_cluster_names):
+        peer_orchids = []
+        for peer_index, cluster_name in enumerate(peer_cluster_names):
+            driver = get_driver(cluster=cluster_name)
+            address = get(f"#{cell_id}/@peers/{peer_index}/address", driver=driver)
+            orchid_path = f"//sys/cluster_nodes/{address}/orchid/chaos_cells/{cell_id}"
+            peer_orchids.append((driver, orchid_path))
+
+        def peer_orchids_are_ready():
+            states = [get(f"{path}/hydra/state", driver=driver) for driver, path in peer_orchids]
+            return states.count("leading") == 1 and all(
+                state in ("leading", "following") for state in states)
+
+        wait(peer_orchids_are_ready, ignore_exceptions=True)
+
     def _list_chaos_nodes(self, driver=None):
         nodes = ls("//sys/cluster_nodes", attributes=["state", "flavors"], driver=driver)
         return [node for node in nodes if ("chaos" in node.attributes["flavors"])]
@@ -182,6 +197,15 @@ class ChaosTestBase(DynamicTablesBase):
         self._mount_replicas_list(
             [(replica["replica_path"], get_driver(cluster=replica["cluster_name"])) for replica in replicas]
         )
+
+    def _mount_replicas_with_hunk_storage(self, replicas, mount_hunk_storage=True):
+        def attach_hunk_storage(replica):
+            path = replica["replica_path"]
+            driver = get_driver(cluster=replica["cluster_name"])
+            self._attach_hunk_storage(path, path + "_hunks", driver=driver, mount=mount_hunk_storage)
+
+        map_in_parallel(attach_hunk_storage, replicas)
+        self._mount_replicas(replicas)
 
     def _sync_replication_card(self, card_id):
         def _check():
@@ -473,7 +497,8 @@ class ChaosTestBase(DynamicTablesBase):
                 create(type, path, **kwargs)
                 return True
             except YtError as err:
-                if not err.contains_code(yt_error_codes.Unavailable):
+                if not (err.contains_code(yt_error_codes.Unavailable) or
+                        err.contains_code(yt_error_codes.SomeParticipantsAreDown)):
                     raise
                 print_debug("Create of {0} failed: ".format(path), err)
                 return False
@@ -492,7 +517,7 @@ class ChaosTestBase(DynamicTablesBase):
 
         map_in_parallel(init_tracker, self._get_drivers())
 
-    def _setup_bunlde_clock(self, bundle_name: str):
+    def _setup_bundle_clock(self, bundle_name: str):
         primary_cell_tag = get("//sys/@primary_cell_tag")
         clock_tag_path = f"//sys/tablet_cell_bundles/{bundle_name}/@options/clock_cluster_tag"
         for driver in self._get_drivers():
@@ -524,7 +549,7 @@ class ChaosTestBase(DynamicTablesBase):
         map_in_parallel(setup_for_driver, self._get_drivers())
 
         if self.SETUP_DEFAULT_BUNDLE_CLOCK_CLUSTER_TAG:
-            self._setup_bunlde_clock("default")
+            self._setup_bundle_clock("default")
 
     def _get_schemas_by_name(self, schema_names):
         schemas = {

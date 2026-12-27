@@ -217,6 +217,17 @@ func (e *Encoder) LinkNode(
 	return
 }
 
+func (e *Encoder) Concatenate(
+	ctx context.Context,
+	sources []ypath.YPath,
+	destination ypath.YPath,
+	options *yt.ConcatenateOptions,
+) (err error) {
+	call := e.newCall(NewConcatenateParams(sources, destination, options))
+	// The server rejects retries by mutation id, so every attempt needs its own transaction.
+	return e.doInTx(ctx, call, noopResultDecoder)
+}
+
 func (e *Encoder) LockNode(
 	ctx context.Context,
 	path ypath.YPath,
@@ -885,17 +896,9 @@ func (e *Encoder) ReadTable(
 	var tableSchema *schema.Schema
 	if options != nil && options.Format != nil {
 		format = options.Format
-		skiffFormat, ok := options.Format.(skiff.Format)
-		if !ok {
-			return nil, xerrors.Errorf("unexpected output format: %+v", format)
-		}
-		tableSchema, err = e.tableSchema(ctx, path)
+		path, tableSchema, err = PrepareSkiffRead(ctx, e, path, format)
 		if err != nil {
 			return nil, err
-		}
-		path, err = ypathWithSkiffColumns(path, skiffFormat)
-		if err != nil {
-			return
 		}
 	}
 	call := e.newCall(NewReadTableParams(path, options))
@@ -953,13 +956,14 @@ func (e *Encoder) ReadTablePartition(
 	var format any
 	var tableSchema *schema.Schema
 	if options != nil {
+		if options.TableReader != nil {
+			return nil, xerrors.New("http client does not support TableReader for table partitions")
+		}
+		if err = ValidatePartitionFormat(options); err != nil {
+			return nil, err
+		}
 		format = options.Format
 		tableSchema = options.TableSchema
-		if tableSchema != nil {
-			if _, ok := format.(skiff.Format); !ok {
-				return nil, xerrors.Errorf("unexpected output format: %+v", format)
-			}
-		}
 	}
 	call := e.newCall(NewReadTablePartitionParams(cookie, options))
 	call.Format = format
@@ -967,19 +971,55 @@ func (e *Encoder) ReadTablePartition(
 	return e.InvokeReadRow(ctx, call)
 }
 
-func (e *Encoder) tableSchema(ctx context.Context, path ypath.YPath) (*schema.Schema, error) {
+func ValidatePartitionFormat(options *yt.ReadTablePartitionOptions) error {
+	if options.Format == nil && options.TableSchema == nil {
+		return nil
+	}
+	if _, ok := options.Format.(skiff.Format); !ok {
+		return xerrors.Errorf("unexpected output format: %+v", options.Format)
+	}
+	return nil
+}
+
+func (e *Encoder) GetTableColumnarStatistics(
+	ctx context.Context,
+	paths []ypath.YPath,
+	options *yt.GetTableColumnarStatisticsOptions,
+) (statistics []yt.ColumnarStatistics, err error) {
+	call := e.newCall(NewGetTableColumnarStatisticsParams(paths, options))
+	err = e.do(ctx, call, GetTableColumnarStatisticsResultDecoder(&statistics))
+	return statistics, err
+}
+
+func PrepareSkiffRead(
+	ctx context.Context,
+	yc yt.CypressClient,
+	path ypath.YPath,
+	format any,
+) (ypath.YPath, *schema.Schema, error) {
+	skiffFormat, ok := format.(skiff.Format)
+	if !ok {
+		return nil, nil, xerrors.Errorf("unexpected output format: %+v", format)
+	}
+
 	var attrs struct {
 		Schema     schema.Schema `yson:"schema"`
 		SchemaMode string        `yson:"schema_mode"`
 	}
-	err := e.GetNode(ctx, path.YPath().Attrs(), &attrs, &yt.GetNodeOptions{Attributes: []string{"schema", "schema_mode"}})
+	err := yc.GetNode(ctx, path.YPath().Attrs(), &attrs, &yt.GetNodeOptions{Attributes: []string{"schema", "schema_mode"}})
 	if err != nil {
-		return nil, xerrors.Errorf("failed to get table schema: %w", err)
+		return nil, nil, xerrors.Errorf("failed to get table schema: %w", err)
 	}
-	if attrs.SchemaMode == "weak" {
-		return nil, nil
+	var tableSchema *schema.Schema
+	if attrs.SchemaMode != "weak" {
+		tableSchema = &attrs.Schema
 	}
-	return &attrs.Schema, nil
+
+	path, err = ypathWithSkiffColumns(path, skiffFormat)
+	if err != nil {
+		return nil, nil, err
+	}
+	return path, tableSchema, nil
 }
 
 func ypathWithSkiffColumns(path ypath.YPath, skiffFormat skiff.Format) (ypath.YPath, error) {

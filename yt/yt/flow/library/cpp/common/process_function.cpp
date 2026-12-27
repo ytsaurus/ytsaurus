@@ -2,7 +2,6 @@
 
 #include "key_error.h"
 #include "runtime_context.h"
-#include "runtime_init_context.h"
 
 #include <yt/yt/core/actions/bind.h>
 

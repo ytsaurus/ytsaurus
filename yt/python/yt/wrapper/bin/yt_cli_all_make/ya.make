@@ -3,6 +3,7 @@ PY3_PROGRAM(yt-cli-all)
 PEERDIR(
     library/python/resource
     yt/python/yt/cli
+    yt/python/yt/environment/bin/yt_env_watcher_entry_point
     yt/python/yt/wrapper
     yt/yt/python/yt_driver_bindings
     yt/yt/python/yt_driver_rpc_bindings

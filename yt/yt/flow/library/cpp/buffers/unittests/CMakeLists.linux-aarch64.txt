@@ -35,7 +35,7 @@ target_link_libraries(yt-flow-library-cpp-buffers-unittests PUBLIC
   linux-headers-generic::linux-headers-generic
   contrib-libs-cxxsupp
   yutil
-  build-cow-on
+  build-cow-off
   cpp-testing-gtest
   cpp-testing-gtest_main
   yt-core-test_framework
@@ -58,7 +58,6 @@ target_link_options(yt-flow-library-cpp-buffers-unittests PRIVATE
 )
 
 target_sources(yt-flow-library-cpp-buffers-unittests PRIVATE
-  ${PROJECT_SOURCE_DIR}/yt/yt/flow/library/cpp/buffers/unittests/epoch_cycle_tracker_ut.cpp
   ${PROJECT_SOURCE_DIR}/yt/yt/flow/library/cpp/buffers/unittests/max_rate_estimator_ut.cpp
   ${PROJECT_SOURCE_DIR}/yt/yt/flow/library/cpp/buffers/unittests/offered_rate_estimator_ut.cpp
 )

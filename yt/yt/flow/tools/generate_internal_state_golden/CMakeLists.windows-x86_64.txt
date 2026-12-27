@@ -22,7 +22,7 @@ set_property(TARGET yt-flow-tools-generate_internal_state_golden PROPERTY OUTPUT
 target_link_libraries(yt-flow-tools-generate_internal_state_golden PUBLIC
   contrib-libs-cxxsupp
   yutil
-  build-cow-on
+  build-cow-off
   library-cpp-cpuid_check
   yt-yt-core
   library-cpp-delta_codecs

@@ -6,6 +6,7 @@ SRCS(
 
 PEERDIR(
     yt/cpp/mapreduce/interface
+    yt/cpp/mapreduce/interface/raw_io_interface
     yt/yql/providers/yt/fmr/request_options
 )
 

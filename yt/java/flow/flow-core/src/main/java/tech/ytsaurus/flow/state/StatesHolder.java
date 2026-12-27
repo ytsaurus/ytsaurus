@@ -30,6 +30,7 @@ public class StatesHolder implements YTreeConvertible {
     private final @Nullable TableSchema stateSchema;
     private final StateFormat format;
     private final @Nullable String protoType;
+    private final @Nullable StateTimestamp timestamp;
     private final Map<UnversionedRow, State> states;
     /**
      * States whose value was changed during the current epoch: via {@link #set} by state
@@ -67,13 +68,32 @@ public class StatesHolder implements YTreeConvertible {
             StateFormat format,
             @Nullable String protoType
     ) {
+        this(name, keySchema, stateSchema, format, protoType, null);
+    }
+
+    public StatesHolder(
+            String name,
+            @Nullable TableSchema keySchema,
+            @Nullable TableSchema stateSchema,
+            StateFormat format,
+            @Nullable String protoType,
+            @Nullable StateTimestamp timestamp
+    ) {
         this.name = name;
         this.keySchema = keySchema;
         this.stateSchema = stateSchema;
         this.format = format;
         this.protoType = protoType;
+        this.timestamp = timestamp;
         this.states = new HashMap<>();
         this.modifiedStates = new HashMap<>();
+    }
+
+    StateTimestamp requireTimestamp() {
+        if (timestamp == null) {
+            throw new IllegalStateException("State timestamp is not configured for " + name);
+        }
+        return timestamp;
     }
 
     /**

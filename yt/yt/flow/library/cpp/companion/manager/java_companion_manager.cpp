@@ -2,7 +2,7 @@
 #include "companion_entrypoint.h"
 #include "java_process_manager.h"
 
-#include <yt/yt/flow/library/cpp/misc/status_profiler.h>
+#include <yt/yt/flow/library/cpp/status_profiler/status_profiler.h>
 
 namespace NYT::NFlow::NCompanion {
 
@@ -16,6 +16,11 @@ void TJavaCompanionManagerParameters::Register(TRegistrar registrar)
         .Default("");
     registrar.Parameter("main_class", &TThis::MainClass)
         .Default("");
+
+    registrar.Postprocessor([] (TThis* parameters) {
+        THROW_ERROR_EXCEPTION_UNLESS(parameters->Transport == ECompanionTransport::Grpc, "Java companions require transport grpc")
+            .With("transport", parameters->Transport);
+    });
 }
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -44,7 +49,8 @@ TProcessManagerBasePtr TJavaCompanionManager::CreateProcessManager()
         GetParameters()->JdkBinPath,
         GetParameters()->Classpath,
         GetParameters()->MainClass,
-        environment);
+        environment,
+        CompanionConfig_);
 }
 
 ////////////////////////////////////////////////////////////////////////////////

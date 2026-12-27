@@ -19,15 +19,14 @@ public class VisitProtoMapper {
     }
 
     public Visit fromProto(NYT.NFlow.NProto.Visit.TVisit protoVisit) {
-        return new Visit(
-                protoVisit.getMessageId(),
-                protoVisit.getEventTimestamp(),
-                protoVisit.getSystemTimestamp(),
-                protoVisit.getStreamId().toStringUtf8(),
-                new Payload(
-                        keyCodec.decode(protoVisit.getKey()),
-                        keySchema
-                )
-        );
+        return Visit.builder()
+                .setMessageId(protoVisit.getMessageId())
+                .setEventTimestamp(protoVisit.getEventTimestamp())
+                .setSystemTimestamp(protoVisit.getSystemTimestamp())
+                .setStreamId(protoVisit.getStreamId().toStringUtf8())
+                .setStreamSpecId(-1L)
+                .setKey(new Payload(keyCodec.decode(protoVisit.getKey()), keySchema))
+                .setTimestampUpperBound(protoVisit.hasTimestampUpperBound() ? protoVisit.getTimestampUpperBound() : null)
+                .build();
     }
 }

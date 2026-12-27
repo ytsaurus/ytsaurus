@@ -6,7 +6,14 @@
 
 #include <yt/yt/flow/library/cpp/computation/computation_tracer.h>
 
+#include <yt/yt/library/profiling/solomon/registry.h>
+
+#include <yt/yt/core/misc/collection_helpers.h>
+#include <yt/yt/core/profiling/timing.h>
 #include <yt/yt/core/tracing/trace_context.h>
+
+#include <yt/yt/core/ytree/convert.h>
+#include <yt/yt/core/ytree/fluent.h>
 
 namespace NYT::NFlow {
 namespace {
@@ -15,6 +22,7 @@ using namespace std::literals::chrono_literals;
 using namespace NConcurrency;
 using namespace NProfiling;
 using namespace NTracing;
+using namespace NYTree;
 
 ////////////////////////////////////////////////////////////////////////////////
 
@@ -361,6 +369,7 @@ TEST(TComputationTracerTest, RepeatedPartName)
 
     auto startedAt = GetInstant();
     TDuration previous;
+    TDuration maxDuration;
     {
         TTraceContextGuard epochTraceGuard(tracer->StartEpochTraceContext(10));
         for (int i = 0; i < 3; ++i) {
@@ -370,14 +379,16 @@ TEST(TComputationTracerTest, RepeatedPartName)
             }
             auto total = tracer->GetPartStates().at("Accounting").TotalDuration;
             EXPECT_GE(total - previous, 100ms);
+            maxDuration = std::max(maxDuration, total - previous);
             previous = total;
         }
     }
 
     auto elapsed = GetInstant() - startedAt;
-    auto total = tracer->GetPartStates().at("Accounting").TotalDuration;
-    EXPECT_EQ(total, previous);
-    EXPECT_LE(total, elapsed + 50ms);
+    auto accounting = tracer->GetPartStates().at("Accounting");
+    EXPECT_EQ(accounting.TotalDuration, previous);
+    EXPECT_LE(accounting.TotalDuration, elapsed + 50ms);
+    EXPECT_EQ(accounting.MaxDuration, maxDuration);
 }
 
 TEST(TComputationTracerTest, Hierarchy)
@@ -406,6 +417,208 @@ TEST(TComputationTracerTest, Hierarchy)
             }
         }
     }
+}
+
+////////////////////////////////////////////////////////////////////////////////
+
+class TComputationTracerMetricsTest
+    : public ::testing::Test
+{
+protected:
+    const TSolomonRegistryPtr Registry_ = New<TSolomonRegistry>();
+
+    IComputationTracerPtr Tracer_;
+
+    void SetUp() override
+    {
+        GetInstant();
+        Registry_->SetWindowSize(12);
+        auto context = New<TComputationContext>();
+        context->Partition = New<TPartition>();
+        context->Profiler = TProfiler(Registry_, "/test").WithTag(/*name*/ "computation", /*value*/ "Test");
+        Tracer_ = CreateComputationTracer(context, New<TComputationSpec>(), New<TDynamicPartitionTracerSpec>());
+        // The first collection registers the producer for subsequent collections.
+        Registry_->Collect();
+    }
+
+    double ReadMax(const std::string& partName)
+    {
+        return ConvertTo<double>(BuildYsonStringFluently().Do([&] (TFluentAny fluent) {
+            Registry_->ReadRecentSensorValues(
+                "yt/test/epoch_parts_time_distribution",
+                {{"computation", "Test"}, {"part", partName}},
+                {.SummaryPolicy = ESummaryPolicy::Max},
+                fluent);
+        }));
+    }
+
+    IMapNodePtr ReadDistribution(const std::string& partName)
+    {
+        return ConvertToNode(BuildYsonStringFluently().Do([&] (TFluentAny fluent) {
+            Registry_->ReadRecentSensorValues(
+                "yt/test/epoch_parts_time_distribution",
+                {{"computation", "Test"}, {"part", partName}},
+                /*options*/ {},
+                fluent);
+        }))->AsMap();
+    }
+
+    i64 ReadTotalTime(const std::string& partName)
+    {
+        return ConvertTo<i64>(BuildYsonStringFluently().Do([&] (TFluentAny fluent) {
+            Registry_->ReadRecentSensorValues(
+                "yt/test/epoch_parts_time",
+                {{"computation", "Test"}, {"part", partName}},
+                /*options*/ {},
+                fluent);
+        }));
+    }
+};
+
+TEST_F(TComputationTracerMetricsTest, NestedPartsReportExclusiveDuration)
+{
+    {
+        TTraceContextGuard epoch(Tracer_->StartEpochTraceContext(1));
+        TDelayedExecutor::WaitForDuration(20ms);
+        {
+            TTraceContextGuard outer(Tracer_->CreateEpochPartTraceContext("Outer"));
+            TDelayedExecutor::WaitForDuration(20ms);
+            {
+                TTraceContextGuard inner(Tracer_->CreateEpochPartTraceContext("Inner"));
+                TDelayedExecutor::WaitForDuration(20ms);
+            }
+            TDelayedExecutor::WaitForDuration(20ms);
+        }
+        TDelayedExecutor::WaitForDuration(20ms);
+    }
+
+    auto states = Tracer_->GetPartStates();
+    Registry_->Collect();
+
+    for (auto partName : {"Unknown", "Outer", "Inner"}) {
+        const auto& state = GetOrCrash(states, partName);
+        EXPECT_GT(state.TotalDuration, TDuration::Zero());
+        EXPECT_EQ(state.MaxDuration, state.TotalDuration);
+        EXPECT_DOUBLE_EQ(ReadMax(partName), state.TotalDuration.SecondsFloat());
+        EXPECT_EQ(ReadTotalTime(partName), state.TotalDuration.MilliSeconds());
+    }
+}
+
+TEST_F(TComputationTracerMetricsTest, RepeatedPartsReportOneSamplePerOccurrence)
+{
+    {
+        TTraceContextGuard epoch(Tracer_->StartEpochTraceContext(1));
+        for (auto duration : {20ms, 40ms, 60ms}) {
+            TTraceContextGuard part(Tracer_->CreateEpochPartTraceContext("Accounting"));
+            TDelayedExecutor::WaitForDuration(duration);
+        }
+    }
+
+    Registry_->Collect();
+    auto state = GetOrCrash(Tracer_->GetPartStates(), "Accounting");
+    auto distribution = ReadDistribution("Accounting");
+    EXPECT_GT(state.TotalDuration, TDuration::Zero());
+    EXPECT_EQ(distribution->GetChildValueOrThrow<ui64>("count"), 3u);
+    EXPECT_DOUBLE_EQ(distribution->GetChildValueOrThrow<double>("sum"), state.TotalDuration.SecondsFloat());
+    EXPECT_DOUBLE_EQ(distribution->GetChildValueOrThrow<double>("max"), state.MaxDuration.SecondsFloat());
+    EXPECT_EQ(ReadTotalTime("Accounting"), state.TotalDuration.MilliSeconds());
+
+    Registry_->Collect();
+    distribution = ReadDistribution("Accounting");
+    EXPECT_EQ(distribution->GetChildValueOrThrow<ui64>("count"), 0u);
+    EXPECT_DOUBLE_EQ(distribution->GetChildValueOrThrow<double>("sum"), 0.0);
+}
+
+TEST_F(TComputationTracerMetricsTest, PartFinishedUnderActivePart)
+{
+    TTraceContextGuard epoch(Tracer_->StartEpochTraceContext(1));
+    TTraceContextFinishGuard first(Tracer_->CreateEpochPartTraceContext("First"));
+    TDelayedExecutor::WaitForDuration(20ms);
+    TTraceContextGuard second(Tracer_->CreateEpochPartTraceContext("Second"));
+    first.Release();
+
+    auto state = GetOrCrash(Tracer_->GetPartStates(), "First");
+    Registry_->Collect();
+    EXPECT_GT(state.TotalDuration, TDuration::Zero());
+    EXPECT_EQ(state.MaxDuration, state.TotalDuration);
+    EXPECT_DOUBLE_EQ(ReadMax("First"), state.TotalDuration.SecondsFloat());
+
+    Registry_->Collect();
+    EXPECT_DOUBLE_EQ(ReadMax("First"), 0.0);
+}
+
+TEST_F(TComputationTracerMetricsTest, PartFinishedAfterFlushBoundary)
+{
+    auto epoch = Tracer_->StartEpochTraceContext(1);
+    auto first = Tracer_->CreateEpochPartTraceContext("First");
+    auto second = Tracer_->CreateEpochPartTraceContext("Second");
+    auto firstState = GetOrCrash(Tracer_->GetPartStates(), "First");
+
+    // Model observing a finish after the accounting instant without depending on thread scheduling.
+    auto secondFinishTime = GetCpuInstant() + DurationToCpuDuration(1min);
+    auto firstFinishTime = secondFinishTime + DurationToCpuDuration(1s);
+    first->Finish(firstFinishTime);
+    Registry_->Collect();
+    EXPECT_EQ(ReadDistribution("First")->GetChildValueOrThrow<ui64>("count"), ReadTotalTime("First") >= 1000 ? 1u : 0u);
+
+    second->Finish(secondFinishTime);
+    epoch->Finish(firstFinishTime);
+    Registry_->Collect();
+    auto expectedDuration = firstState.TotalDuration + CpuDurationToDuration(firstFinishTime - secondFinishTime);
+    auto distribution = ReadDistribution("First");
+    EXPECT_EQ(distribution->GetChildValueOrThrow<ui64>("count"), 1u);
+    auto sum = distribution->GetChildValueOrThrow<double>("sum");
+    EXPECT_NEAR(sum, expectedDuration.SecondsFloat(), 0.001);
+    EXPECT_DOUBLE_EQ(distribution->GetChildValueOrThrow<double>("max"), sum);
+    EXPECT_NEAR(ReadTotalTime("First") / 1000.0, sum, 0.001);
+
+    Registry_->Collect();
+    EXPECT_EQ(ReadDistribution("First")->GetChildValueOrThrow<ui64>("count"), 0u);
+}
+
+TEST_F(TComputationTracerMetricsTest, UnfinishedPartReportsGrowingMaximum)
+{
+    TTraceContextGuard epoch(Tracer_->StartEpochTraceContext(1));
+    double previousMax = 0.0;
+    i64 previousTotal = 0;
+    {
+        TTraceContextGuard part(Tracer_->CreateEpochPartTraceContext("Work"));
+        TDelayedExecutor::WaitForDuration(250ms);
+
+        Registry_->Collect();
+        EXPECT_EQ(ReadDistribution("Work")->GetChildValueOrThrow<ui64>("count"), ReadTotalTime("Work") >= 1000 ? 1u : 0u);
+
+        TDelayedExecutor::WaitForDuration(850ms);
+
+        Registry_->Collect();
+        previousMax = ReadMax("Work");
+        EXPECT_GE(previousMax, 1.0);
+        previousTotal = ReadTotalTime("Work");
+        EXPECT_GE(previousTotal, 1000);
+        EXPECT_NEAR(previousTotal / 1000.0, previousMax, 0.001);
+
+        for (int index = 0; index < 3; ++index) {
+            TDelayedExecutor::WaitForDuration(100ms);
+            Registry_->Collect();
+            auto currentMax = ReadMax("Work");
+            EXPECT_GT(currentMax, previousMax);
+            previousMax = currentMax;
+            auto currentTotal = ReadTotalTime("Work");
+            EXPECT_GT(currentTotal, previousTotal);
+            EXPECT_NEAR(currentTotal / 1000.0, currentMax, 0.001);
+            previousTotal = currentTotal;
+            EXPECT_DOUBLE_EQ(ReadMax("Unknown"), 0.0);
+        }
+    }
+
+    auto state = GetOrCrash(Tracer_->GetPartStates(), "Work");
+    Registry_->Collect();
+    EXPECT_GE(ReadMax("Work"), previousMax);
+    EXPECT_DOUBLE_EQ(ReadMax("Work"), state.TotalDuration.SecondsFloat());
+    EXPECT_EQ(ReadTotalTime("Work"), state.TotalDuration.MilliSeconds());
+
+    Registry_->Collect();
+    EXPECT_DOUBLE_EQ(ReadMax("Work"), 0.0);
 }
 
 ////////////////////////////////////////////////////////////////////////////////

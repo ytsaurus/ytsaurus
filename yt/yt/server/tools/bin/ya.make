@@ -2,7 +2,7 @@ PROGRAM(ytserver-tools)
 
 INCLUDE(${ARCADIA_ROOT}/yt/ya_cpp.make.inc)
 
-ALLOCATOR(TCMALLOC)
+INCLUDE(${ARCADIA_ROOT}/yt/ya_allocator.inc)
 
 SRCS(
     main.cpp

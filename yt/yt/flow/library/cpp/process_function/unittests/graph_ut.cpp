@@ -1,9 +1,13 @@
+#include "adapter_test_context.h"
+
 #include <yt/yt/flow/library/cpp/computation/computation_base.h>
 #include <yt/yt/flow/library/cpp/computation/event_timestamp_assigner.h>
 #include <yt/yt/flow/library/cpp/computation/meta_setter.h>
 #include <yt/yt/flow/library/cpp/computation/swift_map_computation.h>
 
 #include <yt/yt/flow/library/cpp/computation/stores/timer_store.h>
+
+#include <yt/yt/flow/library/cpp/process_function/host/computation.h>
 
 #include <yt/yt/flow/library/cpp/process_function/testing/entity_builders.h>
 #include <yt/yt/flow/library/cpp/process_function/testing/in_memory_external_state_manager.h>
@@ -12,6 +16,7 @@
 #include <yt/yt/flow/library/cpp/process_function/testing/test_runtime_context.h>
 #include <yt/yt/flow/library/cpp/process_function/testing/test_state_environment.h>
 
+#include <yt/yt/flow/library/cpp/common/computation_tracer.h>
 #include <yt/yt/flow/library/cpp/common/flow_view.h>
 #include <yt/yt/flow/library/cpp/common/process_function.h>
 #include <yt/yt/flow/library/cpp/common/process_function_graph.h>
@@ -19,8 +24,13 @@
 
 #include <yt/yt/flow/library/cpp/tables/unittests/mock/timers.h>
 
+#include <yt/yt/core/concurrency/action_queue.h>
+
 #include <yt/yt/core/misc/collection_helpers.h>
+
 #include <yt/yt/core/test_framework/framework.h>
+
+#include <yt/yt/core/tracing/trace_context.h>
 
 #include <yt/yt/core/yson/string.h>
 
@@ -137,6 +147,32 @@ class TGraphDiscardFunction
     : public IProcessFunction
 { };
 
+class TGraphTracerProbeFunction
+    : public IProcessFunction
+{
+public:
+    void Init(const IRuntimeInitContextPtr& context) override
+    {
+        InitTracer_ = context->GetComputationTracer();
+        EXPECT_EQ(InitTracer_, context->WithPrefix("child")->GetComputationTracer());
+    }
+
+    void ProcessMessage(
+        const TInputMessageConstPtr& /*message*/,
+        const IOutputCollectorPtr& /*output*/,
+        const IRuntimeContextPtr& context) override
+    {
+        auto tracer = context->GetComputationTracer();
+        ASSERT_TRUE(tracer);
+        ASSERT_EQ(InitTracer_, tracer);
+        ASSERT_TRUE(tracer->GetPartStates().contains("HostProcess"));
+        NTracing::TTraceContextGuard part(tracer->CreateEpochPartTraceContext("NodeProcess"));
+    }
+
+private:
+    IComputationTracerPtr InitTracer_;
+};
+
 class TGraphRelayFunction
     : public IProcessFunction
 {
@@ -212,6 +248,38 @@ public:
             builder.Payload().Set(GetColumnValue<ui64>(input->GetMessages().front(), "key"), "key");
             output->SetParents(input->GetMessages(), {}, {})->AddMessage(builder.Finish());
         }
+    }
+};
+
+class TGraphTimestampProbeFunction
+    : public IProcessFunction
+{
+public:
+    void ProcessMessage(
+        const TInputMessageConstPtr& /*message*/,
+        const IOutputCollectorPtr& output,
+        const IRuntimeContextPtr& context) override
+    {
+        GetSavedContext() = context;
+        auto timestamp = context->GetOutputSystemTimestamp();
+        EXPECT_GT(timestamp, ZeroSystemTimestamp);
+        auto builder = context->MakeOutputMessageBuilder();
+        builder.Payload().Set<ui64>(timestamp.Underlying(), "key");
+        output->AddMessage(builder.Finish());
+
+        THROW_ERROR_EXCEPTION_IF(GetFail(), "Graph process failed");
+    }
+
+    static IRuntimeContextPtr& GetSavedContext()
+    {
+        static IRuntimeContextPtr Context;
+        return Context;
+    }
+
+    static bool& GetFail()
+    {
+        static bool Fail = false;
+        return Fail;
     }
 };
 
@@ -557,6 +625,31 @@ public:
     }
 };
 
+class TGraphAsyncProcessorFunction
+    : public IProcessFunction
+{
+public:
+    void Init(const IRuntimeInitContextPtr& context) override
+    {
+        context->InitAsyncProcessor(
+            Processor_,
+            "processor",
+            BIND([] (TYsonMessagePtr task) {
+                return MakeFuture(std::move(task));
+            }),
+            BIND(&TGraphAsyncProcessorFunction::OnResult, Unretained(this)));
+    }
+
+private:
+    TAsyncProcessorHandle<TYsonMessage, TYsonMessage> Processor_;
+
+    void OnResult(
+        const TCompletedAsyncTask<TYsonMessage, TYsonMessage>& /*completedTask*/,
+        const IOutputCollectorPtr& /*output*/,
+        const IRuntimeContextPtr& /*context*/)
+    { }
+};
+
 //! Records the keys of the input messages and relays each message.
 class TGraphKeyProbeFunction
     : public IProcessFunction
@@ -620,6 +713,30 @@ public:
     }
 };
 
+class TGraphManualPreloadFunction
+    : public IProcessFunction
+{
+public:
+    void Init(const IRuntimeInitContextPtr& context) override
+    {
+        context->InitClient(Counter_, "counter", {.AutoPreload = false});
+    }
+
+    void ProcessMessage(
+        const TInputMessageConstPtr& message,
+        const IOutputCollectorPtr& /*output*/,
+        const IRuntimeContextPtr& /*context*/) override
+    {
+        EXPECT_THROW_WITH_SUBSTRING(Counter_.GetState(message->Key), "State is not loaded");
+        NConcurrency::WaitFor(Counter_.PreloadKeyStates(THashSet<TKey>{message->Key}))
+            .ThrowOnError();
+        ++*Counter_.GetState(message->Key);
+    }
+
+private:
+    TMutableStateKeyClient<i64> Counter_;
+};
+
 class TGraphManualJoinFunction
     : public IBatchProcessFunction
 {
@@ -661,7 +778,7 @@ public:
 
 private:
     TJoinedStateKeyClient<TSimpleExternalState> Status_;
-    std::string StateName_;
+    TStateName StateName_;
 
     static TKey GetOfferKey(const TInputMessageConstPtr& message)
     {
@@ -711,9 +828,7 @@ public:
     void SetStatus(ui64 offerId, i64 status)
     {
         auto holder = GetMutableState(MakeKey(Format("offer_%v", offerId)));
-        TPayloadBuilder builder(holder->Get().Schema);
-        builder.Set(status, "status");
-        holder->Get().Payload = builder.Finish();
+        holder->Get().SetColumnValue("status", status);
     }
 
 private:
@@ -726,10 +841,12 @@ YT_FLOW_DEFINE_PROCESS_FUNCTION(
     TGraphCounterDynamicParameters);
 YT_FLOW_DEFINE_PROCESS_FUNCTION(TGraphBatchFunction);
 YT_FLOW_DEFINE_PROCESS_FUNCTION(TGraphDiscardFunction);
+YT_FLOW_DEFINE_PROCESS_FUNCTION(TGraphTracerProbeFunction);
 YT_FLOW_DEFINE_PROCESS_FUNCTION(TGraphRelayFunction);
 YT_FLOW_DEFINE_PROCESS_FUNCTION(TGraphChangingKeyFunction);
 YT_FLOW_DEFINE_PROCESS_FUNCTION(TGraphBatchMapFunction);
 YT_FLOW_DEFINE_PROCESS_FUNCTION(TGraphRepeatedBatchFunction);
+YT_FLOW_DEFINE_PROCESS_FUNCTION(TGraphTimestampProbeFunction);
 YT_FLOW_DEFINE_PROCESS_FUNCTION(TGraphMetaProbeFunction);
 YT_FLOW_DEFINE_PROCESS_FUNCTION(TGraphSuffixRelayFunction);
 YT_FLOW_DEFINE_PROCESS_FUNCTION(TGraphBatchSuffixFunction);
@@ -744,9 +861,11 @@ YT_FLOW_DEFINE_PROCESS_FUNCTION(TGraphSyncFunction);
 YT_FLOW_DEFINE_PROCESS_FUNCTION(TGraphSavedCollectorFunction, TGraphSavedCollectorParameters);
 YT_FLOW_DEFINE_PROCESS_FUNCTION(TGraphCollectorKeeperFunction);
 YT_FLOW_DEFINE_PROCESS_FUNCTION(TGraphFailingInitFunction);
+YT_FLOW_DEFINE_PROCESS_FUNCTION(TGraphAsyncProcessorFunction);
 YT_FLOW_DEFINE_PROCESS_FUNCTION(TGraphKeyProbeFunction);
 YT_FLOW_DEFINE_PROCESS_FUNCTION(TGraphSpecProbeFunction);
 YT_FLOW_DEFINE_PROCESS_FUNCTION(TGraphFilterFunction);
+YT_FLOW_DEFINE_PROCESS_FUNCTION(TGraphManualPreloadFunction);
 YT_FLOW_DEFINE_PROCESS_FUNCTION(TGraphManualJoinFunction);
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -772,9 +891,11 @@ std::string SubstituteFunctions(TStringBuf yson)
     SubstGlobal(result, "$batch_map", TypeName<TGraphBatchMapFunction>());
     SubstGlobal(result, "$batch", TypeName<TGraphBatchFunction>());
     SubstGlobal(result, "$discard", TypeName<TGraphDiscardFunction>());
+    SubstGlobal(result, "$tracer", TypeName<TGraphTracerProbeFunction>());
     SubstGlobal(result, "$relay", TypeName<TGraphRelayFunction>());
     SubstGlobal(result, "$changing_key", TypeName<TGraphChangingKeyFunction>());
     SubstGlobal(result, "$repeated_batch", TypeName<TGraphRepeatedBatchFunction>());
+    SubstGlobal(result, "$timestamp_probe", TypeName<TGraphTimestampProbeFunction>());
     SubstGlobal(result, "$meta_probe", TypeName<TGraphMetaProbeFunction>());
     SubstGlobal(result, "$suffix_relay", TypeName<TGraphSuffixRelayFunction>());
     SubstGlobal(result, "$suffix_batch", TypeName<TGraphBatchSuffixFunction>());
@@ -789,9 +910,11 @@ std::string SubstituteFunctions(TStringBuf yson)
     SubstGlobal(result, "$saved_collector", TypeName<TGraphSavedCollectorFunction>());
     SubstGlobal(result, "$collector_keeper", TypeName<TGraphCollectorKeeperFunction>());
     SubstGlobal(result, "$failing_init", TypeName<TGraphFailingInitFunction>());
+    SubstGlobal(result, "$async_processor", TypeName<TGraphAsyncProcessorFunction>());
     SubstGlobal(result, "$key_probe", TypeName<TGraphKeyProbeFunction>());
     SubstGlobal(result, "$spec_probe", TypeName<TGraphSpecProbeFunction>());
     SubstGlobal(result, "$filter", TypeName<TGraphFilterFunction>());
+    SubstGlobal(result, "$manual_preload", TypeName<TGraphManualPreloadFunction>());
     SubstGlobal(result, "$manual_join", TypeName<TGraphManualJoinFunction>());
     return result;
 }
@@ -899,6 +1022,7 @@ public:
         if (epochSeqNo) {
             builder.SetEpochUniqueSeqNo(*epochSeqNo);
         }
+
         return builder
             .SetSpec(Computation_)
             .SetKeySchema(DefaultTestKeySchema())
@@ -955,6 +1079,55 @@ TInputMessageConstPtr MakeKeyMessage(TStringBuf streamId, ui64 key, std::optiona
 }
 
 ////////////////////////////////////////////////////////////////////////////////
+
+TEST(TProcessFunctionGraphTest, NodeSharesHostComputationTracer)
+{
+    class TTestComputation
+        : public TProcessFunctionSwiftMapComputation
+    {
+    public:
+        using TProcessFunctionSwiftMapComputation::ApplyPendingStates;
+        using TProcessFunctionSwiftMapComputation::TProcessFunctionSwiftMapComputation;
+        using TProcessFunctionSwiftMapComputation::Tracer_;
+    };
+
+    TTestStateEnvironment environment;
+    auto pipeline = MakePipeline(
+        environment.GetComputationId(),
+        R"({
+            computation_class_name = "NYT::NFlow::TProcessFunctionSwiftMapComputation";
+            input_stream_ids = [in];
+            process_function_graph = {
+                nodes = {probe = {processing_function = "$tracer"; input_stream_ids = [in];};};
+            };
+        })",
+        {"in"});
+    ResolveProcessFunctionGraphs(pipeline);
+    auto queue = New<NConcurrency::TActionQueue>("GraphTracerTest");
+    auto invoker = queue->GetInvoker();
+    auto context = MakeAdapterTestComputationContext(
+        invoker,
+        GetOrCrash(pipeline->Computations, environment.GetComputationId()));
+    NConcurrency::WaitFor(
+        BIND([&] {
+            auto computation = New<TTestComputation>(context, MakeAdapterTestDynamicComputationContext());
+            computation->DoInit(environment.GetStateManager()->CreateContext());
+            computation->UpdateWatermarkState(New<TWatermarkState>());
+            computation->ApplyPendingStates();
+            {
+                auto& tracer = computation->Tracer_;
+                NTracing::TTraceContextGuard epoch(tracer->StartEpochTraceContext(1));
+                NTracing::TTraceContextGuard part(tracer->CreateEpochPartTraceContext("HostProcess"));
+                computation->DoProcess(
+                    New<TInputContext>(std::vector{MakeKeyMessage("in", 1)}, std::vector<TInputTimerConstPtr>{}),
+                    New<TRecordingOutputCollector>());
+            }
+
+            EXPECT_TRUE(computation->Tracer_->GetPartStates().contains("NodeProcess"));
+        }).AsyncVia(invoker)
+            .Run())
+        .ThrowOnError();
+}
 
 TEST(TProcessFunctionGraphSpecTest, ResolvesGraphIntoComputationFields)
 {
@@ -1621,6 +1794,42 @@ TEST(TProcessFunctionGraphTest, FanInAfterFanOutKeepsOriginalParents)
     EXPECT_EQ(parentIds, inputIds);
 }
 
+TEST(TProcessFunctionGraphTestHarnessTest, NodesReadHostOutputTimestamp)
+{
+    TTestStateEnvironment environment;
+    TProcessFunctionGraphTestHarness harness(environment, SubstituteFunctions(R"({
+        computation_class_name = "NYT::NFlow::TProcessFunctionComputation";
+        input_stream_ids = [source];
+        output_stream_ids = [result];
+        process_function_graph = {nodes = {
+            probe = {processing_function = "$timestamp_probe"; input_stream_ids = [source]; output_stream_ids = [result];};
+        };};
+    })"));
+    harness.RegisterStream(TStreamId("source"), MakeTestPayloadSchema());
+    harness.RegisterStream(TStreamId("result"), MakeTestPayloadSchema());
+    for (auto timestamp : {TSystemTimestamp(123), TSystemTimestamp(456)}) {
+        harness.SetCurrentTimestamp(timestamp);
+        auto message = harness.MakeMessage(TStreamId("source"), MakeKey<ui64>(7), [] (TMessageBuilder& builder) {
+            builder.Payload().Set<ui64>(7, "key");
+        });
+        harness.RunEpoch({message});
+        ASSERT_EQ(harness.GetMessages().size(), 1u);
+        const auto& output = harness.GetMessages().front().Message;
+        EXPECT_EQ(output.SystemTimestamp, timestamp);
+        EXPECT_EQ(GetColumnValue<ui64>(output, "key"), output.SystemTimestamp.Underlying());
+        EXPECT_THROW_WITH_SUBSTRING(TGraphTimestampProbeFunction::GetSavedContext()->GetOutputSystemTimestamp(), "unavailable");
+    }
+
+    TGraphTimestampProbeFunction::GetFail() = true;
+    auto message = harness.MakeMessage(TStreamId("source"), MakeKey<ui64>(7), [] (TMessageBuilder& builder) {
+        builder.Payload().Set<ui64>(7, "key");
+    });
+    EXPECT_THROW_WITH_SUBSTRING(harness.RunEpoch({message}), "Graph process failed");
+    EXPECT_THROW_WITH_SUBSTRING(TGraphTimestampProbeFunction::GetSavedContext()->GetOutputSystemTimestamp(), "unavailable");
+    TGraphTimestampProbeFunction::GetFail() = false;
+    TGraphTimestampProbeFunction::GetSavedContext().Reset();
+}
+
 constexpr TStringBuf BatchChainComputation = R"({
     computation_class_name = "NYT::NFlow::TProcessFunctionComputation";
     input_stream_ids = [source];
@@ -2105,6 +2314,24 @@ TEST(TProcessFunctionGraphTest, RejectsBatchOutputsWithParentsOfDifferentKeys)
 
 ////////////////////////////////////////////////////////////////////////////////
 
+TEST(TProcessFunctionGraphTestHarnessTest, ManualPreloadKeepsInputKeyUnloadedUntilRequested)
+{
+    TTestStateEnvironment environment;
+    TProcessFunctionGraphTestHarness harness(environment, SubstituteFunctions(R"({
+        input_stream_ids = [source];
+        process_function_graph = {
+            nodes = {
+                manual = {processing_function = "$manual_preload"; input_stream_ids = [source];};
+            };
+        };
+    })"));
+    harness.RegisterStream("source", MakeTestPayloadSchema());
+    auto message = MakeKeyMessage("source", 7);
+    harness.RunEpoch({message});
+
+    EXPECT_EQ(harness.ReadNodeState<i64>("manual", "counter", message->Key), 1);
+}
+
 TEST(TProcessFunctionGraphTestHarnessTest, RunsEpochsWithStateTimersAndDynamicParameters)
 {
     TTestStateEnvironment environment;
@@ -2496,6 +2723,21 @@ TEST(TProcessFunctionGraphSpecTest, RejectsSyncNodesBeforeResolutionAndAfterReso
     EXPECT_THROW_WITH_SUBSTRING(function->Init(context->InitContext), "Sync process functions are not supported");
 }
 
+TEST(TProcessFunctionGraphTestHarnessTest, RejectsAsyncProcessors)
+{
+    TTestStateEnvironment environment;
+    TProcessFunctionGraphTestHarness harness(environment, SubstituteFunctions(R"({
+        input_stream_ids = [source];
+        process_function_graph = {
+            nodes = {
+                awaiter = {processing_function = "$async_processor"; input_stream_ids = [source];};
+            };
+        };
+    })"));
+    harness.RegisterStream("source", MakeTestPayloadSchema());
+    EXPECT_THROW_WITH_SUBSTRING(harness.RunEpoch({}), "Async processors are not supported inside a process function graph");
+}
+
 TEST(TProcessFunctionGraphTestHarnessTest, RejectsSyncNodes)
 {
     TTestStateEnvironment environment;
@@ -2769,7 +3011,7 @@ TComputationSpecPtr MakeManualJoinComputation(TStringBuf host)
         joiner->AutoPreload = false;
         joiner->JoinOn->KeySchemaOverride = MakeOfferKeySchema();
         joiner->Parameters = ConvertTo<IMapNodePtr>(NYson::TYsonStringBuf("{path=\"//statuses\";}"));
-        computation->ExternalStateJoiners[Format("/functions/%v/status", nodeId)] = joiner;
+        computation->ExternalStateJoiners[TStateName(Format("/functions/%v/status", nodeId))] = joiner;
     }
 
     return computation;

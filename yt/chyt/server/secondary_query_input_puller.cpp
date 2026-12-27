@@ -104,16 +104,15 @@ void TSecondaryQueryReadTaskPuller::DoPullAsync(std::vector<TPromise<TSecondaryQ
 ////////////////////////////////////////////////////////////////////////////////
 
 TSecondaryQueryReadTaskIterator::TSecondaryQueryReadTaskIterator(
-    int operandCount,
     const TRange<TSubquery>& subqueries,
-    const THashMap<NChunkClient::TChunkId, NChunkClient::TRefCountedMiscExtPtr>& miscExtMap)
+    const TQueryInput& queryInput)
 {
     EncodedReadTasks_.reserve(subqueries.size());
     for (const auto& subquery : subqueries) {
         TSecondaryQueryReadTask readTask;
-        for (int operandIndex = 0; operandIndex < operandCount; ++operandIndex) {
+        for (int operandIndex = 0; operandIndex < queryInput.OperandCount; ++operandIndex) {
             auto& operandReadTask = readTask.OperandInputs.emplace_back();
-            FillDataSliceDescriptors(operandReadTask, miscExtMap, subquery.StripeList->Stripes()[operandIndex]);
+            FillDataSliceDescriptors(operandReadTask, queryInput, subquery.StripeList->Stripes()[operandIndex]);
         }
 
         auto protoReadTask = NYT::ToProto<NProto::TSecondaryQueryReadTask>(readTask);

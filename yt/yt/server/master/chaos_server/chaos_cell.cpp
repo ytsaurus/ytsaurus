@@ -3,6 +3,9 @@
 
 #include <yt/yt/server/master/cell_master/serialize.h>
 
+#include <yt/yt/core/phoenix/type_def.h>
+#include <yt/yt/core/phoenix/yson_def.h>
+
 #include <yt/yt/server/master/cell_server/area.h>
 
 #include <yt/yt/server/master/transaction_server/transaction.h>
@@ -26,22 +29,12 @@ using namespace NYTree;
 
 ////////////////////////////////////////////////////////////////////////////////
 
-void TChaosCell::Save(TSaveContext& context) const
+void TChaosCell::RegisterMetadata(auto&& registrar)
 {
-    TCellBase::Save(context);
+    registrar.template BaseType<TCellBase>();
 
-    using NYT::Save;
-    Save(context, AlienConfigVersions_);
-    Save(context, CumulativeAlienConfigVersion_);
-}
-
-void TChaosCell::Load(TLoadContext& context)
-{
-    TCellBase::Load(context);
-
-    using NYT::Load;
-    Load(context, AlienConfigVersions_);
-    Load(context, CumulativeAlienConfigVersion_);
+    PHOENIX_REGISTER_FIELD(1, AlienConfigVersions_);
+    PHOENIX_REGISTER_FIELD(2, CumulativeAlienConfigVersion_);
 }
 
 TChaosCellBundle* TChaosCell::GetChaosCellBundle() const
@@ -126,6 +119,9 @@ bool TChaosCell::IsAlienCell() const
 
     return true;
 }
+
+PHOENIX_DEFINE_TYPE(TChaosCell);
+PHOENIX_DEFINE_YSON_DUMPABLE_TYPE_MIXIN(TChaosCell);
 
 ////////////////////////////////////////////////////////////////////////////////
 

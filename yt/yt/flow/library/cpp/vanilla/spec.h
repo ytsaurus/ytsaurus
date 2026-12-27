@@ -78,6 +78,11 @@ void ValidateVanillaOperationAcl(const NSecurityClient::TSerializableAccessContr
 //! the `secret_env` names; call InjectSecureVaultFromEnv right before starting to add the vault.
 NYTree::IMapNodePtr BuildVanillaOperationSpec(const TVanillaSpec& spec);
 
+NYTree::IMapNodePtr WithFlowPipelineUiLink(
+    const NYTree::IMapNodePtr& operationSpec,
+    const std::string& pipelineCluster,
+    const NYPath::TYPath& pipelinePath) noexcept;
+
 //! Checks that every name in |secretEnv| is set in the environment; throws otherwise. Called at the
 //! start of a launch, so a missing variable is reported before the binary is uploaded.
 void ValidateSecretEnv(const std::vector<std::string>& secretEnv);

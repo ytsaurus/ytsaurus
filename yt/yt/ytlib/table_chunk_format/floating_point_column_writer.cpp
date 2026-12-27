@@ -167,12 +167,25 @@ public:
 
     void WriteVersionedValues(TRange<TVersionedRow> rows) override
     {
-        DoWriteValues(rows);
+        DoWriteValues(GetColumnValues(rows, ColumnIndex_));
     }
 
     void WriteUnversionedValues(TRange<TUnversionedRow> rows) override
     {
-        DoWriteValues(rows);
+        DoWriteValues(GetColumnValues(rows, ColumnIndex_));
+    }
+
+    void WriteColumnarValues(
+        const IUnversionedColumnarRowBatch::TColumn& column,
+        i64 startIndex,
+        i64 valueCount,
+        TFunctionRef<void(TUnversionedValue)> onValue) override
+    {
+        if (column.Dictionary || column.Rle) {
+            DoWriteValues(GetColumnValues(column, startIndex, valueCount), onValue);
+            return;
+        }
+        AddColumnarValues(column, startIndex, valueCount, onValue);
     }
 
     i64 GetMemoryUsage() const
@@ -236,10 +249,34 @@ private:
         }
     }
 
-    template <class TRow>
-    void DoWriteValues(TRange<TRow> rows)
+    void AddColumnarValues(
+        const IUnversionedColumnarRowBatch::TColumn& column,
+        i64 startIndex,
+        i64 valueCount,
+        TFunctionRef<void(TUnversionedValue)> onValue)
     {
-        AddValues(rows);
+        auto oldSize = Values_.size();
+        Values_.resize(oldSize + valueCount);
+        AppendDenseColumnarValues(
+            column,
+            startIndex,
+            valueCount,
+            onValue,
+            [&] (i64 index, TUnversionedValue value) {
+                Values_[oldSize + index] = value.Data.Double;
+            },
+            &NullBitmap_);
+        RowCount_ += valueCount;
+        MemoryGuard_.SetSize(GetMemoryUsage());
+        if (std::ssize(Values_) >= MaxValueCount_) {
+            FinishCurrentSegment();
+        }
+    }
+
+    template <class TValues, class TOnValue = TIgnoreColumnValue>
+    void DoWriteValues(const TValues& values, const TOnValue& onValue = {})
+    {
+        AddValues(values, onValue);
         MemoryGuard_.SetSize(GetMemoryUsage());
 
         if (std::ssize(Values_) >= MaxValueCount_) {
@@ -247,13 +284,14 @@ private:
         }
     }
 
-    template <class TRow>
-    void AddValues(TRange<TRow> rows)
+    template <class TValues, class TOnValue = TIgnoreColumnValue>
+    void AddValues(const TValues& values, const TOnValue& onValue = {})
     {
-        for (auto row : rows) {
+        for (const auto& value : values) {
+            onValue(value);
+
             ++RowCount_;
 
-            const auto& value = GetUnversionedValue(row, ColumnIndex_);
             NullBitmap_.Append(value.Type == EValueType::Null);
             Values_.push_back(value.Data.Double);
         }

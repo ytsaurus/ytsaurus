@@ -44,6 +44,7 @@ PY_SRCS(
     yt_master_cell_addition_base.py
     yt_mock_server.py
     yt_operations_archive_helpers.py
+    yt_porto_volume.py
     yt_queries.py
     yt_queue_agent_test_base.py
     yt_scheduler_helpers.py
@@ -60,6 +61,8 @@ ELSE()
         yt_tests_settings.py
     )
 ENDIF()
+
+INCLUDE(${ARCADIA_ROOT}/yt/yt/tests/library/peerdir_policy.inc)
 
 END()
 

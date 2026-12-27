@@ -47,13 +47,12 @@ public:
 THolder<IMapComputationGraphWithCodecs> CreateMapComputationGraphWithCodecs(
     TString lambdaFile,
     NYT::NTableClient::TTableSchemaPtr inputSchema,
-    THashMap<ui32, TVector<TOutputStreamInfo>> outputStreamInfosByOutputIndex,
+    THashMap<ui32, TOutputInfo> outputInfosByOutputIndex,
     TVector<TString> udfPaths,
     EInputMode inputMode,
     TLangVersion langVersion,
     TString optLLVM,
     TRuntimeSettings::TConstPtr runtimeSettings,
-    bool injectInputMessageId,
     NYT::NProfiling::TProfiler profiler,
     NYT::NFlow::IPayloadConverterCachePtr converterCache,
     TComputationGraphResources resources = {});

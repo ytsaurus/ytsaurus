@@ -73,7 +73,7 @@ public:
 
     TSecondaryQuery CreateSecondaryQuery(
         const TRange<TSubquery>& subqueries,
-        const THashMap<NChunkClient::TChunkId, NChunkClient::TRefCountedMiscExtPtr>& miscExtMap,
+        const TQueryInput& queryInput,
         int subqueryIndex,
         i64 inputStreamCount,
         bool isCompleteSubquery = false,
@@ -130,6 +130,7 @@ public:
     bool NeedOnlyDistinct() const;
 
     bool IsJoinedByKeyColumns() const;
+    bool ShouldFilterJoinedSubqueryBySortKey() const;
 
 private:
     const TStorageContext* StorageContext_;

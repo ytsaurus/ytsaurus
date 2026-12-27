@@ -2,6 +2,7 @@ package solomon
 
 import (
 	"reflect"
+	"slices"
 	"strconv"
 	"sync"
 	"time"
@@ -20,14 +21,15 @@ var (
 )
 
 type Registry struct {
-	separator          string
-	prefix             string
-	tags               map[string]string
-	rated              bool
-	trackRateStartTime bool
-	useNameTag         bool
-	startTime          uint32
-	streamFormat       StreamFormat
+	separator           string
+	prefix              string
+	tags                map[string]string
+	rated               bool
+	trackRateStartTime  bool
+	useNameTag          bool
+	startTime           uint32
+	streamFormat        StreamFormat
+	spackEncoderOptions []SpackOpts
 
 	subregistries map[string]*Registry
 	m             *sync.Mutex
@@ -59,6 +61,7 @@ func NewRegistry(opts *RegistryOpts) *Registry {
 		r.trackRateStartTime = opts.TrackRateStartTime
 		r.useNameTag = opts.UseNameTag
 		r.streamFormat = opts.StreamFormat
+		r.spackEncoderOptions = slices.Clone(opts.SpackEncoderOptions)
 		for _, collector := range opts.Collectors {
 			collector(r)
 		}
@@ -71,13 +74,14 @@ func NewRegistry(opts *RegistryOpts) *Registry {
 // Rated returns copy of registry with rated set to desired value.
 func (r Registry) Rated(rated bool) metrics.Registry {
 	return &Registry{
-		separator:          r.separator,
-		prefix:             r.prefix,
-		tags:               r.tags,
-		rated:              rated,
-		trackRateStartTime: r.trackRateStartTime,
-		useNameTag:         r.useNameTag,
-		startTime:          r.startTime,
+		separator:           r.separator,
+		prefix:              r.prefix,
+		tags:                r.tags,
+		rated:               rated,
+		trackRateStartTime:  r.trackRateStartTime,
+		useNameTag:          r.useNameTag,
+		startTime:           r.startTime,
+		spackEncoderOptions: r.spackEncoderOptions,
 
 		subregistries: r.subregistries,
 		m:             r.m,
@@ -154,13 +158,18 @@ func (r Registry) Timer(name string) metrics.Timer {
 }
 
 func (r Registry) Histogram(name string, buckets metrics.Buckets) metrics.Histogram {
+	return r.HistogramWithOptions(name, buckets)
+}
+
+func (r Registry) HistogramWithOptions(name string, buckets metrics.Buckets, opts ...MetricOpt) metrics.Histogram {
+	opts = slices.Concat(opts, []MetricOpt{WithTags(r.tags), WithNameTag(r.useNameTag)})
+
 	m := NewHistogram(
 		r.newMetricName(name),
 		metricsutil.BucketsBounds(buckets),
 		make([]int64, buckets.Size()),
 		0,
-		WithTags(r.tags),
-		WithNameTag(r.useNameTag),
+		opts...,
 	)
 
 	return r.registerMetric(&m).(metrics.Histogram)
@@ -209,14 +218,15 @@ func (r *Registry) newSubregistry(prefix string, tags map[string]string) *Regist
 	}
 
 	subregistry := &Registry{
-		separator:          r.separator,
-		prefix:             prefix,
-		tags:               tags,
-		rated:              r.rated,
-		trackRateStartTime: r.trackRateStartTime,
-		useNameTag:         r.useNameTag,
-		startTime:          r.startTime,
-		streamFormat:       r.streamFormat,
+		separator:           r.separator,
+		prefix:              prefix,
+		tags:                tags,
+		rated:               r.rated,
+		trackRateStartTime:  r.trackRateStartTime,
+		useNameTag:          r.useNameTag,
+		startTime:           r.startTime,
+		streamFormat:        r.streamFormat,
+		spackEncoderOptions: r.spackEncoderOptions,
 
 		subregistries: r.subregistries,
 		m:             r.m,

@@ -18,7 +18,7 @@ add_executable(dump-chunk-meta)
 target_link_libraries(dump-chunk-meta PUBLIC
   contrib-libs-cxxsupp
   yutil
-  build-cow-on
+  build-cow-off
   library-cpp-cpuid_check
   server-lib-io
   yt-yt-ytlib

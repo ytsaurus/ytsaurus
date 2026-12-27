@@ -2,8 +2,10 @@ RECURSE(
     async_request
     companion_word_count
     external_state_join
+    file_parsing
     file_resource
     log_parser
+    message_tracing
     noop
     proto_parser
     queue_static_table_export

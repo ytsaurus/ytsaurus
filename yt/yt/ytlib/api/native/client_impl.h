@@ -469,10 +469,6 @@ public: \
         NObjectClient::TCellTag cellTag,
         const TExternalizeNodeOptions& options),
         (path, cellTag, options))
-    IMPLEMENT_METHOD(void, InternalizeNode, (
-        const NYPath::TYPath& path,
-        const TInternalizeNodeOptions& options),
-        (path, options))
     IMPLEMENT_METHOD(bool, NodeExists, (
         const NYPath::TYPath& path,
         const TNodeExistsOptions& options),
@@ -769,6 +765,9 @@ public: \
         (options))
     IMPLEMENT_METHOD(TCellIdToConsistentStateMap, GetMasterConsistentState, (
         const TGetMasterConsistentStateOptions& options),
+        (options))
+    IMPLEMENT_METHOD(TSequoiaSnapshotCutoff, CaptureSequoiaSnapshotCutoff, (
+        const TCaptureSequoiaSnapshotCutoffOptions& options),
         (options))
     IMPLEMENT_METHOD(void, ExitReadOnly, (
         NObjectClient::TCellId cellId,
@@ -1167,6 +1166,7 @@ private:
     IClientPtr OperationsArchiveClient_;
     NNodeTrackerClient::INodeChannelFactoryPtr ChannelFactory_;
     NTransactionClient::TTransactionManagerPtr TransactionManager_;
+    NRpc::IChannelPtr ChaosCacheChannel_;
     TLazyIntrusivePtr<NQueryClient::TFunctionImplCache> FunctionImplCache_;
     TLazyIntrusivePtr<NQueryClient::IFunctionRegistry> FunctionRegistry_;
     std::unique_ptr<NScheduler::TOperationServiceProxy> SchedulerOperationProxy_;
@@ -1696,6 +1696,7 @@ private:
     {
         std::string Address;
         NObjectClient::TObjectId PipelineObjectId;
+        std::optional<std::string> CertificatePem;
     };
 
     TPipelineLeaderDescriptor DiscoverPipelineControllerLeader(const NYPath::TYPath& pipelinePath);

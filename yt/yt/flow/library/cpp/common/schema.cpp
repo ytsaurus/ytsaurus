@@ -10,6 +10,8 @@
 
 #include <yt/yt/library/heavy_schema_validation/schema_validation.h>
 
+#include <yt/yt/library/query/base/query_preparer.h>
+
 #include <yt/yt/library/query/engine_api/column_evaluator.h>
 
 namespace NYT::NFlow {
@@ -22,8 +24,47 @@ using namespace NTableClient;
 
 // TODO(mikari): make flow specific schema validation.
 
+TGroupByEvaluationSchema BuildGroupByEvaluationSchema(const TTableSchemaPtr& schema)
+{
+    NQueryClient::TColumnSet references;
+
+    for (const auto& column : schema->Columns()) {
+        if (column.Expression()) {
+            auto expression = NQueryClient::ParseSource(
+                *column.Expression(),
+                NQueryClient::EParseMode::Expression);
+
+            CollectExpressionColumnReferences(*expression, &references);
+        }
+    }
+
+    auto indices = GetMessageMetaColumnIndices(references);
+    if (indices.empty()) {
+        return TGroupByEvaluationSchema{
+            .Schema = schema,
+            .MessageMetaColumnIndices = {},
+        };
+    }
+
+    auto columns = schema->Columns();
+    AppendMessageMetaColumnSchemas(indices, &columns);
+
+    return TGroupByEvaluationSchema{
+        .Schema = New<TTableSchema>(
+            std::move(columns),
+            schema->IsStrict(),
+            schema->IsUniqueKeys(),
+            schema->GetSchemaModification(),
+            schema->DeletedColumns()),
+
+        .MessageMetaColumnIndices = std::move(indices),
+    };
+}
+
 void ValidateStreamSchema(const TTableSchema& schema)
 {
+    ValidateNoMessageMetaColumns(schema);
+
     if (schema.IsSorted()) {
         THROW_ERROR_EXCEPTION("Stream schema should not be sorted");
     }
@@ -42,10 +83,14 @@ void ValidateStreamSchema(const TTableSchema& schema)
 
 void ValidateIsGroupable(const TTableSchema& schema, const TTableSchema& groupBySchema)
 {
+    ValidateNoMessageMetaColumns(schema);
+    ValidateNoMessageMetaColumns(groupBySchema);
+
     for (const auto& column : groupBySchema.Columns()) {
         if (column.Expression()) {
             continue;
         }
+
         if (auto* mainColumn = schema.FindColumn(column.Name())) {
             if (*mainColumn->LogicalType() != *column.LogicalType() && *mainColumn->LogicalType() != *DenullifyLogicalType(column.LogicalType())) {
                 THROW_ERROR_EXCEPTION("Column %Qv has inconsistent types in original and group-by schemas",
@@ -54,16 +99,25 @@ void ValidateIsGroupable(const TTableSchema& schema, const TTableSchema& groupBy
                     .With("group_by_type", ToString(*column.LogicalType()));
             }
         } else {
-            THROW_ERROR_EXCEPTION("Source schema should contains non-expression group-by column %Qv",
+            THROW_ERROR_EXCEPTION("Source schema should contain non-expression group-by column %Qv",
                 column.Name());
         }
     }
 }
 
-void ValidateSchemaExpressions(
+////////////////////////////////////////////////////////////////////////////////
+
+namespace {
+
+////////////////////////////////////////////////////////////////////////////////
+
+void DoValidateSchemaExpressions(
     const NTableClient::TTableSchemaPtr& schema,
-    const NQueryClient::IColumnEvaluatorCachePtr& evaluatorCache)
+    const NQueryClient::IColumnEvaluatorCachePtr& evaluatorCache,
+    bool enableMessageMeta)
 {
+    ValidateNoMessageMetaColumns(*schema);
+
     if (!schema->HasComputedColumns()) {
         return;
     }
@@ -88,7 +142,9 @@ void ValidateSchemaExpressions(
 
     try {
         // Throws if any expression references a column not in the schema.
-        auto evaluator = cache->Find(schema);
+        auto evaluator = cache->Find(enableMessageMeta
+                ? BuildGroupByEvaluationSchema(schema).Schema
+                : schema);
         YT_VERIFY(evaluator != nullptr);
     } catch (const std::exception& ex) {
         THROW_ERROR_EXCEPTION("Invalid expression in schema")
@@ -97,11 +153,24 @@ void ValidateSchemaExpressions(
     }
 }
 
+////////////////////////////////////////////////////////////////////////////////
+
+} // namespace
+
+////////////////////////////////////////////////////////////////////////////////
+
+void ValidateSchemaExpressions(
+    const NTableClient::TTableSchemaPtr& schema,
+    const NQueryClient::IColumnEvaluatorCachePtr& evaluatorCache)
+{
+    DoValidateSchemaExpressions(schema, evaluatorCache, /*enableMessageMeta*/ false);
+}
+
 void ValidateGroupBySchema(
     const NTableClient::TTableSchemaPtr& schema,
     const NQueryClient::IColumnEvaluatorCachePtr& evaluatorCache)
 {
-    ValidateSchemaExpressions(schema, evaluatorCache);
+    DoValidateSchemaExpressions(schema, evaluatorCache, /*enableMessageMeta*/ true);
 
     for (const auto& column : schema->Columns()) {
         if (column.IsOfV1Type(ESimpleLogicalValueType::Double)) {

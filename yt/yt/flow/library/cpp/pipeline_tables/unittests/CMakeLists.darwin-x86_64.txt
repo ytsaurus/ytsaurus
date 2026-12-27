@@ -18,7 +18,7 @@ add_executable(yt-yt-flow-library-cpp-pipeline_tables-unittests)
 target_link_libraries(yt-yt-flow-library-cpp-pipeline_tables-unittests PUBLIC
   contrib-libs-cxxsupp
   yutil
-  build-cow-on
+  build-cow-off
   library-cpp-cpuid_check
   cpp-testing-gtest
   cpp-testing-gtest_main

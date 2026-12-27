@@ -222,14 +222,15 @@ class YtClient(ClientState):
         component, address, type, comment
     ):
         """
-        Adds maintenance request for a given node.
+        Adds maintenance request for a given component.
 
-        :param component: component type. There are 4 component types: `cluster_node`, `http_proxy`,
-        `rpc_proxy`, `host`. Note that `host` type is "virtual" since hosts do not support maintenance
+        :param component: component type. There are 5 component types: `chunk_location`, `cluster_node`,
+        `http_proxy`, `rpc_proxy`, `host`. Note that `host` type is "virtual" since hosts do not support maintenance
         flags. Instead command is applied to all nodes on the given host.
         :param address: component address.
         :param type: maintenance type. There are 6 maintenance types: ban, decommission,
         disable_scheduler_jobs, disable_write_sessions, disable_tablet_cells, pending_restart.
+        Chunk locations support only decommission and disable_write_sessions.
         :param comment: any string with length not larger than 512 characters.
         :return: YSON map-node with maintenance IDs for each target. Maintenance IDs are unique
         per target.
@@ -1515,7 +1516,7 @@ class YtClient(ClientState):
     def get_query_result(
         self,
         query_id,
-        result_index=None, stage=None, format=None
+        result_index=None, stage=None, format=None, use_raw_result=None
     ):
         """
         Get query result.
@@ -1526,11 +1527,13 @@ class YtClient(ClientState):
         :type result_index: int
         :param stage: query tracker stage, defaults to "production"
         :type stage: str
+        :param use_raw_result: return metadata for the raw query result
+        :type use_raw_result: bool
         """
         return client_api.get_query_result(
             query_id,
             client=self,
-            result_index=result_index, stage=stage, format=format
+            result_index=result_index, stage=stage, format=format, use_raw_result=use_raw_result
         )
 
     def get_query_tracker_info(
@@ -1707,21 +1710,6 @@ class YtClient(ClientState):
             client=self,
             update=update, aggregate=aggregate, atomicity=atomicity, durability=durability, require_sync_replica=require_sync_replica,  # noqa
             lock_type=lock_type, format=format, raw=raw
-        )
-
-    def internalize(
-        self,
-        path: Union[str, YPath]
-    ):
-        """
-        Internalize cypress node
-
-        :param path: path.
-        :type path: str or :class:`YPath <yt.wrapper.ypath.YPath>`
-        """
-        return client_api.internalize(
-            path,
-            client=self
         )
 
     def is_empty(
@@ -2486,7 +2474,7 @@ class YtClient(ClientState):
     def read_query_result(
         self,
         query_id,
-        result_index=None, stage=None, format=None, raw=None
+        result_index=None, stage=None, format=None, raw=None, use_raw_result=None
     ):
         """
         Read query result.
@@ -2497,11 +2485,13 @@ class YtClient(ClientState):
         :type result_index: int
         :param stage: query tracker stage, defaults to "production"
         :type stage: str
+        :param use_raw_result: return one row with the raw query result in the raw_result column
+        :type use_raw_result: bool
         """
         return client_api.read_query_result(
             query_id,
             client=self,
-            result_index=result_index, stage=stage, format=format, raw=raw
+            result_index=result_index, stage=stage, format=format, raw=raw, use_raw_result=use_raw_result
         )
 
     def read_states(
@@ -2697,9 +2687,10 @@ class YtClient(ClientState):
         id=None, ids=None, type=None, user=None, mine=False, all=False
     ):
         """
-        Removes maintenance requests from given node by id or filter.
+        Removes maintenance requests from given component by id or filter.
 
-        :param component: component type. There are 4 component types: `cluster_node`, `http_proxy`, `rpc_proxy`, `host`.
+        :param component: component type. There are 5 component types: `chunk_location`, `cluster_node`,
+        `http_proxy`, `rpc_proxy`, `host`.
         :param address: component address.
         :param id: single maintenance id. The same as `ids` but accepts single id instead of list.
         Cannot be used at the same time with `ids`.
@@ -2707,10 +2698,11 @@ class YtClient(ClientState):
         :param type: maintenance type. If set only maintenance requests with given type will be removed.
         There are 6 maintenance types: ban, decommission, disable_scheduler_jobs, disable_write_sessions,
         disable_tablet_cell, pending_restart.
+        Chunk locations support only decommission and disable_write_sessions.
         :param user: only maintenance requests with this user will be removed.
         :param mine: only maintenance requests with authenticated user will be removed.
         Cannot be used with `user`.
-        :param all: all maintenance requests from given node will be removed.
+        :param all: all maintenance requests from given component will be removed.
         Cannot be used with other options.
         :return: two-level YSON map-node: {target -> {maintenance_type -> count}}.
         """
@@ -2766,7 +2758,8 @@ class YtClient(ClientState):
         :param pipeline_path: path to pipeline.
         :param spec_path: path inside pipeline spec yson struct, starting with /.
         :param expected_version: current spec expected version.
-        :param force: if true, remove spec even if pipeline is paused.
+        :param force: if true, remove spec even if pipeline is not stopped, restarting its jobs;
+        rejected for a completed pipeline, and outside paused requires FlowCoreTarget to be set.
         """
         return client_api.remove_pipeline_spec(
             pipeline_path,
@@ -3558,7 +3551,8 @@ class YtClient(ClientState):
         :param value: new pipeline spec.
         :param spec_path: path inside pipeline spec yson struct, starting with /.
         :param expected_version: current spec expected version.
-        :param force: if true, update spec even if pipeline is paused.
+        :param force: if true, update spec even if pipeline is not stopped, restarting its jobs;
+        rejected for a completed pipeline, and outside paused requires FlowCoreTarget to be set.
         """
         return client_api.set_pipeline_spec(
             pipeline_path, value,

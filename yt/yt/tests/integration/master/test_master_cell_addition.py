@@ -1,12 +1,12 @@
 from yt_env_setup import NODES_SERVICE, Restarter, YTEnvSetup, update_inplace
-from yt.common import YtError
 from yt.environment.helpers import assert_items_equal
 from yt.environment.default_config import get_dynamic_node_config
 
 from yt_commands import (
     authors, create_dynamic_table, get_cell_tag, get_driver, get_singular_chunk_id, insert_rows, map_reduce, sync_create_cells,
     read_table, select_rows, sync_mount_table, wait, get, set, ls, create,
-    start_transaction, write_table, assert_true_for_all_cells, create_master_cell_group)
+    start_transaction, write_table, assert_true_for_all_cells, create_master_cell_group,
+    create_account, raises_yt_error)
 
 from yt_master_cell_addition_base import MasterCellAdditionBase, MasterCellAdditionBaseChecks, MasterCellAdditionWithRemoteClustersBaseChecks
 
@@ -37,6 +37,17 @@ class TestMasterCellAddition(MasterCellAdditionBaseChecks):
         group_id = create_master_cell_group("group", cell_tags)
         path = "//sys/master_cell_groups/group"
         set(path + "/@custom_attribute", "value")
+        universum_group_path = "//sys/master_cell_groups/universum"
+        universum_group_id = get(universum_group_path + "/@id")
+
+        create_account("group_limits")
+        account_path = "//sys/accounts/group_limits"
+        set(account_path + "/@resource_limits/node_count", 2)
+        set(account_path + "/@resource_limits/per_group", {"group": {"node_count": 1}})
+        create("table", "//tmp/group_limits_before", attributes={
+            "account": "group_limits", "external_cell_tag": 11,
+        })
+        wait(lambda: get(account_path + "/@resource_usage/per_group/group/node_count") == 1)
 
         yield
 
@@ -47,7 +58,21 @@ class TestMasterCellAddition(MasterCellAdditionBaseChecks):
                 and get(path + "/@name", driver=driver) == "group"
                 and get(path + "/@cell_tags", driver=driver) == cell_tags
                 and get(path + "/@custom_attribute", driver=driver) == "value"
+                and get(universum_group_path + "/@id", driver=driver) == universum_group_id
+                and get(universum_group_path + "/@name", driver=driver) == "universum"
+                and sorted(get(universum_group_path + "/@cell_tags", driver=driver)) == [10, 11, 12, 13]
             ))
+
+        create("table", "//tmp/group_limits_after", attributes={
+            "account": "group_limits", "external_cell_tag": 13,
+        })
+        wait(lambda: get(account_path + "/@resource_usage/node_count", driver=get_driver(3)) == 2)
+        wait(lambda: get(account_path + "/@resource_usage/node_count") == 2)
+        assert get(account_path + "/@resource_usage/per_group/group/node_count") == 1
+        with raises_yt_error("over Cypress node count limit"):
+            create("table", "//tmp/group_limits_blocked", attributes={
+                "account": "group_limits", "external_cell_tag": 13,
+            })
 
     @authors("shakurov", "cherepashka")
     @pytest.mark.timeout(150)
@@ -62,33 +87,6 @@ class TestMasterCellAdditionWithoutDowntime(TestMasterCellAddition):
     CELL_IDS = builtins.set()
 
     DOWNTIME_ALL_COMPONENTS = False
-
-
-class TestMasterCellAdditionWithoutDowntimeOldProtocolForNodes(TestMasterCellAddition):
-    ENABLE_MULTIDAEMON = False  # There are component restarts and defer start.
-    PATCHED_CONFIGS = []
-    STASHED_CELL_CONFIGS = []
-    CELL_IDS = builtins.set()
-    DOWNTIME_ALL_COMPONENTS = False
-    DELTA_DYNAMIC_MASTER_CONFIG = {
-        "node_tracker": {
-            "return_master_cells_connection_configs_on_node_registration": False,
-            "return_master_cells_connection_configs_on_node_heartbeat": False,
-        },
-    }
-
-    DELTA_DYNAMIC_NODE_CONFIG = {
-        "%true": {
-            "data_node": {
-                "master_connector": {
-                    "check_chunks_cell_tags_before_heartbeats": True,
-                    "force_sync_master_cell_directory_before_check_chunks": True,
-                    "check_chunks_cell_tags_after_registration_on_primary_master": False,
-                    "check_chunks_cell_tags_after_receiving_new_master_cell_configs": False,
-                },
-            },
-        },
-    }
 
 
 class TestMasterCellAdditionWithoutDowntimeRpcProxy(TestMasterCellAdditionWithoutDowntime):
@@ -204,20 +202,6 @@ class TestMasterCellAdditionWithRemoteClustersWithoutDowntime(TestMasterCellAddi
     DOWNTIME_ALL_COMPONENTS = False
 
 
-class TestMasterCellAdditionWithRemoteClustersWithoutDowntimeOldProtocolForNodes(TestMasterCellAdditionWithRemoteClusters):
-    ENABLE_MULTIDAEMON = False  # There are component restarts and defer start.
-    PATCHED_CONFIGS = []
-    STASHED_CELL_CONFIGS = []
-    CELL_IDS = builtins.set()
-    DOWNTIME_ALL_COMPONENTS = False
-    DELTA_DYNAMIC_MASTER_CONFIG = {
-        "node_tracker": {
-            "return_master_cells_connection_configs_on_node_registration": False,
-            "return_master_cells_connection_configs_on_node_heartbeat": False,
-        },
-    }
-
-
 class TestMasterCellAdditionWithRemoteClustersWithoutDowntimeRpcProxy(TestMasterCellAdditionWithRemoteClustersWithoutDowntime):
     ENABLE_MULTIDAEMON = False  # There are component restarts and defer start.
     PATCHED_CONFIGS = []
@@ -258,9 +242,14 @@ class TestDynamicMasterCellListChangeWithTabletCells(MasterCellAdditionBase):
     STASHED_CELL_CONFIGS = []
     CELL_IDS = builtins.set()
 
-    NUM_NODES = 3
-    NUM_SCHEDULERS = 1
-    NUM_CONTROLLER_AGENTS = 1
+    NUM_NODES = 2
+    NUM_SCHEDULERS = 0
+    NUM_CONTROLLER_AGENTS = 0
+
+    DELTA_NODE_FLAVORS = [
+        ["data"],
+        ["tablet"],
+    ]
 
     USE_DYNAMIC_TABLES = True
     REMOVE_LAST_MASTER_BEFORE_START = False
@@ -289,21 +278,19 @@ class TestDynamicMasterCellListChangeWithTabletCells(MasterCellAdditionBase):
     @authors("cherepashka")
     @pytest.mark.timeout(100)
     def test_hive_in_cells(self):
+        tablet_node_indexes = [index for index, flavors in enumerate(self.DELTA_NODE_FLAVORS) if "tablet" in flavors]
+
         def check_cell_tags(cell_id, expected_cell_tags):
             actual_cell_tags = get(f"//sys/tablet_cells/{cell_id}/@multicell_status").keys()
             return sorted(actual_cell_tags) == sorted(expected_cell_tags)
 
         def get_cell_peer(cell_id):
-            try:
-                return get(f"#{cell_id}/@peers/0/address")
-            except YtError:
-                return None
+            return get(f"#{cell_id}/@peers/0/address", default=None)
 
         def wait_for_cell_to_become_healthy(cell_id):
-            # Need to restart tablet nodes (in this test all nodes since they are multiflavored here) to make tablets healthy.
-            self.Env.kill_nodes()
+            self.Env.kill_nodes(indexes=tablet_node_indexes)
             wait(lambda: get_cell_peer(cell_id) is None)
-            self.Env.start_nodes()
+            self.Env.start_nodes(indexes=tablet_node_indexes)
 
             wait(lambda: get_cell_peer(cell_id) is not None)
             wait(lambda: self.tablet_cell_is_healthy(cell_id))

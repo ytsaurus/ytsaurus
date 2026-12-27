@@ -1,6 +1,7 @@
 package mapreduce
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"strconv"
@@ -32,8 +33,25 @@ func (c *jobContext) initEnv() error {
 
 	vaultValue := os.Getenv("YT_SECURE_VAULT")
 	if vaultValue != "" {
-		if err := yson.Unmarshal([]byte(vaultValue), &c.vault); err != nil {
+		// Secure vault values are not necessarily strings; e.g. docker_auth is a map.
+		// String values are decoded, any other value is kept as its YSON text.
+		var rawVault map[string]yson.RawValue
+		if err := yson.Unmarshal([]byte(vaultValue), &rawVault); err != nil {
 			return xerrors.Errorf("corrupted secure vault: %w", err)
+		}
+
+		for name, raw := range rawVault {
+			var value string
+			err := yson.Unmarshal(raw, &value)
+			var typeErr *yson.TypeError
+			switch {
+			case err == nil:
+				c.vault[name] = value
+			case errors.As(err, &typeErr):
+				c.vault[name] = string(raw)
+			default:
+				return xerrors.Errorf("corrupted secure vault: %w", err)
+			}
 		}
 	}
 

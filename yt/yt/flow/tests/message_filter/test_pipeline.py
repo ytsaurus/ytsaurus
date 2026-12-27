@@ -206,4 +206,9 @@ class Test(FlowTestBase):
                     return False
                 return values.get(prefix + "input_store.checked") == len(expected)
 
-            wait(checks_only_retained_input, timeout=60, error_message=lambda: f"Unexpected input counters: {values}")
+            wait(
+                checks_only_retained_input,
+                timeout=60,
+                error_message=lambda: f"Unexpected input counters: {values}",
+                ignore_exceptions=True,
+            )

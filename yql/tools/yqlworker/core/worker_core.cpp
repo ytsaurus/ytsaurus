@@ -35,7 +35,7 @@ namespace {
 
 static const ui64 DEFAULT_MAX_HEARTBEAT_GAP_MILLIS = 16000;
 const TString WORKER_HOSTNAME = HostName();
-const TString WORKER_VERSION = GetProgramCommitId();
+const TString WORKER_VERSION = GetProgramHash();
 
 void ReopenLogIfNeeded(TMainConfig& config) {
     if (!NeedReopenLog) {

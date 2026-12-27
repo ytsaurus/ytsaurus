@@ -1,36 +1,54 @@
 #include "global_worker_manager.h"
+
 #include "literal_requests_hard_reserve.h"
 #include "workers_storage.h"
 
-#include <contrib/ydb/library/yql/providers/dq/actors/events/events.h>
-#include <contrib/ydb/library/yql/providers/dq/common/attrs.h>
+#include <yt/yql/providers/dq/actors/events/events.h>
+
+#include <yt/yql/providers/dq/common/attrs/attrs.h>
+#include <yt/yql/providers/dq/common/grpc_endpoint.h>
+
 #include <yt/yql/providers/dq/scheduler/dq_scheduler.h>
 
-#include <contrib/ydb/library/yql/providers/dq/worker_manager/worker_manager_common.h>
+#include <yt/yql/providers/dq/worker_manager/interface/allocate_workers_response.h>
+
+#include <contrib/ydb/library/actors/core/hfunc.h>
+
+#include <contrib/ydb/library/actors/interconnect/interconnect.h>
+
 #include <contrib/ydb/library/yql/providers/dq/actors/actor_helpers.h>
 #include <contrib/ydb/library/yql/providers/dq/actors/execution_helpers.h>
+
 #include <contrib/ydb/library/yql/providers/dq/api/grpc/api.grpc.pb.h>
+
 #include <contrib/ydb/library/yql/providers/dq/counters/counters.h>
+
+#include <contrib/ydb/library/yql/providers/dq/worker_manager/worker_manager_common.h>
+
+#include <contrib/ydb/public/sdk/cpp/src/library/grpc/client/grpc_client_low.h>
+
+#include <library/cpp/protobuf/util/pb_io.h>
+
+#include <library/cpp/svnversion/svnversion.h>
+
+#include <library/cpp/yson/node/node_io.h>
+
+#include <yql/essentials/utils/yql_panic.h>
 
 #include <yql/essentials/utils/failure_injector/failure_injector.h>
 
-#include <yql/essentials/utils/yql_panic.h>
 #include <yql/essentials/utils/log/log.h>
 
-#include <contrib/ydb/public/sdk/cpp/src/library/grpc/client/grpc_client_low.h>
-#include <library/cpp/protobuf/util/pb_io.h>
-#include <contrib/ydb/library/actors/core/hfunc.h>
-#include <contrib/ydb/library/actors/interconnect/interconnect.h>
-#include <library/cpp/yson/node/node_io.h>
-#include <library/cpp/svnversion/svnversion.h>
-
 #include <util/generic/algorithm.h>
-#include <util/generic/vector.h>
 #include <util/generic/guid.h>
+#include <util/generic/maybe.h>
+#include <util/generic/scope.h>
+#include <util/generic/vector.h>
+
+#include <util/random/shuffle.h>
+
 #include <util/system/fs.h>
 #include <util/system/getpid.h>
-#include <util/generic/scope.h>
-#include <util/random/shuffle.h>
 
 #include <algorithm>
 
@@ -43,29 +61,18 @@ using namespace NMonitoring;
 using EFileType = Yql::DqsProto::TFile::EFileType;
 using TFileResource = Yql::DqsProto::TFile;
 
-namespace {
-
 size_t ComputeTargetCapacity(const TVector<TResourceManagerOptions>& resourceUploaderOptions)
 {
     size_t targetCapacity = 0;
     for (const auto& options : resourceUploaderOptions) {
-        const auto configuredWorkerCapacity = options.YtBackend.GetWorkerCapacity();
-        YQL_ENSURE(configuredWorkerCapacity >= 0,
-            "Negative DQ worker capacity " << configuredWorkerCapacity
-                << " configured for cluster " << options.YtBackend.GetClusterName());
-
-        const auto jobs = static_cast<size_t>(options.YtBackend.GetMaxJobs());
-        const auto workerCapacity = static_cast<size_t>(Max(configuredWorkerCapacity, 1));
-        const auto backendCapacity = jobs * workerCapacity;
-        YQL_ENSURE(targetCapacity <= std::numeric_limits<size_t>::max() - backendCapacity,
+        const auto backendCapacity = options.GetTargetCapacity();
+        YQL_ENSURE(backendCapacity <= std::numeric_limits<size_t>::max() - targetCapacity,
             "DQ target capacity overflow while adding cluster " << options.YtBackend.GetClusterName());
         targetCapacity += backendCapacity;
     }
 
     return targetCapacity;
 }
-
-} // namespace
 
 union TDqResourceId {
     struct {
@@ -180,9 +187,12 @@ public:
         return { };
     }
 
-    TMaybe<TString> AcquireFile(const TString& objectId) override {
-        Y_UNUSED(objectId);
+    TMaybe<TString> AcquireFile(const TString&) override {
         return { };
+    }
+
+    std::shared_ptr<const TString> AcquireFileLink(const TString&, const TString&, TFileHandle&&) override {
+        return {};
     }
 
     void ReleaseFile(const TString& objectId) override {
@@ -323,14 +333,11 @@ private:
     void Rebuild() {
         Resources.clear();
         THashSet<TString> uniq;
-        THashSet<TString> uniqExe;
         for (const auto& [_, v] : PerServiceNode) {
+            // The last entry is the executable revision.
             for (int i = 0; i < static_cast<int>(v.OrderedFiles.size()) - 1; ++i) {
                 const auto& f = v.OrderedFiles[i];
                 uniq.insert(f);
-            }
-            if (!v.Files.empty()) {
-                uniqExe.insert(v.OrderedFiles.back());
             }
         }
         for (const auto& f : uniq) {
@@ -339,14 +346,6 @@ private:
             resource.SetObjectId(f);
             Resources.push_back(resource);
         }
-        //exe upload controlled via DqControl
-        //for (const auto& f : uniqExe) {
-        //    TWorkerInfo::TFileResource resource;
-        //    resource.SetName("dq_vanilla_job.lite");
-        //    resource.SetObjectType(TWorkerInfo::TFileResource::EEXE_FILE);
-        //    resource.SetObjectId(f);
-        //    Resources.push_back(resource);
-        //}
     }
 
     THashMap<TGUID, TServiceNodeFiles> PerServiceNode; // serviceNodeId -> List
@@ -490,9 +489,11 @@ public:
            const ICoordinationHelper::TPtr& coordinator,
            const TVector<TResourceManagerOptions>& resourceUploaderOptions,
            IMetricsRegistryPtr metricsRegistry,
-           const NProto::TDqConfig::TScheduler& schedulerConfig,
+           NDq::IScheduler::TPtr scheduler,
            TDuration scheduleInterval,
-           TGlobalWorkerManagerActorIdOptions actorIdOptions)
+           TGlobalWorkerManagerActorIdOptions actorIdOptions,
+           TMaybe<size_t> targetCapacity,
+           TLiteralRequestsHardReserveSettings literalHardReserve)
        : TWorkerManagerCommon<TGlobalWorkerManager>(&TGlobalWorkerManager::Initialization)
         , Coordinator(coordinator)
         , LeaderResolver(std::make_shared<TSingleNodeResolver>())
@@ -511,20 +512,20 @@ public:
             ->GetCounter("NoWorkers", /*derivative=*/ true))
         , RejectedAfterWorkersLost(Metrics->GetSubgroup("component", "overload")
             ->GetCounter("WorkersLost", /*derivative=*/ true))
-        , LiteralHardReserve(resourceUploaderOptions)
+        , AllocationTimeouts(Metrics->GetSubgroup("component", "scheduler")->GetCounter("AllocationTimeouts", /*derivative=*/true))
+        , AllocationTimeoutWaitTime(Metrics->GetSubgroup("component", "scheduler")->GetHistogram("AllocationTimeoutWaitTime", ExponentialHistogram(18, 2, 1)))
+        , RejectedGraphTaskLimit(Metrics->GetSubgroup("component", "requests")
+            ->GetCounter("RejectedGraphTaskLimit", /*derivative*/ true))
+        , LiteralHardReserve(std::move(literalHardReserve))
         , Workers(
             Coordinator->GetNodeId(),
             Metrics,
             metricsRegistry->GetSensors()->GetSubgroup("counters", "workers"),
             LiteralHardReserve.IsEnabled())
         , HardReserveCounters(Metrics->GetSubgroup("component", "scheduler"), LiteralHardReserve)
-        , Scheduler(NDq::IScheduler::Make(
-            schedulerConfig,
-            metricsRegistry,
-            schedulerConfig.GetLimitRunningTasksPerUserPercent() > 0
-                ? ComputeTargetCapacity(resourceUploaderOptions)
-                : 0))
-        , Revision(ToString(GetProgramCommitId()))
+        , TargetCapacity(targetCapacity)
+        , Scheduler(std::move(scheduler))
+        , Revision(GetProgramHash())
         , ResourceUploaderOptions(resourceUploaderOptions)
         , ActorIdOptions(actorIdOptions)
         , WaitListSize(nullptr)
@@ -635,14 +636,19 @@ private:
         Schedule(ScheduleInterval, new TEvTick);
     }
 
+    // Legacy cleanup uses wall-clock timestamps; the shortage countdown uses runtime
+    // monotonic time for elapsed-time semantics and simulated-time actor tests.
+    // TODO: Migrate GWM-owned intervals/deadlines and helper timestamps to runtime
+    // monotonic time separately, keeping calendar timestamps for monitoring.
     void OnTick() {
-        auto now = TInstant::Now();
-        if (now - LastCleanTime > CleanInterval) {
+        auto wallNow = TInstant::Now();
+        if (wallNow - LastCleanTime > CleanInterval) {
             Y_SCOPE_EXIT(&) { UpdateMetrics(/*updateRunningLimitedQueueSize*/ true); };
-            CleanUp(now);
-            LastCleanTime = now;
+            CleanUp(wallNow);
+            LastCleanTime = wallNow;
         }
         TryResume();
+        ProcessAllocationTimeouts();
         Tick();
     }
 
@@ -722,7 +728,6 @@ private:
 
         TVector<TResourceFile> preparedFiles;
         TVector<TString> preparedFilesIds;
-        TVector<TResourceFile> preparedExeFiles;
         auto now = TInstant::Now();
         auto cacheTimeout = TDuration::Hours(1);
 
@@ -847,14 +852,8 @@ private:
             *AllocateWorkersWithoutExeFileCounter += 1;
         }
 
-        if (!hasExeFile && LeaderRevision != Revision) {
-            YQL_CLOG(INFO, ProviderDq) << "StartUploadAndForward, Wrong revision " << LeaderRevision << ", " << Revision;
-            Send(ev->Sender, new TEvAllocateWorkersResponse(
-                Sprintf("Wrong revision %s!=%s", LeaderRevision.c_str(), Revision.c_str()), NYql::NDqProto::StatusIds::UNSUPPORTED));
-        } else {
-            ev->Get()->Record.SetIsForwarded(true);
-            ctx.Send(ev->Forward(GetGlobalWorkerManagerActorId(LeaderId)));
-        }
+        ev->Get()->Record.SetIsForwarded(true);
+        ctx.Send(ev->Forward(GetGlobalWorkerManagerActorId(LeaderId)));
     }
 
     void OnFileUploaded(TEvUploadComplete::TPtr& ev, const TActorContext& ctx)
@@ -979,11 +978,9 @@ private:
     void UpdateRemoteLeaderInfo(const THashMap<TString, NYT::TNode>& attributes) {
         LeaderId = attributes.at(NCommonAttrs::ACTOR_NODEID_ATTR).AsUint64();
         LeaderResolver->SetLeaderHostPort(
-            attributes.at(NCommonAttrs::HOSTNAME_ATTR).AsString() + ":" +
-            attributes.at(NCommonAttrs::GRPCPORT_ATTR).AsString());
-        if (attributes.contains(NCommonAttrs::REVISION_ATTR)) {
-            LeaderRevision = attributes.at(NCommonAttrs::REVISION_ATTR).AsString();
-        }
+            MakeDqGrpcEndpoint(
+                attributes.at(NCommonAttrs::HOSTNAME_ATTR).AsString(),
+                attributes.at(NCommonAttrs::GRPCPORT_ATTR).AsString()));
         UpdateLeaderInfo(attributes);
         YQL_CLOG(INFO, ProviderDq) << "Remote leader update: "
             << LeaderHost << ":" << LeaderPort << " nodeId=" << LeaderId;
@@ -1142,6 +1139,45 @@ private:
         ScheduleWaitCount = Min(ScheduleWaitCount, count);
     }
 
+    void ProcessAllocationTimeouts() {
+        if (!Scheduler->HasAllocationTimeoutRequests()) {
+            return;
+        }
+        const auto monotonicNow = TActivationContext::Monotonic();
+        const auto freeSlots = Workers.CountFreeSlotsForAllocation();
+        Scheduler->ProcessAllocationTimeoutRequests(AllocationTimeoutRequestsPerTickLimit, [&] (const auto& item) {
+            bool hasShortage = freeSlots.Total < item.Request.GetCount();
+            for (const auto& [clusterName, requiredSlots] : item.RequiredSlotsPerCluster) {
+                if (freeSlots.PerCluster.Value(clusterName, 0) < requiredSlots) {
+                    hasShortage = true;
+                    break;
+                }
+            }
+
+            item.ApplyAllocationStatus(
+                hasShortage
+                    ? NDq::EAllocationStatus::NotAllocatedNoFreeCapacity
+                    : NDq::EAllocationStatus::NotAllocatedUnclassified,
+                monotonicNow);
+
+            if (!item.IsAllocationTimeoutExpired(monotonicNow)) {
+                return false;
+            }
+
+            const auto waited = item.GetAllocationTimeoutElapsed(monotonicNow);
+            *AllocationTimeouts += 1;
+            AllocationTimeoutWaitTime->Collect(waited.MilliSeconds());
+            auto response = MakeHolder<TEvAllocateWorkersResponse>(
+                TStringBuilder() << "Timed out waiting for DQ worker allocation after " << waited,
+                NYql::NDqProto::StatusIds::LIMIT_EXCEEDED);
+            response->Record.MutableError()->SetAllocationErrorReason(
+                NYql::NDqProto::ALLOCATION_TIMEOUT);
+            Send(item.Sender, response.Release());
+            MarkDirty();
+            return true;
+        });
+    }
+
     void TryResume() {
         if (!Workers.Capacity() && ScheduleWaitCount > 0U) {
             Scheduler->ProcessAll([&] (const auto& item) {
@@ -1202,6 +1238,18 @@ private:
             Send(ev->Sender, new TEvAllocateWorkersResponse(
                 "DQ allocation request count must be positive",
                 NYql::NDqProto::StatusIds::BAD_REQUEST));
+            return;
+        }
+
+        const auto graphTaskLimit = Scheduler->GetGraphTaskLimit();
+        if (TargetCapacity.Defined() && count > graphTaskLimit.Value) {
+            *RejectedGraphTaskLimit += 1;
+            Send(ev->Sender, new TEvAllocateWorkersResponse(
+                TStringBuilder() << "Request needs " << count
+                    << " DQ slots, exceeding the graph task limit of " << graphTaskLimit.Value
+                    << " (target capacity: " << *TargetCapacity
+                    << "; source: " << graphTaskLimit.Source << ")",
+                NYql::NDqProto::StatusIds::LIMIT_EXCEEDED));
             return;
         }
 
@@ -1314,7 +1362,7 @@ private:
             .StartTime = TInstant::Now(),
         };
 
-        auto response = MakeHolder<TEvAllocateWorkersResponse>(resourceId, allocated);
+        auto response = MakeAllocateWorkersResponse(resourceId, allocated);
         waitInfo.Stat.FlushCounters(response->Record);
         Send(
             resourceAllocator,
@@ -1533,8 +1581,6 @@ private:
     void OnClusterStatus(TEvClusterStatus::TPtr& ev, const TActorContext& ctx) {
         YQL_CLOG(DEBUG, ProviderDq) << "TEvClusterStatus ";
 
-        Y_UNUSED(ctx);
-
         auto response = MakeHolder<TEvClusterStatusResponse>();
 
         auto* r = response->Record.MutableResponse();
@@ -1543,12 +1589,17 @@ private:
 
         Workers.ClusterStatus(r);
 
+        const auto monotonicNow = Scheduler->HasAllocationTimeoutRequests() ? ctx.Monotonic() : TMonotonic::Zero();
         Scheduler->ForEach([&] (const auto& item) {
             auto* info = r->AddWaitList();
             info->SetCount(item.Request.GetCount());
             info->SetOperationId(item.Request.GetTraceId());
             info->SetUserName(item.Request.GetUser());
             info->SetEnqueueTime(item.StartTime.ToString());
+            if (item.Request.GetAllocationTimeoutMs()) {
+                info->SetWaitState(NDq::GetAllocationStatusName(item.GetAllocationStatus()));
+                info->SetAllocationTimeoutElapsedMs(item.GetAllocationTimeoutElapsed(monotonicNow).MilliSeconds());
+            }
 
             THashMap<TString, Yql::DqsProto::ClusterStatusResponse::File> files;
 
@@ -1879,6 +1930,9 @@ private:
     const TDynamicCounters::TCounterPtr OverloadedTotal;
     const TDynamicCounters::TCounterPtr RejectedNoWorkers;
     const TDynamicCounters::TCounterPtr RejectedAfterWorkersLost;
+    const TDynamicCounters::TCounterPtr AllocationTimeouts;
+    const THistogramPtr AllocationTimeoutWaitTime;
+    const TDynamicCounters::TCounterPtr RejectedGraphTaskLimit;
     THashMap<TString,NMonitoring::TDynamicCounters::TCounterPtr> LiteralQueries;
     const TLiteralRequestsHardReserveSettings LiteralHardReserve;
     TWorkersStorage Workers;
@@ -1896,13 +1950,13 @@ private:
     THashMap<TString, ui64> CurrentEpochLargeSlotsByCluster;
 
     ui32 LeaderId = static_cast<ui32>(-1);
-    TString LeaderRevision;
     TString LeaderHost;
     ui32 LeaderPort = 0u;
 
     ui32 LeaderEpoch = 0;
     TDqResourceId CurrentResourceId;
 
+    const TMaybe<size_t> TargetCapacity;
     const NDq::IScheduler::TPtr Scheduler;
     const TString Revision;
 
@@ -1934,6 +1988,7 @@ private:
     // Don't reschedule too frequently to avoid GWM hanging
     TDuration ScheduleInterval;
     size_t ScheduleWaitCount = std::numeric_limits<size_t>::max(); // max - no, 0 - any, > 0 count
+    static constexpr size_t AllocationTimeoutRequestsPerTickLimit = 200;
     TInstant LastCleanTime;
     TDuration CleanInterval = TDuration::Seconds(2);
     bool TerminatingMode = false;
@@ -1946,14 +2001,31 @@ NActors::IActor* CreateGlobalWorkerManager(
         IMetricsRegistryPtr metricsRegistry,
         const NProto::TDqConfig::TScheduler& schedulerConfig,
         TDuration scheduleInterval,
-        TGlobalWorkerManagerActorIdOptions actorIdOptions) {
+        TGlobalWorkerManagerActorIdOptions actorIdOptions,
+        TGlobalWorkerManagerSchedulingOptions schedulingOptions) {
+    const auto targetCapacity = schedulingOptions.TargetCapacity;
+    size_t schedulerCapacity = targetCapacity.GetOrElse(0);
+    if (!targetCapacity && schedulerConfig.GetLimitRunningTasksPerUserPercent() > 0) {
+        // Preserve the per-user capacity fallback without enabling graph admission.
+        schedulerCapacity = ComputeTargetCapacity(resourceUploaderOptions);
+    }
+    auto& literalHardReserve = schedulingOptions.LiteralHardReserve.GetOrEmplace(resourceUploaderOptions);
+    size_t targetReservedSlots = 0;
+    if (targetCapacity) {
+        targetReservedSlots = schedulingOptions.TargetReservedSlots
+            ? *schedulingOptions.TargetReservedSlots
+            : literalHardReserve.CalculateTargetReservedSlots(resourceUploaderOptions);
+    }
+    auto scheduler = NDq::IScheduler::Make(schedulerConfig, metricsRegistry, schedulerCapacity, targetReservedSlots);
     return new TGlobalWorkerManager(
         coordinator,
         resourceUploaderOptions,
         std::move(metricsRegistry),
-        schedulerConfig,
+        std::move(scheduler),
         scheduleInterval,
-        actorIdOptions);
+        actorIdOptions,
+        targetCapacity,
+        std::move(literalHardReserve));
 }
 
 } // namespace NYql

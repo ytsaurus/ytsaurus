@@ -15,6 +15,8 @@ IF (NOT OPENSOURCE)
         common/templates
         core
         core3
+        devcluster
+        devcluster/server
         devil-hulk
         drive_monitor
         gh_ci_vm_image_builder
@@ -36,8 +38,4 @@ IF (NOT OPENSOURCE)
         ytdyncfgen
         experiments
     )
-ENDIF()
-
-IF (OS_LINUX AND NOT OPENSOURCE)
-    RECURSE(periscope)
 ENDIF()

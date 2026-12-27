@@ -17,10 +17,10 @@ import (
 	"github.com/opentracing/opentracing-go"
 
 	"go.ytsaurus.tech/library/go/blockcodecs"
-	_ "go.ytsaurus.tech/library/go/blockcodecs/all"
 	"go.ytsaurus.tech/library/go/core/log"
 	"go.ytsaurus.tech/library/go/core/log/ctxlog"
 	"go.ytsaurus.tech/library/go/core/xerrors"
+	"go.ytsaurus.tech/yt/go/ypath"
 	"go.ytsaurus.tech/yt/go/yson"
 	"go.ytsaurus.tech/yt/go/yt"
 	"go.ytsaurus.tech/yt/go/yt/internal"
@@ -143,7 +143,7 @@ func (c *httpClient) listHeavyProxies() ([]string, error) {
 	}
 
 	if len(proxies) == 0 {
-		return nil, xerrors.New("proxy list is empty")
+		return nil, xerrors.Errorf("proxy list is empty for role %q at %s", c.config.ProxyRole, c.clusterURL.Address)
 	}
 
 	if !withPort && c.config.UseTVMOnlyEndpoint {
@@ -186,10 +186,11 @@ func (c *httpClient) writeParams(req *http.Request, call *internal.Call) error {
 
 	h := req.Header
 	if req.Method == http.MethodPost && req.Body == http.NoBody {
-		req.Body = io.NopCloser(&params)
-		req.ContentLength = int64(params.Len())
+		payload := params.Bytes()
+		req.Body = io.NopCloser(bytes.NewReader(payload))
+		req.ContentLength = int64(len(payload))
 		req.GetBody = func() (body io.ReadCloser, e error) {
-			return io.NopCloser(&params), nil
+			return io.NopCloser(bytes.NewReader(payload)), nil
 		}
 	} else {
 		h.Add("X-YT-Parameters", params.String())
@@ -306,18 +307,35 @@ func (c *httpClient) logResponse(ctx context.Context, rsp *http.Response) {
 		log.String("yt_request_id", rsp.Header.Get("X-YT-Request-Id")))
 }
 
+func responseStatusError(rsp *http.Response, cause error) *yterrors.HTTPError {
+	return &yterrors.HTTPError{
+		StatusCode: rsp.StatusCode,
+		L7Hostname: rsp.Header.Get("X-L7-Hostname"),
+		Err:        cause,
+	}
+}
+
 // unexpectedStatusCode is last effort attempt to get useful error message from a failed request.
 func unexpectedStatusCode(rsp *http.Response) error {
 	body, err := io.ReadAll(rsp.Body)
 	if err != nil {
-		return xerrors.Errorf("failed to read http response body: %w", err)
+		return responseStatusError(rsp, xerrors.Errorf("failed to read http response body: %w", err))
 	}
-	d := json.NewDecoder(bytes.NewReader(body))
-	d.UseNumber()
 
 	var ytErr yterrors.Error
-	if err := d.Decode(&ytErr); err == nil {
-		return &ytErr
+	if json.Unmarshal(body, &ytErr) == nil {
+		if ytErr.Message != "" || len(ytErr.InnerErrors) > 0 {
+			return responseStatusError(rsp, &ytErr)
+		}
+		if ytErr.Code != yterrors.CodeOK {
+			// Gateways may return a numeric code and put their message in "error".
+			var gateway struct {
+				Error json.RawMessage `json:"error"`
+			}
+			if json.Unmarshal(body, &gateway) == nil && gateway.Error == nil {
+				return responseStatusError(rsp, &ytErr)
+			}
+		}
 	}
 
 	return internal.NewHTTPError(rsp.StatusCode, rsp.Header, body)
@@ -336,11 +354,7 @@ func retryableHTTPStatusError(rsp *http.Response) error {
 		return nil
 	}
 
-	httpErr := &yterrors.HTTPError{
-		StatusCode: rsp.StatusCode,
-		L7Hostname: rsp.Header.Get("X-L7-Hostname"),
-		Err:        yterrors.Err(code, http.StatusText(rsp.StatusCode)),
-	}
+	httpErr := responseStatusError(rsp, yterrors.Err(code, http.StatusText(rsp.StatusCode)))
 	headerErr, err := decodeYTErrorFromHeaders(rsp.Header)
 	if err != nil {
 		return httpErr
@@ -424,15 +438,14 @@ func (c *httpClient) doInTx(ctx context.Context, call *internal.Call) (res *inte
 		panic("doInTx: params has no TransactionOptions()")
 	}
 
-	var txOpts yt.TransactionOptions
-	if *params.TransactionOptions() != nil {
-		txOpts = **params.TransactionOptions()
-	}
+	// The command puts its own transaction into params, but a retry must start from the same parent.
+	parent := *params.TransactionOptions()
+	defer func() { *params.TransactionOptions() = parent }()
 
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 
-	tx, err := c.BeginTx(ctx, &yt.StartTxOptions{TransactionOptions: &txOpts})
+	tx, err := c.BeginTx(ctx, &yt.StartTxOptions{TransactionOptions: parent})
 	if err != nil {
 		return nil, err
 	}
@@ -441,6 +454,7 @@ func (c *httpClient) doInTx(ctx context.Context, call *internal.Call) (res *inte
 	commandCall.DisableRetries = true
 	res, err = tx.(*internal.TxInterceptor).Invoke(ctx, &commandCall)
 	if err != nil {
+		_ = tx.Abort()
 		return
 	}
 
@@ -560,19 +574,12 @@ func (c *httpClient) doWrite(ctx context.Context, call *internal.Call) (w io.Wri
 		case yt.ClientCodecGZIP, yt.ClientCodecNone:
 			// do nothing
 		default:
-			block, ok := c.config.GetClientCompressionCodec().BlockCodec()
-			if !ok {
-				err = fmt.Errorf("unsupported compression codec %d", c.config.GetClientCompressionCodec())
-				return
+			codec, err := findRequestCodec(c.config.GetClientCompressionCodec())
+			if err != nil {
+				return nil, err
 			}
 
-			codec := blockcodecs.FindCodecByName(block)
-			if codec == nil {
-				err = fmt.Errorf("unsupported compression codec %q", block)
-				return
-			}
-
-			encoder := blockcodecs.NewEncoder(hw.w, codec)
+			encoder := blockcodecs.NewEncoderBuffer(hw.w, codec, c.config.GetCompressionBlockSize())
 			hw.w = encoder
 			hw.c = &compressorCloser{enc: encoder, pw: pw}
 		}
@@ -627,7 +634,7 @@ func (c *httpClient) doReadRow(ctx context.Context, call *internal.Call) (r yt.T
 		panic("call.OnRspParams is already set")
 	}
 
-	var rspParams *tableReaderRspParams
+	var rspParams *internal.TableReaderRspParams
 	call.OnRspParams = func(ys []byte) (err error) {
 		rspParams, err = decodeRspParams(ys)
 		return
@@ -639,18 +646,10 @@ func (c *httpClient) doReadRow(ctx context.Context, call *internal.Call) (r yt.T
 		return
 	}
 
-	tr, err := newTableReader(rr, call.Format, call.TableSchema)
+	r, err = internal.NewTableReader(rr, call.Format, call.TableSchema, rspParams)
 	if err != nil {
 		return nil, xerrors.Errorf("failed to create table reader: %w", err)
 	}
-
-	if rspParams != nil {
-		if err := tr.setRspParams(rspParams); err != nil {
-			return nil, xerrors.Errorf("invalid rsp params: %w", err)
-		}
-	}
-
-	r = tr
 	return
 }
 
@@ -749,6 +748,15 @@ func (c *httpClient) AttachTx(ctx context.Context, txID yt.TxID, options *yt.Att
 	return internal.AttachTx(ctx, c.Encoder, c.log, c.stop, c.config, txID, options)
 }
 
+func (c *httpClient) Concatenate(
+	ctx context.Context,
+	sources []ypath.YPath,
+	destination ypath.YPath,
+	options *yt.ConcatenateOptions,
+) (err error) {
+	return internal.Concatenate(ctx, &c.Encoder, c.BeginTx, sources, destination, options)
+}
+
 func (c *httpClient) Stop() {
 	c.stop.Stop()
 	c.httpClient.CloseIdleConnections()
@@ -823,6 +831,11 @@ func BuildHTTPClient(c *yt.Config) (*http.Client, error) {
 
 func NewHTTPClient(c *yt.Config) (yt.Client, error) {
 	var client httpClient
+
+	if c.CompressionBlockSize < 0 || c.CompressionBlockSize > yt.MaxCompressionBlockSize {
+		return nil, xerrors.Errorf("compression block size %d is out of range [0, %d]",
+			c.CompressionBlockSize, yt.MaxCompressionBlockSize)
+	}
 
 	clusterURL, err := c.GetClusterURL()
 	if err != nil {

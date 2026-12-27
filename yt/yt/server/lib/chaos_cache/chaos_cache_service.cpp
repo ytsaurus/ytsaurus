@@ -13,6 +13,7 @@
 
 #include <yt/yt/ytlib/chaos_client/chaos_leases_watcher.h>
 #include <yt/yt/ytlib/chaos_client/chaos_leases_watcher_client.h>
+#include <yt/yt/ytlib/chaos_client/chaos_lease_pings_batcher.h>
 #include <yt/yt/ytlib/chaos_client/chaos_residency_cache.h>
 #include <yt/yt/ytlib/chaos_client/public.h>
 #include <yt/yt/ytlib/chaos_client/chaos_node_service_proxy.h>
@@ -269,6 +270,7 @@ const TReplicationCardFetchOptions& ExtendFetchOptions(const TReplicationCardFet
 
 class TChaosCacheService
     : public TServiceBase
+    , public IChaosCacheService
 {
 public:
     TChaosCacheService(
@@ -277,6 +279,7 @@ public:
         IClientPtr client,
         TChaosCachePtr cache,
         IAuthenticatorPtr authenticator,
+        TProfiler profiler,
         TLogger logger)
         : TServiceBase(
             invoker,
@@ -307,17 +310,25 @@ public:
         , ReplicationCardUpdatesBatcher_(CreateMasterCacheReplicationCardUpdatesBatcher(
             config->ReplicationCardUpdateBatcher,
             Client_->GetNativeConnection(),
+            invoker,
+            Logger))
+        , ChaosLeasePingsBatcher_(CreateChaosLeasePingsBatcher(
+            config->ChaosLeasePingsBatcher,
+            Client_->GetNativeConnection(),
             std::move(invoker),
+            std::move(profiler),
             Logger))
     {
         ReplicationCardsWatcher_->Start({});
         ChaosLeasesWatcher_->Start({});
         ReplicationCardUpdatesBatcher_->Start();
+        ChaosLeasePingsBatcher_->Start();
 
         RegisterMethod(RPC_SERVICE_METHOD_DESC(GetReplicationCard));
         RegisterMethod(RPC_SERVICE_METHOD_DESC(WatchReplicationCard));
         RegisterMethod(RPC_SERVICE_METHOD_DESC(GetChaosLease));
         RegisterMethod(RPC_SERVICE_METHOD_DESC(WatchChaosLease));
+        RegisterMethod(RPC_SERVICE_METHOD_DESC(PingChaosLease));
         RegisterMethod(RPC_SERVICE_METHOD_DESC(GetReplicationCardResidency));
         RegisterMethod(RPC_SERVICE_METHOD_DESC(GetChaosObjectResidency));
         RegisterMethod(RPC_SERVICE_METHOD_DESC(UpdateTableProgress));
@@ -326,9 +337,15 @@ public:
 
     ~TChaosCacheService()
     {
+        ChaosLeasePingsBatcher_->Stop();
         ReplicationCardUpdatesBatcher_->Stop();
         ChaosLeasesWatcher_->Stop();
         ReplicationCardsWatcher_->Stop();
+    }
+
+    void Reconfigure(const TChaosLeasePingsBatcherConfigPtr& config) override
+    {
+        ChaosLeasePingsBatcher_->Reconfigure(config);
     }
 
 private:
@@ -339,11 +356,13 @@ private:
     const IChaosLeasesWatcherPtr ChaosLeasesWatcher_;
     const IChaosLeasesWatcherClientPtr ChaosLeasesWatcherClient_;
     const IReplicationCardUpdatesBatcherPtr ReplicationCardUpdatesBatcher_;
+    const IChaosLeasePingsBatcherPtr ChaosLeasePingsBatcher_;
 
     DECLARE_RPC_SERVICE_METHOD(NChaosClient::NProto, GetReplicationCard);
     DECLARE_RPC_SERVICE_METHOD(NChaosClient::NProto, GetChaosLease);
     DECLARE_RPC_SERVICE_METHOD(NChaosClient::NProto, WatchReplicationCard);
     DECLARE_RPC_SERVICE_METHOD(NChaosClient::NProto, WatchChaosLease);
+    DECLARE_RPC_SERVICE_METHOD(NChaosClient::NProto, PingChaosLease);
     DECLARE_RPC_SERVICE_METHOD(NChaosClient::NProto, GetReplicationCardResidency);
     DECLARE_RPC_SERVICE_METHOD(NChaosClient::NProto, GetChaosObjectResidency);
     DECLARE_RPC_SERVICE_METHOD(NChaosClient::NProto, UpdateTableProgress);
@@ -552,6 +571,18 @@ TFuture<TChaosLeasePtr> TChaosCacheService::FetchChaosLeaseFromCell(
         .Run();
 }
 
+DEFINE_RPC_SERVICE_METHOD(TChaosCacheService, PingChaosLease)
+{
+    auto chaosLeaseId = FromProto<TChaosLeaseId>(request->chaos_lease_id());
+    auto pingAncestors = request->ping_ancestors();
+
+    context->AnnotateRequest()
+        .With("ChaosLeaseId", chaosLeaseId)
+        .With("PingAncestors", pingAncestors);
+
+    context->ReplyFrom(ChaosLeasePingsBatcher_->AddPing(chaosLeaseId, pingAncestors));
+}
+
 TFuture<TCellTag> TChaosCacheService::DoGetChaosObjectResidency(
     TChaosObjectId chaosObjectId,
     std::optional<TCellTag> cellTagToForceRefresh)
@@ -691,12 +722,13 @@ DEFINE_RPC_SERVICE_METHOD(TChaosCacheService, UpdateMultipleTableProgresses)
     context->ReplyFrom(std::move(futureUpdateResult));
 }
 
-IServicePtr CreateChaosCacheService(
+IChaosCacheServicePtr CreateChaosCacheService(
     TChaosCacheConfigPtr config,
     IInvokerPtr invoker,
     IClientPtr client,
     TChaosCachePtr cache,
     IAuthenticatorPtr authenticator,
+    TProfiler profiler,
     TLogger logger)
 {
     return New<TChaosCacheService>(
@@ -705,6 +737,7 @@ IServicePtr CreateChaosCacheService(
         std::move(client),
         std::move(cache),
         std::move(authenticator),
+        std::move(profiler),
         std::move(logger));
 }
 

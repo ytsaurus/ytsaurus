@@ -495,6 +495,7 @@ protected:
     //! PartitionsByLevels[level][index] is a partition with corresponding
     //! level and index.
     std::vector<std::vector<TIntermediatePartitionPtr>> IntermediatePartitionsByLevels_;
+    std::vector<int> MaxPhysicalPartitionCountByLevel_;
     std::vector<TFinalPartitionPtr> UnorderedFinalPartitions_;
 
     int PartitionTreeDepth_ = 0;
@@ -648,7 +649,17 @@ protected:
 
         TExtendedJobResources GetJobNeededResources(const TJobletPtr& joblet) const override
         {
-            auto result = Controller_->GetPartitionResources(joblet->InputStripeList->GetPerStripeStatistics(), IsRoot());
+            int partitionCount = Controller_->ExpectedPartitionCount_;
+            if (Controller_->Options_->UseActualPartitionCountForMemoryEstimation) {
+                auto partitionIndex = GetPartitionIndex(joblet->InputStripeList);
+                const auto& partition = Controller_->IntermediatePartitionsByLevels_[Level_][partitionIndex];
+                partitionCount = partition->GetPhysicalPartitionCount();
+            }
+
+            auto result = Controller_->GetPartitionResources(
+                joblet->InputStripeList->GetPerStripeStatistics(),
+                IsRoot(),
+                partitionCount);
             AddFootprintAndUserJobResources(result);
             return result;
         }
@@ -786,7 +797,15 @@ protected:
         TExtendedJobResources GetMinNeededResourcesHeavy() const override
         {
             auto statistics = GetChunkPoolOutput()->GetApproximateStripeStatistics();
-            auto resources = Controller_->GetPartitionResources(statistics, IsRoot());
+            int partitionCount = Controller_->ExpectedPartitionCount_;
+            if (Controller_->Options_->UseActualPartitionCountForMemoryEstimation) {
+                // The scheduler uses this estimate before the cookie is selected.
+                // Budget for the widest partition at this level to avoid repeated
+                // scheduling failures when the selected job has more outputs.
+                partitionCount = Controller_->MaxPhysicalPartitionCountByLevel_[Level_];
+            }
+
+            auto resources = Controller_->GetPartitionResources(statistics, IsRoot(), partitionCount);
             AddFootprintAndUserJobResources(resources);
 
             return resources;
@@ -972,7 +991,21 @@ protected:
 
         bool IsJobInterruptible() const override
         {
-            return false;
+            if (!TTask::IsJobInterruptible() ||
+                !IsRoot() ||
+                Controller_->IsPushBasedShuffleUsed() ||
+                Controller_->Spec_->EnablePartitionedDataBalancing ||
+                CanLoseJobs() ||
+                Controller_->RootPartitionPoolJobSizeConstraints_->IsExplicitJobCount())
+            {
+                return false;
+            }
+
+            i64 totalJobCount = Controller_->GetTotalJobCounter()->GetTotal();
+            i64 partitionJobCount = GetJobCounter()->GetTotal();
+            return
+                2 * static_cast<i64>(Controller_->Options_->MaxOutputTablesTimesJobsCount) > totalJobCount * Controller_->GetOutputTableCount() &&
+                2 * static_cast<i64>(Controller_->Options_->MaxPartitionJobCount) > partitionJobCount;
         }
 
         PHOENIX_DECLARE_POLYMORPHIC_TYPE(TPartitionTask, 0x63a4c761);
@@ -1029,15 +1062,6 @@ protected:
             auto result = GetNeededResourcesForChunkStripe(statistics);
             AddFootprintAndUserJobResources(result);
             return result;
-        }
-
-        EJobType GetJobType() const override
-        {
-            if (IsFinal()) {
-                return Controller_->GetFinalSortJobType();
-            } else {
-                return Controller_->GetIntermediateSortJobType();
-            }
         }
 
         bool IsSimpleTask() const override
@@ -1260,6 +1284,15 @@ protected:
             , MultiChunkPoolOutput_(CreateMultiChunkPoolOutput(/*underlyingPools*/ {}))
         { }
 
+        EJobType GetJobType() const override
+        {
+            if (IsFinal()) {
+                return Controller_->GetFinalSortJobType();
+            } else {
+                return Controller_->GetIntermediateSortJobType();
+            }
+        }
+
         TDuration GetLocalityTimeout() const override
         {
             // Locality for one-job partition is not important.
@@ -1443,6 +1476,14 @@ protected:
                 controller->GetInputStreamDirectory()))
         {
             GetChunkPoolOutput()->GetDataWeightCounter()->AddParent(Controller_->SortDataWeightCounter_);
+        }
+
+        EJobType GetJobType() const override
+        {
+            // GetJobType() may be called before SetIsFinalSort().
+            auto jobType = Controller_->GetIntermediateSortJobType();
+            YT_VERIFY(jobType == Controller_->GetFinalSortJobType());
+            return jobType;
         }
 
         TDuration GetLocalityTimeout() const override
@@ -1749,7 +1790,7 @@ protected:
 
             auto partitionIndex = *joblet->InputStripeList->GetOutputChunkPoolIndex();
             EraseOrCrash(ActiveJoblets_[partitionIndex], joblet);
-            JobOutputs_[partitionIndex].emplace_back(TJobOutput{joblet, jobSummary});
+            JobOutputs_[partitionIndex].push_back(TJobOutput{joblet, jobSummary});
 
             return result;
         }
@@ -2739,7 +2780,8 @@ protected:
 
     virtual TExtendedJobResources GetPartitionResources(
         const TChunkStripeStatisticsVector& statistics,
-        bool isRoot) const = 0;
+        bool isRoot,
+        int partitionCount) const = 0;
 
     virtual TExtendedJobResources GetSimpleSortResources(
         const TChunkStripeStatistics& stat) const = 0;
@@ -2885,6 +2927,15 @@ protected:
     }
 
     virtual void InitIntermediateSchemas() = 0;
+
+    void DoInitialize() override
+    {
+        TOperationControllerBase::DoInitialize();
+
+        THROW_ERROR_EXCEPTION_IF(
+            Spec_->UsePushBasedShuffle && !Options_->PushBasedShuffle->Enable,
+            "Push-based shuffle is disabled on this cluster");
+    }
 
     void CustomMaterialize() override
     {
@@ -3107,6 +3158,7 @@ protected:
                 .OperationId = OperationId_,
                 .PartitionCount = partitionCount,
                 .TransactionId = OutputTransaction_->GetId(),
+                .CellTags = TNonEmpty(GetIntermediateStreamDescriptorTemplate()->CellTags),
                 .Spec = Spec_,
                 .PushBasedShuffleOptions = Options_->PushBasedShuffle,
             },
@@ -3178,6 +3230,24 @@ protected:
             .With("PartitionTreeDepth", PartitionTreeDepth_);
 
         buildPartitionTree(partitionTreeSkeleton.Root.get(), 0, buildPartitionTree);
+        InitializeMaxPhysicalPartitionCountByLevel();
+    }
+
+    void InitializeMaxPhysicalPartitionCountByLevel()
+    {
+        if (!Options_->UseActualPartitionCountForMemoryEstimation) {
+            return;
+        }
+
+        MaxPhysicalPartitionCountByLevel_.clear();
+        MaxPhysicalPartitionCountByLevel_.reserve(IntermediatePartitionsByLevels_.size());
+        for (const auto& partitions : IntermediatePartitionsByLevels_) {
+            int maxPartitionCount = 0;
+            for (const auto& partition : partitions) {
+                maxPartitionCount = std::max(maxPartitionCount, partition->GetPhysicalPartitionCount());
+            }
+            MaxPhysicalPartitionCountByLevel_.push_back(maxPartitionCount);
+        }
     }
 
     std::vector<TPartitionKey> BuildPartitionKeysFromPivotKeys()
@@ -3462,6 +3532,7 @@ void TSortControllerBase::RegisterMetadata(auto&& registrar)
 
     registrar.AfterLoad([] (TThis* this_, auto& /*context*/) {
         if (!this_->SimpleSortTask_) {
+            this_->InitializeMaxPhysicalPartitionCountByLevel();
             this_->SetupPartitioningCompletedCallbacks();
         }
     });
@@ -4100,10 +4171,10 @@ private:
         return TCpuResource(1L);
     }
 
-    // TODO(apollo1321): Is this really correct?
     TExtendedJobResources GetPartitionResources(
         const TChunkStripeStatisticsVector& statistics,
-        bool /*isRoot*/) const override
+        bool /*isRoot*/,
+        int partitionCount) const override
     {
         auto stat = AggregateStatistics(statistics).front();
 
@@ -4112,10 +4183,10 @@ private:
             outputBufferSize = PushBasedShuffleJobSpecBuilder_->ComputeWriterJobMemorySize();
         } else {
             outputBufferSize = std::min(
-                PartitionJobIOConfig_->TableWriter->BlockSize * ExpectedPartitionCount_,
+                PartitionJobIOConfig_->TableWriter->BlockSize * partitionCount,
                 stat.DataWeight);
 
-            outputBufferSize += THorizontalBlockWriter::MaxReserveSize * ExpectedPartitionCount_;
+            outputBufferSize += THorizontalBlockWriter::MaxReserveSize * partitionCount;
 
             outputBufferSize = std::min(
                 outputBufferSize,
@@ -5107,19 +5178,18 @@ private:
 
     TExtendedJobResources GetPartitionResources(
         const TChunkStripeStatisticsVector& statistics,
-        bool isRoot) const override
+        bool isRoot,
+        int partitionCount) const override
     {
         auto stat = AggregateStatistics(statistics).front();
 
-        // TODO(apollo1321): Current memory estimation is not correct for multilevel shuffle.
-        // It should account for the number of output partitions for a given job.
-        i64 reserveSize = THorizontalBlockWriter::MaxReserveSize * ExpectedPartitionCount_;
+        i64 reserveSize = THorizontalBlockWriter::MaxReserveSize * partitionCount;
         i64 bufferSize;
         if (IsPushBasedShuffleUsed()) {
             bufferSize = PushBasedShuffleJobSpecBuilder_->ComputeWriterJobMemorySize();
         } else {
             bufferSize = std::min(
-                reserveSize + PartitionJobIOConfig_->TableWriter->BlockSize * ExpectedPartitionCount_,
+                reserveSize + PartitionJobIOConfig_->TableWriter->BlockSize * partitionCount,
                 PartitionJobIOConfig_->TableWriter->MaxBufferSize);
         }
 

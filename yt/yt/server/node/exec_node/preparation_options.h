@@ -47,8 +47,11 @@ struct TUserSandboxOptions
 {
     std::vector<TVolumeMountPtr> JobVolumeMounts;
     TBaseVolumeParamsPtr RootVolumeParams;
+    std::vector<TBaseVolumeParamsPtr> NonRootVolumeParams;
     std::optional<i64> InodeLimit;
     std::optional<i64> DiskSpaceLimit;
+    //! Total disk space limit of local root volumes sharing the slot location.
+    std::optional<i64> TotalRootVolumeDiskSpaceLimit;
     bool DisableRbindRootVolume = false;
     bool EnableDiskQuota = true;
     int UserId = 0;

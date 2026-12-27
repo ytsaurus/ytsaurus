@@ -6,6 +6,7 @@
 #include <yt/yt/core/ytree/convert.h>
 
 #include <Interpreters/Context.h>
+
 #include <Storages/IStorage.h>
 
 #include <string>
@@ -37,6 +38,8 @@ public:
     bool canContainMergeTreeTables() const override;
 
     bool canContainDistributedTables() const override;
+
+    bool supportsAtomicTableReplacement() const override;
 
     DB::ASTPtr getCreateDatabaseQuery() const override;
 

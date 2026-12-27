@@ -16,6 +16,8 @@ void TWorkerConfig::Register(TRegistrar registrar)
         .Default(3);
     registrar.Parameter("file_storage", &TThis::FileStorage)
         .Default();
+    registrar.Parameter("state_cache", &TThis::StateCache)
+        .DefaultNew();
     registrar.Parameter("initial_controller_connector", &TThis::InitialControllerConnector)
         .Default();
 }

@@ -1,9 +1,9 @@
 #include "yql_ytflow_provider_impl.h"
+#include "yql_ytflow_aggregate.h"
 #include "yql_ytflow_constants.h"
 #include "yql_ytflow_join_utils.h"
 #include "yql_ytflow_utils.h"
 
-#include <yql/essentials/ast/yql_ast.h>
 #include <yql/essentials/ast/yql_expr.h>
 #include <yql/essentials/core/expr_nodes/yql_expr_nodes.h>
 #include <yql/essentials/core/type_ann/type_ann_expr.h>
@@ -13,6 +13,7 @@
 #include <yql/essentials/core/yql_opt_hopping.h>
 #include <yql/essentials/core/yql_opt_utils.h>
 #include <yql/essentials/providers/common/transform/yql_optimize.h>
+#include <yql/essentials/providers/result/expr_nodes/yql_res_expr_nodes.h>
 #include <yql/essentials/utils/log/log_component.h>
 
 #include <yt/yql/providers/ytflow/expr_nodes/yql_ytflow_expr_nodes.h>
@@ -39,20 +40,7 @@ TExprNode::TPtr BuildLambdaFromSExprFactory(
     TExprContext& ctx,
     TTypeAnnotationContext& types)
 {
-    auto factoryAst = ParseAst(factorySExpr);
-    YQL_ENSURE(factoryAst.IsOk());
-
-    TExprNode::TPtr factory;
-    YQL_ENSURE(CompileExpr(*factoryAst.Root, factory, ctx, nullptr, nullptr));
-
-    dependencies.insert(dependencies.begin(), std::move(factory));
-    auto factoryApply = ctx.NewCallable(pos, "Apply", std::move(dependencies));
-
-    TExprNode::TPtr lambda;
-    ctx.Step.Repeat(TExprStep::ExpandApplyForLambdas);
-    YQL_ENSURE(
-        ExpandApplyNoRepeat(factoryApply, lambda, ctx, types) == IGraphTransformer::TStatus::Ok
-    );
+    auto lambda = BuildExprFromSExprFactory(factorySExpr, std::move(dependencies), pos, ctx, types);
 
     YQL_ENSURE(lambda->IsLambda());
 
@@ -72,6 +60,10 @@ public:
         AddHandler(0, &TCoExtend::Match, HNDL(Extend));
         AddHandler(0, &TCoEquiJoin::Match, HNDL(EquiJoin));
         AddHandler(0, &TYtflowWriteWrap::Match, HNDL(WriteWrapWithReadWrap));
+        AddHandler(0, &TResWrite::Match, HNDL(ResWriteWithReadWrap));
+        AddHandler(0, &TResWrite::Match, HNDL(ResWriteWithRowsLimit));
+        AddHandler(0, &TCoTake::Match, HNDL(TakeOverReadWrap));
+        AddHandler(0, &TCoTake::Match, HNDL(TakeOverOutput));
         AddHandler(1, &TYtflowWriteWrap::Match, HNDL(WriteWrapOverOutput));
         AddHandler(0, &TCoAggregate::Match, HNDL(Aggregate));
 #undef HNDL
@@ -174,6 +166,8 @@ private:
 
         auto output = Build<TYtflowOutput>(ctx, node.Pos())
             .Operation(std::move(map))
+            .Settings()
+                .Build()
             .OutputIndex()
                 .Value(0)
                 .Build()
@@ -213,6 +207,8 @@ private:
 
         return Build<TYtflowOutput>(ctx, position)
             .Operation(std::move(sourceMap))
+            .Settings()
+                .Build()
             .OutputIndex()
                 .Value(0)
                 .Build()
@@ -260,20 +256,24 @@ private:
                 .Add(std::move(sources))
                 .Build()
             .Settings()
+                .Add<TCoNameValueTuple>()
+                    .Name()
+                        .Value(SHUFFLE_BY_MESSAGE_ID_SETTING)
+                        .Build()
+                    .Build()
                 .Build()
             .Lambda()
                 .Args({"stream"})
                 .Body("stream")
                 .Build()
             .GroupByColumns()
-                .Add<TCoAtom>()
-                    .Value(YTFLOW_INPUT_MESSAGE_ID_FIELD)
-                    .Build()
                 .Build()
             .Done();
 
         return Build<TYtflowOutput>(ctx, node.Pos())
             .Operation(std::move(operation))
+            .Settings()
+                .Build()
             .OutputIndex()
                 .Value(0)
                 .Build()
@@ -455,12 +455,125 @@ private:
 
         auto output = Build<TYtflowOutput>(ctx, node.Pos())
             .Operation(std::move(renameMap))
+            .Settings()
+                .Build()
             .OutputIndex()
                 .Value(outputIndex)
                 .Build()
             .Done().Ptr();
 
         return output;
+    }
+
+    TMaybeNode<TExprBase> TakeOverReadWrap(TExprBase node, TExprContext& ctx) {
+        const auto take = node.Cast<TCoTake>();
+        const auto maybeRead = take.Input().Maybe<TYtflowReadWrap>();
+        if (!maybeRead) {
+            return node;
+        }
+
+        if (!take.Count().Maybe<TCoUint64>()) {
+            return node;
+        }
+
+        auto output = BuildPassthroughSourceMapOutput(maybeRead.Cast(), take.Pos(), ctx);
+        if (!output) {
+            return {};
+        }
+
+        return Build<TCoTake>(ctx, take.Pos())
+            .InitFrom(take)
+            .Input(std::move(output))
+            .Done();
+    }
+
+    TMaybeNode<TExprBase> TakeOverOutput(TExprBase node, TExprContext& ctx) {
+        const auto take = node.Cast<TCoTake>();
+        const auto maybeOutput = take.Input().Maybe<TYtflowOutput>();
+        if (!maybeOutput) {
+            return node;
+        }
+
+        const auto maybeCount = take.Count().Maybe<TCoUint64>();
+        if (!maybeCount) {
+            return node;
+        }
+
+        const auto output = maybeOutput.Cast();
+        auto limit = FromString<ui64>(maybeCount.Cast().Literal().Value());
+        if (const auto outputTake = GetSetting(output.Settings().Ref(), TAKE_SETTING)) {
+            const auto outputLimit = FromString<ui64>(outputTake->Child(1)->Content());
+            limit = Min(outputLimit, limit);
+        }
+
+        return Build<TYtflowOutput>(ctx, node.Pos())
+            .InitFrom(output)
+            .Settings(ReplaceSetting(
+                output.Settings().Ref(),
+                node.Pos(),
+                TString(TAKE_SETTING),
+                ctx.NewAtom(node.Pos(), ToString(limit)),
+                ctx))
+            .Done();
+    }
+
+    TMaybeNode<TExprBase> ResWriteWithReadWrap(TExprBase node, TExprContext& ctx) {
+        auto write = node.Cast<TResWrite>();
+        auto maybeRead = write.Data().Maybe<TYtflowReadWrap>();
+        if (!maybeRead) {
+            return node;
+        }
+
+        auto output = BuildPassthroughSourceMapOutput(maybeRead.Cast(), node.Pos(), ctx);
+        if (!output) {
+            return {};
+        }
+
+        return Build<TResWrite>(ctx, write.Pos())
+            .InitFrom(write)
+            .Data(std::move(output))
+            .Done();
+    }
+
+    TMaybeNode<TExprBase> ResWriteWithRowsLimit(TExprBase node, TExprContext& ctx) {
+        const auto write = node.Cast<TResWrite>();
+
+        // The global PRAGMA ResultRowsLimit is translated into the take setting on ResWrite.
+        const auto take = GetSetting(write.Settings().Ref(), TAKE_SETTING);
+        if (!take) {
+            return node;
+        }
+        YQL_ENSURE(take->ChildrenSize() == 2,
+            "Expected two elements in the ResWrite take setting, got " << take->ChildrenSize());
+
+        const auto maybeOutput = write.Data().Maybe<TYtflowOutput>();
+        if (!maybeOutput) {
+            return node;
+        }
+
+        const auto output = maybeOutput.Cast();
+        auto limit = FromString<ui64>(take->Child(1)->Content());
+        if (const auto outputTake = GetSetting(output.Settings().Ref(), TAKE_SETTING)) {
+            const auto outputLimit = FromString<ui64>(outputTake->Child(1)->Content());
+            limit = Min(outputLimit, limit);
+
+            if (limit == outputLimit) {
+                return node;
+            }
+        }
+
+        return Build<TResWrite>(ctx, write.Pos())
+            .InitFrom(write)
+            .Data<TYtflowOutput>()
+                .InitFrom(output)
+                .Settings(ReplaceSetting(
+                    output.Settings().Ref(),
+                    take->Pos(),
+                    TString(TAKE_SETTING),
+                    ctx.NewAtom(take->Child(1)->Pos(), ToString(limit)),
+                    ctx))
+                .Build()
+            .Done();
     }
 
     TMaybeNode<TExprBase> WriteWrapWithReadWrap(TExprBase node, TExprContext& ctx) {
@@ -524,9 +637,11 @@ private:
             .Done();
 
         auto output = maybeOutput.Cast();
+        const auto writeWorld = ytflowIntegration->GetWriteWorld(
+            trimmedWriteWrap.Input().Ref(), ctx);
         return Build<TYtflowPersistentSink>(ctx, node.Pos())
             .World<TCoSync>()
-                .Add({output.Operation().World(), trimmedWriteWrap})
+                .Add({output.Operation().World(), TExprBase(writeWorld)})
                 .Build()
             .Output(output)
             .Write(std::move(trimmedWriteWrap))
@@ -564,6 +679,15 @@ private:
             return node;
         }
 
+        const auto maxSetSize = State_->Configuration->DistinctAggregationMaxSetSize.Get();
+        YQL_ENSURE(maxSetSize, "Ytflow.DistinctAggregationMaxSetSize pragma is not set");
+
+        aggregate = WrapYtflowDistinctAggregates(
+            aggregate,
+            ctx,
+            *State_->Types,
+            *maxSetSize);
+
         auto maybeHopTraits = NHopping::ExtractHopTraits(
             aggregate,
             ctx,
@@ -587,8 +711,6 @@ private:
         if (!EnsureValidSettings(*settings, {}, {}, ctx)) {
             return {};
         }
-
-        NHopping::EnsureNotDistinct(aggregate);
 
         auto* inputStructItemType = inputItemType->Cast<TStructExprType>();
 
@@ -630,7 +752,9 @@ private:
             TVector<TExprBase> outputItems;
 
             const auto& keysList = keysDescription.GetKeysList(ctx, node.Pos());
-            if (keysList.size() > 1) {
+            if (keysList.empty()) {
+                combineKeyType = ctx.MakeType<TDataExprType>(EDataSlot::Uint32);
+            } else if (keysList.size() > 1) {
                 TVector<const TTypeAnnotationNode*> keyTypes;
 
                 for (const auto& [index, key] : Enumerate(keysList)) {
@@ -982,10 +1106,6 @@ private:
                         .Add(0, std::move(timeExtractorMapSource))
                         .Seal()
                     .List(2)
-                        .List(0)
-                            .Atom(0, "inject_input_message_id")
-                            .Atom(1, "")
-                            .Seal()
                         .Seal()
                     .Lambda(3)
                         .Param("stream")
@@ -1012,6 +1132,8 @@ private:
 
             auto timeExtractorMapOutput = Build<TYtflowOutput>(ctx, node.Pos())
                 .Operation(TYtflowMapBase(timeExtractorMap))
+                .Settings()
+                    .Build()
                 .OutputIndex()
                     .Value(0)
                     .Build()
@@ -1029,23 +1151,24 @@ private:
                 .Settings()
                     .Add<TCoNameValueTuple>()
                         .Name()
-                            .Value(INJECT_INPUT_MESSAGE_ID_SETTING)
+                            .Value(SHUFFLE_BY_MESSAGE_ID_SETTING)
                             .Build()
-                        .Value<TCoAtom>()
-                            .Value("")
+                        .Build()
+                    .Add<TCoNameValueTuple>()
+                        .Name()
+                            .Value(ALLOW_SOURCE_MAP_FUSE_SETTING)
                             .Build()
                         .Build()
                     .Build()
                 .Lambda(TCoLambda(combineLambda))
                 .GroupByColumns()
-                    .Add<TCoAtom>()
-                        .Value(YTFLOW_INPUT_MESSAGE_ID_FIELD)
-                        .Build()
                     .Build()
                 .Done();
 
             combineMapOutput = Build<TYtflowOutput>(ctx, node.Pos())
                 .Operation(combineMap)
+                .Settings()
+                    .Build()
                 .OutputIndex()
                     .Value(0)
                     .Build()
@@ -1065,17 +1188,21 @@ private:
                     .Add(std::move(combineStatesMapSource))
                     .Build()
                 .Settings()
+                    .Add<TCoNameValueTuple>()
+                        .Name()
+                            .Value(SHUFFLE_BY_MESSAGE_ID_SETTING)
+                            .Build()
+                        .Build()
                     .Build()
                 .Lambda(TCoLambda(combineStatesLambda))
                 .GroupByColumns()
-                    .Add<TCoAtom>()
-                        .Value(YTFLOW_INPUT_MESSAGE_ID_FIELD)
-                        .Build()
                     .Build()
                 .Done();
 
             combineStatesMapOutput = Build<TYtflowOutput>(ctx, node.Pos())
                 .Operation(combineStatesMap)
+                .Settings()
+                    .Build()
                 .OutputIndex()
                     .Value(0)
                     .Build()
@@ -1251,6 +1378,8 @@ private:
 
         auto output = Build<TYtflowOutput>(ctx, node.Pos())
             .Operation(hoppingAggregate.Ptr())
+            .Settings()
+                .Build()
             .OutputIndex()
                 .Value(0)
                 .Build()

@@ -18,11 +18,15 @@ ENDIF()
 
 DEFAULT(YT_CONFIG_PATCH {})
 DEFAULT(QT_CONFIG_PATCH {})
+DEFAULT(JOB_LOG_VIEWER_CONFIG_PATCH {})
 DEFAULT(YT_CLUSTER_NAMES primary)
 DEFAULT(YT_CLUSTER_CONFIG_PATCHES {})
 DEFAULT(YT_WITH_QUERY_TRACKER no)
-# yqla resource, built by yt/yql/package/build_local_yt_yqla.sh (adcd0a538e7a4c601d802df738d28dfc53bb38ca)
-DEFAULT(YQLA_RESOURCE sbr://14129260865)
+DEFAULT(YT_WITH_JOB_LOG_VIEWER no)
+DEFAULT(YT_WITH_PANDO no)
+DEFAULT(PANDO_CONFIG_PATCH {})
+# yqla resource, built by yt/yql/package/build_local_yt_yqla.sh (8bddf22067d3bbd485ef1a2c426111a693d79883)
+DEFAULT(YQLA_RESOURCE sbr://14491213612)
 DEFAULT(YT_REMOVE_RUNTIME_DATA no)
 
 SET(YT_RECIPE_STOP_ARGS)
@@ -32,7 +36,17 @@ ENDIF()
 
 IF (YT_WITH_QUERY_TRACKER == yes)
     DATA(${YQLA_RESOURCE})
+    ENV(YQL_AGENT_ENVIRONMENT=tests)
     SET(QT_CONFIG_PATCH {components=[{name=query-tracker};{name=yql-agent}]})
+ENDIF()
+
+IF (YT_WITH_JOB_LOG_VIEWER == yes)
+    DEPENDS(yt/microservices/job_log_viewer/cmd/job_log_viewer)
+    SET(JOB_LOG_VIEWER_CONFIG_PATCH {rpc_proxy_count=1;components=[{name=job-log-viewer}]})
+ENDIF()
+
+IF (YT_WITH_PANDO == yes)
+    INCLUDE(${ARCADIA_ROOT}/yt/yt/pando/python/recipe/local_component.inc)
 ENDIF()
 
 USE_RECIPE(
@@ -40,6 +54,8 @@ USE_RECIPE(
     --cluster-names ${YT_CLUSTER_NAMES}
     --cluster-config-patches ${YT_CLUSTER_CONFIG_PATCHES}
     --config-patch \"${QT_CONFIG_PATCH}\"
+    --config-patch \"${JOB_LOG_VIEWER_CONFIG_PATCH}\"
+    --config-patch \"${PANDO_CONFIG_PATCH}\"
     --config-patch \"${YT_CONFIG_PATCH}\"
     --cleanup-working-directory
     --package-dir ${YT_PACKAGE_DIR}

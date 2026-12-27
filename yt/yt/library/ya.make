@@ -19,6 +19,7 @@ RECURSE(
     erasure
     error_skeleton
     event_log
+    fast_zstd
     formats
     fusion
     fusion
@@ -27,6 +28,7 @@ RECURSE(
     heavy_schema_validation
     huggingface_client
     lock_election
+    log_parser
     min_hash_digest
     monitoring
     nbd

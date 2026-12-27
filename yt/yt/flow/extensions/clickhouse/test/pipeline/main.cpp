@@ -8,6 +8,7 @@
 #include <yt/yt/flow/library/cpp/runner/init.h>
 #include <yt/yt/flow/library/cpp/runner/simple_runner_program.h>
 
+#include <yt/yt/client/table_client/helpers.h>
 #include <yt/yt/client/table_client/unversioned_row.h>
 
 #include <library/cpp/yt/string/format.h>
@@ -18,10 +19,6 @@ using namespace NYT::NTableClient;
 
 ////////////////////////////////////////////////////////////////////////////////
 
-// Emits a deterministic typed row per input message so a replay produces a
-// byte-identical row. The id column is the input MessageId (globally unique and
-// stable across replay), which lets the test assert the exactly-once / at-least-once
-// row set on the ClickHouse side.
 class TTypedReader
     : public TSwiftOrderedSourceComputation
 {
@@ -30,9 +27,9 @@ public:
 
     static inline TStreamId OutputStreamId = TStreamId("rows");
 
-    void DoProcessMessage(const TMessage& message, IOutputCollectorPtr output) override
+    void DoProcessMessage(const TInputMessageConstPtr& message, IOutputCollectorPtr output) override
     {
-        auto id = std::string(message.MessageId.Underlying());
+        auto id = std::string(message->MessageId.Underlying());
         TStringBuf sourceId(id);
         sourceId.NextTok(':');
         auto seq = LexicographicallyParse<i64>(sourceId.NextTok(':'));
@@ -44,6 +41,7 @@ public:
 
         auto builder = MakeOutputMessageBuilder(OutputStreamId);
         builder.Payload().SetValue(MakeUnversionedStringValue(id), "id");
+        builder.Payload().Set<i64>(FromUnversionedValue<i64>(message->Key.Underlying()[0]), "source_partition");
         builder.Payload().SetValue(MakeUnversionedInt64Value(seq), "seq");
         builder.Payload().SetValue(MakeUnversionedBooleanValue(flag), "flag");
         builder.Payload().SetValue(MakeUnversionedStringValue(category), "category");

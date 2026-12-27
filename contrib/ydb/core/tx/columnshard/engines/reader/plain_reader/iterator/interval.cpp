@@ -1,0 +1,103 @@
+#include "interval.h"
+
+#include <contrib/ydb/core/tx/conveyor/usage/service.h>
+#include <contrib/ydb/core/tx/limiter/grouped_memory/usage/service.h>
+
+#define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::TX_COLUMNSHARD_SCAN
+
+namespace NKikimr::NOlap::NReader::NPlain {
+
+void TFetchingInterval::ConstructResult() {
+    const ui32 ready = ReadySourcesCount.Val();
+    if (ready != WaitSourcesCount) {
+        YDB_LOG_DEBUG("",
+            {"event", "skip_construct_result"},
+            {"intervalIdx", IntervalIdx},
+            {"count", WaitSourcesCount},
+            {"ready", ready},
+            {"intervalId", GetIntervalId()});
+    } else if (AtomicCas(&SourcesFinalized, 1, 0)) {
+        IntervalStateGuard.SetStatus(NColumnShard::TScanCounters::EIntervalStatus::WaitMergerStart);
+
+        MergingContext->SetIntervalChunkMemory(Context->GetMemoryForSources(Sources));
+        YDB_LOG_DEBUG("",
+            {"event", "start_construct_result"},
+            {"intervalIdx", IntervalIdx},
+            {"intervalId", GetIntervalId()},
+            {"memory", MergingContext->GetIntervalChunkMemory()},
+            {"count", WaitSourcesCount});
+
+        auto task = std::make_shared<TStartMergeTask>(MergingContext, Context, std::move(Sources));
+        task->SetPriority(NConveyor::ITask::EPriority::High);
+        Context->SendToGroupedMemoryAllocation(GetIntervalId(), { task }, (ui32)NArrow::NSSA::IMemoryCalculationPolicy::EStage::Merge);
+    }
+}
+
+void TFetchingInterval::OnSourceFetchStageReady(const ui32 /*sourceIdx*/) {
+    YDB_LOG_DEBUG("",
+        {"event", "fetched"},
+        {"intervalIdx", IntervalIdx});
+    YDB_LOG_VERIFY(ReadySourcesCount.Inc() <= WaitSourcesCount);
+    ConstructResult();
+}
+
+TFetchingInterval::TFetchingInterval(const NArrow::NMerger::TSortableBatchPosition& start, const NArrow::NMerger::TSortableBatchPosition& finish,
+    const ui32 intervalIdx, const THashMap<ui32, std::shared_ptr<const IDataSource>>& sources,
+    const std::shared_ptr<TSpecialReadContext>& context, const bool includeFinish, const bool includeStart, const bool isExclusiveInterval)
+    : MergingContext(std::make_shared<TMergingContext>(start, finish, intervalIdx, includeFinish, includeStart, isExclusiveInterval))
+    , Context(context)
+    , TaskGuard(Context->GetCommonContext()->GetCounters().GetResourcesAllocationTasksGuard())
+    , Sources(sources)
+    , IntervalIdx(intervalIdx)
+    , IntervalGroupGuard(Context->GetProcessScopeGuard()->BuildGroupGuard())
+    , IntervalStateGuard(Context->GetCommonContext()->GetCounters().CreateIntervalStateGuard())
+{
+    YDB_LOG_VERIFY(Sources.size());
+    for (auto&& [_, i] : Sources) {
+        if (!i->IsDataReady()) {
+            ++WaitSourcesCount;
+        } else {
+            YDB_LOG_DEBUG("",
+                {"event", "ready_source"},
+                {"intervalIdx", IntervalIdx},
+                {"intervalId", GetIntervalId()});
+        }
+    }
+    IntervalStateGuard.SetStatus(NColumnShard::TScanCounters::EIntervalStatus::WaitResources);
+    ConstructResult();
+}
+
+void TFetchingInterval::SetMerger(std::unique_ptr<NArrow::NMerger::TMergePartialStream>&& merger) {
+    YDB_LOG_VERIFY(!Merger);
+    YDB_LOG_VERIFY(AtomicCas(&PartSendingWait, 1, 0));
+    if (merger) {
+        IntervalStateGuard.SetStatus(NColumnShard::TScanCounters::EIntervalStatus::WaitPartialReply);
+    }
+    Merger = std::move(merger);
+}
+
+bool TFetchingInterval::HasMerger() const {
+    return !!Merger;
+}
+
+void TFetchingInterval::OnPartSendingComplete() {
+    YDB_LOG_VERIFY(Merger);
+    YDB_LOG_VERIFY(AtomicCas(&PartSendingWait, 0, 1));
+    YDB_LOG_VERIFY(AtomicGet(SourcesFinalized) == 1);
+    if (Context->IsAborted()) {
+        return;
+    }
+    IntervalStateGuard.SetStatus(NColumnShard::TScanCounters::EIntervalStatus::WaitMergerContinue);
+
+    YDB_LOG_DEBUG("",
+        {"event", "continue_construct_result"},
+        {"intervalIdx", IntervalIdx},
+        {"intervalId", GetIntervalId()},
+        {"memory", MergingContext->GetIntervalChunkMemory()},
+        {"count", WaitSourcesCount});
+    auto task = std::make_shared<TContinueMergeTask>(MergingContext, Context, std::move(Merger));
+    task->SetPriority(NConveyor::ITask::EPriority::High);
+    Context->SendToGroupedMemoryAllocation(GetIntervalId(), { task }, (ui32)NArrow::NSSA::IMemoryCalculationPolicy::EStage::Merge);
+}
+
+}   // namespace NKikimr::NOlap::NReader::NPlain

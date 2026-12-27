@@ -14,10 +14,12 @@ Computation — основной строительный блок [пайпла
 Режим для произвольных преобразований входных данных. Результат обработки сохраняется в {{product-name}}, поэтому нет требований к детерминированности. Поддерживает [таймеры](../../../flow/concepts/glossary.md#timer), [стейты](../../../flow/concepts/glossary.md#state) и [Sink](../../../flow/concepts/glossary.md#sink). Пользовательскую process function запускает в этом режиме `TProcessFunctionComputation`; для passthrough-варианта без бизнес-логики используют [TPassthroughComputation](#passthrough).
 
 ### TSwiftMapComputation {#tswiftmapcomputation}
-Режим детерминированного Map без материализации результатов в {{product-name}}. Не поддерживает таймеры, [Source](../../../flow/concepts/glossary.md#source) и Sink. Process function должна быть строго детерминированной — при необходимости результат будет вычислен повторно. Для пользовательской логики используют `TProcessFunctionSwiftMapComputation`, для passthrough-варианта — [TSwiftPassthroughComputation](#passthrough).
+Режим детерминированного Map без материализации результатов в {{product-name}}. Не поддерживает [Source](../../../flow/concepts/glossary.md#source) и Sink. [Обработчики таймеров](../../../flow/concepts/timers.md#limitations) могут изменять стейт, но не могут создавать выходные сообщения. Process function должна быть строго детерминированной — при необходимости результат будет вычислен повторно. Для пользовательской логики используют `TProcessFunctionSwiftMapComputation`, для passthrough-варианта — [TSwiftPassthroughComputation](#passthrough).
 
 ### TSwiftOrderedSourceComputation {#tswiftorderedsourcecomputation}
 Source-режим для чтения данных из внешних источников. Требует, чтобы поток данных из каждого инстанса был упорядочен. Поддерживает `WatermarkStrategy` для оценки [вотермарков](../../../flow/concepts/glossary.md#timestamps-and-watermarks). Для пользовательской логики используют `TProcessFunctionSourceComputation`, для passthrough-варианта — [TSwiftPassthroughOrderedSourceComputation](#passthrough).
+
+Вариант этого режима, [TSwiftStableBatchSourceComputation](../../../flow/concepts/swift.md#swift-stable-batch-source), передаёт process function каждое чтение из источника целиком и после рестарта повторяет те же чтения, поэтому функция может предагрегировать сообщения горячих ключей.
 
 ### TTransformOrderedSourceComputation {#ttransformorderedsourcecomputation}
 

@@ -163,6 +163,7 @@ class TestOperationsArchiveTransformation(YTEnvSetup):
 
 
 class TestStderrTable(YTEnvSetup):
+    NUM_TEST_PARTITIONS = 2
     ENABLE_MULTIDAEMON = False  # There are component restarts.
     NUM_MASTERS = 1
     NUM_NODES = 5
@@ -537,7 +538,7 @@ class TestStderrTable(YTEnvSetup):
 
         assert str("".join(item["data"] for item in stderr_rows)) == str("x " * (30 * 1024 * 1024))
 
-    @authors("max42", "ermolovd")
+    @authors("ermolovd")
     def test_scheduler_revive(self):
         create("table", "//tmp/t_input")
         create("table", "//tmp/t_output")

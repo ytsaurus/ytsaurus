@@ -41,11 +41,13 @@ public:
             const NProto::TTaskExecutorConfig& executorConfig,
             TIpcChannelEndpoint& forkerProcessCh,
             IMetricsRegistryPtr metrics,
+            const TString& serverHost,
             const TVector<NBus::TBindResult>& serverPorts)
         : ExecutorConfig_(executorConfig)
         , Metrics_(std::move(metrics))
         , Tasks_(executorConfig.GetTaskProcessTrackDir())
         , DataServer_(serverPorts, 4, this)
+        , DataServerHost_(serverHost)
         , ControlClient_(forkerProcessCh, this)
         , IsReady_(0)
         , Started_(false)
@@ -181,7 +183,7 @@ private:
         UpdateMonitoringStats();
         YQL_LOG(DEBUG) << "Request spawn worker for task " << data->GetId();
         try {
-            ControlClient_.SpawnWorkers(1, DataServer_.ActualPort());
+            ControlClient_.SpawnWorkers(1, DataServerHost_, DataServer_.ActualPort());
         } catch (...) {
             YQL_LOG(WARN) << "Cannot spawn worker for task " << data->GetId()
                           << ": " << CurrentExceptionMessage();
@@ -393,6 +395,12 @@ private:
             // in some corner cases task process is unable to call OnFinished
             // do it by ourselves
             if (!isFinished) {
+                // yql/essentials/utils/oom_helper exits with 2 on mmap ENOMEM.
+                constexpr int oomExitCode = 2;
+                if (procStatus.GetExitStatus() == oomExitCode) {
+                    FinishWithError(watcher, "Worker ran out of memory", false);
+                    return;
+                }
                 const TString message = TStringBuilder() << "Worker " << procStatus
                     << ", task(pid=" << pid << ") did not complete operation";
 
@@ -462,10 +470,14 @@ private:
         OnServerTermination();
     }
 
-    void FinishWithError(ITaskWatcherPtr watcher, const TString& message) {
+    void FinishWithError(ITaskWatcherPtr watcher, const TString& message, bool isFatal = true) {
         TTaskResultPtr fakeResult = std::make_shared<NProto::TTaskResult>();
         fakeResult->SetStatus(NProto::ETaskStatus::ERROR);
-        AddFatalMessageToTaskResult(fakeResult.get(), message);
+        if (isFatal) {
+            AddFatalMessageToTaskResult(fakeResult.get(), message);
+        } else {
+            AddErrorMessageToTaskResult(fakeResult.get(), message);
+        }
         watcher->OnResultChange(
             TTaskResultChanges::STATUS_ERROR |
             TTaskResultChanges::ERRORS,
@@ -512,7 +524,7 @@ private:
 
         YQL_LOG(INFO) << "Request respawn workers for " << pendingCount << " pending tasks";
         try {
-            ControlClient_.SpawnWorkers(static_cast<ui32>(pendingCount), DataServer_.ActualPort());
+            ControlClient_.SpawnWorkers(static_cast<ui32>(pendingCount), DataServerHost_, DataServer_.ActualPort());
         } catch (const TPeerDead&) {
             YQL_LOG(WARN) << "Forker is dead, cannot resubmit " << pendingCount << " pending tasks";
         }
@@ -550,6 +562,7 @@ private:
     TOrphanTaskWatcherFactory OrphanWatcherFactory_;
 
     TDataServer DataServer_; // must be stopped first because this class implements IDataServerHandler
+    const TString DataServerHost_;
     TControlClient ControlClient_;
     TAtomic IsReady_;
     bool Started_;
@@ -566,11 +579,12 @@ ITaskExecutorPtr CreateSubprocessTaskExecutor(
         const NProto::TTaskExecutorConfig& executorConfig,
         TIpcChannelEndpoint& forkerProcessCh,
         IMetricsRegistryPtr metrics,
+        const TString& serverHost,
         const TVector<NBus::TBindResult>& serverPorts)
 {
     using namespace NSubprocessTaskExecutor;
     return MakeIntrusive<TSubprocessTaskExecutorTopHalf>(
-                executorConfig, forkerProcessCh, std::move(metrics), serverPorts);
+                executorConfig, forkerProcessCh, std::move(metrics), serverHost, serverPorts);
 }
 
 } // namespace NYql

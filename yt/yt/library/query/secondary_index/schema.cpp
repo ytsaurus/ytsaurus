@@ -134,6 +134,10 @@ public:
                 ValidateUniqueIndexSchema();
                 return;
 
+            case ESecondaryIndexKind::Projection:
+                ValidateProjectionIndexSchema();
+                return;
+
             default:
                 THROW_ERROR_EXCEPTION("Unsupported index kind %Qlv", Kind_);
         }
@@ -208,6 +212,64 @@ private:
             ThrowExpectedTypeMatch,
             allowSortednessMismatch,
             ThrowIfKey);
+    }
+
+    void ValidateProjectionIndexSchema()
+    {
+        THROW_ERROR_EXCEPTION_IF(!IndexTableSchema_.IsSorted(),
+            "Index table must be sorted");
+        THROW_ERROR_EXCEPTION_IF(!IndexTableSchema_.IsUniqueKeys(),
+            "Index table must have unique keys");
+        THROW_ERROR_EXCEPTION_IF(Predicate_,
+            "Projection indices do not support predicates");
+
+        ValidateIndexEvaluatedColumns(
+            ThrowExpectedTypeMatch,
+            /*allowDependenceOnNonKeyColumns*/ false);
+
+        for (const auto& indexColumn : IndexTableSchema_.Columns()) {
+            const auto* tableColumn = TableSchema_.FindColumn(indexColumn.Name());
+            const auto* evaluatedColumn = EvaluatedColumnsSchema_
+                ? EvaluatedColumnsSchema_->FindColumn(indexColumn.Name())
+                : nullptr;
+
+            if (indexColumn.SortOrder()) {
+                THROW_ERROR_EXCEPTION_IF(!tableColumn && !evaluatedColumn,
+                    "Key column %Qv of projection index is missing in the table and evaluated columns schemas",
+                    indexColumn.Name());
+                THROW_ERROR_EXCEPTION_IF(tableColumn && !tableColumn->SortOrder(),
+                    "Projection index key column %Qv must be a key column in the table",
+                    indexColumn.Name());
+            } else {
+                THROW_ERROR_EXCEPTION_IF(!tableColumn,
+                    "Non-key column %Qv of projection index must be present in the table schema",
+                    indexColumn.Name());
+                THROW_ERROR_EXCEPTION_IF(tableColumn->SortOrder(),
+                    "Table key column %Qv cannot be a non-key column in projection index",
+                    indexColumn.Name());
+                THROW_ERROR_EXCEPTION_IF(!tableColumn->Aggregate(),
+                    "Projection index cannot use non-aggregate table column %Qv",
+                    indexColumn.Name());
+                THROW_ERROR_EXCEPTION_IF(!indexColumn.Aggregate(),
+                    "Non-key column %Qv of projection index must be aggregate",
+                    indexColumn.Name());
+                THROW_ERROR_EXCEPTION_IF(indexColumn.Aggregate() != tableColumn->Aggregate(),
+                    "Aggregate function mismatch for column %Qv: %Qv in table, %Qv in projection index",
+                    indexColumn.Name(),
+                    tableColumn->Aggregate(),
+                    indexColumn.Aggregate());
+            }
+
+            if (tableColumn) {
+                if (*indexColumn.LogicalType() != *tableColumn->LogicalType()) {
+                    ThrowExpectedTypeMatch(indexColumn, *tableColumn);
+                }
+
+                THROW_ERROR_EXCEPTION_IF(static_cast<bool>(indexColumn.Expression()) != static_cast<bool>(tableColumn->Expression()),
+                    "Column %Qv must be evaluated either in both table and projection index or in neither of them",
+                    indexColumn.Name());
+            }
+        }
     }
 
     void ValidateIndexSchema(
@@ -313,7 +375,9 @@ private:
         }
     }
 
-    void ValidateIndexEvaluatedColumns(const TColumnMismatchCallback& typeMismatchCallback)
+    void ValidateIndexEvaluatedColumns(
+        const TColumnMismatchCallback& typeMismatchCallback,
+        bool allowDependenceOnNonKeyColumns = true)
     {
         if (!EvaluatedColumnsSchema_) {
             return;
@@ -338,7 +402,7 @@ private:
                 column,
                 TableSchema_,
                 /*isTableDynamic*/ true,
-                /*allowDependenceOnNonKeyColumns*/ true);
+                allowDependenceOnNonKeyColumns);
 
             for (const auto& reference : references) {
                 LockValidator_.ValidateColumn(TableSchema_.GetColumn(reference));

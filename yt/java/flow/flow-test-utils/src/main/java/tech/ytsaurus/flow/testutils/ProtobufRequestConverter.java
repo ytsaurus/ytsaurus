@@ -5,6 +5,7 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.TreeSet;
 import java.util.UUID;
 import java.util.stream.Collectors;
 
@@ -51,6 +52,12 @@ public class ProtobufRequestConverter {
     private @Nullable TGuid jobId;
     private CodecRegistry codecRegistry = CodecRegistry.getInstance();
     private List<TCompanionResourceInstanceReference> companionResources = List.of();
+    private Map<String, Integer> protoTimestampFields = Map.of();
+
+    ProtobufRequestConverter setProtoTimestampFields(Map<String, Integer> fields) {
+        this.protoTimestampFields = Map.copyOf(fields);
+        return this;
+    }
 
     /**
      * Overrides the job id used for subsequent {@code create*} calls.
@@ -99,20 +106,9 @@ public class ProtobufRequestConverter {
     }
 
     /**
-     * Builds a protobuf {@link TReqProcessBatch} request from the given test inputs.
+     * Builds a protobuf {@link TReqProcessBatch} request carrying no system watermarks.
      *
-     * @param computationId        target computation id
-     * @param messages             domain messages to process
-     * @param timers               domain timers to process
-     * @param pipelineSpec         YSON pipeline specification
-     * @param streamsContext       registered streams of the pipeline
-     * @param internalStates       internal-state contents keyed by state name and entry key
-     * @param externalStates       external-state contents keyed by state name and entry key
-     * @param joinedExternalStates read-only joined external-state contents keyed by state name and key
-     * @param externalStateSchemas optional per-state schemas used when no values are supplied
-     * @param protoStateTypes      proto message type per proto-format external state name
-     * @param watermarks           per-stream watermarks
-     * @return the protobuf process-batch request
+     * @see #createProcessBatch(String, List, List, YTreeNode, FlowStreamsContext, Map, Map, Map, Map, Map, Map, Map)
      */
     public TReqProcessBatch createProcessBatch(
             String computationId,
@@ -126,6 +122,53 @@ public class ProtobufRequestConverter {
             Map<String, TableSchema> externalStateSchemas,
             Map<String, String> protoStateTypes,
             Map<String, Long> watermarks
+    ) {
+        return createProcessBatch(
+                computationId,
+                messages,
+                timers,
+                pipelineSpec,
+                streamsContext,
+                internalStates,
+                externalStates,
+                joinedExternalStates,
+                externalStateSchemas,
+                protoStateTypes,
+                watermarks,
+                Map.of()
+        );
+    }
+
+    /**
+     * Builds a protobuf {@link TReqProcessBatch} request from the given test inputs.
+     *
+     * @param computationId        target computation id
+     * @param messages             domain messages to process
+     * @param timers               domain timers to process
+     * @param pipelineSpec         YSON pipeline specification
+     * @param streamsContext       registered streams of the pipeline
+     * @param internalStates       internal-state contents keyed by state name and entry key
+     * @param externalStates       external-state contents keyed by state name and entry key
+     * @param joinedExternalStates read-only joined external-state contents keyed by state name and key
+     * @param externalStateSchemas optional per-state schemas used when no values are supplied
+     * @param protoStateTypes      proto message type per proto-format external state name
+     * @param watermarks           per-stream event watermarks
+     * @param systemWatermarks     per-stream system watermarks
+     * @return the protobuf process-batch request
+     */
+    public TReqProcessBatch createProcessBatch(
+            String computationId,
+            List<ExtendedMessage> messages,
+            List<Timer> timers,
+            YTreeNode pipelineSpec,
+            FlowStreamsContext streamsContext,
+            Map<String, Map<Payload, State>> internalStates,
+            Map<String, Map<Payload, State>> externalStates,
+            Map<String, Map<Payload, State>> joinedExternalStates,
+            Map<String, TableSchema> externalStateSchemas,
+            Map<String, String> protoStateTypes,
+            Map<String, Long> watermarks,
+            Map<String, Long> systemWatermarks
     ) {
         var builder = TReqProcessBatch.newBuilder()
                 .setRequestId(ProtoUtils.toProto(GUID.create()))
@@ -160,18 +203,54 @@ public class ProtobufRequestConverter {
                 Map.of(),
                 codecRegistry.getKeyCodec()
         ));
+        var spec = pipelineContext.computationSpec().asMap();
+        bindTimestamps(builder.getExternalStatesBuilderList(), spec.get("external_state_managers"));
+        bindTimestamps(builder.getJoinedExternalStatesBuilderList(), spec.get("external_state_joiners"));
         builder.addAllTimers(convertTimersToProto(timers, codecRegistry.getKeyCodec()));
 
-        for (var entry : watermarks.entrySet()) {
+        // The wire carries both watermarks of a stream, so a missing one is sent as 0.
+        var watermarkStreamIds = new TreeSet<>(watermarks.keySet());
+        watermarkStreamIds.addAll(systemWatermarks.keySet());
+        for (var streamId : watermarkStreamIds) {
             builder.addWatermarks(
                     TWatermark.newBuilder()
-                            .setStreamId(entry.getKey())
-                            .setWatermark(entry.getValue())
+                            .setStreamId(streamId)
+                            .setWatermark(watermarks.getOrDefault(streamId, 0L))
+                            .setSystemWatermark(systemWatermarks.getOrDefault(streamId, 0L))
                             .build()
             );
         }
 
         return builder.build();
+    }
+
+    private void bindTimestamps(List<TState.Builder> states, @Nullable YTreeNode declarations) {
+        if (declarations == null || declarations.isEntityNode()) {
+            return;
+        }
+        for (var state : states) {
+            var declaration = declarations.asMap().get(state.getName());
+            if (declaration == null || !declaration.isMapNode()) {
+                continue;
+            }
+            var timestamp = declaration.asMap().get("timestamp");
+            if (timestamp == null || timestamp.isEntityNode()) {
+                continue;
+            }
+            var format = YsonUtils.toStringOrDefault(timestamp.asMap().get("format"), "seconds");
+            int unitsPerSecond = switch (format) {
+                case "seconds" -> 1;
+                case "milli_seconds" -> 1000;
+                case "microseconds" -> 1_000_000;
+                default -> throw new IllegalArgumentException("Unsupported state timestamp format: " + format);
+            };
+            var binding = state.getTimestampBuilder()
+                    .setColumn(timestamp.asMap().get("column").stringValue())
+                    .setUnitsPerSecond(unitsPerSecond);
+            if (state.hasProtoType() && protoTimestampFields.containsKey(state.getName())) {
+                binding.setProtoFieldNumber(protoTimestampFields.get(state.getName()));
+            }
+        }
     }
 
     // --- Pipeline context extraction ---
@@ -192,12 +271,13 @@ public class ProtobufRequestConverter {
         var jobInfo = buildJobInfo(computationStaticSpec, computationDynamicSpec, streamInfos);
         var localStreamSpecs = buildStreamSpecs(streamInfos, streamsContext, codecRegistry);
 
-        return new ComputationPipelineContext(jobInfo, localStreamSpecs);
+        return new ComputationPipelineContext(jobInfo, localStreamSpecs, computationStaticSpec);
     }
 
     private record ComputationPipelineContext(
             TJobInfo jobInfo,
-            StreamSpecs streamSpecs
+            StreamSpecs streamSpecs,
+            YTreeNode computationSpec
     ) {
     }
 

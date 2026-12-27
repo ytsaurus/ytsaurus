@@ -78,7 +78,8 @@ def set_pipeline_spec(pipeline_path, value, spec_path=None, expected_version=Non
     :param value: new pipeline spec.
     :param spec_path: path inside pipeline spec yson struct, starting with /.
     :param expected_version: current spec expected version.
-    :param force: if true, update spec even if pipeline is paused.
+    :param force: if true, update spec even if pipeline is not stopped, restarting its jobs;
+        rejected for a completed pipeline, and outside paused requires FlowCoreTarget to be set.
     """
 
     if format is not None:
@@ -103,7 +104,8 @@ def remove_pipeline_spec(pipeline_path, spec_path=None, expected_version=None, f
     :param pipeline_path: path to pipeline.
     :param spec_path: path inside pipeline spec yson struct, starting with /.
     :param expected_version: current spec expected version.
-    :param force: if true, remove spec even if pipeline is paused.
+    :param force: if true, remove spec even if pipeline is not stopped, restarting its jobs;
+        rejected for a completed pipeline, and outside paused requires FlowCoreTarget to be set.
     """
 
     params = {}

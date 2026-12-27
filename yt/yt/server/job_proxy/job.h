@@ -140,6 +140,7 @@ struct IJob
     virtual void Initialize() = 0;
     virtual void PopulateInputNodeDirectory() const = 0;
 
+    virtual void PrepareExecution(const IJobProxyEnvironmentPtr& environment) = 0;
     virtual NControllerAgent::NProto::TJobResult Run() = 0;
 
     //! Tries to clean up (e.g. user processes), best effort guarantees.
@@ -150,6 +151,9 @@ struct IJob
 
     virtual std::vector<NChunkClient::TChunkId> GetFailedChunkIds() const = 0;
     virtual NChunkClient::TInterruptDescriptor GetInterruptDescriptor() const = 0;
+
+    //! Returns the input row count without collecting full job statistics.
+    virtual i64 GetReadRowCount() const = 0;
 
     virtual double GetProgress() const = 0;
 

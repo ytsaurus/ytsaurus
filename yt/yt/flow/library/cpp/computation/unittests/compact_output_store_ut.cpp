@@ -257,10 +257,14 @@ TEST_F(TCompactOutputStoreTest, RestoreIsReadyWithoutReportingNewOrOffered)
     registry->SetWindowSize(12);
     auto context = MakeContext(partitionTable);
     context->Profiler = NProfiling::TProfiler(registry, "/restore");
+    auto outputState = New<TStreamLimitUsageState>();
+    context->StreamLimitUsageStates[OutputStreamId] = outputState;
     auto restoredStore = CreateCompactOutputStore(context, New<TDynamicOutputStoreSpec>());
     auto restoredMessages = WaitFor(restoredStore->Init(/*loadKeyState*/ false)).ValueOrThrow();
 
     ASSERT_EQ(restoredMessages.size(), 1u);
+    EXPECT_EQ(outputState->Read().CumulativeCountIn, 1);
+    EXPECT_EQ(outputState->Read().CumulativeByteIn, restoredMessages.front().first->ByteSize);
     auto metrics = restoredStore->BuildInflight().at(OutputStreamId)->InflightMetrics;
     EXPECT_EQ(metrics->Count, 1);
     EXPECT_EQ(metrics->ReadyCount, 1);

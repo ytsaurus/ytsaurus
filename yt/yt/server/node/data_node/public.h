@@ -25,6 +25,7 @@ using TLocationCountPerMedium = THashMap<std::string, int>;
 
 struct TSessionOptions;
 struct TChunkReadOptions;
+struct TCreateJournalOptions;
 
 class TChunkReadGuard;
 

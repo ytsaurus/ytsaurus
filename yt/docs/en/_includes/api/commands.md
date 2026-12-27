@@ -4787,7 +4787,7 @@ Parameters:
 | ------------ | ------------- | ------------------------- | ----------------------- |
 | `pipeline_path` | Yes |                           | Path to the pipeline. |
 | `spec_path` | No |                           | Path within the spec to set. |
-| `force` | No | `false` | Force update even if validation fails. |
+| `force` | No | `false` | Update even if the pipeline is not stopped: in any state except `completed`, its jobs are restarted with the new spec without a drain, and outside `paused` FlowCoreTarget must be set. Also disables strict validation. |
 | `expected_version` | No |                           | Expected current version (for optimistic locking). |
 
 Input data:
@@ -4820,7 +4820,7 @@ Parameters:
 | ------------ | ------------- | ------------------------- | ----------------------- |
 | `pipeline_path` | Yes |                           | Path to the pipeline. |
 | `spec_path` | Yes |                           | Path within the spec to remove. |
-| `force` | No | `false` | Force removal even if validation fails. |
+| `force` | No | `false` | Remove even if the pipeline is not stopped: in any state except `completed`, its jobs are restarted with the new spec without a drain, and outside `paused` FlowCoreTarget must be set. Also disables strict validation. |
 | `expected_version` | No |                           | Expected current version. |
 
 Input data:
@@ -6038,34 +6038,6 @@ Parameters:
 | ------------ | ------------- | ------------------------- | ----------------------- |
 | `path` | Yes |                           | Path to the node. |
 | `cell_tag` | Yes |                           | Target cell tag. |
-
-Input data:
-
-- Type: `null`.
-
-Output data:
-
-- Type: `null`.
-
-### internalize
-
-{% note info %}
-
-This command is only available from API version 4 onward.
-
-{% endnote %}
-
-Command properties: **Mutating**, **Light**.
-
-Semantics:
-
-- Internalize an externalized Cypress node.
-
-Parameters:
-
-| **Parameter** | **Required** | **Default value** | **Description** |
-| ------------ | ------------- | ------------------------- | ----------------------- |
-| `path` | Yes |                           | Path to the node. |
 
 Input data:
 

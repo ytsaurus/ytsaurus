@@ -3,6 +3,7 @@ package flow
 import (
 	"bytes"
 	"iter"
+	"math"
 	"slices"
 
 	"google.golang.org/protobuf/proto"
@@ -19,13 +20,14 @@ type RequestRuntime struct {
 	job     *Job
 	streams StreamSpecs
 
-	watermarks   map[string]uint64
-	minWatermark uint64
-	watermarked  bool
+	watermarks       map[string]uint64
+	systemWatermarks map[string]uint64
 
 	internal map[string]*StatesHolder[InternalState]
 	external map[string]*StatesHolder[ExternalState]
 	joined   map[string]*StatesHolder[ExternalState]
+
+	resources map[string]Resource
 
 	trackedStates     map[trackedStateKey]trackedState
 	trackedStateOrder []trackedState
@@ -36,13 +38,14 @@ var _ Runtime = (*RequestRuntime)(nil)
 // NewRequestRuntime returns an empty runtime for a job.
 func NewRequestRuntime(job *Job) *RequestRuntime {
 	return &RequestRuntime{
-		job:           job,
-		streams:       job.StreamSpecs(),
-		watermarks:    map[string]uint64{},
-		internal:      map[string]*StatesHolder[InternalState]{},
-		external:      map[string]*StatesHolder[ExternalState]{},
-		joined:        map[string]*StatesHolder[ExternalState]{},
-		trackedStates: map[trackedStateKey]trackedState{},
+		job:              job,
+		streams:          job.StreamSpecs(),
+		watermarks:       map[string]uint64{},
+		systemWatermarks: map[string]uint64{},
+		internal:         map[string]*StatesHolder[InternalState]{},
+		external:         map[string]*StatesHolder[ExternalState]{},
+		joined:           map[string]*StatesHolder[ExternalState]{},
+		trackedStates:    map[trackedStateKey]trackedState{},
 	}
 }
 
@@ -51,13 +54,32 @@ func (r *RequestRuntime) SetStreamSpecs(streams StreamSpecs) {
 	r.streams = streams
 }
 
-// SetWatermark records a stream watermark.
+// SetResources supplies the companion-hosted resources of this request by alias.
+func (r *RequestRuntime) SetResources(resources map[string]Resource) {
+	r.resources = resources
+}
+
+// GetResource returns a companion-hosted resource by the alias from the
+// computation's required_resource_ids entry (the resource id when no alias is
+// set).
+func (r *RequestRuntime) GetResource(alias string) (resource Resource, err error) {
+	resource, ok := r.resources[alias]
+	if !ok {
+		return nil, xerrors.Errorf(
+			"flow: %w: %q; companion-hosted resources must be listed in the computation's required_resource_ids",
+			ErrResourceNotAvailable, alias)
+	}
+	return resource, nil
+}
+
+// SetWatermark records a stream event watermark.
 func (r *RequestRuntime) SetWatermark(streamID string, watermark uint64) {
 	r.watermarks[streamID] = watermark
-	if !r.watermarked || watermark < r.minWatermark {
-		r.minWatermark = watermark
-		r.watermarked = true
-	}
+}
+
+// SetSystemWatermark records a stream system watermark.
+func (r *RequestRuntime) SetSystemWatermark(streamID string, watermark uint64) {
+	r.systemWatermarks[streamID] = watermark
 }
 
 // LoadInternalState loads an internal state entry.
@@ -84,7 +106,46 @@ func (r *RequestRuntime) LoadJoinedExternalState(name string, stateSchema Schema
 	if err != nil {
 		return err
 	}
-	return holder.Load(key, value)
+
+	return r.loadJoinedEntry(holder, key, value)
+}
+
+func (r *RequestRuntime) loadJoinedEntry(holder *StatesHolder[ExternalState], key Payload, value ExternalState) error {
+	keySchema, hasOverride := r.job.JoinerKeySchema(holder.Name())
+	if !hasOverride || len(key.row) != keySchema.Wire().Len() {
+		return holder.Load(key, value)
+	}
+
+	// The caller bound the row to the group-by schema. Rebind it to the wire layout
+	// before projecting the same lookup key as for messages and timers.
+	key = NewPayload(key.row, keySchema.Wire())
+	if err := holder.Load(key, value); err != nil {
+		return err
+	}
+	alias, err := keySchema.Project(key)
+	if err != nil {
+		// A namesake state may use a different key layout. Keep its original key.
+		return nil
+	}
+	return holder.LoadAlias(alias, key)
+}
+
+// LoadExternalStateTimestamp configures an owned state even if the request contains no rows.
+func (r *RequestRuntime) LoadExternalStateTimestamp(name string, stateSchema Schema, ts StateTimestamp) error {
+	holder, err := r.loadExternalHolder(r.external, name, stateSchema, r.job.ValidateExternalStateName)
+	if err != nil {
+		return err
+	}
+	return ts.bind(holder)
+}
+
+// LoadJoinedExternalStateTimestamp configures a joined state even if the request contains no rows.
+func (r *RequestRuntime) LoadJoinedExternalStateTimestamp(name string, stateSchema Schema, ts StateTimestamp) error {
+	holder, err := r.loadExternalHolder(r.joined, name, stateSchema, r.job.ValidateJoinedExternalStateName)
+	if err != nil {
+		return err
+	}
+	return ts.bind(holder)
 }
 
 // ModifiedInternalStates iterates over modified internal states by name.
@@ -118,7 +179,7 @@ func (r *RequestRuntime) StreamSpecs() StreamSpecs {
 }
 
 // MessageBuilder returns a builder for an output stream.
-func (r *RequestRuntime) MessageBuilder(streamID string) (*MessageBuilder, error) {
+func (r *RequestRuntime) MessageBuilder(streamID string) (builder *MessageBuilder, err error) {
 	stream, ok := r.streams.Stream(streamID)
 	if !ok {
 		return nil, xerrors.Errorf("flow: %w: %q", ErrUnknownStream, streamID)
@@ -126,38 +187,110 @@ func (r *RequestRuntime) MessageBuilder(streamID string) (*MessageBuilder, error
 	return newMessageBuilder(streamID, stream.Schema), nil
 }
 
-// MinWatermark returns the lowest watermark, or zero if none was reported.
+// MinWatermark returns the lowest event watermark across the input streams of the spec.
+//
+// As in the C++ runtime, an input stream without a watermark counts as zero, and a computation
+// without input streams gets math.MaxUint64. A spec that does not list input_stream_ids falls back
+// to the lowest watermark of the request, or zero if there is none.
 func (r *RequestRuntime) MinWatermark() uint64 {
-	return r.minWatermark
+	inputStreamIDs, ok := r.job.inputStreams()
+	if !ok {
+		return r.requestMinWatermark()
+	}
+	minWatermark := uint64(math.MaxUint64)
+	for _, streamID := range inputStreamIDs {
+		minWatermark = min(minWatermark, r.watermarks[streamID])
+	}
+	return minWatermark
 }
 
-// Watermark returns the event watermark of one stream.
-func (r *RequestRuntime) Watermark(streamID string) (uint64, bool) {
-	watermark, ok := r.watermarks[streamID]
+func (r *RequestRuntime) requestMinWatermark() uint64 {
+	if len(r.watermarks) == 0 {
+		return 0
+	}
+	minWatermark := uint64(math.MaxUint64)
+	for _, watermark := range r.watermarks {
+		minWatermark = min(minWatermark, watermark)
+	}
+	return minWatermark
+}
+
+// Watermark returns the event watermark for the stream and whether it was set.
+func (r *RequestRuntime) Watermark(streamID string) (watermark uint64, ok bool) {
+	watermark, ok = r.watermarks[streamID]
+	return watermark, ok
+}
+
+// SystemWatermark returns the system watermark for the stream and whether it was set.
+func (r *RequestRuntime) SystemWatermark(streamID string) (watermark uint64, ok bool) {
+	watermark, ok = r.systemWatermarks[streamID]
 	return watermark, ok
 }
 
 // InternalState returns the named internal state.
-func (r *RequestRuntime) InternalState(name string) (*StatesHolder[InternalState], error) {
+func (r *RequestRuntime) InternalState(name string) (holder *StatesHolder[InternalState], err error) {
 	if err := r.job.ValidateInternalStateName(name); err != nil {
 		return nil, err
 	}
-	if holder, ok := r.internal[name]; ok {
-		return holder, nil
+	if cached, ok := r.internal[name]; ok {
+		return cached, nil
 	}
-	holder := newInternalStatesHolder(name)
+	holder = newInternalStatesHolder(name)
 	r.internal[name] = holder
 	return holder, nil
 }
 
 // ExternalState returns the named owned external state.
-func (r *RequestRuntime) ExternalState(name string) (*StatesHolder[ExternalState], error) {
+func (r *RequestRuntime) ExternalState(name string) (holder *StatesHolder[ExternalState], err error) {
 	return externalHolder(r.external, name, r.job.ValidateExternalStateName)
 }
 
 // JoinedExternalState returns the named joined external state.
-func (r *RequestRuntime) JoinedExternalState(name string) (*StatesHolder[ExternalState], error) {
+func (r *RequestRuntime) JoinedExternalState(name string) (holder *StatesHolder[ExternalState], err error) {
 	return externalHolder(r.joined, name, r.job.ValidateJoinedExternalStateName)
+}
+
+// Check the stream before looking for a holder: a batch with only excluded
+// inputs may have no rows for this joiner.
+func (r *RequestRuntime) joinerForInput(name string, input Input) (joinerConfig, error) {
+	joiner := r.job.joiners[name]
+	if streams := joiner.keyProviderStreams; streams != nil {
+		if err := validateExternalStateName(name); err != nil {
+			return joinerConfig{}, err
+		}
+		source, ok := input.(interface{ inputStreamID() string })
+		if !ok {
+			return joinerConfig{}, xerrors.Errorf("flow: joined external state %q: cannot check key_provider_streams for %T", name, input)
+		}
+		if id := source.inputStreamID(); !streams[id] {
+			return joinerConfig{}, xerrors.Errorf("flow: joined external state %q: stream %q is not in key_provider_streams", name, id)
+		}
+	}
+	return joiner, nil
+}
+
+// The worker projects a message's payload and a timer's key onto the override.
+// A visit already carries the bucket key.
+func (joiner joinerConfig) keyForInput(name string, input Input) (key Payload, err error) {
+	if joiner.keySchema == nil {
+		return input.PartitionKey(), nil
+	}
+	var source Payload
+	switch input := input.(type) {
+	case Visit, *Visit:
+		return input.PartitionKey(), nil
+	case ExtendedMessage:
+		source = input.Payload
+	case *ExtendedMessage:
+		source = input.Payload
+	default:
+		source = input.PartitionKey()
+	}
+	key, err = joiner.keySchema.Project(source)
+	if err != nil {
+		return Payload{}, xerrors.Errorf("flow: joined external state %q: %w", name, err)
+	}
+	return key, nil
 }
 
 func (r *RequestRuntime) loadExternalHolder(
@@ -207,11 +340,11 @@ type trackedState interface {
 func (r *RequestRuntime) getTrackedState(
 	key trackedStateKey,
 	create func() (trackedState, error),
-) (trackedState, error) {
-	if state, ok := r.trackedStates[key]; ok {
-		return state, nil
+) (state trackedState, err error) {
+	if cached, ok := r.trackedStates[key]; ok {
+		return cached, nil
 	}
-	state, err := create()
+	state, err = create()
 	if err != nil {
 		return nil, err
 	}
@@ -314,8 +447,8 @@ func OpenRawState(rt Runtime, name string, input Input) (RawStateAccessor, error
 	return RawStateAccessor{holder: holder, key: input.PartitionKey()}, nil
 }
 
-// Get returns a copy of the state stored for the key.
-func (a RawStateAccessor) Get() ([]byte, bool) {
+// Get returns a copy of the state stored for the key. It reports false for missing or cleared state.
+func (a RawStateAccessor) Get() (data []byte, ok bool) {
 	state, ok := a.holder.Get(a.key)
 	if !ok || state.Reset {
 		return nil, false
@@ -380,7 +513,7 @@ func (s *YSONState[T]) Empty() bool {
 }
 
 // Get returns the mutable state value, or false when the key has none.
-func (s *YSONState[T]) Get() (*T, bool) {
+func (s *YSONState[T]) Get() (value *T, ok bool) {
 	if s.Empty() {
 		return nil, false
 	}
@@ -404,7 +537,7 @@ func (s *YSONState[T]) Clear() {
 	s.value = zero
 }
 
-// ReadOnly returns a view of the same value that is never written back.
+// ReadOnly returns a view of the same value without marking it for writeback.
 func (s *YSONState[T]) ReadOnly() ReadOnlyYSONState[T] {
 	return ReadOnlyYSONState[T]{state: s}
 }
@@ -423,7 +556,8 @@ func (s *YSONState[T]) flush() error {
 	return setTrackedState(s.raw, s.initial, data)
 }
 
-// ReadOnlyYSONState reads a YSON internal state without writing it back.
+// ReadOnlyYSONState shares its value with the mutable state. Do not modify the
+// returned value: changes can be written back if the mutable state is also used.
 type ReadOnlyYSONState[T any] struct {
 	state *YSONState[T]
 }
@@ -434,7 +568,7 @@ func (s ReadOnlyYSONState[T]) Empty() bool {
 }
 
 // Get returns the state value, or false when the key has none.
-func (s ReadOnlyYSONState[T]) Get() (*T, bool) {
+func (s ReadOnlyYSONState[T]) Get() (value *T, ok bool) {
 	if s.state.Empty() {
 		return nil, false
 	}
@@ -492,7 +626,7 @@ func (s *ProtoState[T, PT]) Empty() bool {
 }
 
 // Get returns the mutable state message, or false when the key has none.
-func (s *ProtoState[T, PT]) Get() (PT, bool) {
+func (s *ProtoState[T, PT]) Get() (value PT, ok bool) {
 	if s.Empty() {
 		return nil, false
 	}
@@ -525,7 +659,7 @@ func (s *ProtoState[T, PT]) Clear() {
 	s.value = nil
 }
 
-// ReadOnly returns a view of the same message that is never written back.
+// ReadOnly returns a view of the same message without marking it for writeback.
 func (s *ProtoState[T, PT]) ReadOnly() ReadOnlyProtoState[T, PT] {
 	return ReadOnlyProtoState[T, PT]{state: s}
 }
@@ -554,7 +688,8 @@ func (s *ProtoState[T, PT]) flush() error {
 	return setTrackedState(s.raw, s.initial, data)
 }
 
-// ReadOnlyProtoState reads a protobuf internal state without writing it back.
+// ReadOnlyProtoState shares its message with the mutable state. Do not modify the
+// returned message: changes can be written back if the mutable state is also used.
 type ReadOnlyProtoState[T any, PT ProtoStateValue[T]] struct {
 	state *ProtoState[T, PT]
 }
@@ -565,7 +700,7 @@ func (s ReadOnlyProtoState[T, PT]) Empty() bool {
 }
 
 // Get returns the state message, or false when the key has none.
-func (s ReadOnlyProtoState[T, PT]) Get() (PT, bool) {
+func (s ReadOnlyProtoState[T, PT]) Get() (value PT, ok bool) {
 	if s.state.Empty() {
 		return nil, false
 	}
@@ -600,13 +735,77 @@ func (a ExternalStateAccessor) Schema() Schema {
 	return a.holder.StateSchema()
 }
 
-// Get returns the row stored for the key.
-func (a ExternalStateAccessor) Get() (Payload, bool) {
+// Get returns the row stored for the key. Cleared rows and rows with only null
+// values count as absent. The worker sends an all-null row for a missing key.
+func (a ExternalStateAccessor) Get() (row Payload, ok bool) {
 	state, ok := a.holder.Get(a.key)
-	if !ok || state.Reset || state.Value.row == nil {
+	if !ok || state.Reset || state.Value.row == nil || !state.Value.hasValues() {
 		return Payload{}, false
 	}
 	return state.Value, true
+}
+
+// GetTimestamp reads the configured state column in Unix seconds. A missing value yields zero.
+func (a ExternalStateAccessor) GetTimestamp() (seconds uint64, err error) {
+	ts := a.holder.timestamp
+	if ts == nil {
+		return 0, xerrors.Errorf("flow: timestamp is not configured for state %q", a.holder.Name())
+	}
+	row, ok := a.Get()
+	if !ok || !row.Has(ts.column) {
+		return 0, nil
+	}
+	if ts.signed {
+		value, err := row.Int64(ts.column)
+		if err != nil {
+			return 0, err
+		}
+		if value < 0 {
+			return 0, xerrors.Errorf("flow: negative timestamp in state %q", a.holder.Name())
+		}
+		return uint64(value) / ts.unitsPerSecond, nil
+	}
+	value, err := row.Uint64(ts.column)
+	return value / ts.unitsPerSecond, err
+}
+
+// SetTimestamp writes Unix seconds to the configured column. Zero clears only that column.
+func (a ExternalStateAccessor) SetTimestamp(seconds uint64) error {
+	ts := a.holder.timestamp
+	if ts == nil {
+		return xerrors.Errorf("flow: timestamp is not configured for state %q", a.holder.Name())
+	}
+	limit := uint64(math.MaxUint64)
+	if ts.signed {
+		limit = math.MaxInt64
+	}
+	if seconds > limit/ts.unitsPerSecond {
+		return xerrors.Errorf("flow: timestamp out of range for state %q", a.holder.Name())
+	}
+	raw := seconds * ts.unitsPerSecond
+	var value any = raw
+	if seconds == 0 {
+		value = nil
+	} else if ts.signed {
+		value = int64(raw)
+	}
+	row, err := a.Builder().Set(ts.column, value).Finish()
+	if err != nil {
+		return err
+	}
+	return a.Set(row)
+}
+
+// AdvanceTimestamp writes Unix seconds only if they exceed the current timestamp.
+func (a ExternalStateAccessor) AdvanceTimestamp(seconds uint64) error {
+	current, err := a.GetTimestamp()
+	if err != nil {
+		return err
+	}
+	if seconds > current {
+		return a.SetTimestamp(seconds)
+	}
+	return nil
 }
 
 // Or returns the row stored for the key, or fallback if it has none.
@@ -617,13 +816,13 @@ func (a ExternalStateAccessor) Or(fallback Payload) Payload {
 	return fallback
 }
 
-// ConvertTo decodes the stored row into value.
-func (a ExternalStateAccessor) ConvertTo(value any) (bool, error) {
+// ConvertTo decodes the stored row into dst. It returns false and no error if the row is absent.
+func (a ExternalStateAccessor) ConvertTo(dst any) (decoded bool, err error) {
 	row, ok := a.Get()
 	if !ok {
 		return false, nil
 	}
-	if err := row.ConvertTo(value); err != nil {
+	if err := row.ConvertTo(dst); err != nil {
 		return false, xerrors.Errorf("flow: state %q: %w", a.holder.Name(), err)
 	}
 	return true, nil
@@ -665,13 +864,22 @@ type JoinedExternalStateAccessor struct {
 }
 
 // OpenJoinedExternalState binds a joined external state to an input key.
+// If the joiner declares key_provider_streams, the input must come from a listed stream.
 func OpenJoinedExternalState(rt Runtime, name string, input Input) (JoinedExternalStateAccessor, error) {
+	joiner, err := rt.joinerForInput(name, input)
+	if err != nil {
+		return JoinedExternalStateAccessor{}, err
+	}
 	holder, err := rt.JoinedExternalState(name)
 	if err != nil {
 		return JoinedExternalStateAccessor{}, err
 	}
+	key, err := joiner.keyForInput(name, input)
+	if err != nil {
+		return JoinedExternalStateAccessor{}, err
+	}
 	return JoinedExternalStateAccessor{
-		state: ExternalStateAccessor{holder: holder, key: input.PartitionKey()},
+		state: ExternalStateAccessor{holder: holder, key: key},
 	}, nil
 }
 
@@ -681,8 +889,13 @@ func (a JoinedExternalStateAccessor) Schema() Schema {
 }
 
 // Get returns the row joined for the key.
-func (a JoinedExternalStateAccessor) Get() (Payload, bool) {
+func (a JoinedExternalStateAccessor) Get() (row Payload, ok bool) {
 	return a.state.Get()
+}
+
+// GetTimestamp reads the joined state's configured column in Unix seconds.
+func (a JoinedExternalStateAccessor) GetTimestamp() (seconds uint64, err error) {
+	return a.state.GetTimestamp()
 }
 
 // Or returns the row joined for the key, or fallback if none was joined.
@@ -690,7 +903,7 @@ func (a JoinedExternalStateAccessor) Or(fallback Payload) Payload {
 	return a.state.Or(fallback)
 }
 
-// ConvertTo decodes the joined row into value.
-func (a JoinedExternalStateAccessor) ConvertTo(value any) (bool, error) {
-	return a.state.ConvertTo(value)
+// ConvertTo decodes the joined row into dst. It returns false and no error if the row is absent.
+func (a JoinedExternalStateAccessor) ConvertTo(dst any) (decoded bool, err error) {
+	return a.state.ConvertTo(dst)
 }

@@ -10,6 +10,8 @@
 
 namespace NYT::NFlow::NBalancer::NTesting {
 
+using NYT::ToProto;
+
 ////////////////////////////////////////////////////////////////////////////////
 
 static const NLogging::TLogger Logger("BalancerSimulation");
@@ -301,10 +303,10 @@ void TSimulation::Publish()
         used[GetOrCrash(WorkerIndex_, partition.Worker)][partition.Computation] = true;
         auto status = New<TPartitionJobStatus>();
         status->CurrentJobStatus = New<TJobStatus>();
-        status->CurrentJobStatus->StartTime = partition.StartTime;
+        status->CurrentJobStatus->set_start_time(partition.StartTime.MicroSeconds());
         auto inputMetrics = New<TNodeInputMetrics>();
         inputMetrics->Global.MessagesPerSecond = partition.MeasuredRps;
-        status->CurrentJobStatus->InputMetrics = inputMetrics;
+        ToProto(status->CurrentJobStatus->mutable_input_metrics(), *inputMetrics);
         feedback->PartitionJobStatuses[partition.Id] = status;
     }
 
@@ -340,10 +342,10 @@ TWorkerResourceStatusPtr TSimulation::CollectResourceStatus(const TQueueStats& q
     status->QueueSize10m = q.Size.Average()[TenMinuteWindow];
     status->QueueGrowthRate30s = q.Size.GrowthRate()[ThirtySecondWindow];
     status->QueueGrowthRate10m = q.Size.GrowthRate()[TenMinuteWindow];
-    status->QueuePushRate30s = q.Push.GetRate(ThirtySecondWindow, now);
-    status->QueuePushRate10m = q.Push.GetRate(TenMinuteWindow, now);
-    status->QueueFetchRate30s = q.Fetch.GetRate(ThirtySecondWindow, now);
-    status->QueueFetchRate10m = q.Fetch.GetRate(TenMinuteWindow, now);
+    status->QueuePushRate30s = q.Push.GetDecayedRate(ThirtySecondWindow, now);
+    status->QueuePushRate10m = q.Push.GetDecayedRate(TenMinuteWindow, now);
+    status->QueueFetchRate30s = q.Fetch.GetDecayedRate(ThirtySecondWindow, now);
+    status->QueueFetchRate10m = q.Fetch.GetDecayedRate(TenMinuteWindow, now);
     return status;
 }
 

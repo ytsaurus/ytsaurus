@@ -31,6 +31,7 @@ message TSubqueryOptions
     optional bool use_distinct_read_optimization = 1;
     optional bool use_min_max_optimization = 2;
     optional TSortDescription sort_description = 3;
+    optional bool all_tables_static = 4;
 }
 
 message TSubquerySpec

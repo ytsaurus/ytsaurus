@@ -25,6 +25,9 @@ TString FormatRequest(const NProto::TProcessTaskRequest& request) {
     data->ClearAuthData();
     data->ClearAttributes();
     data->ClearParameters();
+    if (data->GetProject().GetSettings().HasParameters()) {
+        data->MutableProject()->MutableSettings()->ClearParameters();
+    }
     data->ClearProgram();
     data->ClearGatewaysConfig();
     data->ClearFunctionRegistryData();

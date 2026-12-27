@@ -67,6 +67,7 @@ func TestOutputCollectorLeavesDistributeUnsetWhenAllDistributed(t *testing.T) {
 
 	group := root.CollectResults()[0]
 	require.Empty(t, group.Distribute)
+	require.Empty(t, group.MessageIDSuffixes)
 	require.True(t, group.DistributeAt(0))
 	require.True(t, group.DistributeAt(1))
 }
@@ -112,6 +113,18 @@ func TestOutputCollectorAlignsMessageIDSuffixes(t *testing.T) {
 		PayloadHashMessageIDSuffix(),
 		SequenceNumberMessageIDSuffix(),
 	}, group.MessageIDSuffixes)
+}
+
+func TestOutputCollectorKeepsNonDefaultSuffixOnFirstMessage(t *testing.T) {
+	root := newRootCollector()
+	out := root.WithParentIDs("m1")
+	out.AddMessage(testMessage("a"), AddMessageOptions{MessageIDSuffix: PayloadHashMessageIDSuffix()})
+	out.AddMessage(testMessage("b"))
+
+	require.Equal(t, []MessageIDSuffix{
+		PayloadHashMessageIDSuffix(),
+		SequenceNumberMessageIDSuffix(),
+	}, root.CollectResults()[0].MessageIDSuffixes)
 }
 
 func TestUserDefinedMessageIDSuffixRejectsEmptyValue(t *testing.T) {

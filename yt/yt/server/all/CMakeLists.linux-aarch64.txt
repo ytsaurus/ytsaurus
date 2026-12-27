@@ -33,7 +33,7 @@ target_link_libraries(ytserver-all PUBLIC
   linux-headers-generic::linux-headers-generic
   contrib-libs-cxxsupp
   yutil
-  build-cow-on
+  build-cow-off
   library-query-engine
   library-query-row_comparer
   yt-server-cell_balancer
@@ -71,6 +71,8 @@ target_allocator(ytserver-all
 )
 
 target_link_options(ytserver-all PRIVATE
+  -Wl,-z,max-page-size=0x200000
+  -Wl,-z,common-page-size=0x200000
   -ldl
   -lrt
   -Wl,--no-as-needed

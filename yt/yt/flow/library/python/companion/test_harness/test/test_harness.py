@@ -3,6 +3,7 @@
 import pytest
 
 from yt.yt.flow.library.python.companion.computation import (
+    BatchFunction,
     RowFunction,
 )
 from yt.yt.flow.library.python.companion.http_client import HttpClient
@@ -74,11 +75,22 @@ class ParameterFunction(RowFunction):
 
 
 class WatermarkFunction(RowFunction):
-    """Emits min_watermark as a message field."""
+    """Emits the input and reported minimum watermarks."""
 
     def on_message(self, message, output, ctx):
         builder = ctx.message_builder("out")
         builder.set("wm", ctx.min_watermark)
+        builder.set("input_wm", ctx.min_input_watermark)
+        builder.set("reported_wm", ctx.min_reported_watermark)
+        output.add_message(builder.finish())
+
+
+class SystemWatermarkFunction(RowFunction):
+    """Emits the system watermark of the input stream as a message field."""
+
+    def on_message(self, message, output, ctx):
+        builder = ctx.message_builder("out")
+        builder.set("wm", ctx.system_watermark("input"))
         output.add_message(builder.finish())
 
 
@@ -238,13 +250,83 @@ def test_processing_on_timer():
 def test_processing_watermarks():
     h = ComputationHarness(
         WatermarkFunction(),
-        streams={"input": schema(x="string"), "out": schema(wm="int64")},
+        streams={"input": schema(x="string"), "out": schema(wm="uint64", input_wm="uint64", reported_wm="uint64")},
     )
     msg = h.build_message("input", x="hello")
 
     with h.processing([msg], watermarks={"input": 100, "out": 200}) as r:
         assert len(r.messages) == 1
-        assert r.messages[0].payload["wm"] == 100  # min of 100, 200
+        assert r.messages[0].payload["wm"] == 100
+        assert r.messages[0].payload["input_wm"] == 100
+        assert r.messages[0].payload["reported_wm"] == 100
+
+
+@pytest.mark.parametrize(
+    "input_streams, watermarks, min_watermark, min_reported_watermark",
+    [
+        (["input"], {"input": 901, "timer": 0}, 901, 0),
+        # An input stream without a watermark counts as 0.
+        (["input", "timer"], {"input": 200}, 0, 200),
+        (["timer"], {"input": 200, "timer": 100}, 100, 100),
+        # A computation without input streams gets 2**64 - 1, as in C++.
+        ([], {"input": 200}, 2**64 - 1, 200),
+        (["input"], {"input": 2**64 - 1}, 2**64 - 1, 2**64 - 1),
+        (None, {}, 0, 0),
+    ],
+)
+def test_processing_min_watermark_over_input_streams(input_streams, watermarks, min_watermark, min_reported_watermark):
+    h = ComputationHarness(
+        WatermarkFunction(),
+        streams={
+            "input": schema(x="string"),
+            "timer": schema(x="string"),
+            "out": schema(wm="uint64", input_wm="uint64", reported_wm="uint64"),
+        },
+        input_streams=input_streams,
+    )
+    msg = h.build_message("input", x="hello")
+
+    with h.processing([msg], watermarks=watermarks) as r:
+        assert r.messages[0].payload["wm"] == min_watermark
+        assert r.messages[0].payload["input_wm"] == min_watermark
+        assert r.messages[0].payload["reported_wm"] == min_reported_watermark
+
+
+@pytest.mark.parametrize("input_streams, expected", [(None, 500), ([], 2**64 - 1)])
+def test_source_min_watermark(input_streams, expected):
+    h = ComputationHarness(
+        WatermarkFunction(),
+        source=True,
+        streams={"source": schema(x="string"), "out": schema(wm="uint64", input_wm="uint64", reported_wm="uint64")},
+        input_streams=input_streams,
+    )
+    msg = h.build_message("source", x="hello")
+
+    with h.processing([msg], watermarks={"source": 500}) as result:
+        (message,) = result.messages
+        assert message.payload["wm"] == message.payload["input_wm"] == expected
+        assert message.payload["reported_wm"] == 500
+
+
+def test_rejects_unknown_input_stream():
+    with pytest.raises(ValueError, match="clicks"):
+        ComputationHarness(
+            WatermarkFunction(),
+            streams={"input": schema(x="string")},
+            input_streams=["clicks"],
+        )
+
+
+def test_processing_system_watermarks():
+    h = ComputationHarness(
+        SystemWatermarkFunction(),
+        streams={"input": schema(x="string"), "out": schema(wm="int64")},
+    )
+    msg = h.build_message("input", x="hello")
+
+    with h.processing([msg], watermarks={"input": 100}, system_watermarks={"input": 110}) as r:
+        assert len(r.messages) == 1
+        assert r.messages[0].payload["wm"] == 110
 
 
 def test_processing_parameters():
@@ -393,3 +475,103 @@ def test_coerce_internal_state_protobuf_like():
     assert isinstance(state, State)
     assert state.state == b"proto-bytes"
     assert state.reset is False
+
+
+# -- Swift-map hosting tests --
+
+
+class MergingBatchFunction(BatchFunction):
+    """Emits one message attributed to the whole batch."""
+
+    def on_messages(self, messages, output, ctx):
+        output.add_message(
+            Message(
+                message_id="merged",
+                stream_id=messages[0].stream_id,
+                payload=messages[0].payload,
+            )
+        )
+
+
+class ParentlessFunction(RowFunction):
+    """Emits a message into a group with no parents."""
+
+    def on_message(self, message, output, ctx):
+        output.set_parent_ids([]).add_message(Message(message_id="orphan", stream_id=message.stream_id))
+
+
+def _swift_map_harness(parameters=None):
+    return ComputationHarness(
+        MergingBatchFunction(),
+        streams={"input": schema(x="string")},
+        parameters=parameters,
+        swift_map=True,
+    )
+
+
+def test_swift_map_rejects_merged_group_without_the_flag():
+    h = _swift_map_harness()
+    msgs = [h.build_message("input", x="a"), h.build_message("input", x="b")]
+
+    with pytest.raises(ValueError, match="allow_batching_with_relaxed_guarantees"):
+        with h.processing(msgs):
+            pass
+
+
+def test_swift_map_allows_merged_group_when_batching_is_allowed():
+    h = _swift_map_harness({"allow_batching_with_relaxed_guarantees": True})
+    msgs = [h.build_message("input", x="a"), h.build_message("input", x="b")]
+
+    with h.processing(msgs) as r:
+        assert len(r.messages) == 1
+
+
+def test_swift_map_allows_single_parent_group():
+    h = _swift_map_harness()
+
+    with h.processing([h.build_message("input", x="a")]) as r:
+        assert len(r.messages) == 1
+
+
+def test_swift_map_rejects_input_timers():
+    h = _swift_map_harness()
+    timer = h.build_timer(key=h.build_key(), trigger_timestamp=1)
+
+    with pytest.raises(ValueError, match="only messages"):
+        with h.processing(timers=[timer]):
+            pass
+
+
+def test_swift_map_rejects_set_timers():
+    h = ComputationHarness(
+        TimerFunction(),
+        streams={"input": schema(x="string"), "out": schema(x="string")},
+        swift_map=True,
+    )
+
+    with pytest.raises(ValueError, match="timers are not supported"):
+        with h.processing([h.build_message("input", x="a")]):
+            pass
+
+
+def test_swift_map_rejects_parentless_group():
+    h = ComputationHarness(
+        ParentlessFunction(),
+        streams={"input": schema(x="string")},
+        swift_map=True,
+    )
+
+    with pytest.raises(ValueError, match="at least one parent"):
+        with h.processing([h.build_message("input", x="a")]):
+            pass
+
+
+def test_default_mode_exempts_merged_groups():
+    h = ComputationHarness(
+        MergingBatchFunction(),
+        streams={"input": schema(x="string")},
+    )
+    msgs = [h.build_message("input", x="a"), h.build_message("input", x="b")]
+
+    with h.processing(msgs) as r:
+        assert len(r.messages) == 1

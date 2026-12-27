@@ -1,4 +1,4 @@
-#include <yt/yt/library/vector_hdrf/unittests/mock/fair_share_update_mock.h>
+#include "fair_share_update_test.h"
 
 #include <yt/yt/library/vector_hdrf/private.h>
 
@@ -9,6 +9,9 @@
 #include <library/cpp/resource/resource.h>
 
 #include <util/stream/file.h>
+
+#include <array>
+#include <initializer_list>
 
 namespace NYT::NVectorHdrf {
 
@@ -24,225 +27,11 @@ TYsonString ReadTestData(TStringBuf fileName)
 
 ////////////////////////////////////////////////////////////////////////////////
 
-//! The share of a whole cluster, so that a share of |ratio| in every meaningful component is |Unit * ratio|.
-const TResourceVector Unit = {1.0, 1.0, 0.0, 1.0, 0.0};
-
-////////////////////////////////////////////////////////////////////////////////
-
-class TFairShareUpdateTest
-    : public testing::Test
-{
-protected:
-    TRootElementMockPtr CreateRootElement()
-    {
-        return New<TRootElementMock>();
-    }
-
-    TPoolElementMockPtr CreateSimplePool(
-        std::string id,
-        std::optional<double> strongGuaranteeCpu = std::nullopt,
-        double weight = 1.0)
-    {
-        auto strongGuaranteeResourcesConfig = New<TTestJobResourcesConfig>();
-        strongGuaranteeResourcesConfig->Cpu = strongGuaranteeCpu;
-
-        auto pool = New<TPoolElementMock>(std::move(id));
-        pool->SetStrongGuaranteeResourcesConfig(strongGuaranteeResourcesConfig);
-        pool->SetWeight(weight);
-        return pool;
-    }
-
-    TPoolElementMockPtr CreateGpuPool(
-        std::string id,
-        int strongGuaranteeGpu,
-        std::optional<double> strongGuaranteeCpu = std::nullopt)
-    {
-        auto pool = New<TPoolElementMock>(std::move(id));
-        auto config = New<TTestJobResourcesConfig>();
-        config->Cpu = strongGuaranteeCpu;
-        config->Gpu = strongGuaranteeGpu;
-        pool->SetStrongGuaranteeResourcesConfig(config);
-        return pool;
-    }
-
-    TPoolElementMockPtr CreateIntegralPool(
-        std::string id,
-        EIntegralGuaranteeType type,
-        double flowCpu,
-        std::optional<double> burstCpu = std::nullopt,
-        std::optional<double> strongGuaranteeCpu = std::nullopt,
-        double weight = 1.0)
-    {
-        auto strongGuaranteeResourcesConfig = New<TTestJobResourcesConfig>();
-        strongGuaranteeResourcesConfig->Cpu = strongGuaranteeCpu;
-
-        auto integralGuaranteesConfig = New<TPoolIntegralGuaranteesConfig>();
-        integralGuaranteesConfig->GuaranteeType = type;
-        integralGuaranteesConfig->ResourceFlow->Cpu = flowCpu;
-        if (burstCpu) {
-            integralGuaranteesConfig->BurstGuaranteeResources->Cpu = *burstCpu;
-        }
-
-        auto pool = New<TPoolElementMock>(std::move(id));
-        pool->SetStrongGuaranteeResourcesConfig(strongGuaranteeResourcesConfig);
-        pool->SetWeight(weight);
-        pool->IntegralGuaranteesConfig() = integralGuaranteesConfig;
-        return pool;
-    }
-
-    TPoolElementMockPtr CreateBurstPool(
-        std::string id,
-        double flowCpu,
-        double burstCpu,
-        std::optional<double> strongGuaranteeCpu = std::nullopt,
-        double weight = 1.0)
-    {
-        return CreateIntegralPool(
-            std::move(id),
-            EIntegralGuaranteeType::Burst,
-            flowCpu,
-            burstCpu,
-            strongGuaranteeCpu,
-            weight);
-    }
-
-    TPoolElementMockPtr CreateRelaxedPool(
-        std::string id,
-        double flowCpu,
-        std::optional<double> strongGuaranteeCpu = std::nullopt,
-        double weight = 1.0)
-    {
-        return CreateIntegralPool(
-            std::move(id),
-            EIntegralGuaranteeType::Relaxed,
-            flowCpu,
-            /*burstCpu*/ std::nullopt,
-            strongGuaranteeCpu,
-            weight);
-    }
-
-    TOperationElementMockPtr CreateOperation(std::string id)
-    {
-        return New<TOperationElementMock>(id);
-    }
-
-    TOperationElementMockPtr CreateOperation(
-        TCompositeElementMock* parent,
-        const TJobResources& resourceDemand = {},
-        const TJobResources& resourceUsage = {})
-    {
-        auto operation = New<TOperationElementMock>(Format("Operation%v", OperationIndex_++));
-        operation->SetResourceDemand(resourceDemand);
-        operation->SetResourceUsage(resourceUsage);
-        operation->AttachParent(parent);
-        return operation;
-    }
-
-    TOperationElementMockPtr CreateGangOperation(
-        TCompositeElementMock* parent,
-        const TJobResources& resourceDemand = {},
-        const TJobResources& resourceUsage = {})
-    {
-        auto operation = CreateOperation(parent, resourceDemand, resourceUsage);
-        operation->SetGangFlag(true);
-        return operation;
-    }
-
-    TJobResources CreateTotalResourceLimitsWith100CPU()
-    {
-        TJobResources totalResourceLimits;
-        totalResourceLimits.SetUserSlots(100);
-        totalResourceLimits.SetCpu(100);
-        totalResourceLimits.SetMemory(1000_MB);
-        return totalResourceLimits;
-    }
-
-    TResourceVolume GetHugeVolume()
-    {
-        TResourceVolume hugeVolume;
-        hugeVolume.SetCpu(TCpuResource(10000000000L));
-        hugeVolume.SetUserSlots(10000000000);
-        hugeVolume.SetMemory(10000000000_MB);
-        return hugeVolume;
-    }
-
-    TJobResources GetOnePercentOfCluster()
-    {
-        TJobResources onePercentOfCluster;
-        onePercentOfCluster.SetCpu(1);
-        onePercentOfCluster.SetUserSlots(1);
-        onePercentOfCluster.SetMemory(10_MB);
-        return onePercentOfCluster;
-    }
-
-    virtual TTestFairShareUpdateOptions GetOptions()
-    {
-        return TTestFairShareUpdateOptions{};
-    }
-
-    TFairShareUpdateContext DoFairShareUpdate(
-        const TJobResources& totalResourceLimits,
-        const TRootElementMockPtr& rootElement,
-        const TTestFairShareUpdateOptions& testOptions)
-    {
-        ResetFairShareFunctionsRecursively(rootElement.Get());
-
-        TFairShareUpdateContext context(
-            TFairShareUpdateOptions{
-                .MainResource = testOptions.MainResource,
-                .IntegralPoolCapacitySaturationPeriod = TDuration::Days(1),
-                .IntegralSmoothPeriod = TDuration::Minutes(1),
-                .EnableStepFunctionForGangOperations = testOptions.EnableStepFunctionForGangOperations,
-                .EnableFifoChildrenReorderingForGuaranteeUtilization =
-                    testOptions.EnableFifoChildrenReorderingForGuaranteeUtilization,
-                .EnableImprovedFairShareByFitFactorComputation = testOptions.EnableImprovedFairShareByFitFactorComputation,
-                .EnableImprovedFairShareByFitFactorComputationDistributionGap =
-                    testOptions.EnableImprovedFairShareByFitFactorComputationDistributionGap,
-                .EnableFastFifoFairShareByFitFactorComputation =
-                    testOptions.EnableFastFifoFairShareByFitFactorComputation,
-            },
-            totalResourceLimits,
-            testOptions.Now,
-            testOptions.PreviousUpdateTime);
-
-        rootElement->PreUpdate(totalResourceLimits);
-
-        TFairShareUpdateExecutor updateExecutor(rootElement, &context);
-        updateExecutor.Run();
-
-        return context;
-    }
-
-    TFairShareUpdateContext DoFairShareUpdate(
-        const TJobResources& totalResourceLimits,
-        const TRootElementMockPtr& rootElement)
-    {
-        return DoFairShareUpdate(totalResourceLimits, rootElement, GetOptions());
-    }
-
-    // TODO(eshcherbin): Remove this method in favour of the previous one.
-    TFairShareUpdateContext DoFairShareUpdate(
-        const TJobResources& totalResourceLimits,
-        const TRootElementMockPtr& rootElement,
-        TInstant now,
-        std::optional<TInstant> previousUpdateTime = std::nullopt)
-    {
-        auto options = GetOptions();
-        options.Now = now;
-        options.PreviousUpdateTime = previousUpdateTime;
-        return DoFairShareUpdate(totalResourceLimits, rootElement, options);
-    }
-
-private:
-    int OperationIndex_ = 0;
-};
-
-////////////////////////////////////////////////////////////////////////////////
-
 class TFairShareUpdateParametrizedTest
     : public TFairShareUpdateTest
     , public testing::WithParamInterface<bool>
 {
+protected:
     TTestFairShareUpdateOptions GetOptions() override
     {
         auto options = TTestFairShareUpdateOptions{};
@@ -263,13 +52,6 @@ INSTANTIATE_TEST_SUITE_P(
 
 ////////////////////////////////////////////////////////////////////////////////
 
-MATCHER_P2(ResourceVectorNear, vec, absError, "") {
-    return TResourceVector::Near(arg, vec, absError);
-}
-
-#define EXPECT_RV_NEAR(vector1, vector2) \
-    EXPECT_THAT(vector2, ResourceVectorNear(vector1, 1e-7))
-
 MATCHER_P2(ResourceVolumeNear, vec, absError, "") {
     bool result = true;
     TResourceVolume::ForEachResource([&] (EJobResourceType /*resourceType*/, auto TResourceVolume::* resourceDataMember) {
@@ -284,7 +66,7 @@ TEST_P(TFairShareUpdateParametrizedTest, Simple)
 {
     constexpr int OperationCount = 4;
 
-    auto totalResourceLimits = CreateTotalResourceLimitsWith100CPU();
+    auto totalResourceLimits = CreateTotalResourceLimitsWith100Cpu();
     auto rootElement = CreateRootElement();
 
     auto poolA = CreateSimplePool("PoolA");
@@ -347,7 +129,7 @@ TEST_P(TFairShareUpdateParametrizedTest, Simple)
 
 TEST_P(TFairShareUpdateParametrizedTest, ResourceLimits)
 {
-    auto totalResourceLimits = CreateTotalResourceLimitsWith100CPU();
+    auto totalResourceLimits = CreateTotalResourceLimitsWith100Cpu();
     auto rootElement = CreateRootElement();
 
     auto poolA = CreateSimplePool("PoolA");
@@ -415,26 +197,26 @@ TEST_P(TFairShareUpdateParametrizedTest, FractionalResourceLimits)
 
 TEST_P(TFairShareUpdateParametrizedTest, EmptyTree)
 {
-    auto totalResourceLimits = CreateTotalResourceLimitsWith100CPU();
-
-    // Create a tree with 2 pools
+    auto totalResourceLimits = CreateTotalResourceLimitsWith100Cpu();
     auto rootElement = CreateRootElement();
     auto poolA = CreateSimplePool("PoolA");
     poolA->AttachParent(rootElement.Get());
     auto poolB = CreateSimplePool("PoolB");
     poolB->AttachParent(rootElement.Get());
-
     DoFairShareUpdate(totalResourceLimits, rootElement);
 
-    // Check the values
-    EXPECT_EQ(TResourceVector::Zero(), rootElement->Attributes().FairShare.Total);
-    EXPECT_EQ(TResourceVector::Zero(), poolA->Attributes().FairShare.Total);
-    EXPECT_EQ(TResourceVector::Zero(), poolB->Attributes().FairShare.Total);
+    for (const auto* element : std::initializer_list<const TElement*>{rootElement.Get(), poolA.Get(), poolB.Get()}) {
+        EXPECT_EQ(TResourceVector::Zero(), element->Attributes().FairShare.StrongGuarantee);
+        EXPECT_EQ(TResourceVector::Zero(), element->Attributes().FairShare.IntegralGuarantee);
+        EXPECT_EQ(TResourceVector::Zero(), element->Attributes().FairShare.WeightProportional);
+        EXPECT_EQ(TResourceVector::Zero(), element->Attributes().FairShare.Total);
+        EXPECT_EQ(std::nullopt, element->Attributes().FairShare.Redistributed);
+    }
 }
 
 TEST_P(TFairShareUpdateParametrizedTest, OneLargeOperation)
 {
-    auto totalResourceLimits = CreateTotalResourceLimitsWith100CPU();
+    auto totalResourceLimits = CreateTotalResourceLimitsWith100Cpu();
 
     // Create a tree with 2 pools
     auto rootElement = CreateRootElement();
@@ -463,7 +245,7 @@ TEST_P(TFairShareUpdateParametrizedTest, OneLargeOperation)
 
 TEST_P(TFairShareUpdateParametrizedTest, OneSmallOperation)
 {
-    auto totalResourceLimits = CreateTotalResourceLimitsWith100CPU();
+    auto totalResourceLimits = CreateTotalResourceLimitsWith100Cpu();
 
     // Create a tree with 2 pools
     auto rootElement = CreateRootElement();
@@ -491,7 +273,7 @@ TEST_P(TFairShareUpdateParametrizedTest, OneSmallOperation)
 
 TEST_P(TFairShareUpdateParametrizedTest, TwoComplementaryOperations)
 {
-    auto totalResourceLimits = CreateTotalResourceLimitsWith100CPU();
+    auto totalResourceLimits = CreateTotalResourceLimitsWith100Cpu();
 
     // Create a tree with 2 pools
     auto rootElement = CreateRootElement();
@@ -527,7 +309,7 @@ TEST_P(TFairShareUpdateParametrizedTest, TwoComplementaryOperations)
 
 TEST_P(TFairShareUpdateParametrizedTest, ComplexCase)
 {
-    auto totalResourceLimits = CreateTotalResourceLimitsWith100CPU();
+    auto totalResourceLimits = CreateTotalResourceLimitsWith100Cpu();
 
     // Create a tree with 2 pools
     auto rootElement = CreateRootElement();
@@ -723,7 +505,7 @@ TEST_P(TFairShareUpdateParametrizedTest, ImpreciseComposition)
 
 TEST_P(TFairShareUpdateParametrizedTest, PromisedGuaranteeFairShare)
 {
-    auto totalResourceLimits = CreateTotalResourceLimitsWith100CPU();
+    auto totalResourceLimits = CreateTotalResourceLimitsWith100Cpu();
 
     auto rootElement = CreateRootElement();
     auto poolA = CreateSimplePool("poolA", /*strongGuaranteeCpu*/ 30.0);
@@ -779,7 +561,7 @@ TEST_P(TFairShareUpdateParametrizedTest, PromisedGuaranteeFairShare)
 
 TEST_P(TFairShareUpdateParametrizedTest, NestedPromisedGuaranteeFairSharePools)
 {
-    auto totalResourceLimits = CreateTotalResourceLimitsWith100CPU();
+    auto totalResourceLimits = CreateTotalResourceLimitsWith100Cpu();
 
     auto rootElement = CreateRootElement();
     auto poolA = CreateSimplePool("poolA");
@@ -812,11 +594,111 @@ TEST_P(TFairShareUpdateParametrizedTest, NestedPromisedGuaranteeFairSharePools)
     }
 }
 
+TEST_P(TFairShareUpdateParametrizedTest, PromisedGuaranteeFairShareForLeafPools)
+{
+    auto totalResourceLimits = CreateTotalResourceLimitsWith100Cpu();
+
+    auto rootElement = CreateRootElement();
+    auto poolA = CreateSimplePool("poolA", /*strongGuaranteeCpu*/ 30.0);
+    auto poolB = CreateSimplePool("poolB", /*strongGuaranteeCpu*/ 40.0);
+    auto poolB1 = CreateSimplePool("poolB1", /*strongGuaranteeCpu*/ 10.0);
+    auto poolC = CreateSimplePool("poolC", /*strongGuaranteeCpu*/ 20.0);
+    poolA->AttachParent(rootElement.Get());
+    poolB->AttachParent(rootElement.Get());
+    poolB1->AttachParent(poolB.Get());
+    poolC->AttachParent(rootElement.Get());
+
+    auto largeResourceDemand = totalResourceLimits;
+    auto operationA = CreateOperation(poolA.Get(), largeResourceDemand);
+    auto operationB1 = CreateOperation(poolB1.Get(), largeResourceDemand);
+
+    auto options = GetOptions();
+    options.EnablePromisedGuaranteeFairShareForLeafPoolsComputation = true;
+    DoFairShareUpdate(totalResourceLimits, rootElement, options);
+
+    EXPECT_TRUE(IsLeaf(poolA.Get()));
+    EXPECT_TRUE(IsLeaf(poolB1.Get()));
+    EXPECT_TRUE(IsLeaf(poolC.Get()));
+    EXPECT_FALSE(IsLeaf(poolB.Get()));
+    EXPECT_FALSE(IsLeaf(rootElement.Get()));
+
+    const TResourceVector unit = {1.0, 1.0, 0.0, 1.0, 0.0};
+    EXPECT_RV_NEAR(TResourceVector(unit * 0.3), poolA->Attributes().PromisedGuaranteeFairShare.Total);
+    EXPECT_RV_NEAR(TResourceVector(unit * 0.3), operationA->Attributes().PromisedGuaranteeFairShare.Total);
+    EXPECT_RV_NEAR(TResourceVector(unit * 0.1), poolB1->Attributes().PromisedGuaranteeFairShare.Total);
+    EXPECT_RV_NEAR(TResourceVector(unit * 0.1), operationB1->Attributes().PromisedGuaranteeFairShare.Total);
+
+    EXPECT_RV_NEAR(TResourceVector(unit * 0.0), poolC->Attributes().PromisedGuaranteeFairShare.Total);
+
+    EXPECT_RV_NEAR(TResourceVector(unit * 0.0), poolB->Attributes().PromisedGuaranteeFairShare.Total);
+    EXPECT_RV_NEAR(TResourceVector(unit * 0.0), rootElement->Attributes().PromisedGuaranteeFairShare.Total);
+}
+
+TEST_P(TFairShareUpdateParametrizedTest, PromisedGuaranteeFairShareForLeafPoolsDisabledByDefault)
+{
+    auto totalResourceLimits = CreateTotalResourceLimitsWith100Cpu();
+
+    auto rootElement = CreateRootElement();
+    auto poolA = CreateSimplePool("poolA", /*strongGuaranteeCpu*/ 30.0);
+    poolA->AttachParent(rootElement.Get());
+
+    auto operationA = CreateOperation(poolA.Get(), totalResourceLimits);
+
+    TFairShareUpdateContext context(
+        TFairShareUpdateOptions{
+            .IntegralPoolCapacitySaturationPeriod = TDuration::Days(1),
+            .IntegralSmoothPeriod = TDuration::Minutes(1),
+            .EnableImprovedFairShareByFitFactorComputation = GetParam(),
+        },
+        totalResourceLimits,
+        TInstant::Now(),
+        std::nullopt);
+
+    rootElement->PreUpdate(totalResourceLimits);
+
+    TFairShareUpdateExecutor updateExecutor(rootElement, &context);
+    updateExecutor.Run();
+
+    const TResourceVector unit = {1.0, 1.0, 0.0, 1.0, 0.0};
+    EXPECT_RV_NEAR(TResourceVector(unit * 0.0), poolA->Attributes().PromisedGuaranteeFairShare.Total);
+    EXPECT_RV_NEAR(TResourceVector(unit * 0.0), operationA->Attributes().PromisedGuaranteeFairShare.Total);
+}
+
+TEST_P(TFairShareUpdateParametrizedTest, PromisedGuaranteeFairShareLeafPoolUnderMarkedPool)
+{
+    auto totalResourceLimits = CreateTotalResourceLimitsWith100Cpu();
+
+    auto rootElement = CreateRootElement();
+    auto poolA = CreateSimplePool("poolA", /*strongGuaranteeCpu*/ 30.0);
+    auto poolA1 = CreateSimplePool("poolA1", /*strongGuaranteeCpu*/ 10.0);
+    poolA->AttachParent(rootElement.Get());
+    poolA1->AttachParent(poolA.Get());
+
+    poolA->SetPromisedGuaranteeFairShareComputationEnabled(/*enabled*/ true);
+
+    auto operationA1 = CreateOperation(poolA1.Get(), totalResourceLimits);
+
+    auto options = GetOptions();
+    options.EnablePromisedGuaranteeFairShareForLeafPoolsComputation = true;
+    auto context = DoFairShareUpdate(totalResourceLimits, rootElement, options);
+
+    // A leaf pool under an explicitly marked pool is covered by the subtree computation
+    // and must not be reported as a nested promised guarantee fair share pool.
+    for (const auto& error : context.Errors) {
+        EXPECT_FALSE(error.FindMatching(NVectorHdrf::EErrorCode::NestedPromisedGuaranteeFairSharePools));
+    }
+
+    const TResourceVector unit = {1.0, 1.0, 0.0, 1.0, 0.0};
+    EXPECT_RV_NEAR(TResourceVector(unit * 0.3), poolA->Attributes().PromisedGuaranteeFairShare.Total);
+    EXPECT_RV_NEAR(TResourceVector(unit * 0.3), poolA1->Attributes().PromisedGuaranteeFairShare.Total);
+    EXPECT_RV_NEAR(TResourceVector(unit * 0.3), operationA1->Attributes().PromisedGuaranteeFairShare.Total);
+}
+
 ////////////////////////////////////////////////////////////////////////////////
 
 TEST_P(TFairShareUpdateParametrizedTest, RelaxedPoolFairShareSimple)
 {
-    auto totalResourceLimits = CreateTotalResourceLimitsWith100CPU();
+    auto totalResourceLimits = CreateTotalResourceLimitsWith100Cpu();
     auto rootElement = CreateRootElement();
 
     auto relaxedPool = CreateRelaxedPool("relaxed", /*flowCpu*/ 10.0, /*strongGuaranteeCpu*/ 10.0);
@@ -845,7 +727,7 @@ TEST_P(TFairShareUpdateParametrizedTest, RelaxedPoolFairShareSimple)
 
 TEST_P(TFairShareUpdateParametrizedTest, RelaxedPoolWithIncreasedMultiplierLimit)
 {
-    auto totalResourceLimits = CreateTotalResourceLimitsWith100CPU();
+    auto totalResourceLimits = CreateTotalResourceLimitsWith100Cpu();
     auto rootElement = CreateRootElement();
 
     auto defaultRelaxedPool = CreateRelaxedPool("defaultRelaxed", /*flowCpu*/ 10.0);
@@ -874,7 +756,7 @@ TEST_P(TFairShareUpdateParametrizedTest, RelaxedPoolWithIncreasedMultiplierLimit
 
 TEST_P(TFairShareUpdateParametrizedTest, BurstPoolFairShareSimple)
 {
-    auto totalResourceLimits = CreateTotalResourceLimitsWith100CPU();
+    auto totalResourceLimits = CreateTotalResourceLimitsWith100Cpu();
     auto rootElement = CreateRootElement();
 
     auto burstPool = CreateBurstPool("burst", /*flowCpu*/ 10.0, /*burstCpu*/ 10.0, /*strongGuaranteeCpu*/ 10.0);
@@ -903,7 +785,7 @@ TEST_P(TFairShareUpdateParametrizedTest, BurstPoolFairShareSimple)
 
 TEST_P(TFairShareUpdateParametrizedTest, AccumulatedVolumeProvidesMore)
 {
-    auto totalResourceLimits = CreateTotalResourceLimitsWith100CPU();
+    auto totalResourceLimits = CreateTotalResourceLimitsWith100Cpu();
     auto rootElement = CreateRootElement();
 
     auto relaxedPool = CreateRelaxedPool("relaxed", /*flowCpu*/ 10.0);
@@ -941,7 +823,7 @@ TEST_P(TFairShareUpdateParametrizedTest, AccumulatedVolumeProvidesMore)
 
 TEST_P(TFairShareUpdateParametrizedTest, StrongGuaranteePoolVsBurstPool)
 {
-    auto totalResourceLimits = CreateTotalResourceLimitsWith100CPU();
+    auto totalResourceLimits = CreateTotalResourceLimitsWith100Cpu();
     auto rootElement = CreateRootElement();
 
     auto burstPool = CreateBurstPool("burst", /*flowCpu*/ 100.0, /*burstCpu*/ 50.0);
@@ -973,7 +855,7 @@ TEST_P(TFairShareUpdateParametrizedTest, StrongGuaranteePoolVsBurstPool)
 
 TEST_P(TFairShareUpdateParametrizedTest, StrongGuaranteePoolVsRelaxedPool)
 {
-    auto totalResourceLimits = CreateTotalResourceLimitsWith100CPU();
+    auto totalResourceLimits = CreateTotalResourceLimitsWith100Cpu();
     auto rootElement = CreateRootElement();
 
     auto strongPool = CreateSimplePool("strong", /*strongGuaranteeCpu*/ 50.0);
@@ -1005,7 +887,7 @@ TEST_P(TFairShareUpdateParametrizedTest, StrongGuaranteePoolVsRelaxedPool)
 
 TEST_P(TFairShareUpdateParametrizedTest, BurstGetsAll_RelaxedNone)
 {
-    auto totalResourceLimits = CreateTotalResourceLimitsWith100CPU();
+    auto totalResourceLimits = CreateTotalResourceLimitsWith100Cpu();
     auto rootElement = CreateRootElement();
 
     auto burstPool = CreateBurstPool("burst", /*flowCpu*/ 100.0, /*burstCpu*/ 100.0);
@@ -1035,7 +917,7 @@ TEST_P(TFairShareUpdateParametrizedTest, BurstGetsAll_RelaxedNone)
 
 TEST_P(TFairShareUpdateParametrizedTest, BurstGetsBurstGuaranteeOnly_RelaxedGetsRemaining)
 {
-    auto totalResourceLimits = CreateTotalResourceLimitsWith100CPU();
+    auto totalResourceLimits = CreateTotalResourceLimitsWith100Cpu();
     auto rootElement = CreateRootElement();
 
     auto burstPool = CreateBurstPool("burst", /*flowCpu*/ 100.0, /*burstCpu*/ 50.0);
@@ -1067,7 +949,7 @@ TEST_P(TFairShareUpdateParametrizedTest, BurstGetsBurstGuaranteeOnly_RelaxedGets
 
 TEST_P(TFairShareUpdateParametrizedTest, AllKindsOfPoolsShareWeightProportionalComponent)
 {
-    auto totalResourceLimits = CreateTotalResourceLimitsWith100CPU();
+    auto totalResourceLimits = CreateTotalResourceLimitsWith100Cpu();
     auto rootElement = CreateRootElement();
 
     auto strongPool = CreateSimplePool("strong", /*strongGuaranteeCpu*/ 10.0);
@@ -1115,7 +997,7 @@ TEST_P(TFairShareUpdateParametrizedTest, AllKindsOfPoolsShareWeightProportionalC
 
 TEST_P(TFairShareUpdateParametrizedTest, TwoRelaxedPoolsGetShareRatioProportionalToVolume)
 {
-    auto totalResourceLimits = CreateTotalResourceLimitsWith100CPU();
+    auto totalResourceLimits = CreateTotalResourceLimitsWith100Cpu();
     auto rootElement = CreateRootElement();
 
     auto relaxedPoolA = CreateRelaxedPool("relaxedA", /*flowCpu*/ 100.0);
@@ -1152,7 +1034,7 @@ TEST_P(TFairShareUpdateParametrizedTest, TwoRelaxedPoolsGetShareRatioProportiona
 
 TEST_P(TFairShareUpdateParametrizedTest, StrongGuaranteeAdjustmentToTotalResources)
 {
-    auto totalResourceLimits = CreateTotalResourceLimitsWith100CPU();
+    auto totalResourceLimits = CreateTotalResourceLimitsWith100Cpu();
     auto rootElement = CreateRootElement();
 
     auto strongPoolA = CreateSimplePool("strongA", /*strongGuaranteeCpu*/ 30.0);
@@ -1179,7 +1061,7 @@ TEST_P(TFairShareUpdateParametrizedTest, StrongGuaranteeAdjustmentToTotalResourc
 
 TEST_P(TFairShareUpdateParametrizedTest, StrongGuaranteeAdjustmentToTotalResourcesWithLargePool)
 {
-    auto totalResourceLimits = CreateTotalResourceLimitsWith100CPU();
+    auto totalResourceLimits = CreateTotalResourceLimitsWith100Cpu();
     auto rootElement = CreateRootElement();
 
     auto strongPoolA = CreateSimplePool("strongA", /*strongGuaranteeCpu*/ 30.0);
@@ -1206,7 +1088,7 @@ TEST_P(TFairShareUpdateParametrizedTest, StrongGuaranteeAdjustmentToTotalResourc
 
 TEST_P(TFairShareUpdateParametrizedTest, StrongGuaranteePlusBurstGuaranteeAdjustmentToTotalResources)
 {
-    auto totalResourceLimits = CreateTotalResourceLimitsWith100CPU();
+    auto totalResourceLimits = CreateTotalResourceLimitsWith100Cpu();
     auto rootElement = CreateRootElement();
 
     auto strongPool = CreateSimplePool("strong", /*strongGuaranteeCpu*/ 90.0);
@@ -1234,7 +1116,7 @@ TEST_P(TFairShareUpdateParametrizedTest, StrongGuaranteePlusBurstGuaranteeAdjust
 
 TEST_P(TFairShareUpdateParametrizedTest, LimitsLowerThanStrongGuarantee)
 {
-    auto totalResourceLimits = CreateTotalResourceLimitsWith100CPU();
+    auto totalResourceLimits = CreateTotalResourceLimitsWith100Cpu();
     auto rootElement = CreateRootElement();
 
     auto strongPoolParent = CreateSimplePool("strongParent", /*strongGuaranteeCpu*/ 100.0);
@@ -1259,7 +1141,7 @@ TEST_P(TFairShareUpdateParametrizedTest, LimitsLowerThanStrongGuarantee)
 
 TEST_P(TFairShareUpdateParametrizedTest, ParentWithoutGuaranteeAndHisLimitsLowerThanChildBurstShare)
 {
-    auto totalResourceLimits = CreateTotalResourceLimitsWith100CPU();
+    auto totalResourceLimits = CreateTotalResourceLimitsWith100Cpu();
     auto rootElement = CreateRootElement();
 
     auto limitedParent = CreateSimplePool("limitedParent", /*strongGuaranteeCpu*/ 0.0);
@@ -1282,7 +1164,7 @@ TEST_P(TFairShareUpdateParametrizedTest, ParentWithoutGuaranteeAndHisLimitsLower
 
 TEST_P(TFairShareUpdateParametrizedTest, ParentWithStrongGuaranteeAndHisLimitsLowerThanChildBurstShare)
 {
-    auto totalResourceLimits = CreateTotalResourceLimitsWith100CPU();
+    auto totalResourceLimits = CreateTotalResourceLimitsWith100Cpu();
     auto rootElement = CreateRootElement();
 
     auto limitedParent = CreateSimplePool("limitedParent", /*strongGuaranteeCpu*/ 50.0);
@@ -1306,7 +1188,7 @@ TEST_P(TFairShareUpdateParametrizedTest, ParentWithStrongGuaranteeAndHisLimitsLo
 
 TEST_P(TFairShareUpdateParametrizedTest, StrongGuaranteeAndRelaxedPoolVsRelaxedPool)
 {
-    auto totalResourceLimits = CreateTotalResourceLimitsWith100CPU();
+    auto totalResourceLimits = CreateTotalResourceLimitsWith100Cpu();
     auto rootElement = CreateRootElement();
 
     auto strongAndRelaxedPool = CreateRelaxedPool("strong_and_relaxed", /*flowCpu*/ 100.0, /*strongGuaranteeCpu*/ 40.0);
@@ -1338,7 +1220,7 @@ TEST_P(TFairShareUpdateParametrizedTest, StrongGuaranteeAndRelaxedPoolVsRelaxedP
 
 TEST_P(TFairShareUpdateParametrizedTest, EstimatedGuaranteeShareIgnoresIntegralPools)
 {
-    auto totalResourceLimits = CreateTotalResourceLimitsWith100CPU();
+    auto totalResourceLimits = CreateTotalResourceLimitsWith100Cpu();
     auto rootElement = CreateRootElement();
 
     auto burstPoolParent = CreateSimplePool("burstParent");
@@ -1367,7 +1249,7 @@ TEST_P(TFairShareUpdateParametrizedTest, EstimatedGuaranteeShareIgnoresIntegralP
 
 TEST_P(TFairShareUpdateParametrizedTest, IntegralPoolsWithParent)
 {
-    auto totalResourceLimits = CreateTotalResourceLimitsWith100CPU();
+    auto totalResourceLimits = CreateTotalResourceLimitsWith100Cpu();
     auto rootElement = CreateRootElement();
 
     auto limitedParent = CreateIntegralPool("parent", EIntegralGuaranteeType::None, /*flowCpu*/ 100.0, /*burstCpu*/ 100.0);
@@ -1508,7 +1390,7 @@ TEST_P(TFairShareUpdateParametrizedTest, ProposedIntegralSharePrecisionError)
 
 TEST_P(TFairShareUpdateParametrizedTest, CrashInAdjustProposedIntegralShareOnUpdateBurstPoolIntegralShares)
 {
-    auto totalResourceLimits = CreateTotalResourceLimitsWith100CPU();
+    auto totalResourceLimits = CreateTotalResourceLimitsWith100Cpu();
     auto rootElement = CreateRootElement();
 
     auto limitedStrongGuaranteeParent = CreateSimplePool("parent", /*strongGuaranteeCpu*/ 50.0);
@@ -1553,7 +1435,7 @@ TEST_P(TFairShareUpdateParametrizedTest, CrashInAdjustProposedIntegralShareOnUpd
 
 TEST_F(TFairShareUpdateTest, GangOperations)
 {
-    auto totalResourceLimits = CreateTotalResourceLimitsWith100CPU();
+    auto totalResourceLimits = CreateTotalResourceLimitsWith100Cpu();
 
     // Create a tree with 2 pools
     auto rootElement = CreateRootElement();
@@ -1627,7 +1509,7 @@ TEST_F(TFairShareUpdateTest, GangOperations)
 
 TEST_F(TFairShareUpdateTest, GangOperationsWithImprovedFairShareByFitFactorComputation)
 {
-    auto totalResourceLimits = CreateTotalResourceLimitsWith100CPU();
+    auto totalResourceLimits = CreateTotalResourceLimitsWith100Cpu();
 
     // Create a tree with 2 pools
     auto rootElement = CreateRootElement();
@@ -1658,7 +1540,7 @@ TEST_F(TFairShareUpdateTest, GangOperationsWithImprovedFairShareByFitFactorCompu
 
 TEST_F(TFairShareUpdateTest, GangOperationsWithSkewedResources)
 {
-    auto totalResourceLimits = CreateTotalResourceLimitsWith100CPU();
+    auto totalResourceLimits = CreateTotalResourceLimitsWith100Cpu();
 
     // Create a tree with 2 pools
     auto rootElement = CreateRootElement();
@@ -1694,7 +1576,7 @@ TEST_F(TFairShareUpdateTest, GangOperationsWithSkewedResources)
 
 TEST_F(TFairShareUpdateTest, MultipleGangOperations)
 {
-    auto totalResourceLimits = CreateTotalResourceLimitsWith100CPU();
+    auto totalResourceLimits = CreateTotalResourceLimitsWith100Cpu();
 
     // Create a tree with 2 pools
     auto rootElement = CreateRootElement();
@@ -1761,10 +1643,10 @@ TEST_F(TFairShareUpdateTest, FifoReorderingHandlesResourcePrecision)
     struct TTestCase
     {
         EJobResourceType ResourceType;
-        double Total;
-        double Quantum;
-        double Undershoot;
-        bool AcceptUndershoot;
+        double Total = 0.0;
+        double Quantum = 0.0;
+        double Undershoot = 0.0;
+        bool AcceptUndershoot = false;
     };
 
     const TTestCase testCases[] = {
@@ -1856,9 +1738,11 @@ TEST_F(TFairShareUpdateTest, FifoReorderingHandlesResourcePrecision)
                     auto secondDemand = demand;
                     SetResource(secondDemand, testCase.ResourceType, (overshoot ? 9 : 8) * testCase.Quantum);
                     auto secondGang = CreateGangOperation(fifoPool.Get(), secondDemand);
-                    secondGang->SetWeight(3.0);
+                    secondGang->SetWeight(2.0);
+                    // A blocker ahead of the second gang makes admission into the prefix observable
+                    // independently of any fair share the pool may receive above its guarantee.
                     auto blockingGang = CreateGangOperation(fifoPool.Get(), demand * 3);
-                    blockingGang->SetWeight(2.0);
+                    blockingGang->SetWeight(3.0);
                     auto runningGang = CreateGangOperation(fifoPool.Get(), demand, demand);
                     runningGang->SetWeight(1.0);
 
@@ -1866,13 +1750,16 @@ TEST_F(TFairShareUpdateTest, FifoReorderingHandlesResourcePrecision)
                     SetResource(competitorDemand, testCase.ResourceType, testCase.Total - guarantee);
                     CreateOperation(competitorPool.Get(), competitorDemand);
 
-                    auto context = DoFairShareUpdate(totalLimits, root, TTestFairShareUpdateOptions{
-                        .MainResource = testCase.ResourceType,
-                        .EnableStepFunctionForGangOperations = true,
-                        .EnableFifoChildrenReorderingForGuaranteeUtilization = true,
-                        .EnableImprovedFairShareByFitFactorComputation = enableImproved,
-                        .EnableFastFifoFairShareByFitFactorComputation = enableFastFifo,
-                    });
+                    auto context = DoFairShareUpdate(
+                        totalLimits,
+                        root,
+                        TTestFairShareUpdateOptions{
+                            .MainResource = testCase.ResourceType,
+                            .EnableStepFunctionForGangOperations = true,
+                            .EnableFifoChildrenReorderingForGuaranteeUtilization = true,
+                            .EnableImprovedFairShareByFitFactorComputation = enableImproved,
+                            .EnableFastFifoFairShareByFitFactorComputation = enableFastFifo,
+                        });
                     ASSERT_TRUE(context.Errors.empty());
 
                     double actualGuarantee = fifoPool->Attributes().StrongGuaranteeShare[testCase.ResourceType];
@@ -1885,14 +1772,18 @@ TEST_F(TFairShareUpdateTest, FifoReorderingHandlesResourcePrecision)
                         EXPECT_GT(guaranteeUndershoot, epsilon);
                     }
                     bool secondGangFits = testCase.AcceptUndershoot && !overshoot;
+                    bool runningGangFits = testCase.AcceptUndershoot && overshoot;
                     EXPECT_EQ(0, firstGang->Attributes().FifoIndex);
-                    EXPECT_EQ(1, secondGang->Attributes().FifoIndex);
-                    EXPECT_EQ(2, blockingGang->Attributes().FifoIndex);
+                    EXPECT_EQ(2, secondGang->Attributes().FifoIndex);
+                    EXPECT_EQ(1, blockingGang->Attributes().FifoIndex);
                     EXPECT_EQ(3, runningGang->Attributes().FifoIndex);
-                    EXPECT_EQ(0, firstGang->Attributes().EffectiveFifoIndex);
-                    EXPECT_EQ(secondGangFits ? 1 : 2, secondGang->Attributes().EffectiveFifoIndex);
-                    EXPECT_EQ(3, blockingGang->Attributes().EffectiveFifoIndex);
-                    EXPECT_EQ(secondGangFits ? 2 : 1, runningGang->Attributes().EffectiveFifoIndex);
+                    auto getEffectiveIndex = [] (const TOperationElementMockPtr& operation) {
+                        return operation->Attributes().EffectiveFifoIndex.value_or(*operation->Attributes().FifoIndex);
+                    };
+                    EXPECT_EQ(0, getEffectiveIndex(firstGang));
+                    EXPECT_EQ(secondGangFits ? 1 : (runningGangFits ? 3 : 2), getEffectiveIndex(secondGang));
+                    EXPECT_EQ(secondGangFits || runningGangFits ? 2 : 1, getEffectiveIndex(blockingGang));
+                    EXPECT_EQ(runningGangFits ? 1 : 3, getEffectiveIndex(runningGang));
 
                     auto getAbsoluteFairShare = [&] (const TOperationElementMockPtr& operation) {
                         return operation->Attributes().FairShare.Total[testCase.ResourceType] * testCase.Total;
@@ -1900,7 +1791,7 @@ TEST_F(TFairShareUpdateTest, FifoReorderingHandlesResourcePrecision)
                     EXPECT_NEAR(8 * testCase.Quantum, getAbsoluteFairShare(firstGang), 1e-9);
                     EXPECT_NEAR(secondGangFits ? 8 * testCase.Quantum : 0, getAbsoluteFairShare(secondGang), 1e-9);
                     EXPECT_NEAR(0.0, getAbsoluteFairShare(blockingGang), 1e-9);
-                    EXPECT_NEAR(secondGangFits ? 0 : 8 * testCase.Quantum, getAbsoluteFairShare(runningGang), 1e-9);
+                    EXPECT_NEAR(runningGangFits ? 8 * testCase.Quantum : 0, getAbsoluteFairShare(runningGang), 1e-9);
                 }
             }
         }
@@ -1916,14 +1807,14 @@ TEST_F(TFairShareUpdateTest, FifoReorderingChecksAdaptiveEpsilonComponentwise)
     auto fifoPool = CreateGpuPool(
         "FifoPool",
         /*strongGuaranteeGpu*/ 16,
-        /*strongGuaranteeCpu*/ 0.16);
+        /*strongGuaranteeCpu*/ 0.24);
     fifoPool->SetMode(ESchedulingMode::Fifo);
     fifoPool->SetFifoChildrenReorderingForGuaranteeUtilizationEnabled(true);
     fifoPool->AttachParent(root.Get());
     auto competitorPool = CreateGpuPool(
         "CompetitorPool",
         /*strongGuaranteeGpu*/ 1328,
-        /*strongGuaranteeCpu*/ 1.84);
+        /*strongGuaranteeCpu*/ 1.76);
     competitorPool->AttachParent(root.Get());
 
     TJobResources demand;
@@ -1932,37 +1823,65 @@ TEST_F(TFairShareUpdateTest, FifoReorderingChecksAdaptiveEpsilonComponentwise)
     auto firstGang = CreateGangOperation(fifoPool.Get(), demand);
     firstGang->SetWeight(3.0);
     auto excessiveDemand = demand;
-    excessiveDemand.SetCpu(0.09);
+    excessiveDemand.SetCpu(0.17);
     auto excessiveGang = CreateGangOperation(fifoPool.Get(), excessiveDemand);
     excessiveGang->SetWeight(2.0);
     auto fittingGang = CreateGangOperation(fifoPool.Get(), demand);
     fittingGang->SetWeight(1.0);
+    auto blockedGpuGang = CreateGangOperation(fifoPool.Get(), demand);
+    blockedGpuGang->SetWeight(0.5);
+    TJobResources cpuOnlyDemand;
+    cpuOnlyDemand.SetCpu(0.08);
+    auto trailingGang = CreateGangOperation(fifoPool.Get(), cpuOnlyDemand);
+    trailingGang->SetWeight(0.25);
 
     TJobResources competitorDemand;
-    competitorDemand.SetCpu(1.84);
+    competitorDemand.SetCpu(1.76);
     competitorDemand.SetGpu(1328);
     CreateOperation(competitorPool.Get(), competitorDemand);
 
-    auto context = DoFairShareUpdate(totalLimits, root, TTestFairShareUpdateOptions{
+    auto options = TTestFairShareUpdateOptions{
         .MainResource = EJobResourceType::Gpu,
         .EnableStepFunctionForGangOperations = true,
         .EnableFifoChildrenReorderingForGuaranteeUtilization = true,
         .EnableImprovedFairShareByFitFactorComputation = true,
-    });
+    };
+    auto context = DoFairShareUpdate(totalLimits, root, options);
     ASSERT_TRUE(context.Errors.empty());
 
     EXPECT_EQ(0, firstGang->Attributes().EffectiveFifoIndex);
     EXPECT_EQ(2, excessiveGang->Attributes().EffectiveFifoIndex);
     EXPECT_EQ(1, fittingGang->Attributes().EffectiveFifoIndex);
+    EXPECT_EQ(3, blockedGpuGang->Attributes().EffectiveFifoIndex);
+    EXPECT_EQ(4, trailingGang->Attributes().EffectiveFifoIndex);
     auto expectedShare = TResourceVector::FromJobResources(demand, totalLimits);
     EXPECT_RV_NEAR(expectedShare, firstGang->Attributes().FairShare.Total);
     EXPECT_RV_NEAR(expectedShare, fittingGang->Attributes().FairShare.Total);
+    EXPECT_RV_NEAR(TResourceVector::Zero(), trailingGang->Attributes().FairShare.Total);
     EXPECT_RV_NEAR(TResourceVector::Zero(), excessiveGang->Attributes().FairShare.Total);
+    EXPECT_RV_NEAR(TResourceVector::Zero(), blockedGpuGang->Attributes().FairShare.Total);
+
+    auto cpuBoundDemand = demand;
+    cpuBoundDemand.SetCpu(0.24);
+    firstGang->SetResourceDemand(cpuBoundDemand);
+    TJobResources gpuOnlyDemand;
+    gpuOnlyDemand.SetGpu(8);
+    trailingGang->SetResourceDemand(gpuOnlyDemand);
+
+    auto cpuBoundContext = DoFairShareUpdate(totalLimits, root, options);
+    ASSERT_TRUE(cpuBoundContext.Errors.empty());
+
+    EXPECT_FALSE(firstGang->Attributes().EffectiveFifoIndex);
+    EXPECT_FALSE(trailingGang->Attributes().EffectiveFifoIndex);
+    EXPECT_RV_NEAR(
+        TResourceVector::FromJobResources(cpuBoundDemand, totalLimits),
+        firstGang->Attributes().FairShare.Total);
+    EXPECT_RV_NEAR(TResourceVector::Zero(), trailingGang->Attributes().FairShare.Total);
 }
 
 TEST_F(TFairShareUpdateTest, FifoChildrenReorderingForGuaranteeUtilization)
 {
-    auto totalResourceLimits = CreateTotalResourceLimitsWith100CPU();
+    auto totalResourceLimits = CreateTotalResourceLimitsWith100Cpu();
     auto rootElement = CreateRootElement();
 
     // The FIFO pool's head gang demands the whole cluster and can never fit into the pool's guarantee,
@@ -2020,7 +1939,7 @@ TEST_F(TFairShareUpdateTest, FifoChildrenReorderingForGuaranteeUtilization)
 
 TEST_F(TFairShareUpdateTest, FifoChildrenReorderingForGuaranteeUtilizationDisabled)
 {
-    auto totalResourceLimits = CreateTotalResourceLimitsWith100CPU();
+    auto totalResourceLimits = CreateTotalResourceLimitsWith100Cpu();
     auto rootElement = CreateRootElement();
 
     auto fifoPool = CreateSimplePool("FifoPool", /*strongGuaranteeCpu*/ 60.0);
@@ -2061,7 +1980,7 @@ TEST_F(TFairShareUpdateTest, FifoChildrenReorderingForGuaranteeUtilizationDisabl
 
 TEST_F(TFairShareUpdateTest, FifoChildrenReorderingForGuaranteeUtilizationForgetsEffectiveOrder)
 {
-    auto totalResourceLimits = CreateTotalResourceLimitsWith100CPU();
+    auto totalResourceLimits = CreateTotalResourceLimitsWith100Cpu();
     auto rootElement = CreateRootElement();
 
     auto fifoPool = CreateSimplePool("FifoPool", /*strongGuaranteeCpu*/ 60.0);
@@ -2102,7 +2021,7 @@ TEST_F(TFairShareUpdateTest, FifoChildrenReorderingForGuaranteeUtilizationForget
 
 TEST_F(TFairShareUpdateTest, FifoChildrenReorderingForGuaranteeUtilizationRequiresTreeToAllowIt)
 {
-    auto totalResourceLimits = CreateTotalResourceLimitsWith100CPU();
+    auto totalResourceLimits = CreateTotalResourceLimitsWith100Cpu();
     auto rootElement = CreateRootElement();
 
     auto fifoPool = CreateSimplePool("FifoPool", /*strongGuaranteeCpu*/ 60.0);
@@ -2137,7 +2056,7 @@ TEST_F(TFairShareUpdateTest, FifoChildrenReorderingForGuaranteeUtilizationRequir
 
 TEST_F(TFairShareUpdateTest, FifoChildrenReorderingForGuaranteeUtilizationRequiresStepFunction)
 {
-    auto totalResourceLimits = CreateTotalResourceLimitsWith100CPU();
+    auto totalResourceLimits = CreateTotalResourceLimitsWith100Cpu();
     auto rootElement = CreateRootElement();
 
     auto fifoPool = CreateSimplePool("FifoPool", /*strongGuaranteeCpu*/ 60.0);
@@ -2176,7 +2095,7 @@ TEST_F(TFairShareUpdateTest, FifoChildrenReorderingForGuaranteeUtilizationRequir
 
 TEST_F(TFairShareUpdateTest, FifoChildrenReorderingForGuaranteeUtilizationRejectsOvershoot)
 {
-    auto totalResourceLimits = CreateTotalResourceLimitsWith100CPU();
+    auto totalResourceLimits = CreateTotalResourceLimitsWith100Cpu();
     auto rootElement = CreateRootElement();
 
     auto fifoPool = CreateSimplePool("FifoPool", /*strongGuaranteeCpu*/ 60.0);
@@ -2214,7 +2133,7 @@ TEST_F(TFairShareUpdateTest, FifoChildrenReorderingForGuaranteeUtilizationReject
 
 TEST_F(TFairShareUpdateTest, FifoChildrenReorderingForGuaranteeUtilizationChecksResourcesComponentwise)
 {
-    auto totalResourceLimits = CreateTotalResourceLimitsWith100CPU();
+    auto totalResourceLimits = CreateTotalResourceLimitsWith100Cpu();
     auto rootElement = CreateRootElement();
 
     auto fifoPool = CreateSimplePool("FifoPool", /*strongGuaranteeCpu*/ 60.0);
@@ -2253,28 +2172,92 @@ TEST_F(TFairShareUpdateTest, FifoChildrenReorderingForGuaranteeUtilizationChecks
     EXPECT_RV_NEAR(Unit * 0.0, blockingGang->Attributes().FairShare.Total);
 }
 
-TEST_F(TFairShareUpdateTest, FifoChildrenReorderingForGuaranteeUtilizationDoesNotDeferRunningGang)
+TEST_F(TFairShareUpdateTest, FifoChildrenReorderingForGuaranteeUtilizationAcceptsRunningGangAtBoundary)
 {
-    auto totalResourceLimits = CreateTotalResourceLimitsWith100CPU();
+    auto totalResourceLimits = CreateTotalResourceLimitsWith100Cpu();
     auto rootElement = CreateRootElement();
 
-    // No competitor: the pool may claim more than its guarantee, which is what makes the protection
-    // visible. None of the three gangs fits into the 30 CPU guarantee, so the only one that can be
-    // accepted is the running one.
-    auto fifoPool = CreateSimplePool("FifoPool", /*strongGuaranteeCpu*/ 30.0);
+    // No competitor: fair share beyond the guarantee makes the tail order observable.
+    auto fifoPool = CreateSimplePool("FifoPool", /*strongGuaranteeCpu*/ 60.0);
     fifoPool->SetMode(ESchedulingMode::Fifo);
     fifoPool->SetFifoChildrenReorderingForGuaranteeUtilizationEnabled(true);
     fifoPool->AttachParent(rootElement.Get());
 
-    auto firstPendingGang = CreateGangOperation(fifoPool.Get(), totalResourceLimits * 0.4);
-    firstPendingGang->SetWeight(3.0);
-    auto secondPendingGang = CreateGangOperation(fifoPool.Get(), totalResourceLimits * 0.4);
-    secondPendingGang->SetWeight(2.0);
+    auto fittingGang = CreateGangOperation(fifoPool.Get(), totalResourceLimits * 0.3);
+    fittingGang->SetWeight(9.0);
+    auto pendingGang = CreateGangOperation(fifoPool.Get(), totalResourceLimits * 0.4);
+    pendingGang->SetWeight(7.0);
     auto runningGang = CreateGangOperation(
         fifoPool.Get(),
         totalResourceLimits * 0.4,
         totalResourceLimits * 0.1);
-    runningGang->SetWeight(1.0);
+    runningGang->SetWeight(8.0);
+    auto followingMapper = CreateOperation(fifoPool.Get(), totalResourceLimits * 0.1);
+    followingMapper->SetWeight(6.0);
+
+    auto options = TTestFairShareUpdateOptions{
+        .EnableStepFunctionForGangOperations = true,
+        .EnableFifoChildrenReorderingForGuaranteeUtilization = true,
+        .EnableImprovedFairShareByFitFactorComputation = true,
+    };
+    auto getEffectiveIndex = [] (const TOperationElementMockPtr& operation) {
+        return operation->Attributes().EffectiveFifoIndex.value_or(*operation->Attributes().FifoIndex);
+    };
+
+    DoFairShareUpdate(totalResourceLimits, rootElement, options);
+
+    EXPECT_RV_NEAR(Unit * 0.3, fittingGang->Attributes().FairShare.Total);
+    EXPECT_RV_NEAR(Unit * 0.0, pendingGang->Attributes().FairShare.Total);
+    EXPECT_RV_NEAR(Unit * 0.4, runningGang->Attributes().FairShare.Total);
+    EXPECT_RV_NEAR(Unit * 0.0, followingMapper->Attributes().FairShare.Total);
+    EXPECT_EQ(1, getEffectiveIndex(runningGang));
+    EXPECT_EQ(2, getEffectiveIndex(pendingGang));
+    EXPECT_EQ(3, getEffectiveIndex(followingMapper));
+
+    runningGang->SetResourceUsage(TJobResources());
+    DoFairShareUpdate(totalResourceLimits, rootElement, options);
+
+    EXPECT_RV_NEAR(Unit * 0.0, pendingGang->Attributes().FairShare.Total);
+    EXPECT_RV_NEAR(Unit * 0.4, runningGang->Attributes().FairShare.Total);
+    EXPECT_RV_NEAR(Unit * 0.1, followingMapper->Attributes().FairShare.Total);
+    EXPECT_EQ(1, followingMapper->Attributes().EffectiveFifoIndex);
+
+    // Once the main resource guarantee is full, the tail keeps its canonical priorities.
+    fittingGang->SetResourceDemand(totalResourceLimits * 0.6);
+    pendingGang->SetWeight(8.0);
+    runningGang->SetWeight(7.0);
+    runningGang->SetResourceUsage(totalResourceLimits * 0.1);
+    DoFairShareUpdate(totalResourceLimits, rootElement, options);
+
+    EXPECT_RV_NEAR(Unit * 0.6, fittingGang->Attributes().FairShare.Total);
+    EXPECT_RV_NEAR(Unit * 0.4, pendingGang->Attributes().FairShare.Total);
+    EXPECT_RV_NEAR(Unit * 0.0, runningGang->Attributes().FairShare.Total);
+    EXPECT_FALSE(runningGang->Attributes().EffectiveFifoIndex);
+    EXPECT_FALSE(pendingGang->Attributes().EffectiveFifoIndex);
+    EXPECT_FALSE(followingMapper->Attributes().EffectiveFifoIndex);
+}
+
+TEST_F(TFairShareUpdateTest, FifoChildrenReorderingForGuaranteeUtilizationDefersLaterNonFittingOperations)
+{
+    auto totalResourceLimits = CreateTotalResourceLimitsWith100Cpu();
+    auto rootElement = CreateRootElement();
+
+    auto fifoPool = CreateSimplePool("FifoPool", /*strongGuaranteeCpu*/ 60.0);
+    fifoPool->SetMode(ESchedulingMode::Fifo);
+    fifoPool->SetFifoChildrenReorderingForGuaranteeUtilizationEnabled(true);
+    fifoPool->AttachParent(rootElement.Get());
+
+    auto blockingGang = CreateGangOperation(fifoPool.Get(), totalResourceLimits * 0.8);
+    blockingGang->SetWeight(4.0);
+    auto fittingGang = CreateGangOperation(fifoPool.Get(), totalResourceLimits * 0.3);
+    fittingGang->SetWeight(3.0);
+    auto firstPendingOperation = CreateOperation(fifoPool.Get(), totalResourceLimits * 0.4);
+    firstPendingOperation->SetWeight(2.0);
+    auto firstRunningGang = CreateGangOperation(fifoPool.Get(), totalResourceLimits * 0.4, totalResourceLimits * 0.1);
+    auto secondPendingGang = CreateGangOperation(fifoPool.Get(), totalResourceLimits * 0.4);
+    auto secondRunningGang = CreateGangOperation(fifoPool.Get(), totalResourceLimits * 0.4, totalResourceLimits * 0.1);
+    auto followingFittingGang = CreateGangOperation(fifoPool.Get(), totalResourceLimits * 0.2);
+    followingFittingGang->SetWeight(0.5);
 
     DoFairShareUpdate(
         totalResourceLimits,
@@ -2285,66 +2268,36 @@ TEST_F(TFairShareUpdateTest, FifoChildrenReorderingForGuaranteeUtilizationDoesNo
             .EnableImprovedFairShareByFitFactorComputation = true,
         });
 
-    // The running gang is accepted despite not fitting, so it moves ahead of the two gangs deferred
-    // before it and keeps its share. Were it deferred like them, the order would stay unchanged and the
-    // cluster would run out before reaching it.
-    EXPECT_RV_NEAR(Unit * 0.4, runningGang->Attributes().FairShare.Total);
-    EXPECT_RV_NEAR(Unit * 0.4, firstPendingGang->Attributes().FairShare.Total);
-    EXPECT_RV_NEAR(Unit * 0.0, secondPendingGang->Attributes().FairShare.Total);
-    EXPECT_RV_NEAR(Unit * 0.8, fifoPool->Attributes().FairShare.Total);
-}
-
-TEST_F(TFairShareUpdateTest, FifoChildrenReorderingForGuaranteeUtilizationDefersGangAfterUsageDrops)
-{
-    auto totalResourceLimits = CreateTotalResourceLimitsWith100CPU();
-    auto rootElement = CreateRootElement();
-
-    auto fifoPool = CreateSimplePool("FifoPool", /*strongGuaranteeCpu*/ 60.0);
-    fifoPool->SetMode(ESchedulingMode::Fifo);
-    fifoPool->SetFifoChildrenReorderingForGuaranteeUtilizationEnabled(true);
-    fifoPool->AttachParent(rootElement.Get());
-
-    auto competitorPool = CreateSimplePool("CompetitorPool", /*strongGuaranteeCpu*/ 40.0);
-    competitorPool->AttachParent(rootElement.Get());
-
-    auto blockingGang = CreateGangOperation(fifoPool.Get(), totalResourceLimits * 0.7);
-    blockingGang->SetWeight(3.0);
-    // Too large for the guarantee, but running, so it is accepted and charges its whole demand.
-    auto runningGang = CreateGangOperation(
-        fifoPool.Get(),
-        totalResourceLimits * 0.7,
-        totalResourceLimits * 0.1);
-    runningGang->SetWeight(2.0);
-    auto pendingGang = CreateGangOperation(fifoPool.Get(), totalResourceLimits * 0.3);
-    pendingGang->SetWeight(1.0);
-
-    CreateOperation(competitorPool.Get(), totalResourceLimits);
-
-    auto options = TTestFairShareUpdateOptions{
-        .EnableStepFunctionForGangOperations = true,
-        .EnableFifoChildrenReorderingForGuaranteeUtilization = true,
-        .EnableImprovedFairShareByFitFactorComputation = true,
+    auto getEffectiveIndex = [] (const TOperationElementMockPtr& operation) {
+        return operation->Attributes().EffectiveFifoIndex.value_or(*operation->Attributes().FifoIndex);
     };
+    EXPECT_EQ(0, getEffectiveIndex(fittingGang));
+    EXPECT_EQ(1, getEffectiveIndex(followingFittingGang));
+    EXPECT_EQ(2, getEffectiveIndex(blockingGang));
+    EXPECT_EQ(3, getEffectiveIndex(firstPendingOperation));
+    EXPECT_RV_NEAR(Unit * 0.3, fittingGang->Attributes().FairShare.Total);
+    EXPECT_RV_NEAR(Unit * 0.2, followingFittingGang->Attributes().FairShare.Total);
+    EXPECT_RV_NEAR(TResourceVector::Zero(), firstPendingOperation->Attributes().FairShare.Total);
+    EXPECT_RV_NEAR(TResourceVector::Zero(), blockingGang->Attributes().FairShare.Total);
+    EXPECT_RV_NEAR(TResourceVector::Zero(), firstRunningGang->Attributes().FairShare.Total);
+    EXPECT_RV_NEAR(TResourceVector::Zero(), secondPendingGang->Attributes().FairShare.Total);
+    EXPECT_RV_NEAR(TResourceVector::Zero(), secondRunningGang->Attributes().FairShare.Total);
 
-    DoFairShareUpdate(totalResourceLimits, rootElement, options);
-
-    // While it is running it is accepted first, charges 0.7 and leaves no room for the pending gang.
-    EXPECT_RV_NEAR(Unit * 0.0, fifoPool->Attributes().FairShare.Total);
-    EXPECT_RV_NEAR(Unit * 0.0, pendingGang->Attributes().FairShare.Total);
-
-    runningGang->SetResourceUsage(TJobResources());
-
-    DoFairShareUpdate(totalResourceLimits, rootElement, options);
-
-    // With its usage gone it is deferrable like any other pending gang, and the smaller one is packed.
-    EXPECT_RV_NEAR(Unit * 0.3, fifoPool->Attributes().FairShare.Total);
-    EXPECT_RV_NEAR(Unit * 0.3, pendingGang->Attributes().FairShare.Total);
-    EXPECT_RV_NEAR(Unit * 0.0, runningGang->Attributes().FairShare.Total);
+    // The mock has no tie-breaker for equal weights, so stability is relative to the canonical indices.
+    EXPECT_EQ(
+        *firstRunningGang->Attributes().FifoIndex + 1,
+        getEffectiveIndex(firstRunningGang));
+    EXPECT_EQ(
+        *secondRunningGang->Attributes().FifoIndex + 1,
+        getEffectiveIndex(secondRunningGang));
+    EXPECT_EQ(
+        *secondPendingGang->Attributes().FifoIndex + 1,
+        getEffectiveIndex(secondPendingGang));
 }
 
 TEST_F(TFairShareUpdateTest, FifoChildrenReorderingForGuaranteeUtilizationStopsAtNonGang)
 {
-    auto totalResourceLimits = CreateTotalResourceLimitsWith100CPU();
+    auto totalResourceLimits = CreateTotalResourceLimitsWith100Cpu();
     auto rootElement = CreateRootElement();
 
     // Contended, so the pool gets exactly its guarantee and the packing decides who is served.
@@ -2357,9 +2310,9 @@ TEST_F(TFairShareUpdateTest, FifoChildrenReorderingForGuaranteeUtilizationStopsA
     competitorPool->AttachParent(rootElement.Get());
 
     auto deferredGang = CreateGangOperation(fifoPool.Get(), totalResourceLimits * 0.35);
-    deferredGang->SetWeight(3.0);
+    deferredGang->SetWeight(2.0);
     auto blockingOperation = CreateOperation(fifoPool.Get(), totalResourceLimits * 0.4);
-    blockingOperation->SetWeight(2.0);
+    blockingOperation->SetWeight(3.0);
     // Would fit on its own, but the non-gang ahead of it ends the packing, so it is never accepted.
     auto trailingGang = CreateGangOperation(fifoPool.Get(), totalResourceLimits * 0.3);
     trailingGang->SetWeight(1.0);
@@ -2375,8 +2328,6 @@ TEST_F(TFairShareUpdateTest, FifoChildrenReorderingForGuaranteeUtilizationStopsA
             .EnableImprovedFairShareByFitFactorComputation = true,
         });
 
-    // The non-gang is promoted ahead of the gang deferred before it and consumes the guarantee that gang
-    // was sitting on. Were it deferred instead, the trailing gang would have been packed and taken it.
     EXPECT_RV_NEAR(Unit * 0.3, blockingOperation->Attributes().FairShare.Total);
     EXPECT_RV_NEAR(Unit * 0.0, deferredGang->Attributes().FairShare.Total);
     EXPECT_RV_NEAR(Unit * 0.0, trailingGang->Attributes().FairShare.Total);
@@ -2385,7 +2336,7 @@ TEST_F(TFairShareUpdateTest, FifoChildrenReorderingForGuaranteeUtilizationStopsA
 
 TEST_F(TFairShareUpdateTest, FifoChildrenReorderingForGuaranteeUtilizationKeepsOrderBehindNonGang)
 {
-    auto totalResourceLimits = CreateTotalResourceLimitsWith100CPU();
+    auto totalResourceLimits = CreateTotalResourceLimitsWith100Cpu();
     auto rootElement = CreateRootElement();
 
     // No competitor here: the pool may claim the whole cluster, which makes the order of the children that
@@ -2396,9 +2347,9 @@ TEST_F(TFairShareUpdateTest, FifoChildrenReorderingForGuaranteeUtilizationKeepsO
     fifoPool->AttachParent(rootElement.Get());
 
     auto deferredGang = CreateGangOperation(fifoPool.Get(), totalResourceLimits * 0.35);
-    deferredGang->SetWeight(4.0);
+    deferredGang->SetWeight(3.0);
     auto blockingOperation = CreateOperation(fifoPool.Get(), totalResourceLimits * 0.4);
-    blockingOperation->SetWeight(3.0);
+    blockingOperation->SetWeight(4.0);
     auto firstTrailingGang = CreateGangOperation(fifoPool.Get(), totalResourceLimits * 0.2);
     firstTrailingGang->SetWeight(2.0);
     auto secondTrailingGang = CreateGangOperation(fifoPool.Get(), totalResourceLimits * 0.2);
@@ -2425,7 +2376,7 @@ TEST_F(TFairShareUpdateTest, FifoChildrenReorderingForGuaranteeUtilizationKeepsO
 
 TEST_F(TFairShareUpdateTest, FifoChildrenReorderingForGuaranteeUtilizationChargesLimitsShare)
 {
-    auto totalResourceLimits = CreateTotalResourceLimitsWith100CPU();
+    auto totalResourceLimits = CreateTotalResourceLimitsWith100Cpu();
     auto rootElement = CreateRootElement();
 
     auto fifoPool = CreateSimplePool("FifoPool", /*strongGuaranteeCpu*/ 60.0);
@@ -2439,7 +2390,7 @@ TEST_F(TFairShareUpdateTest, FifoChildrenReorderingForGuaranteeUtilizationCharge
     auto blockingGang = CreateGangOperation(fifoPool.Get(), totalResourceLimits * 0.7);
     blockingGang->SetWeight(3.0);
     // Demands more than the guarantee but is capped at 30 CPU by its own limits, so it is charged 0.3 and
-    // fits. Charged at its raw demand it would not fit, and being a non-gang it would stop the packing.
+    // fits.
     auto limitedOperation = CreateOperation(fifoPool.Get(), totalResourceLimits * 0.7);
     limitedOperation->SetWeight(2.0);
     limitedOperation->SetResourceLimits(totalResourceLimits * 0.3);
@@ -2465,7 +2416,7 @@ TEST_F(TFairShareUpdateTest, FifoChildrenReorderingForGuaranteeUtilizationCharge
 
 TEST_F(TFairShareUpdateTest, FifoChildrenReorderingForGuaranteeUtilizationChargesNothingForLimitedGang)
 {
-    auto totalResourceLimits = CreateTotalResourceLimitsWith100CPU();
+    auto totalResourceLimits = CreateTotalResourceLimitsWith100Cpu();
     auto rootElement = CreateRootElement();
 
     auto fifoPool = CreateSimplePool("FifoPool", /*strongGuaranteeCpu*/ 60.0);
@@ -2506,7 +2457,7 @@ TEST_F(TFairShareUpdateTest, FifoChildrenReorderingForGuaranteeUtilizationCharge
 
 TEST_F(TFairShareUpdateTest, FifoChildrenReorderingForGuaranteeUtilizationAcrossFifoModes)
 {
-    auto totalResourceLimits = CreateTotalResourceLimitsWith100CPU();
+    auto totalResourceLimits = CreateTotalResourceLimitsWith100Cpu();
     auto rootElement = CreateRootElement();
 
     auto fifoPool = CreateSimplePool("FifoPool", /*strongGuaranteeCpu*/ 60.0);
@@ -2560,7 +2511,7 @@ TEST_F(TFairShareUpdateTest, FifoChildrenReorderingForGuaranteeUtilizationAcross
 
 TEST_F(TFairShareUpdateTest, FifoChildrenReorderingForGuaranteeUtilizationUnderIntegralPool)
 {
-    auto totalResourceLimits = CreateTotalResourceLimitsWith100CPU();
+    auto totalResourceLimits = CreateTotalResourceLimitsWith100Cpu();
     auto rootElement = CreateRootElement();
 
     // An integral pool prepares and caches fair share functions for its whole subtree and resets only
@@ -2760,7 +2711,7 @@ TEST_P(TFairShareUpdateParametrizedTest, FifoGangReceivesFullGpuGuaranteeAfterCp
 
 TEST_F(TFairShareUpdateTest, FifoFastPathEquivalence)
 {
-    auto totalResourceLimits = CreateTotalResourceLimitsWith100CPU();
+    auto totalResourceLimits = CreateTotalResourceLimitsWith100Cpu();
     auto rootElement = CreateRootElement();
 
     auto fifoPool = CreateSimplePool("FifoPool");
@@ -2836,7 +2787,7 @@ TEST_F(TFairShareUpdateTest, FifoFastPathEquivalence)
 
 TEST_F(TFairShareUpdateTest, FifoFastPathEdgeCases)
 {
-    auto totalResourceLimits = CreateTotalResourceLimitsWith100CPU();
+    auto totalResourceLimits = CreateTotalResourceLimitsWith100Cpu();
 
     auto makeResources = [] (int userSlots, double cpu, i64 memory) {
         TJobResources result;
@@ -2907,7 +2858,7 @@ TEST_F(TFairShareUpdateTest, FifoFastPathScaling)
 {
     constexpr int OperationCount = 2000;
 
-    auto totalResourceLimits = CreateTotalResourceLimitsWith100CPU();
+    auto totalResourceLimits = CreateTotalResourceLimitsWith100Cpu();
     auto rootElement = CreateRootElement();
 
     auto fifoPool = CreateSimplePool("FifoPoolLarge");
@@ -3028,7 +2979,7 @@ TEST_P(TFairShareUpdateParametrizedTest, RelaxedPoolWithGuaranteeOvercommitment)
     // causes negative availableShare in UpdateRelaxedPoolIntegralShares.
     // Before the fix, this would violate the precondition of FloatingPointInverseLowerBound.
 
-    auto totalResourceLimits = CreateTotalResourceLimitsWith100CPU();
+    auto totalResourceLimits = CreateTotalResourceLimitsWith100Cpu();
     auto rootElement = CreateRootElement();
 
     // Create pools with strong guarantees that sum to more than 100% when combined with demand

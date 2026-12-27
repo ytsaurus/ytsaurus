@@ -10,7 +10,7 @@ Options explanation:
 {
     "max_lag_ms": 60 * 1000,  # Max difference between now and minimal pass instant in milliseconds
     "ignore_unreachable_instances": True,  # False if failing to get "controller_info" should result in check failure.
-    "queue_agent_stage_clusters": {"hume": "hume"},  # Map from queue agent stage cluster to its proxy.
+    "queue_agent_stage_clusters": {"markov": "markov"},  # Map from queue agent stage cluster to its proxy.
 }
 """
 

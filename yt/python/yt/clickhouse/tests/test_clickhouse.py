@@ -65,7 +65,9 @@ class TestClickhouseCli(object):
 
         os.environ["YT_PROXY"] = proxy
 
-        init_cluster_config_path = create_controller_init_cluster_config(proxy, work_dir)
+        init_cluster_config_path = create_controller_init_cluster_config(
+            proxy, work_dir, families=["chyt"]
+        )
         run_config_path = create_controller_one_shot_run_config(proxy, work_dir)
         speclet_path = create_clique_speclet(work_dir, {})
 

@@ -341,7 +341,7 @@ const TAbsoluteNormalizedPath& GetVolumeMountPathByVolumeId(const std::string& v
     return volumeMountIt->Get()->MountPath;
 }
 
-const TVolumeResultPtr& GetNonRootVolumeResultByVolumeId(const std::string& volumeId, const std::vector<TVolumeResultPtr>& volumes)
+const TVolumeResultPtr& GetVolumeResultByVolumeId(const std::string& volumeId, const std::vector<TVolumeResultPtr>& volumes)
 {
     auto volumeIt = std::find_if(volumes.begin(), volumes.end(), [&] (const auto& volume) {
         return volume->VolumeId == volumeId;
@@ -349,6 +349,30 @@ const TVolumeResultPtr& GetNonRootVolumeResultByVolumeId(const std::string& volu
 
     YT_VERIFY(volumeIt != volumes.end());
     return *volumeIt;
+}
+
+////////////////////////////////////////////////////////////////////////////////
+
+std::optional<i64> ComputeTotalDiskSpaceLimit(const TUserSandboxOptions& sandboxOptions)
+{
+    auto diskSpaceLimit = sandboxOptions.TotalRootVolumeDiskSpaceLimit;
+    if (!diskSpaceLimit) {
+        diskSpaceLimit = sandboxOptions.RootVolumeParams
+            ? sandboxOptions.RootVolumeParams->Size
+            : sandboxOptions.DiskSpaceLimit;
+    }
+    if (!diskSpaceLimit) {
+        return std::nullopt;
+    }
+
+    for (const auto& volumeParams : sandboxOptions.NonRootVolumeParams) {
+        if (volumeParams->VolumeType == EVolumeType::LocalDisk) {
+            YT_VERIFY(volumeParams->Size);
+            *diskSpaceLimit += *volumeParams->Size;
+        }
+    }
+
+    return diskSpaceLimit;
 }
 
 ////////////////////////////////////////////////////////////////////////////////

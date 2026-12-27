@@ -22,7 +22,7 @@ set_property(TARGET yt-flow-tests-epoch_seqno_sync-pipeline PROPERTY OUTPUT_NAME
 target_link_libraries(yt-flow-tests-epoch_seqno_sync-pipeline PUBLIC
   contrib-libs-cxxsupp
   yutil
-  build-cow-on
+  build-cow-off
   library-cpp-cpuid_check
   cpp-process_function-host
   library-cpp-computation

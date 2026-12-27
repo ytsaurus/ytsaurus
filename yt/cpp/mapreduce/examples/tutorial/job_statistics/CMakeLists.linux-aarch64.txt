@@ -31,7 +31,7 @@ target_link_libraries(job_statistics PUBLIC
   linux-headers-generic::linux-headers-generic
   contrib-libs-cxxsupp
   yutil
-  build-cow-on
+  build-cow-off
   cpp-mapreduce-client
 )
 

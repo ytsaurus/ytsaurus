@@ -74,7 +74,8 @@ public:
                 WatermarkRuntimeData_->ValueColumnId = columnIndex;
                 WatermarkRuntimeData_->ValueColumnIsAggregate = column.Aggregate().has_value();
             } else if (*WatermarkRuntimeData_->ValueColumnId != columnIndex) {
-                THROW_ERROR_EXCEPTION("Not more than one value column may be referenced in watermark expression, got %Qv and %Qv",
+                THROW_ERROR_EXCEPTION(
+                    "Not more than one value column may be referenced in watermark expression, got %Qv and %Qv",
                     column.Name(),
                     TableSchema_.Columns()[*WatermarkRuntimeData_->ValueColumnId].Name());
             }
@@ -123,7 +124,8 @@ std::optional<TWatermarkRuntimeData> TryParseWatermarkRuntimeData(
         } else if (watermarkRuntimeDataConfig) {
             auto columnSchema = tableSchema->GetColumnOrThrow(watermarkRuntimeDataConfig->ColumnName);
 
-            THROW_ERROR_EXCEPTION_UNLESS(columnSchema.GetWireType() == EValueType::Uint64,
+            THROW_ERROR_EXCEPTION_UNLESS(
+                columnSchema.GetWireType() == EValueType::Uint64,
                 "Unexpected type for watermark %Qv: expected %Qlv, got %Qlv",
                 columnSchema.Name(),
                 EValueType::Uint64,
@@ -155,7 +157,8 @@ std::optional<TWatermarkRuntimeData> TryParseWatermarkRuntimeData(
             GetBuiltinTypeInferrers())->LogicalType;
         auto wireExpressionType = GetWireType(logicalExpressionType);
 
-        THROW_ERROR_EXCEPTION_UNLESS(wireExpressionType == EValueType::Boolean,
+        THROW_ERROR_EXCEPTION_UNLESS(
+            wireExpressionType == EValueType::Boolean,
             "Unexpected type for watermark expression %Qv: expected %Qlv, got %Qlv",
             parsedSource->Source,
             EValueType::Boolean,
@@ -171,7 +174,7 @@ std::optional<TWatermarkRuntimeData> TryParseWatermarkRuntimeData(
 
         YT_TLOG_DEBUG("Successfully parsed watermark")
             .With("Source", parsedSource->Source)
-            .With("ValueColumnId", watermarkRuntimeData->ValueColumnId)
+            .With("ValueColumnID", watermarkRuntimeData->ValueColumnId)
             .With("ValueColumnIsAggregate", watermarkRuntimeData->ValueColumnIsAggregate);
 
         return watermarkRuntimeData;
@@ -236,7 +239,7 @@ std::optional<TTimestamp> ComputeWatermarkTimestamp(
     auto watermarkTimestamp = MinTimestamp;
     bool initialized = false;
 
-    for (auto value : partialValues) {
+    for (const auto& value : partialValues) {
         YT_ASSERT(value.Id == valueColumnId);
         YT_ASSERT(value.Timestamp > watermarkTimestamp);
 
@@ -401,6 +404,8 @@ public:
             ColumnEvaluator_,
             RowBuffer_);
 
+        bool rowAffectedByWatermark = watermarkTimestamp > MinTimestamp;
+
         auto rowMaxDataTtl = ComputeRowMaxDataTtl();
 
         // Scan through input values.
@@ -452,26 +457,32 @@ public:
 
             auto retentionBeginIt = Config_ || WatermarkRuntimeData_.has_value() ? ColumnValues_.end() : ColumnValues_.begin();
 
+            auto minDataTtlBeginIt = retentionBeginIt;
+
             // Apply retention config if present.
             if (Config_) {
                 YT_VERIFY(rowMaxDataTtl);
 
                 // Compute safety limit by MinDataTtl.
                 while (retentionBeginIt != ColumnValues_.begin()) {
-                    auto timestamp = (retentionBeginIt - 1)->Timestamp;
-                    if (timestamp < CurrentTimestamp_ &&
-                        TimestampDiffToDuration(timestamp, CurrentTimestamp_).first >= Config_->MinDataTtl)
-                    {
+                    if (!IsProtectedByMinDataTtl((retentionBeginIt - 1)->Timestamp)) {
                         break;
                     }
                     --retentionBeginIt;
                 }
 
+                minDataTtlBeginIt = retentionBeginIt;
+
                 // Adjust safety limit by MinDataVersions.
-                if (std::distance(ColumnValues_.begin(), retentionBeginIt) > Config_->MinDataVersions) {
-                    retentionBeginIt -= Config_->MinDataVersions;
-                } else {
-                    retentionBeginIt = ColumnValues_.begin();
+                // NB: Watermark is functionally a delete timestamp for the versions it
+                // marks: rows affected by the watermark ignore MinDataVersions and may
+                // be deleted entirely. Rows unaffected by the watermark keep the floor.
+                if (!rowAffectedByWatermark) {
+                    if (std::distance(ColumnValues_.begin(), retentionBeginIt) > Config_->MinDataVersions) {
+                        retentionBeginIt -= Config_->MinDataVersions;
+                    } else {
+                        retentionBeginIt = ColumnValues_.begin();
+                    }
                 }
 
                 // Compute retention limit by MaxDataVersions and MaxDataTtl.
@@ -493,20 +504,41 @@ public:
                 }
             }
 
+            // Watermark blocks expiration of live values only, i.e. those following
+            // both the watermark and the last tombstone outside MinDataTtl. Values shadowed by such a tombstone
+            // are subject to the regular safety limits computed above.
             if (watermarkTimestamp) {
-                while (retentionBeginIt != ColumnValues_.begin()) {
-                    if ((retentionBeginIt - 1)->Timestamp <= *watermarkTimestamp) {
+                auto liveBeginIt = ColumnValues_.end();
+                while (liveBeginIt != ColumnValues_.begin()) {
+                    const auto& value = *(liveBeginIt - 1);
+                    if ((value.Type == EValueType::TheBottom && (!Config_ || !IsProtectedByMinDataTtl(value.Timestamp))) ||
+                        value.Timestamp <= *watermarkTimestamp)
+                    {
                         break;
                     }
 
-                    --retentionBeginIt;
+                    --liveBeginIt;
                 }
+
+                retentionBeginIt = std::min(retentionBeginIt, liveBeginIt);
+            }
+
+            auto isTrimmedByWatermark = [&] (const TVersionedValue& value) {
+                return watermarkTimestamp.has_value() && value.Timestamp <= *watermarkTimestamp;
+            };
+
+            if (Config_ && watermarkTimestamp.has_value() && retentionBeginIt != ColumnValues_.end()) {
+                auto unprotectedCount = std::distance(retentionBeginIt, minDataTtlBeginIt);
+                retentionBeginIt = minDataTtlBeginIt - std::min<i64>(unprotectedCount, std::max(1, Config_->MinDataVersions));
             }
 
             // For aggregate columns merge values before MajorTimestamp_ and leave other values.
             int id = partialValueIt->Id;
             if (ColumnEvaluator_->IsAggregate(id) && retentionBeginIt < ColumnValues_.end()) {
-                while (retentionBeginIt != ColumnValues_.begin() && retentionBeginIt->Timestamp >= MajorTimestamp_ && !MergeRowsOnFlush_)
+                while (retentionBeginIt != ColumnValues_.begin() &&
+                    retentionBeginIt->Timestamp >= MajorTimestamp_ &&
+                    !MergeRowsOnFlush_ &&
+                    !isTrimmedByWatermark(*(retentionBeginIt - 1)))
                 {
                     --retentionBeginIt;
                 }
@@ -514,8 +546,7 @@ public:
                 if (retentionBeginIt > ColumnValues_.begin()) {
                     auto valueIt = retentionBeginIt;
                     while (true) {
-                        if (valueIt->Type == EValueType::TheBottom || (watermarkTimestamp.has_value() && valueIt->Timestamp <= *watermarkTimestamp)) {
-                            // Watermark timestamp is functionally a virtual delete tombstone.
+                        if (valueIt->Type == EValueType::TheBottom || isTrimmedByWatermark(*valueIt)) {
                             ++valueIt;
                             break;
                         }
@@ -746,19 +777,51 @@ private:
             return std::tie(lhsIndex, lhs.Id, lhs.Timestamp) < std::tie(rhsIndex, rhs.Id, rhs.Timestamp);
         };
 
-        // Values older than the youngest(largest) delete timestamp are logically deleted anyway.
-        auto begin = std::lower_bound(
+        auto effectiveDeleteTimestamp = MinTimestamp;
+        if (Config_) {
+            auto deleteTimestampIt = std::partition_point(
+                DeleteTimestamps_.begin(),
+                DeleteTimestamps_.end(),
+                [&] (TTimestamp timestamp) {
+                    return !IsProtectedByMinDataTtl(timestamp) && timestamp < MajorTimestamp_;
+                });
+            if (deleteTimestampIt != DeleteTimestamps_.begin()) {
+                effectiveDeleteTimestamp = deleteTimestampIt[-1];
+            }
+        } else {
+            auto deleteTimestampIt = std::lower_bound(
+                DeleteTimestamps_.begin(),
+                DeleteTimestamps_.end(),
+                MajorTimestamp_);
+            if (deleteTimestampIt != DeleteTimestamps_.begin()) {
+                effectiveDeleteTimestamp = deleteTimestampIt[-1];
+            }
+        }
+
+        auto beginIt = std::lower_bound(
             PartialValues_.begin(),
             PartialValues_.end(),
-            TVersionedValue({.Id = id}, DeleteTimestamps_.empty() ? MinTimestamp : DeleteTimestamps_.back()),
+            TVersionedValue({.Id = id}, effectiveDeleteTimestamp),
             cmp);
-        auto end = std::lower_bound(
+        auto endIt = std::lower_bound(
             PartialValues_.begin(),
             PartialValues_.end(),
             TVersionedValue({.Id = id}, MajorTimestamp_),
             cmp);
 
-        return TRange(begin, end);
+        if (Config_) {
+            while (endIt != beginIt && IsProtectedByMinDataTtl((endIt - 1)->Timestamp)) {
+                --endIt;
+            }
+        }
+
+        return TRange(beginIt, endIt);
+    }
+
+    bool IsProtectedByMinDataTtl(TTimestamp timestamp) const
+    {
+        return timestamp >= CurrentTimestamp_ ||
+            TimestampDiffToDuration(timestamp, CurrentTimestamp_).first < Config_->MinDataTtl;
     }
 };
 
@@ -962,7 +1025,8 @@ public:
 
             // A timestamp bump is required because new versioned row merger resolves
             // delete vs write collisions on same timestamp in favor of writes,
-            // unlike the legacy version.
+            // unlike the legacy version. When watermark depends only on key value,
+            // this is allowed to delete values above major timestamp and ignore minDataTtl.
             if (watermarkTimestamp.has_value()) {
                 baseDeleteTimestamp = std::max(
                     baseDeleteTimestamp,

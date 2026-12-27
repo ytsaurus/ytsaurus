@@ -39,7 +39,7 @@
 
 #include <yt/yt/ytlib/object_client/proto/object_ypath.pb.h>
 
-#include <yt/yt/ytlib/sequoia_client/connection.h>
+#include <yt/yt/ytlib/sequoia_client/client_cache.h>
 #include <yt/yt/ytlib/sequoia_client/prerequisite_revision.h>
 #include <yt/yt/ytlib/sequoia_client/transaction_service_proxy.h>
 
@@ -211,16 +211,18 @@ private:
             THashMap<TThrottlerId, std::optional<double>> newTotalLimits;
             for (const auto& [name, descriptor] : userDirectory->GetNameOrAliasToUserDescriptor()) {
                 auto readKey = GetRequestQueueNameForKey({name, EUserWorkloadType::Read});
+                auto readThrottlerId = GetDistributedWeightThrottlerId(readKey);
                 std::optional<double> limit = descriptor->ReadRequestRateLimit
                     ? std::optional(static_cast<double>(*descriptor->ReadRequestRateLimit))
                     : std::nullopt;
-                EmplaceOrCrash(newTotalLimits, std::move(readKey), limit);
+                EmplaceOrCrash(newTotalLimits, std::move(readThrottlerId), limit);
 
                 auto writeKey = GetRequestQueueNameForKey({name, EUserWorkloadType::Write});
+                auto writeThrottlerId = GetDistributedWeightThrottlerId(writeKey);
                 limit = descriptor->WriteRequestRateLimit
                     ? std::optional(static_cast<double>(*descriptor->WriteRequestRateLimit))
                     : std::nullopt;
-                EmplaceOrCrash(newTotalLimits, std::move(writeKey), limit);
+                EmplaceOrCrash(newTotalLimits, std::move(writeThrottlerId), limit);
             }
 
             Owner_->ThrottlerFactory_->UpdateTotalLimits(newTotalLimits);
@@ -837,7 +839,8 @@ private:
         const auto& attributes = error.Attributes();
 
         auto rootstockPath = attributes.Find<NYPath::TYPath>("rootstock_path");
-        if (!rootstockPath.has_value()) {
+        // Keep "#id/@attr" intact when the master redirects at "#id".
+        if (!rootstockPath || rootstockPath->empty()) {
             return;
         }
 
@@ -919,9 +922,7 @@ private:
      *
      *  For Sequoia resolve result we have to rewrite target path because right
      *  now method resolution in YTree relies on request header containing
-     *  unresolved suffix as target path. Moreover, for the sake of futher
-     *  forwarding to master we are setting "allow_resolve_from_sequoia_object"
-     *  to |true|.
+     *  unresolved suffix as target path.
      */
     static void PatchRequestAfterResolve(
         TSubrequest* subrequest,
@@ -951,7 +952,6 @@ private:
                 newPath = "";
             });
 
-        SetAllowResolveFromSequoiaObject(&header, true);
         MaybeRewriteRequestTargetYPath(&header, newPath);
 
         // Otherwise there either were no prerequisite revisions,
@@ -982,7 +982,10 @@ private:
         YT_ASSERT(subrequest->RequestHeader.has_value());
 
         auto& header = *subrequest->RequestHeader;
-        SetAllowResolveFromSequoiaObject(&header, true);
+        const auto* cypressResolveResult = std::get_if<TCypressResolveResult>(&resolveResult);
+        SetAllowResolveFromSequoiaObject(
+            &header,
+            subrequest->IsResolved() || (cypressResolveResult && cypressResolveResult->LookupSequoiaObjectById));
         if (payload.EffectiveAcl.has_value()) {
             SetSequoiaNodeEffectiveAcl(&header, *payload.EffectiveAcl);
         }
@@ -1110,9 +1113,7 @@ private:
                 auto error = CheckPrerequisitesAfterRequestInvocation(
                     header,
                     session,
-                    Owner_->Bootstrap_
-                        ->GetSequoiaConnection()
-                        ->CreateClient(AuthenticationIdentity_),
+                    Owner_->Bootstrap_->GetSequoiaClientCache()->Get(AuthenticationIdentity_),
                     originalTargetPath,
                     prerequisiteRevisions,
                     prerequisiteTransactionIds);
@@ -1134,22 +1135,20 @@ private:
         masterConnector->ValidateRegistration();
 
         bool hasSequoiaFallbackRequests = false;
-        int relevantSubrequestCount = 0;
-        auto isSubrequestRelevant = [] (const TSubrequest& subrequest) {
-            return subrequest.Target == ERequestTarget::Undetermined ||
-                subrequest.Target == ERequestTarget::Sequoia;
-        };
+        std::vector<int> subrequestIndices;
+        subrequestIndices.reserve(Subrequests_.size());
         for (const auto& subrequest : Subrequests_) {
-            if (isSubrequestRelevant(subrequest)) {
-                ++relevantSubrequestCount;
+            if (subrequest.Target == ERequestTarget::Undetermined ||
+                subrequest.Target == ERequestTarget::Sequoia)
+            {
+                subrequestIndices.push_back(subrequest.Index);
             }
             if (subrequest.IsSequoiaFallback) {
                 hasSequoiaFallbackRequests = true;
             }
         }
 
-        if (relevantSubrequestCount == 0) {
-            // No Sequoia requests are present.
+        if (subrequestIndices.empty()) {
             return;
         }
 
@@ -1157,12 +1156,8 @@ private:
 
         const auto& invoker = Owner_->GetDefaultInvoker();
         std::vector<TFuture<std::optional<TSharedRefArray>>> asyncSubresponses;
-        asyncSubresponses.reserve(relevantSubrequestCount);
-        for (int subrequestIndex = 0; subrequestIndex < std::ssize(Subrequests_); ++subrequestIndex) {
-            if (!isSubrequestRelevant(Subrequests_[subrequestIndex])) {
-                continue;
-            }
-
+        asyncSubresponses.reserve(subrequestIndices.size());
+        for (int subrequestIndex : subrequestIndices) {
             auto future = BIND([subrequestIndex, this, this_ = MakeStrong(this)] {
                 YT_TLOG_DEBUG("Executing subrequest in Sequoia")
                     .With("SubrequestIndex", subrequestIndex);
@@ -1178,28 +1173,23 @@ private:
         auto subresponses = WaitFor(AllSet(std::move(asyncSubresponses)))
             .ValueOrThrow();
 
-        YT_VERIFY(std::ssize(subresponses) == relevantSubrequestCount);
+        YT_VERIFY(subresponses.size() == subrequestIndices.size());
 
-        for (auto subrequestIndex = 0, subresponseIndex = 0; subrequestIndex < std::ssize(Subrequests_); ++subrequestIndex) {
+        for (const auto& [subrequestIndex, subresponseOrError] : Zip(subrequestIndices, subresponses)) {
             auto& subrequest = Subrequests_[subrequestIndex];
-
-            if (!isSubrequestRelevant(subrequest)) {
+            if (subrequest.Target == ERequestTarget::Master) {
                 continue;
             }
 
             subrequest.Target = ERequestTarget::None;
 
-            if (const auto& subresponseOrError = subresponses[subresponseIndex]; subresponseOrError.IsOK()) {
-                if (auto& subresponse = subresponseOrError.Value()) {
-                    ReplyOnSubrequest(subrequestIndex, *subresponse);
-                }
+            if (subresponseOrError.IsOK()) {
+                ReplyOnSubrequest(subrequestIndex, subresponseOrError.Value().value());
             } else {
                 YT_TLOG_DEBUG("Subrequest offloading failed")
                     .With("SubrequestIndex", subrequestIndex);
                 ReplyOnSubrequest(subrequestIndex, subresponseOrError);
             }
-
-            ++subresponseIndex;
         }
     }
 
@@ -1277,22 +1267,23 @@ private:
 
         const auto& config = Owner_->Bootstrap_->GetConfig()->Testing;
         if (!config->EnableUserDirectoryPerRequestSync &&
-            !config->EnableGroundUpdateQueuesSync)
+            !config->EnableGroundUpdateQueuesSync &&
+            !hasSequoiaFallbackRequests)
         {
             return;
         }
 
         YT_TLOG_DEBUG("Synchronizing with master before Sequoia request invocation")
             .With("UserDirectoryPerRequestSync", config->EnableUserDirectoryPerRequestSync)
-            .With("GroundUpdateQueuesSync", config->EnableGroundUpdateQueuesSync);
+            .With("GroundUpdateQueuesSync", config->EnableGroundUpdateQueuesSync)
+            .With("HasSequoiaFallbackRequests", hasSequoiaFallbackRequests);
 
         std::vector<TFuture<void>> futures;
         if (config->EnableUserDirectoryPerRequestSync) {
             futures.push_back(userDirectorySynchronizer->NextSync(true));
         }
-        if (config->EnableGroundUpdateQueuesSync &&
-            (Owner_->GetDynamicConfig()->SyncGroundUpdateQueueOnEveryRequest || hasSequoiaFallbackRequests))
-        {
+        // TODO(aleksandra-zh): rename to ForceSync.
+        if (config->EnableGroundUpdateQueuesSync || hasSequoiaFallbackRequests) {
             futures.push_back(DoSyncWithGroundUpdateQueues());
         }
 

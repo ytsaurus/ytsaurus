@@ -13,7 +13,6 @@
 
 #include <library/cpp/yt/compact_containers/compact_vector.h>
 
-
 namespace NYT::NObjectServer {
 
 ////////////////////////////////////////////////////////////////////////////////

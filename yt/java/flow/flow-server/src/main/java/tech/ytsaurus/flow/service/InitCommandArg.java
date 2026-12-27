@@ -8,6 +8,9 @@ import com.google.protobuf.ByteString;
 import org.jspecify.annotations.Nullable;
 import tech.ytsaurus.core.GUID;
 import tech.ytsaurus.flow.internal.resource.CompanionResourceInstanceReference;
+import tech.ytsaurus.flow.resource.FlowResource;
+import tech.ytsaurus.flow.resource.ResourceContext;
+import tech.ytsaurus.flow.resource.ResourceRevision;
 import tech.ytsaurus.flow.utils.YsonUtils;
 import tech.ytsaurus.ysontree.YTree;
 import tech.ytsaurus.ysontree.YTreeNode;
@@ -22,8 +25,34 @@ record InitCommandArg(
         long incarnationGeneration,
         long configurationGeneration,
         List<CompanionResourceInstanceReference> dependencies,
-        @Nullable YTreeNode resourceRevision
+        @Nullable ResourceRevision targetRevision,
+        byte[] serializedRevision
 ) {
+
+    InitCommandArg(
+            YTreeNode spec, YTreeNode dynamicSpec, GUID incarnationId, long incarnationGeneration,
+            long configurationGeneration, List<CompanionResourceInstanceReference> dependencies,
+            @Nullable YTreeNode resourceRevision
+    ) {
+        this(spec, dynamicSpec, incarnationId, incarnationGeneration, configurationGeneration, dependencies,
+                parseRevision(resourceRevision),
+                // Conflict checks cover the entire revision, including fields not exposed to hooks.
+                resourceRevision == null ? new byte[0] : ResourceCommandYson.serializeRevision(resourceRevision));
+    }
+
+    private static @Nullable ResourceRevision parseRevision(@Nullable YTreeNode revision) {
+        if (revision == null || revision.isEntityNode()) {
+            return null;
+        }
+        var fields = revision.asMap();
+        var id = fields.get("revision_id");
+        if (id != null && (!id.isIntegerNode() || (!id.integerNode().isSigned() && id.longValue() < 0))) {
+            throw new IllegalArgumentException("Resource revision_id must fit in a signed 64-bit integer");
+        }
+        var spec = fields.get("spec");
+        return new ResourceRevision(id == null ? 0 : id.longValue(),
+                spec == null ? null : ByteString.copyFrom(ResourceCommandYson.serializeRevision(spec)));
+    }
 
     /**
      * Parses the YSON map argument of an init command.
@@ -55,7 +84,7 @@ record InitCommandArg(
                 GUID.valueOf(incarnationIdNode.stringValue()),
                 // The generations default to zero rather than being required, matching the wire
                 // contract's defaults on the sending side.
-                YsonUtils.toLongOrDefault(parsed.get("incarnation_generation"), 0),
+                incarnationGeneration(parsed),
                 YsonUtils.toLongOrDefault(parsed.get("configuration_generation"), 0),
                 List.copyOf(dependencies),
                 parsed.get("resource_revision")
@@ -66,19 +95,31 @@ record InitCommandArg(
         if (argument == null || argument.isEmpty()) {
             throw new IllegalArgumentException("Resource command argument is required");
         }
-        YTreeNode parsed = YsonUtils.yTreeFromProto(argument);
+        YTreeNode parsed = ResourceCommandYson.parse(argument);
         if (!parsed.isMapNode()) {
             throw new IllegalArgumentException("Resource command argument must be a YSON map");
         }
         return parsed;
     }
 
-    static GUID parseUnload(@Nullable ByteString argument) {
-        YTreeNode id = parseArgument(argument).asMap().get("incarnation_id");
+    private static long incarnationGeneration(Map<String, YTreeNode> parsed) {
+        var generation = parsed.get("incarnation_generation");
+        if (generation == null) {
+            return 0;
+        }
+        if (!generation.isIntegerNode() || (generation.integerNode().isSigned() && generation.longValue() < 0)) {
+            throw new IllegalArgumentException("Incarnation generation must fit in an unsigned 64-bit integer");
+        }
+        return generation.longValue();
+    }
+
+    static ResourceProtocol.Incarnation parseUnload(@Nullable ByteString argument) {
+        var parsed = parseArgument(argument).asMap();
+        YTreeNode id = parsed.get("incarnation_id");
         if (id == null) {
             throw new IllegalArgumentException("Unload argument does not carry an incarnation id");
         }
-        return GUID.valueOf(id.stringValue());
+        return new ResourceProtocol.Incarnation(GUID.valueOf(id.stringValue()), incarnationGeneration(parsed));
     }
 
     private static YTreeNode required(Map<String, YTreeNode> parsed, String key) {
@@ -129,11 +170,11 @@ record InitCommandArg(
         return parameters(spec);
     }
 
-    /**
-     * The {@code parameters} map of the dynamic spec; an empty map node when it carries none.
-     */
-    YTreeNode dynamicSpecParameters() {
-        return parameters(dynamicSpec);
+    ResourceContext resourceContext(
+            String resourceId, YTreeNode staticParameters, Map<String, FlowResource> dependencies
+    ) {
+        return new ResourceContext(resourceId, staticParameters, parameters(dynamicSpec), dependencies,
+                incarnationId, incarnationGeneration, targetRevision);
     }
 
     private static YTreeNode parameters(YTreeNode spec) {
@@ -153,7 +194,7 @@ record InitCommandArg(
         return new AppliedSpecs(
                 YsonUtils.serializeYTree(spec),
                 YsonUtils.serializeYTree(dynamicSpec),
-                resourceRevision != null ? YsonUtils.serializeYTree(resourceRevision) : new byte[0]
+                serializedRevision
         );
     }
 }

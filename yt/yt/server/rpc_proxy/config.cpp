@@ -2,6 +2,8 @@
 
 #include <yt/yt/server/lib/cypress_registrar/config.h>
 
+#include <yt/yt/ytlib/hive/config.h>
+
 #include <yt/yt/ytlib/misc/memory_usage_tracker.h>
 
 #include <yt/yt/library/signature/components/config.h>
@@ -190,6 +192,9 @@ void TProxyDynamicConfig::Register(TRegistrar registrar)
     registrar.Parameter("access_checker", &TThis::AccessChecker)
         .DefaultNew();
 
+    registrar.Parameter("access_logger", &TThis::AccessLogger)
+        .DefaultNew();
+
     registrar.Parameter("bus_server", &TThis::BusServer)
         .DefaultNew();
 
@@ -198,6 +203,9 @@ void TProxyDynamicConfig::Register(TRegistrar registrar)
 
     registrar.Parameter("cluster_connection", &TThis::ClusterConnection)
         .DefaultNew();
+
+    registrar.Parameter("remote_cluster_connection_patches", &TThis::RemoteClusterConnectionPatches)
+        .Default();
 
     registrar.Parameter("memory_limits", &TThis::MemoryLimits)
         .DefaultNew();
@@ -225,6 +233,9 @@ void TProxyDynamicConfig::Register(TRegistrar registrar)
         .DefaultNew();
 
     registrar.Parameter("auth", &TThis::Auth)
+        .DefaultNew();
+
+    registrar.Parameter("solomon_exporter", &TThis::SolomonExporter)
         .DefaultNew();
 }
 

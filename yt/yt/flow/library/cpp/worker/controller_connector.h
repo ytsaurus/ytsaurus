@@ -2,6 +2,8 @@
 
 #include "public.h"
 
+#include <yt/yt/flow/library/cpp/status_profiler/public.h>
+
 #include <yt/yt/core/rpc/public.h>
 
 #include <yt/yt/core/ytree/public.h>
@@ -19,7 +21,7 @@ namespace NYT::NFlow::NWorker {
 struct IControllerConnector
     : public TRefCounted
 {
-    virtual void Initialize() = 0;
+    virtual void Initialize(IJobTrackerPtr jobTracker) = 0;
 
     /*!
      *  \note Thread affinity: any
@@ -34,9 +36,7 @@ struct IControllerConnector
      */
     virtual void Disconnect(const TError& error) = 0;
 
-    //! Returns the RPC channel to the current controller leader, or null if
-    //! the connector is currently disconnected. Reconnects (incl. on failover)
-    //! transparently update the returned channel on subsequent calls.
+    //! Returns a shared channel that follows the current controller leader.
     /*!
      *  \note Thread affinity: any
      */
@@ -67,8 +67,8 @@ IControllerConnectorPtr CreateControllerConnector(
     IInvokerPtr controlInvoker,
     NRpc::IChannelFactoryPtr channelFactory,
     IMessageDistributorPtr messageDistributor,
+    IMessageServicePtr messageService,
     IJobDirectoryPtr jobDirectory,
-    IJobTrackerPtr jobTracker,
     TStreamSpecStoragePtr streamSpecStorage,
     bool ignoreSingletonsDynamicConfig,
     IStatusProfilerPtr rootStatusProfiler,

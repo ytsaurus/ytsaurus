@@ -36,8 +36,9 @@ public:
     TDomesticMedium* AsDomestic();
     const TDomesticMedium* AsDomestic() const;
 
-    virtual void Save(NCellMaster::TSaveContext& context) const;
-    virtual void Load(NCellMaster::TLoadContext& context);
+private:
+    PHOENIX_DECLARE_VIRTUAL_TYPE(TMedium, 0x7c3a5f12);
+    PHOENIX_DECLARE_YSON_DUMPABLE_POLYMORPHIC_MIXIN(TMedium);
 };
 
 DEFINE_MASTER_OBJECT_TYPE(TMedium)

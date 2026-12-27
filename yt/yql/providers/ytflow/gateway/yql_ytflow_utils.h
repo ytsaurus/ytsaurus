@@ -8,9 +8,15 @@
 #include <yql/essentials/core/yql_type_annotation.h>
 
 #include <yt/yt/client/ypath/rich.h>
+#include <yt/yt/core/actions/bind.h>
+#include <yt/yt/core/actions/cancelable_context.h>
+#include <yt/yt/core/actions/future.h>
 #include <yt/yt/core/ytree/public.h>
 
 #include <util/generic/string.h>
+#include <util/generic/vector.h>
+
+#include <utility>
 
 namespace NYql {
 
@@ -28,6 +34,30 @@ class TConfigClusters;
 
 namespace NYql::NYtflow::NPrivate {
 
+// Resolves a database prefix and a topic path in the <account>/<path> format.
+std::pair<TString, TString> GetLogbrokerRuntimePaths(
+    const TString& database,
+    const TString& topicPath);
+
+void ThrowIfCanceled(const NYT::TCancelableContextPtr& context);
+
+// Check cancellation when the callback is executed, not when it is wrapped.
+template <class TResult, class... TArgs>
+auto WrapCancelableAction(
+    NYT::TCancelableContextPtr context,
+    NYT::TCallback<TResult(TArgs...)> action);
+
+template <class TResult>
+TResult InvokeCancelableAction(
+    NYT::TCancelableContextPtr context,
+    NYT::TCallback<TResult()> action);
+
+// On failure, cancel the context and drain all inputs before returning the error.
+// Cancellation is requested through the context; the returned future is uncancelable.
+NYT::TFuture<void> AwaitCompletion(
+    TVector<NYT::TFuture<void>> futures,
+    NYT::TCancelableContextPtr context);
+
 void VisitExprCurrentEpoch(
     const TExprNode::TPtr& root, const TExprVisitPtrFunc& func);
 
@@ -40,6 +70,10 @@ NYT::NYPath::TRichYPath CanonizeYtRichPath(
     const TYtflowSettings& config);
 
 TString GetCanonicalPipelinePath(const TYtflowSettings& config);
+
+TString ResolveLogbrokerConsumerPath(
+    const TYtflowSettings& config,
+    TString path);
 
 NYT::NYPath::TRichYPath MakeYtProducerRichPath(
     TString path,
@@ -67,7 +101,9 @@ TString MakeOperationTitle(const TYqlOperationOptions& operationOptions);
 NYT::TNode MakeOperationDescription(
     const TYqlOperationOptions& operationOptions,
     const TYtflowSettings& config,
-    const TConfigClusters& configClusters);
+    const TConfigClusters& configClusters,
+    TMaybe<TString> pipelinePath = {},
+    bool isResultRun = false);
 
 bool DoesOperationDescriptionMatchPipeline(
     const NYT::NYTree::IMapNodePtr& description,
@@ -75,3 +111,7 @@ bool DoesOperationDescriptionMatchPipeline(
     const TConfigClusters& configClusters);
 
 } // namespace NYql::NYtflow::NPrivate
+
+#define YQL_YTFLOW_UTILS_INL_H_
+#include "yql_ytflow_utils-inl.h"
+#undef YQL_YTFLOW_UTILS_INL_H_

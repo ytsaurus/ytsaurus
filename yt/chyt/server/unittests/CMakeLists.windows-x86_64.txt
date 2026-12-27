@@ -18,7 +18,7 @@ add_executable(unittester-clickhouse-server)
 target_link_libraries(unittester-clickhouse-server PUBLIC
   contrib-libs-cxxsupp
   yutil
-  build-cow-on
+  build-cow-off
   library-cpp-cpuid_check
   cpp-testing-gtest
   cpp-testing-gtest_main

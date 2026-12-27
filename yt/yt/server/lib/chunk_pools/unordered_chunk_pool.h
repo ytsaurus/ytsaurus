@@ -1,5 +1,6 @@
 #pragma once
 
+#include "chunk_pool.h"
 #include "input_stream.h"
 #include "private.h"
 
@@ -29,7 +30,18 @@ struct TUnorderedChunkPoolOptions
     bool BuildFirstJobOnFinishedInput = false;
 };
 
-IPersistentChunkPoolPtr CreateUnorderedChunkPool(
+////////////////////////////////////////////////////////////////////////////////
+
+struct IUnorderedChunkPool
+    : public IPersistentChunkPool
+    , public IChunkPoolWithRemainingInputAccess
+{ };
+
+DEFINE_REFCOUNTED_TYPE(IUnorderedChunkPool)
+
+////////////////////////////////////////////////////////////////////////////////
+
+IUnorderedChunkPoolPtr CreateUnorderedChunkPool(
     const TUnorderedChunkPoolOptions& options,
     TInputStreamDirectory dataSourceDirectory);
 

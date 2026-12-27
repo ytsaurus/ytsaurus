@@ -193,7 +193,8 @@ TNodeId CopySubtree(
     const TCopyOptions& options,
     const THashMap<TNodeId, TYPath>& subtreeLinks,
     const TProgenitorTransactionCache& progenitorTransactionCache,
-    const ISequoiaTransactionPtr& transaction)
+    const ISequoiaTransactionPtr& transaction,
+    std::vector<TNodeId>* clonedNodeIds)
 {
     // Node must be placed ahead of its children.
     YT_ASSERT(IsSortedBy(sourceNodes, [] (const auto& node) {
@@ -201,6 +202,16 @@ TNodeId CopySubtree(
     }));
     YT_VERIFY(!sourceNodes.empty());
     YT_VERIFY(sourceNodes.front().Path == sourceRootPath);
+
+    if (clonedNodeIds) {
+        clonedNodeIds->reserve(sourceNodes.size());
+    }
+
+    // The live source may change before prepare, so count children in the selected subtree.
+    THashMap<TAbsolutePathBuf, int> childCountBySourcePath;
+    for (int index = 1; index < std::ssize(sourceNodes); ++index) {
+        ++childCountBySourcePath[sourceNodes[index].Path.GetDirPath()];
+    }
 
     THashMap<TAbsolutePath, TNodeId> createdNodePathToId;
     createdNodePathToId.reserve(sourceNodes.size());
@@ -242,12 +253,17 @@ TNodeId CopySubtree(
             sourceRecord,
             destinationPath,
             destinationParentId,
+            GetOrDefault(childCountBySourcePath, sourceNode.Path),
             cypressTransactionId,
             options,
             attributeCalculator.GetParentInheritedAttributes().Get(),
             progenitorTransactionCache,
             transaction);
         createdNodePathToId.emplace(destinationPath, clonedNodeId);
+
+        if (clonedNodeIds) {
+            clonedNodeIds->push_back(clonedNodeId);
+        }
 
         AttachChild(
             {destinationParentId, cypressTransactionId},

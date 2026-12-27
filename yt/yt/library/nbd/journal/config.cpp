@@ -6,6 +6,10 @@
 
 #include <yt/yt/client/journal_client/helpers.h>
 
+#include <yt/yt/library/erasure/impl/codec.h>
+
+#include <yt/yt/core/concurrency/config.h>
+
 #include <yt/yt/core/ytree/yson_struct.h>
 
 #include <util/generic/bitops.h>
@@ -45,6 +49,8 @@ void TJournalBlockDeviceOptions::Register(TRegistrar registrar)
 
 void TJournalBlockStoreConfig::Register(TRegistrar registrar)
 {
+    registrar.Parameter("erasure_codec", &TThis::ErasureCodec)
+        .Default(NErasure::ECodec::None);
     registrar.Parameter("replication_factor", &TThis::ReplicationFactor)
         .Default(3)
         .GreaterThan(0);
@@ -98,10 +104,19 @@ void TJournalBlockStoreConfig::Register(TRegistrar registrar)
         .Default();
 
     registrar.Postprocessor([] (TThis* config) {
-        NJournalClient::ValidateReplicatedJournalAttributes(
-            config->ReplicationFactor,
-            config->ReadQuorum,
-            config->WriteQuorum);
+        if (config->ErasureCodec == NErasure::ECodec::None) {
+            NJournalClient::ValidateReplicatedJournalAttributes(
+                config->ReplicationFactor,
+                config->ReadQuorum,
+                config->WriteQuorum);
+        } else {
+            NJournalClient::ValidateErasureJournalAttributes(
+                config->ErasureCodec,
+                NErasure::GetCodecOrThrow(config->ErasureCodec)->GetParams(),
+                config->ReplicationFactor,
+                config->ReadQuorum,
+                config->WriteQuorum);
+        }
     });
 }
 
@@ -114,9 +129,13 @@ void TJournalBlockFlusherConfig::Register(TRegistrar registrar)
     registrar.Parameter("dirty_block_pool_capacity", &TThis::DirtyBlockPoolCapacity)
         .Default(128_MB)
         .GreaterThan(0);
+    registrar.Parameter("max_in_flight_bytes", &TThis::MaxInFlightBytes)
+        .Default(256_MB)
+        .GreaterThanOrEqual(MaxNbdBlockSize);
     registrar.Parameter("dirty_fraction_threshold", &TThis::DirtyFractionThreshold)
         .Default(0.5)
-        .InRange(0.0, 1.0);
+        .GreaterThanOrEqual(0.0)
+        .LessThan(1.0);
 }
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -151,9 +170,19 @@ void TJournalBlockDeviceDynamicConfig::Register(TRegistrar registrar)
     registrar.Parameter("thread_pool_size", &TThis::ThreadPoolSize)
         .Default()
         .InRange(1, 16);
+    registrar.Parameter("read_bandwidth_throttler", &TThis::ReadBandwidthThrottler)
+        .Default();
+    registrar.Parameter("read_rps_throttler", &TThis::ReadRpsThrottler)
+        .Default();
+    registrar.Parameter("write_bandwidth_throttler", &TThis::WriteBandwidthThrottler)
+        .Default();
+    registrar.Parameter("write_rps_throttler", &TThis::WriteRpsThrottler)
+        .Default();
     registrar.Parameter("block_cache", &TThis::BlockCache)
         .Default();
 
+    registrar.Parameter("erasure_codec", &TThis::ErasureCodec)
+        .Default();
     registrar.Parameter("replication_factor", &TThis::ReplicationFactor)
         .Default()
         .GreaterThan(0);
@@ -185,7 +214,8 @@ void TJournalBlockDeviceDynamicConfig::Register(TRegistrar registrar)
         .GreaterThan(0);
     registrar.Parameter("dirty_fraction_threshold", &TThis::DirtyFractionThreshold)
         .Default()
-        .InRange(0.0, 1.0);
+        .GreaterThanOrEqual(0.0)
+        .LessThan(1.0);
 }
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -206,12 +236,17 @@ void TJournalBlockDeviceConfig::ApplyDynamicInplace(const TJournalBlockDeviceDyn
     }
 
     UpdateYsonStructField(ThreadPoolSize, dynamicConfig->ThreadPoolSize);
+    UpdateYsonStructField(ReadBandwidthThrottler, dynamicConfig->ReadBandwidthThrottler);
+    UpdateYsonStructField(ReadRpsThrottler, dynamicConfig->ReadRpsThrottler);
+    UpdateYsonStructField(WriteBandwidthThrottler, dynamicConfig->WriteBandwidthThrottler);
+    UpdateYsonStructField(WriteRpsThrottler, dynamicConfig->WriteRpsThrottler);
     if (const auto& blockCache = dynamicConfig->BlockCache) {
         UpdateYsonStructField(BlockCache->Capacity, blockCache->Capacity);
         UpdateYsonStructField(BlockCache->YoungerSizeFraction, blockCache->YoungerSizeFraction);
         UpdateYsonStructField(BlockCache->RejectOversizedItems, blockCache->RejectOversizedItems);
     }
 
+    UpdateYsonStructField(BlockStore->ErasureCodec, dynamicConfig->ErasureCodec);
     UpdateYsonStructField(BlockStore->ReplicationFactor, dynamicConfig->ReplicationFactor);
     UpdateYsonStructField(BlockStore->ReadQuorum, dynamicConfig->ReadQuorum);
     UpdateYsonStructField(BlockStore->WriteQuorum, dynamicConfig->WriteQuorum);
@@ -238,6 +273,14 @@ void TJournalBlockDeviceConfig::Register(TRegistrar registrar)
     registrar.Parameter("thread_pool_size", &TThis::ThreadPoolSize)
         .Default(2)
         .GreaterThan(0);
+    registrar.Parameter("read_bandwidth_throttler", &TThis::ReadBandwidthThrottler)
+        .DefaultNew();
+    registrar.Parameter("read_rps_throttler", &TThis::ReadRpsThrottler)
+        .DefaultNew();
+    registrar.Parameter("write_bandwidth_throttler", &TThis::WriteBandwidthThrottler)
+        .DefaultNew();
+    registrar.Parameter("write_rps_throttler", &TThis::WriteRpsThrottler)
+        .DefaultNew();
     registrar.Parameter("block_cache", &TThis::BlockCache)
         .DefaultNew();
     registrar.Parameter("block_store", &TThis::BlockStore)

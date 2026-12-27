@@ -6,6 +6,8 @@
 
 #include <yt/yt/server/master/cell_master/serialize.h>
 
+#include <yt/yt/core/ytree/serialize.h>
+
 namespace NYT::NObjectServer {
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -133,6 +135,14 @@ void TObjectPartCoWPtr<TObjectPart>::ResetToDefaultConstructed()
     ObjectPart_ = new TObjectPart();
     ObjectPart_->Ref();
     YT_ASSERT(ObjectPart_->GetRefCount() == 1);
+}
+
+template <CCoWObject TObjectPart>
+void Serialize(const TObjectPartCoWPtr<TObjectPart>& ptr, NYson::IYsonConsumer* consumer)
+{
+    using NYTree::Serialize;
+
+    Serialize(ptr.Get(), consumer);
 }
 
 ////////////////////////////////////////////////////////////////////////////////

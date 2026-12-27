@@ -22,7 +22,7 @@ set_property(TARGET yt-flow-library-cpp-common-benchmarks PROPERTY OUTPUT_NAME
 target_link_libraries(yt-flow-library-cpp-common-benchmarks PUBLIC
   contrib-libs-cxxsupp
   yutil
-  build-cow-on
+  build-cow-off
   library-cpp-cpuid_check
   cpp-testing-gbenchmark
   library-cpp-common

@@ -18,7 +18,7 @@ add_executable(unittester-library-heavy-hitters)
 target_link_libraries(unittester-library-heavy-hitters PUBLIC
   contrib-libs-cxxsupp
   yutil
-  build-cow-on
+  build-cow-off
   library-cpp-cpuid_check
   cpp-testing-gtest
   cpp-testing-gtest_main

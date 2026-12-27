@@ -1,6 +1,12 @@
+#include <yt/yt/flow/library/cpp/common/controller/channel_provider.h>
+
+#include <yt/yt/flow/library/cpp/client/public.h>
+
 #include <yt/yt/flow/library/cpp/computation/computation_base.h>
 #include <yt/yt/flow/library/cpp/computation/swift_map_computation.h>
 #include <yt/yt/flow/library/cpp/computation/transform_computation.h>
+
+#include <yt/yt/flow/library/cpp/distributed_throttler/factory.h>
 
 #include <yt/yt/flow/library/cpp/common/external_state_manager.h>
 #include <yt/yt/flow/library/cpp/common/partition_buffer_state.h>
@@ -10,7 +16,7 @@
 #include <yt/yt/flow/library/cpp/common/stream_spec_storage.h>
 
 #include <yt/yt/flow/library/cpp/misc/load_throughput_throttler.h>
-#include <yt/yt/flow/library/cpp/misc/status_profiler.h>
+#include <yt/yt/flow/library/cpp/status_profiler/status_profiler.h>
 
 #include <yt/yt/client/api/rowset.h>
 
@@ -121,7 +127,7 @@ public:
         ++GetActiveKeyCountProbe().load()->CommitCount;
     }
 
-    TSystemTimestamp GetInputStabilizedEventTimestamp() const override
+    TSystemTimestamp GetInputOrderingKey() const override
     {
         return ZeroSystemTimestamp;
     }
@@ -167,6 +173,8 @@ class TKeyCountBatchComputation
     : public TUniversalComputationBase
 {
 public:
+    static constexpr auto InputAcknowledgementPolicy = EInputAcknowledgementPolicy::PersistAfterEpoch;
+
     using TUniversalComputationBase::TUniversalComputationBase;
 
 private:
@@ -180,7 +188,7 @@ private:
         auto* probe = GetActiveKeyCountProbe().load();
         auto iteration = StartRunIteration(context);
         if (probe->Blocked) {
-            const auto limits = CheckOutputLimits(GetDynamicSpec(), GetDynamicPartitionSpec());
+            const auto limits = CheckOutputLimits(GetDynamicSpec());
             EXPECT_TRUE(limits.BlockedByController);
             EXPECT_TRUE(limits.AllowedInputStreams.empty());
             THROW_ERROR_EXCEPTION("Output is blocked");
@@ -306,7 +314,8 @@ public:
         ON_CALL(*timestampProvider, GenerateTimestamps(_, _))
             .WillByDefault([this, nextTimestamp] (auto, auto) {
                 if (Probe.FailTimestampAfterInput && Probe.InputBatchIndex > 0) {
-                    return MakeFuture<TTimestamp>(TError("Timestamp failed after input"));
+                    return MakeFuture<TTimestamp>(TError("Timestamp failed after input")
+                            .With(FlowNonRetriableAttribute, true));
                 }
                 return MakeFuture(TTimestamp((*nextTimestamp)++));
             });
@@ -340,6 +349,7 @@ public:
         auto clientsCache = New<NiceMock<NClient::NHedging::TMockClientsCache>>();
         ON_CALL(*clientsCache, GetClient(_)).WillByDefault(Return(client));
         auto context = New<TComputationContext>();
+
         Spec->Parameters = ConvertTo<IMapNodePtr>(Partitioning);
         context->ComputationSpec = Spec;
         context->ClientsCache = clientsCache;
@@ -355,6 +365,10 @@ public:
         context->Job->PartitionId = context->Partition->PartitionId;
         context->Job->LeaseId = TLeaseId(TGuid::Create());
         context->SerializedInvoker = queue->GetInvoker();
+        context->ThrottlerFactory = NDistributedThrottler::CreateWorkerThrottlerFactory(
+            {},
+            NRpc::CreateRoamingChannel(New<TControllerChannelProvider>()))
+            ->CreateFactory("test", CreateSyncStatusProfiler(), {}, {});
         context->PoolInvoker = queue->GetInvoker();
         context->Logger = NLogging::TLogger("KeyCountComputationTest");
         context->StatusProfiler = CreateSyncStatusProfiler();
@@ -371,9 +385,6 @@ public:
             }),
             New<TTableSchema>(),
             /*converterCache*/ nullptr);
-        context->DistributedThrottlerControllerChannelProvider = [] {
-            return NRpc::IChannelPtr{};
-        };
         YT_VERIFY(!GetActiveKeyCountProbe().exchange(&Probe));
         auto resetProbe = Finally([] {
             GetActiveKeyCountProbe().store(nullptr);
@@ -457,9 +468,7 @@ TEST(TKeyCountComputationTest, OutputBlockedJobDoesNotObserveQueuedInput)
     harness.Spec->OutputStreamIds.insert(OutputStreamId);
     harness.Spec->StreamsDependency[OutputStreamId] = {InputStreamId};
     harness.Probe.Blocked = true;
-    harness.Dynamic->DynamicPartitionSpec->ComputationPartitionSpec->AddChild(
-        "blocked_output_streams",
-        ConvertToNode(std::vector{OutputStreamId}));
+    harness.Dynamic->DynamicPartitionSpec->BlockedOutputStreams.insert(OutputStreamId);
     const auto error = harness.Run();
     EXPECT_THAT(ToString(error), HasSubstr("Output is blocked"));
     EXPECT_TRUE(harness.Probe.ObservedKeys.empty());

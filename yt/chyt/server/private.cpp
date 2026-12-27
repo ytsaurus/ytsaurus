@@ -28,7 +28,8 @@ const std::string TableSchemaIdAttribute("schema_id");
 
 const std::string ParamTransactionId("_yt_transaction_id");
 
-const TString LowCardinalityTag("$low_cardinality");
+const std::string LowCardinalityTag("$low_cardinality");
+const std::string TzAsTupleTag("$tz_as_tuple");
 
 ////////////////////////////////////////////////////////////////////////////////
 

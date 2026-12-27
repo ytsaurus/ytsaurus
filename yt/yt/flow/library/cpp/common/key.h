@@ -19,8 +19,25 @@ namespace NYT::NFlow {
 template <class... Ts>
 TKey MakeKey(Ts&&... values);
 
+TKey MakeUniversalPartitionKey(const TStreamId& streamId, const TKey& sourceKey);
+std::pair<TStreamId, TKey> SplitUniversalPartitionKey(const TKey& partitionKey);
+
+////////////////////////////////////////////////////////////////////////////////
+
 TKey MinKey();
 TKey MaxKey();
+
+////////////////////////////////////////////////////////////////////////////////
+
+struct TListStateKeysResult
+{
+    std::vector<TKey> Keys;
+    //! Pass this offset to List to continue after the last raw row of a full page.
+    std::optional<TKey> OffsetExclusive;
+    //! Last computation key of a full page, even if the time filter skipped that row.
+    //! The source offset may include extra columns that distinguish rows with the same key.
+    std::optional<TKey> LastScannedKey;
+};
 
 ////////////////////////////////////////////////////////////////////////////////
 
@@ -136,7 +153,8 @@ namespace NYT::NYTree {
 ////////////////////////////////////////////////////////////////////////////////
 
 template <>
-struct TAssociativeContainerKeyHelper<NFlow::TKey>
+struct TAssociativeContainerKeyTraits<NFlow::TKey>
+    : public TDefaultAssociativeContainerKeyTraits<NFlow::TKey>
 {
     static std::string Serialize(const NFlow::TKey& key);
     static NFlow::TKey Deserialize(TStringBuf key);

@@ -4,11 +4,19 @@
 #include "shuffle_controller.h"
 
 #include <yt/yt/ytlib/api/native/client.h>
+#include <yt/yt/ytlib/api/native/connection.h>
+
+#include <yt/yt/ytlib/cell_master_client/cell_directory.h>
+#include <yt/yt/ytlib/cell_master_client/cell_directory_synchronizer.h>
+
+#include <yt/yt/ytlib/shuffle_client/config.h>
 
 #include <yt/yt/client/api/transaction.h>
 #include <yt/yt/client/api/transaction_client.h>
 
 #include <yt/yt/core/concurrency/action_queue.h>
+
+#include <yt/yt/library/numeric/algorithm_helpers.h>
 
 namespace NYT::NShuffleServer {
 
@@ -54,7 +62,17 @@ public:
         options.ParentId = parentTransactionId;
         options.PingAncestors = false;
 
-        return Client_->StartTransaction(ETransactionType::Master, options)
+        auto cellDirectorySyncFuture = usePushBasedShuffle
+            ? Client_
+                ->GetNativeConnection()
+                ->GetMasterCellDirectorySynchronizer()
+                ->RecentSync()
+                .ToUncancelable()
+            : OKFuture;
+        return cellDirectorySyncFuture
+            .Apply(BIND([client = Client_, options] {
+                return client->StartTransaction(ETransactionType::Master, options);
+            }))
             .AsUnique()
             .Apply(BIND(
                 &TShuffleManager::DoStartShuffle,
@@ -106,6 +124,22 @@ private:
         return it->second;
     }
 
+    TNonEmpty<TCellTagList> PickChunkHostCellTags(int cellCount) const
+    {
+        auto cellTags = Client_
+            ->GetNativeConnection()
+            ->GetMasterCellDirectory()
+            ->GetMasterCellTagsWithRole(NCellMasterClient::EMasterCellRole::ChunkHost);
+        THROW_ERROR_EXCEPTION_IF(
+            cellTags.empty(),
+            "No master cells with chunk host role found");
+
+        cellCount = std::min<int>(cellCount, std::ssize(cellTags));
+        PartialShuffle(cellTags.begin(), cellTags.begin() + cellCount, cellTags.end());
+        cellTags.resize(cellCount);
+        return TNonEmpty(std::move(cellTags));
+    }
+
     TTransactionId DoStartShuffle(
         int partitionCount,
         bool usePushBasedShuffle,
@@ -135,11 +169,13 @@ private:
             .Via(SerializedInvoker_));
 
         if (usePushBasedShuffle) {
+            auto cellTags = PickChunkHostCellTags(pushConfig->MasterCellCount);
             ShuffleControllers_[transactionId] = CreatePushBasedShuffleController(
                 partitionCount,
                 Invoker_,
                 Client_,
                 std::move(transaction),
+                std::move(cellTags),
                 std::move(account),
                 std::move(medium),
                 replicationFactor,

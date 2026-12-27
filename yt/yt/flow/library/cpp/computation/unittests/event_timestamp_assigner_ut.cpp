@@ -21,6 +21,7 @@ TEST(TEventTimestampAssignerTest, Basic)
         [
             {name = "seconds"; type = "uint64"; required = %false;};
             {name = "milliseconds"; type = "uint64"; required = %false;};
+            {name = "microseconds"; type = "uint64"; required = %false;};
             {name = "iso8601"; type = "string"; required = %false;};
         ]
     )""")));
@@ -28,6 +29,7 @@ TEST(TEventTimestampAssignerTest, Basic)
     TMessageBuilder builder("stream", schema);
     builder.Payload().Set(41u, "seconds");
     builder.Payload().Set(42000u, "milliseconds");
+    builder.Payload().Set(43'999'999u, "microseconds");
     builder.Payload().Set("1970-01-01T00:00:45Z", "iso8601");
     const TMessage baseMessage = builder.Finish();
 
@@ -45,6 +47,14 @@ TEST(TEventTimestampAssignerTest, Basic)
             ConvertTo<TEventTimestampAssignerSpecPtr>(TYsonString(TStringBuf("{column=milliseconds; format=milli_seconds}"))))
             ->Assign(message);
         EXPECT_EQ(message.EventTimestamp.Underlying(), 42u);
+    }
+
+    {
+        auto message = baseMessage;
+        CreateEventTimestampAssigner(
+            ConvertTo<TEventTimestampAssignerSpecPtr>(TYsonString(TStringBuf("{column=microseconds; format=microseconds}"))))
+            ->Assign(message);
+        EXPECT_EQ(message.EventTimestamp.Underlying(), 43u);
     }
 
     {

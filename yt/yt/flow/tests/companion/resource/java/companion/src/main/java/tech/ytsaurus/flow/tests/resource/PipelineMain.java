@@ -20,6 +20,7 @@ public class PipelineMain {
                 .setProcessFunction(new GreetingMapper())
                 .build());
         // These are implementation type names, not the resource ids from the pipeline spec.
+        context.registerResourceClass("GreetingValueResource", GreetingValueResource::new);
         context.registerResourceClass("GreetingDependencyResource", GreetingDependencyResource::new);
         context.registerResourceClass("GreetingResource", GreetingResource::new);
         log.info("Registered the mapper computation and the greeting resources");

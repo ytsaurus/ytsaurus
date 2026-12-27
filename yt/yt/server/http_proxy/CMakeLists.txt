@@ -72,6 +72,7 @@ target_sources(yt-server-http_proxy PRIVATE
   ${PROJECT_SOURCE_DIR}/yt/yt/server/http_proxy/framing.cpp
   ${PROJECT_SOURCE_DIR}/yt/yt/server/http_proxy/helpers.cpp
   ${PROJECT_SOURCE_DIR}/yt/yt/server/http_proxy/http_authenticator.cpp
+  ${PROJECT_SOURCE_DIR}/yt/yt/server/http_proxy/persistent_state.cpp
   ${PROJECT_SOURCE_DIR}/yt/yt/server/http_proxy/private.cpp
   ${PROJECT_SOURCE_DIR}/yt/yt/server/http_proxy/profilers.cpp
   ${PROJECT_SOURCE_DIR}/yt/yt/server/http_proxy/profiling.cpp

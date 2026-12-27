@@ -18,6 +18,11 @@
 #include <yt/yt/core/yson/writer.h>
 #include <yt/yt/core/yson/token_writer.h>
 
+#include <AggregateFunctions/AggregateFunctionAvg.h>
+#include <AggregateFunctions/AggregateFunctionFactory.h>
+#include <AggregateFunctions/AggregateFunctionSum.h>
+
+#include <Columns/ColumnAggregateFunction.h>
 #include <Columns/ColumnArray.h>
 #include <Columns/ColumnDecimal.h>
 #include <Columns/ColumnLowCardinality.h>
@@ -28,25 +33,33 @@
 #include <Columns/ColumnTuple.h>
 #include <Columns/ColumnVector.h>
 #include <Columns/IColumn.h>
+
+#include <Common/Arena.h>
 #include <Common/IntervalKind.h>
+
 #include <Core/Types.h>
-#include <DataTypes/DataTypeNumberBase.h>
+
+#include <DataTypes/DataTypeAggregateFunction.h>
 #include <DataTypes/DataTypeArray.h>
 #include <DataTypes/DataTypeDate.h>
 #include <DataTypes/DataTypeDate32.h>
-#include <DataTypes/DataTypeInterval.h>
 #include <DataTypes/DataTypeDateTime.h>
+#include <DataTypes/DataTypeInterval.h>
+#include <DataTypes/DataTypeLowCardinality.h>
 #include <DataTypes/DataTypeMap.h>
 #include <DataTypes/DataTypeNothing.h>
 #include <DataTypes/DataTypeNullable.h>
+#include <DataTypes/DataTypeNumberBase.h>
 #include <DataTypes/DataTypesDecimal.h>
 #include <DataTypes/DataTypesNumber.h>
 #include <DataTypes/DataTypeString.h>
 #include <DataTypes/DataTypeTuple.h>
-#include <DataTypes/DataTypeLowCardinality.h>
 #include <DataTypes/IDataType.h>
 
 #include <library/cpp/iterator/functools.h>
+
+#include <memory>
+#include <optional>
 
 namespace NYT::NClickHouseServer {
 
@@ -236,6 +249,20 @@ public:
                     TYsonExtractingConverterBase::ConsumeYtColumn(column, filterHint);
                 }
                 return;
+            case ESimpleLogicalValueType::Uuid:
+                if (!column.Values) {
+                    ConsumeNulls(column.ValueCount);
+                    return;
+                }
+                VisitNullableStringLikeYTColumnValues(column, filterHint, [this] (std::optional<TStringBuf> value) {
+                    if (value) {
+                        YsonWriter_.OnStringScalar(*value);
+                    } else {
+                        YsonWriter_.OnEntity();
+                    }
+                    PushValueFromWriter();
+                });
+                return;
             case ESimpleLogicalValueType::String:
             case ESimpleLogicalValueType::Utf8:
             case ESimpleLogicalValueType::Json:
@@ -304,79 +331,434 @@ private:
 
 ////////////////////////////////////////////////////////////////////////////////
 
-template <ESimpleLogicalValueType LogicalType, class TColumn>
-class TSimpleValueConverter
+template <class TColumn>
+class TScalarColumnDestination
+{
+public:
+    static constexpr bool IsAggregateState = false;
+
+    explicit TScalarColumnDestination(DB::DataTypePtr dataType)
+        : DataType_(std::move(dataType))
+    { }
+
+    void InitColumn()
+    {
+        Column_ = DataType_->createColumn();
+        UpdateValueColumn();
+    }
+
+    template <class TValue>
+    void AppendValue(TValue value)
+    {
+        ValueColumn_->insertValue(value);
+    }
+
+    void AppendString(TStringBuf value)
+    {
+        ValueColumn_->insertData(value.data(), value.size());
+    }
+
+    void AppendDefault()
+    {
+        ValueColumn_->insertDefault();
+    }
+
+    void AppendDefaults(int count)
+    {
+        Column_->insertManyDefaults(count);
+    }
+
+    void ReplaceColumn(DB::MutableColumnPtr column)
+    {
+        ReplaceColumnTypeChecked(Column_, std::move(column));
+        UpdateValueColumn();
+    }
+
+    DB::ColumnPtr FlushColumn()
+    {
+        ValueColumn_ = nullptr;
+        return std::move(Column_);
+    }
+
+    DB::DataTypePtr GetDataType() const
+    {
+        return DataType_;
+    }
+
+private:
+    const DB::DataTypePtr DataType_;
+
+    DB::MutableColumnPtr Column_;
+    TColumn* ValueColumn_ = nullptr;
+
+    void UpdateValueColumn()
+    {
+        ValueColumn_ = static_cast<TColumn*>(Column_.get());
+    }
+};
+
+////////////////////////////////////////////////////////////////////////////////
+
+using TAggregateStateDataTypePtr = std::shared_ptr<const DB::DataTypeAggregateFunction>;
+
+class TAggregateStateDestinationBase
+{
+public:
+    static constexpr bool IsAggregateState = true;
+
+    explicit TAggregateStateDestinationBase(TAggregateStateDataTypePtr dataType)
+        : DataType_(std::move(dataType))
+        , Function_(DataType_->getFunction())
+    { }
+
+    void InitColumn()
+    {
+        Column_ = DB::ColumnAggregateFunction::create(Function_, DataType_->getVersion());
+    }
+
+    void AppendDefault()
+    {
+        Column_->insertDefault();
+    }
+
+    void AppendDefaults(int count)
+    {
+        Column_->insertManyDefaults(count);
+    }
+
+    void Reserve(i64 count)
+    {
+        Column_->getData().reserve(Column_->size() + count);
+    }
+
+    DB::ColumnPtr FlushColumn()
+    {
+        return std::move(Column_);
+    }
+
+    DB::DataTypePtr GetDataType() const
+    {
+        return DataType_;
+    }
+
+protected:
+    const TAggregateStateDataTypePtr DataType_;
+    const DB::AggregateFunctionPtr Function_;
+
+    DB::ColumnAggregateFunction::MutablePtr Column_;
+};
+
+template <class TColumn>
+class TAggregateStateDestination
+    : public TAggregateStateDestinationBase
+{
+public:
+    explicit TAggregateStateDestination(TAggregateStateDataTypePtr dataType)
+        : TAggregateStateDestinationBase(std::move(dataType))
+        , Add_(Function_->getAddressOfAddFunction())
+    { }
+
+    void InitColumn()
+    {
+        TAggregateStateDestinationBase::InitColumn();
+        if constexpr (!std::is_same_v<TColumn, DB::ColumnNothing>) {
+            ArgumentColumn_ = DataType_->getArgumentsDataTypes().front()->createColumn();
+            ValueColumn_ = static_cast<TColumn*>(ArgumentColumn_.get());
+            if constexpr (!std::is_same_v<TColumn, DB::ColumnString>) {
+                ValueColumn_->insertDefault();
+            }
+        }
+    }
+
+    template <class TValue>
+    void AppendValue(TValue value)
+    {
+        ValueColumn_->getData()[0] = static_cast<typename TColumn::ValueType>(value);
+        AppendState();
+    }
+
+    void AppendString(TStringBuf value)
+    {
+        ValueColumn_->insertData(value.data(), value.size());
+        AppendState();
+        ValueColumn_->popBack(/*n*/ 1);
+    }
+
+private:
+    const DB::IAggregateFunction::AddFunc Add_;
+
+    DB::MutableColumnPtr ArgumentColumn_;
+    TColumn* ValueColumn_ = nullptr;
+
+    void AppendState()
+    {
+        Column_->insertDefault();
+        const DB::IColumn* arguments[] = {ValueColumn_};
+        Add_(Function_.get(), Column_->getData().back(), arguments, /*row_num*/ 0, &Column_->createOrGetArena());
+    }
+};
+
+////////////////////////////////////////////////////////////////////////////////
+
+template <class TState>
+class TDirectAggregateStateDestination
+    : public TAggregateStateDestinationBase
+{
+public:
+    using TAggregateStateDestinationBase::TAggregateStateDestinationBase;
+
+    void InitColumn()
+    {
+        TAggregateStateDestinationBase::InitColumn();
+        Arena_ = &Column_->createOrGetArena();
+        RemainingSlots_ = 0;
+    }
+
+    void Reserve(i64 count)
+    {
+        TAggregateStateDestinationBase::Reserve(count);
+        if (count > 0) {
+            NextSlot_ = Arena_->alignedAlloc(sizeof(TState) * count, alignof(TState));
+            RemainingSlots_ = count;
+        }
+    }
+
+    void AppendState(TState state)
+    {
+        static_assert(std::is_trivially_copyable_v<TState>);
+        TState* storage;
+        if (RemainingSlots_ > 0) {
+            storage = reinterpret_cast<TState*>(NextSlot_);
+            NextSlot_ += sizeof(TState);
+            --RemainingSlots_;
+        } else {
+            storage = Arena_->alloc<TState>();
+        }
+        // The converter factory verifies the concrete ClickHouse function before we construct its state.
+        auto* place = std::construct_at(storage, state);
+        Column_->getData().push_back(reinterpret_cast<DB::AggregateDataPtr>(place));
+    }
+
+    void AppendDefault()
+    {
+        AppendState({});
+    }
+
+    void AppendDefaults(int count)
+    {
+        for (int index = 0; index < count; ++index) {
+            AppendDefault();
+        }
+    }
+
+private:
+    DB::Arena* Arena_ = nullptr;
+    char* NextSlot_ = nullptr;
+    i64 RemainingSlots_ = 0;
+};
+
+template <class TValue>
+class TSumStateDestination
+    : public TDirectAggregateStateDestination<DB::AggregateFunctionSumData<TValue>>
+{
+public:
+    using TDirectAggregateStateDestination<DB::AggregateFunctionSumData<TValue>>::TDirectAggregateStateDestination;
+
+    void AppendValue(TValue value)
+    {
+        this->AppendState({.sum = value});
+    }
+};
+
+template <class TValue>
+class TAvgStateConverter
     : public IConverter
 {
 public:
-    TSimpleValueConverter(TComplexTypeFieldDescriptor descriptor, DB::DataTypePtr dataType)
-        : Descriptor_(std::move(descriptor))
-        , DataType_(std::move(dataType))
+    explicit TAvgStateConverter(TAggregateStateDataTypePtr dataType)
+        : Destination_(std::move(dataType))
     { }
 
     void InitColumn() override
     {
-        Column_ = DataType_->createColumn();
-        Data_ = static_cast<TColumn*>(Column_.get());
+        Destination_.InitColumn();
+    }
+
+    void ConsumeNulls(int count) override
+    {
+        Destination_.AppendDefaults(count);
+    }
+
+    void ConsumeYson(TYsonPullParserCursor* cursor) override
+    {
+        if (cursor->GetCurrent().GetType() == EYsonItemType::EntityValue) {
+            Destination_.AppendDefault();
+            cursor->Next();
+            return;
+        }
+
+        EnsureYsonToken("average aggregate state", *cursor, EYsonItemType::BeginList);
+        cursor->Next();
+        auto sum = [&] () -> TValue {
+            if constexpr (std::is_same_v<TValue, DB::Int64>) {
+                EnsureYsonToken("average aggregate state sum", *cursor, EYsonItemType::Int64Value);
+                return cursor->GetCurrent().UncheckedAsInt64();
+            } else if constexpr (std::is_same_v<TValue, DB::UInt64>) {
+                EnsureYsonToken("average aggregate state sum", *cursor, EYsonItemType::Uint64Value);
+                return cursor->GetCurrent().UncheckedAsUint64();
+            } else {
+                EnsureYsonToken("average aggregate state sum", *cursor, EYsonItemType::DoubleValue);
+                return cursor->GetCurrent().UncheckedAsDouble();
+            }
+        }();
+        cursor->Next();
+        EnsureYsonToken("average aggregate state count", *cursor, EYsonItemType::Int64Value);
+        auto count = cursor->GetCurrent().UncheckedAsInt64();
+        cursor->Next();
+        EnsureYsonToken("average aggregate state", *cursor, EYsonItemType::EndList);
+        cursor->Next();
+
+        AppendState(sum, count);
+    }
+
+    void ConsumeUnversionedValues(TUnversionedValueRange values) override
+    {
+        Destination_.Reserve(std::ssize(values));
+        for (const auto& value : values) {
+            if (value.Type == EValueType::Null) {
+                Destination_.AppendDefault();
+            } else {
+                YT_VERIFY(value.Type == EValueType::Composite || value.Type == EValueType::Any);
+                ConsumeSerializedState(TStringBuf(value.Data.String, value.Length));
+            }
+        }
+    }
+
+    void ConsumeYtColumn(const IUnversionedColumnarRowBatch::TColumn& column, TRange<DB::UInt8> filterHint) override
+    {
+        Destination_.Reserve(column.ValueCount);
+        if (!column.Values) {
+            Destination_.AppendDefaults(column.ValueCount);
+            return;
+        }
+
+        VisitNullableStringLikeYTColumnValues(column, filterHint, [&] (std::optional<TStringBuf> value) {
+            if (value) {
+                ConsumeSerializedState(*value);
+            } else {
+                Destination_.AppendDefault();
+            }
+        });
+    }
+
+    DB::ColumnPtr FlushColumn() override
+    {
+        return Destination_.FlushColumn();
+    }
+
+    DB::DataTypePtr GetDataType() const override
+    {
+        return Destination_.GetDataType();
+    }
+
+private:
+    TDirectAggregateStateDestination<DB::AvgFraction<TValue, DB::UInt64>> Destination_;
+
+    void AppendState(TValue sum, i64 count)
+    {
+        if (count < 0) {
+            THROW_ERROR_EXCEPTION("Average aggregate state count %v is negative", count);
+        }
+        Destination_.AppendState({.numerator = sum, .denominator = static_cast<ui64>(count)});
+    }
+
+    void ConsumeSerializedState(TStringBuf value)
+    {
+        TMemoryInput input(value);
+        TYsonPullParser parser(&input, EYsonType::Node);
+        if (parser.ParseOptionalBeginList()) {
+            TValue sum;
+            if constexpr (std::is_same_v<TValue, DB::Int64>) {
+                sum = parser.ParseInt64();
+            } else if constexpr (std::is_same_v<TValue, DB::UInt64>) {
+                sum = parser.ParseUint64();
+            } else {
+                sum = parser.ParseDouble();
+            }
+            auto count = parser.ParseInt64();
+            parser.ParseEndList();
+            AppendState(sum, count);
+        } else {
+            Destination_.AppendDefault();
+        }
+        YT_VERIFY(parser.Next().IsEndOfStream());
+    }
+};
+
+////////////////////////////////////////////////////////////////////////////////
+
+template <ESimpleLogicalValueType LogicalType, class TDestination>
+class TSimpleValueConverter
+    : public IConverter
+{
+public:
+    explicit TSimpleValueConverter(TDestination destination)
+        : Destination_(std::move(destination))
+    { }
+
+    void InitColumn() override
+    {
+        Destination_.InitColumn();
     }
 
     void ConsumeYson(TYsonPullParserCursor* cursor) override
     {
         auto ysonItem = cursor->GetCurrent();
 
-        if constexpr (
-            LogicalType == ESimpleLogicalValueType::Int8 ||
-            LogicalType == ESimpleLogicalValueType::Int16 ||
-            LogicalType == ESimpleLogicalValueType::Int32 ||
-            LogicalType == ESimpleLogicalValueType::Int64 ||
-            LogicalType == ESimpleLogicalValueType::Interval ||
-            LogicalType == ESimpleLogicalValueType::Interval64 ||
-            LogicalType == ESimpleLogicalValueType::Date32)
-        {
-            Data_->insertValue(ysonItem.UncheckedAsInt64());
-        } else if constexpr (
-            LogicalType == ESimpleLogicalValueType::Timestamp)
-        {
+        if constexpr (TDestination::IsAggregateState) {
+            if (ysonItem.GetType() == EYsonItemType::EntityValue) {
+                Destination_.AppendDefault();
+                cursor->Next();
+                return;
+            }
+            if constexpr (LogicalType == ESimpleLogicalValueType::Void) {
+                YT_VERIFY(ysonItem.GetType() == EYsonItemType::BeginList);
+                cursor->Next();
+                YT_VERIFY(cursor->GetCurrent().GetType() == EYsonItemType::EntityValue);
+                cursor->Next();
+                YT_VERIFY(cursor->GetCurrent().GetType() == EYsonItemType::EndList);
+                Destination_.AppendDefault();
+                cursor->Next();
+                return;
+            }
+
+            if constexpr (IsSignedIntegerType) {
+                EnsureYsonToken("numeric aggregate state", *cursor, EYsonItemType::Int64Value);
+            } else if constexpr (IsUnsignedIntegerType) {
+                EnsureYsonToken("numeric aggregate state", *cursor, EYsonItemType::Uint64Value);
+            } else if constexpr (IsFloatingPointType) {
+                EnsureYsonToken("numeric aggregate state", *cursor, EYsonItemType::DoubleValue);
+            }
+        }
+
+        if constexpr (IsSignedIntegerType) {
+            Destination_.AppendValue(ysonItem.UncheckedAsInt64());
+        } else if constexpr (LogicalType == ESimpleLogicalValueType::Timestamp) {
             ui64 ytValue = ysonItem.UncheckedAsUint64();
-            Data_->insertValue(static_cast<i64>(ytValue));
-        } else if constexpr (
-            LogicalType == ESimpleLogicalValueType::Datetime64 ||
-            LogicalType == ESimpleLogicalValueType::Timestamp64)
-        {
-            Data_->insertValue(ysonItem.UncheckedAsInt64());
-        } else if constexpr (
-            LogicalType == ESimpleLogicalValueType::Uint8 ||
-            LogicalType == ESimpleLogicalValueType::Uint16 ||
-            LogicalType == ESimpleLogicalValueType::Uint32 ||
-            LogicalType == ESimpleLogicalValueType::Uint64 ||
-            LogicalType == ESimpleLogicalValueType::Date ||
-            LogicalType == ESimpleLogicalValueType::Datetime)
-        {
-            Data_->insertValue(ysonItem.UncheckedAsUint64());
-        } else if constexpr (
-            LogicalType == ESimpleLogicalValueType::Float ||
-            LogicalType == ESimpleLogicalValueType::Double)
-        {
-            Data_->insertValue(ysonItem.UncheckedAsDouble());
+            Destination_.AppendValue(static_cast<i64>(ytValue));
+        } else if constexpr (IsUnsignedIntegerType) {
+            Destination_.AppendValue(ysonItem.UncheckedAsUint64());
+        } else if constexpr (IsFloatingPointType) {
+            Destination_.AppendValue(ysonItem.UncheckedAsDouble());
         } else if constexpr (LogicalType == ESimpleLogicalValueType::Boolean) {
-            Data_->insertValue(ysonItem.UncheckedAsBoolean());
-        } else if constexpr (
-            LogicalType == ESimpleLogicalValueType::String ||
-            LogicalType == ESimpleLogicalValueType::Utf8 ||
-            LogicalType == ESimpleLogicalValueType::Json)
-        {
-            auto data = ysonItem.UncheckedAsString();
-            Data_->insertData(data.data(), data.size());
+            Destination_.AppendValue(ysonItem.UncheckedAsBoolean());
+        } else if constexpr (IsStringType) {
+            Destination_.AppendString(ysonItem.UncheckedAsString());
         } else if constexpr (LogicalType == ESimpleLogicalValueType::Void) {
             YT_VERIFY(ysonItem.GetType() == EYsonItemType::EntityValue);
-            Data_->insertDefault();
-        } else if constexpr (LogicalType == ESimpleLogicalValueType::TzDate ||
-            LogicalType == ESimpleLogicalValueType::TzDatetime ||
-            LogicalType == ESimpleLogicalValueType::TzTimestamp ||
-            LogicalType == ESimpleLogicalValueType::TzDate32 ||
-            LogicalType == ESimpleLogicalValueType::TzDatetime64 ||
-            LogicalType == ESimpleLogicalValueType::TzTimestamp64) {
-            Data_->insertValue(GetTimestampFromTzString<LogicalType>(ysonItem.UncheckedAsString()));
+            Destination_.AppendDefault();
+        } else if constexpr (IsTzType(LogicalType)) {
+            Destination_.AppendValue(GetTimestampFromTzString<LogicalType>(ysonItem.UncheckedAsString()));
         } else {
             YT_ABORT();
         }
@@ -385,62 +767,36 @@ public:
 
     void ConsumeUnversionedValues(TUnversionedValueRange values) override
     {
+        if constexpr (TDestination::IsAggregateState) {
+            Destination_.Reserve(std::ssize(values));
+        }
+
+        if constexpr (LogicalType == ESimpleLogicalValueType::Void) {
+            Destination_.AppendDefaults(std::ssize(values));
+            return;
+        }
+
         for (const auto& value : values) {
             if (value.Type == EValueType::Null) {
-                ConsumeNulls(1);
+                Destination_.AppendDefault();
             } else {
-                constexpr auto physicalType = GetPhysicalType(LogicalType);
-                YT_VERIFY(value.Type == physicalType);
+                YT_VERIFY(value.Type == GetPhysicalType(LogicalType));
 
-                if constexpr (
-                    LogicalType == ESimpleLogicalValueType::Int8 ||
-                    LogicalType == ESimpleLogicalValueType::Int16 ||
-                    LogicalType == ESimpleLogicalValueType::Int32 ||
-                    LogicalType == ESimpleLogicalValueType::Int64 ||
-                    LogicalType == ESimpleLogicalValueType::Interval ||
-                    LogicalType == ESimpleLogicalValueType::Interval64 ||
-                    LogicalType == ESimpleLogicalValueType::Date32)
-                {
-                    Data_->insertValue(value.Data.Int64);
+                if constexpr (IsSignedIntegerType) {
+                    Destination_.AppendValue(value.Data.Int64);
                 } else if constexpr (LogicalType == ESimpleLogicalValueType::Timestamp) {
                     ui64 ytValue = value.Data.Uint64;
-                    Data_->insertValue(static_cast<i64>(ytValue));
-                } else if constexpr (
-                    LogicalType == ESimpleLogicalValueType::Datetime64 ||
-                    LogicalType == ESimpleLogicalValueType::Timestamp64)
-                {
-                    Data_->insertValue(value.Data.Int64);
-                } else if constexpr (
-                    LogicalType == ESimpleLogicalValueType::Uint8 ||
-                    LogicalType == ESimpleLogicalValueType::Uint16 ||
-                    LogicalType == ESimpleLogicalValueType::Uint32 ||
-                    LogicalType == ESimpleLogicalValueType::Uint64 ||
-                    LogicalType == ESimpleLogicalValueType::Date ||
-                    LogicalType == ESimpleLogicalValueType::Datetime)
-                {
-                    Data_->insertValue(value.Data.Uint64);
-                } else if constexpr (
-                    LogicalType == ESimpleLogicalValueType::Float ||
-                    LogicalType == ESimpleLogicalValueType::Double)
-                {
-                    Data_->insertValue(value.Data.Double);
+                    Destination_.AppendValue(static_cast<i64>(ytValue));
+                } else if constexpr (IsUnsignedIntegerType) {
+                    Destination_.AppendValue(value.Data.Uint64);
+                } else if constexpr (IsFloatingPointType) {
+                    Destination_.AppendValue(value.Data.Double);
                 } else if constexpr (LogicalType == ESimpleLogicalValueType::Boolean) {
-                    Data_->insertValue(value.Data.Boolean);
-                } else if constexpr (
-                    LogicalType == ESimpleLogicalValueType::String ||
-                    LogicalType == ESimpleLogicalValueType::Utf8 ||
-                    LogicalType == ESimpleLogicalValueType::Json)
-                {
-                    Data_->insertData(value.Data.String, value.Length);
-                } else if constexpr (LogicalType == ESimpleLogicalValueType::Void) {
-                    Data_->insertDefault();
-                } else if constexpr (LogicalType == ESimpleLogicalValueType::TzDate ||
-                    LogicalType == ESimpleLogicalValueType::TzDatetime ||
-                    LogicalType == ESimpleLogicalValueType::TzTimestamp ||
-                    LogicalType == ESimpleLogicalValueType::TzDate32 ||
-                    LogicalType == ESimpleLogicalValueType::TzDatetime64 ||
-                    LogicalType == ESimpleLogicalValueType::TzTimestamp64) {
-                    Data_->insertValue(GetTimestampFromTzString<LogicalType>(std::string_view(value.Data.String, value.Length)));
+                    Destination_.AppendValue(value.Data.Boolean);
+                } else if constexpr (IsStringType) {
+                    Destination_.AppendString(TStringBuf(value.Data.String, value.Length));
+                } else if constexpr (IsTzType(LogicalType)) {
+                    Destination_.AppendValue(GetTimestampFromTzString<LogicalType>(std::string_view(value.Data.String, value.Length)));
                 } else {
                     YT_ABORT();
                 }
@@ -450,47 +806,22 @@ public:
 
     void ConsumeYtColumn(const IUnversionedColumnarRowBatch::TColumn& column, TRange<DB::UInt8> filterHint) override
     {
-        if constexpr (
-            LogicalType == ESimpleLogicalValueType::Int8 ||
-            LogicalType == ESimpleLogicalValueType::Int16 ||
-            LogicalType == ESimpleLogicalValueType::Int32 ||
-            LogicalType == ESimpleLogicalValueType::Int64 ||
-            LogicalType == ESimpleLogicalValueType::Interval ||
-            LogicalType == ESimpleLogicalValueType::Interval64 ||
-            LogicalType == ESimpleLogicalValueType::Uint8 ||
-            LogicalType == ESimpleLogicalValueType::Uint16 ||
-            LogicalType == ESimpleLogicalValueType::Uint32 ||
-            LogicalType == ESimpleLogicalValueType::Uint64 ||
-            LogicalType == ESimpleLogicalValueType::Date ||
-            LogicalType == ESimpleLogicalValueType::Date32 ||
-            LogicalType == ESimpleLogicalValueType::Datetime ||
-            LogicalType == ESimpleLogicalValueType::Datetime64 ||
-            LogicalType == ESimpleLogicalValueType::Timestamp ||
-            LogicalType == ESimpleLogicalValueType::Timestamp64)
-        {
-            ReplaceColumnTypeChecked(Column_, ConvertIntegerYTColumnToCHColumn(column, LogicalType));
+        if constexpr (TDestination::IsAggregateState) {
+            ConsumeYtColumnIntoStates(column, filterHint);
+        } else if constexpr (IsSignedIntegerType || IsUnsignedIntegerType) {
+            Destination_.ReplaceColumn(ConvertIntegerYTColumnToCHColumn(column, LogicalType));
         } else if constexpr (LogicalType == ESimpleLogicalValueType::Float) {
-            ReplaceColumnTypeChecked(Column_, ConvertFloatYTColumnToCHColumn(column));
+            Destination_.ReplaceColumn(ConvertFloatYTColumnToCHColumn(column));
         } else if constexpr (LogicalType == ESimpleLogicalValueType::Double) {
-            ReplaceColumnTypeChecked(Column_, ConvertDoubleYTColumnToCHColumn(column));
+            Destination_.ReplaceColumn(ConvertDoubleYTColumnToCHColumn(column));
         } else if constexpr (LogicalType == ESimpleLogicalValueType::Boolean) {
-            ReplaceColumnTypeChecked(Column_, ConvertBooleanYTColumnToCHColumn(column));
-        } else if constexpr (
-            LogicalType == ESimpleLogicalValueType::String ||
-            LogicalType == ESimpleLogicalValueType::Utf8 ||
-            LogicalType == ESimpleLogicalValueType::Json)
-        {
-            ReplaceColumnTypeChecked<DB::MutableColumnPtr>(Column_, ConvertStringLikeYTColumnToCHColumn(column, filterHint));
+            Destination_.ReplaceColumn(ConvertBooleanYTColumnToCHColumn(column));
+        } else if constexpr (IsStringType) {
+            Destination_.ReplaceColumn(ConvertStringLikeYTColumnToCHColumn(column, filterHint));
         } else if constexpr (LogicalType == ESimpleLogicalValueType::Void) {
             // AssumeNothingColumn()->insertDefault(column);
-        } else if constexpr (LogicalType == ESimpleLogicalValueType::TzDate ||
-            LogicalType == ESimpleLogicalValueType::TzDatetime ||
-            LogicalType == ESimpleLogicalValueType::TzTimestamp ||
-            LogicalType == ESimpleLogicalValueType::TzDate32 ||
-            LogicalType == ESimpleLogicalValueType::TzDatetime64 ||
-            LogicalType == ESimpleLogicalValueType::TzTimestamp64)
-        {
-            ReplaceColumnTypeChecked(Column_, ConvertTzYTColumnToCHColumn(column, filterHint, LogicalType));
+        } else if constexpr (IsTzType(LogicalType)) {
+            Destination_.ReplaceColumn(ConvertTzYTColumnToCHPlainColumn(column, filterHint, LogicalType));
         } else {
             YT_ABORT();
         }
@@ -498,31 +829,93 @@ public:
 
     void ConsumeNulls(int count) override
     {
-        // If somebody called ConsumeNulls() here, we are probably inside Nullable
-        // column, so the exact value here does not matter.
-        Column_->insertManyDefaults(count);
+        Destination_.AppendDefaults(count);
     }
 
     DB::ColumnPtr FlushColumn() override
     {
-        return std::move(Column_);
+        return Destination_.FlushColumn();
     }
 
     DB::DataTypePtr GetDataType() const override
     {
-        return DataType_;
+        return Destination_.GetDataType();
     }
 
 private:
-    TComplexTypeFieldDescriptor Descriptor_;
-    DB::DataTypePtr DataType_;
-    DB::IColumn::MutablePtr Column_;
-    TColumn* Data_;
+    static constexpr bool IsSignedIntegerType =
+        LogicalType == ESimpleLogicalValueType::Int8 ||
+        LogicalType == ESimpleLogicalValueType::Int16 ||
+        LogicalType == ESimpleLogicalValueType::Int32 ||
+        LogicalType == ESimpleLogicalValueType::Int64 ||
+        LogicalType == ESimpleLogicalValueType::Date32 ||
+        LogicalType == ESimpleLogicalValueType::Datetime64 ||
+        LogicalType == ESimpleLogicalValueType::Timestamp64 ||
+        LogicalType == ESimpleLogicalValueType::Interval ||
+        LogicalType == ESimpleLogicalValueType::Interval64;
 
-    void SetColumnChecked(DB::IColumn::MutablePtr column)
+    static constexpr bool IsUnsignedIntegerType =
+        LogicalType == ESimpleLogicalValueType::Uint8 ||
+        LogicalType == ESimpleLogicalValueType::Uint16 ||
+        LogicalType == ESimpleLogicalValueType::Uint32 ||
+        LogicalType == ESimpleLogicalValueType::Uint64 ||
+        LogicalType == ESimpleLogicalValueType::Date ||
+        LogicalType == ESimpleLogicalValueType::Datetime ||
+        LogicalType == ESimpleLogicalValueType::Timestamp;
+
+    static constexpr bool IsFloatingPointType =
+        LogicalType == ESimpleLogicalValueType::Float ||
+        LogicalType == ESimpleLogicalValueType::Double;
+
+    static constexpr bool IsStringType =
+        LogicalType == ESimpleLogicalValueType::String ||
+        LogicalType == ESimpleLogicalValueType::Utf8 ||
+        LogicalType == ESimpleLogicalValueType::Json;
+
+    TDestination Destination_;
+
+    void ConsumeYtColumnIntoStates(const IUnversionedColumnarRowBatch::TColumn& column, TRange<DB::UInt8> filterHint)
     {
-        YT_VERIFY(Column_->structureEquals(*column));
-        Column_.swap(column);
+        if (column.ValueCount == 0) {
+            return;
+        }
+        Destination_.Reserve(column.ValueCount);
+
+        if (!column.Values) {
+            Destination_.AppendDefaults(column.ValueCount);
+            return;
+        }
+
+        if constexpr (LogicalType == ESimpleLogicalValueType::Void) {
+            Destination_.AppendDefaults(column.ValueCount);
+        } else {
+            auto consumeValue = [this] (auto value) {
+                if (!value) {
+                    Destination_.AppendDefault();
+                } else if constexpr (IsTzType(LogicalType)) {
+                    Destination_.AppendValue(GetTimestampFromTzString<LogicalType>(*value));
+                } else if constexpr (IsStringType) {
+                    Destination_.AppendString(*value);
+                } else if constexpr (IsSignedIntegerType || LogicalType == ESimpleLogicalValueType::Timestamp) {
+                    Destination_.AppendValue(static_cast<i64>(*value));
+                } else {
+                    Destination_.AppendValue(*value);
+                }
+            };
+
+            if constexpr (IsStringType || IsTzType(LogicalType)) {
+                VisitNullableStringLikeYTColumnValues(column, filterHint, consumeValue);
+            } else if constexpr (IsSignedIntegerType || IsUnsignedIntegerType) {
+                VisitNullableIntegerYTColumnValues(column, filterHint, consumeValue);
+            } else if constexpr (LogicalType == ESimpleLogicalValueType::Boolean) {
+                VisitNullableBooleanYTColumnValues(column, filterHint, consumeValue);
+            } else if constexpr (LogicalType == ESimpleLogicalValueType::Float) {
+                VisitNullableFloatYTColumnValues(column, filterHint, consumeValue);
+            } else {
+                static_assert(LogicalType == ESimpleLogicalValueType::Double);
+                VisitNullableDoubleYTColumnValues(column, filterHint, consumeValue);
+            }
+        }
     }
 };
 
@@ -891,6 +1284,140 @@ public:
 
 private:
     std::vector<IConverterPtr> ItemConverters_;
+};
+
+////////////////////////////////////////////////////////////////////////////////
+
+template <ESimpleLogicalValueType LogicalType, class TColumn, bool isNullable = false>
+class TTzColumnToTupleConverter
+    : public TYsonExtractingConverterBase
+{
+public:
+    explicit TTzColumnToTupleConverter(DB::DataTypePtr dataType)
+        : ValueDataType_{std::move(dataType)}
+        , TzDataType_{std::make_shared<DB::DataTypeUInt16>()}
+    { }
+
+    void InitColumn() override
+    {
+        ValueColumn_ = ValueDataType_->createColumn();
+        ValueData_ = static_cast<TColumn*>(ValueColumn_.get());
+        TzColumn_ = TzDataType_->createColumn();
+        TzData_ = static_cast<DB::ColumnVector<DB::UInt16>*>(TzColumn_.get());
+        if constexpr (isNullable) {
+            NullColumn_ = DB::ColumnVector<DB::UInt8>::create();
+        }
+    }
+
+    void ConsumeYson(TYsonPullParserCursor* cursor) override
+    {
+        if constexpr (isNullable) {
+            if (cursor->GetCurrent().GetType() == EYsonItemType::EntityValue) {
+                ConsumeNulls(1);
+                cursor->Next();
+                return;
+            } else {
+                NullColumn_->insertValue(0);
+            }
+        }
+
+        auto ysonItem = cursor->GetCurrent();
+        auto tzValueString = ysonItem.UncheckedAsString();
+
+        auto tzValue = NTzTypes::ParseTzValue<TTzIntegerType<LogicalType>>(tzValueString);
+        ValueData_->insertValue(std::get<0>(tzValue));
+        TzData_->insertValue(std::get<1>(tzValue));
+
+        cursor->Next();
+    }
+
+    void ConsumeUnversionedValues(TUnversionedValueRange values) override
+    {
+        constexpr auto physicalType = GetPhysicalType(LogicalType);
+
+        for (const auto& value : values) {
+            auto insertValue = [&] {
+                YT_VERIFY(value.Type == physicalType);
+
+                auto tzValue = NTzTypes::ParseTzValue<TTzIntegerType<LogicalType>>(std::string_view(value.Data.String, value.Length));
+                ValueData_->insertValue(std::get<0>(tzValue));
+                TzData_->insertValue(std::get<1>(tzValue));
+            };
+
+            if constexpr (isNullable) {
+                if (value.Type == EValueType::Null) {
+                    // TODO(ivanzhukov): Batch consecutive nulls into one ConsumeNulls call.
+                    ConsumeNulls(1);
+                } else {
+                    NullColumn_->insertValue(0);
+                    insertValue();
+                }
+            } else {
+                insertValue();
+            }
+        }
+    }
+
+    void ConsumeYtColumn(const IUnversionedColumnarRowBatch::TColumn& column, TRange<DB::UInt8> filterHint) override
+    {
+        if constexpr (isNullable) {
+            auto bytemap = BuildNullBytemapForCHColumn(column);
+            ReplaceColumnTypeChecked(NullColumn_, std::move(bytemap));
+        }
+
+        auto [newValueColumn, newTzColumn] = ConvertTzYTColumnToCHTupleColumn(column, filterHint, LogicalType);
+        ReplaceColumnTypeChecked(ValueColumn_, std::move(newValueColumn));
+        ReplaceColumnTypeChecked(TzColumn_, std::move(newTzColumn));
+    }
+
+    void ConsumeNulls(int count) override
+    {
+        if (NullColumn_) {
+            NullColumn_->getData().resize_fill(NullColumn_->size() + count, 1);
+        }
+        // If somebody called ConsumeNulls() here, we are probably inside Nullable
+        // column, so the exact value here does not matter.
+        ValueColumn_->insertManyDefaults(count);
+        TzColumn_->insertManyDefaults(count);
+    }
+
+    DB::ColumnPtr FlushColumn() override
+    {
+        DB::Columns underlyingColumns;
+        if constexpr (isNullable) {
+            // Pass ownership to ColumnNullable and make sure it won't be COWed.
+            DB::ColumnVector<DB::UInt8>::Ptr nullColumn = std::move(NullColumn_);
+            underlyingColumns.emplace_back(DB::ColumnNullable::create(std::move(ValueColumn_), nullColumn));
+            underlyingColumns.emplace_back(DB::ColumnNullable::create(std::move(TzColumn_), nullColumn));
+        } else {
+            underlyingColumns.emplace_back(std::move(ValueColumn_));
+            underlyingColumns.emplace_back(std::move(TzColumn_));
+        }
+        return DB::ColumnTuple::create(std::move(underlyingColumns));
+    }
+
+    DB::DataTypePtr GetDataType() const override
+    {
+        std::vector<DB::DataTypePtr> dataTypes;
+        if constexpr (isNullable) {
+            dataTypes.emplace_back(DB::makeNullable(ValueDataType_));
+            dataTypes.emplace_back(DB::makeNullable(TzDataType_));
+        } else {
+            dataTypes.push_back(ValueDataType_);
+            dataTypes.push_back(TzDataType_);
+        }
+        std::vector<DB::String> names{"value", "tz"};
+        return std::make_shared<DB::DataTypeTuple>(dataTypes, names);
+    }
+
+private:
+    const DB::DataTypePtr ValueDataType_;
+    const DB::DataTypePtr TzDataType_;
+    DB::IColumn::MutablePtr ValueColumn_;
+    DB::IColumn::MutablePtr TzColumn_;
+    TColumn* ValueData_ = nullptr;
+    DB::ColumnVector<DB::UInt16>* TzData_ = nullptr;
+    DB::ColumnVector<DB::UInt8>::MutablePtr NullColumn_;
 };
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -1382,6 +1909,9 @@ private:
     TComplexTypeFieldDescriptor Descriptor_;
     TConversionSettingsPtr Settings_;
     bool IsReadConversions_;
+    //! Set while creating converters for a subtree tagged with TzAsTupleTag.
+    //! NB: Must be declared before RootConverter_ since it is used during its initialization.
+    bool TzAsTuple_ = false;
 
     IConverterPtr RootConverter_;
 
@@ -1395,16 +1925,93 @@ private:
         }
     }
 
-    IConverterPtr CreateSimpleLogicalTypeConverter(ESimpleLogicalValueType valueType, const TComplexTypeFieldDescriptor& descriptor)
+    TAggregateStateDataTypePtr CreateAggregateStateDataType(
+        EAggregateFunction aggregateFunction,
+        DB::DataTypePtr argumentType)
     {
-        IConverterPtr converter;
+        const char* functionName = nullptr;
+        switch (aggregateFunction) {
+            case EAggregateFunction::Min:
+                functionName = "min";
+                break;
+            case EAggregateFunction::Max:
+                functionName = "max";
+                break;
+            case EAggregateFunction::Sum:
+                functionName = "sum";
+                break;
+            case EAggregateFunction::Avg:
+                functionName = "avg";
+                break;
+        }
+        YT_VERIFY(functionName);
+
+        DB::DataTypes argumentTypes{std::move(argumentType)};
+        DB::AggregateFunctionProperties properties;
+        auto function = DB::AggregateFunctionFactory::instance().get(
+            functionName,
+            DB::NullsAction::EMPTY,
+            argumentTypes,
+            /*parameters*/ {},
+            properties);
+        return std::make_shared<DB::DataTypeAggregateFunction>(function, argumentTypes, /*parameters*/ DB::Array{});
+    }
+
+    template <class TCreateConverter>
+    IConverterPtr CreateTzLogicalTypeConverter(ESimpleLogicalValueType valueType, TCreateConverter&& createConverter)
+    {
         switch (valueType) {
-            #define CASE(caseValueType, TColumn, dataType)                                       \
-                case ESimpleLogicalValueType::caseValueType:                                                                        \
-                    converter = std::make_unique<TSimpleValueConverter<ESimpleLogicalValueType::caseValueType, TColumn>>( \
-                        descriptor,                                                                        \
-                        dataType);                                                                         \
-                    break;
+            #define CASE_TZ(caseValueType, TColumn, dataType) \
+                case ESimpleLogicalValueType::caseValueType: \
+                    return createConverter.template operator()<ESimpleLogicalValueType::caseValueType, TColumn>(dataType);
+
+            #define CASE_TZ_NUMERIC(caseValueType, CHType) CASE_TZ( \
+                caseValueType, \
+                DB::ColumnVector<TTzIntegerType<ESimpleLogicalValueType::caseValueType>>, \
+                std::make_shared<DB::DataType##CHType>())
+            #define CASE_TZ_DECIMAL(caseValueType, scale) CASE_TZ( \
+                caseValueType, \
+                DB::ColumnDecimal<DB::DateTime64>, \
+                std::make_shared<DB::DataTypeDateTime64>(scale))
+
+            CASE_TZ_NUMERIC(TzDate, Date)
+            CASE_TZ_NUMERIC(TzDatetime, DateTime)
+            CASE_TZ_DECIMAL(TzTimestamp, 6)
+            CASE_TZ_NUMERIC(TzDate32, Date32)
+            CASE_TZ_DECIMAL(TzDatetime64, 0)
+            CASE_TZ_DECIMAL(TzTimestamp64, 6)
+
+            #undef CASE_TZ
+            #undef CASE_TZ_NUMERIC
+            #undef CASE_TZ_DECIMAL
+
+            default:
+                YT_ABORT();
+        }
+    }
+
+    IConverterPtr CreateTzTupleConverter(ESimpleLogicalValueType valueType, bool isNullable)
+    {
+        return CreateTzLogicalTypeConverter(
+            valueType,
+            [&] <ESimpleLogicalValueType LogicalType, class TColumn> (DB::DataTypePtr dataType) -> IConverterPtr {
+                if (isNullable) {
+                    return std::make_unique<TTzColumnToTupleConverter<LogicalType, TColumn, true>>(std::move(dataType));
+                }
+                return std::make_unique<TTzColumnToTupleConverter<LogicalType, TColumn, false>>(std::move(dataType));
+            });
+    }
+
+    template <class TCreateConverter>
+    IConverterPtr CreateSimpleLogicalTypeConverter(
+        ESimpleLogicalValueType valueType,
+        const TComplexTypeFieldDescriptor& descriptor,
+        TCreateConverter createConverter)
+    {
+        switch (valueType) {
+            #define CASE(caseValueType, TColumn, dataType) \
+                case ESimpleLogicalValueType::caseValueType: \
+                    return createConverter.template operator()<ESimpleLogicalValueType::caseValueType, TColumn>(dataType);
 
             #define CASE_SIMPLE_NUMERIC(caseValueType, TCppType) CASE(caseValueType, DB::ColumnVector<TCppType>, std::make_shared<DB::DataTypeNumber<TCppType>>())
             #define CASE_NUMERIC(caseValueType, TCppType, dataType) CASE(caseValueType, DB::ColumnVector<TCppType>, dataType)
@@ -1433,50 +2040,31 @@ private:
             CASE(Timestamp64, DB::ColumnDecimal<DB::DateTime64>, std::make_shared<DB::DataTypeDateTime64>(6))
             CASE(String, DB::ColumnString, std::make_shared<DB::DataTypeString>())
             CASE(Utf8, DB::ColumnString,  std::make_shared<DB::DataTypeString>())
-            CASE(Void, DB::ColumnNothing,  std::make_shared<DB::DataTypeNothing>())
-
-            #define CASE_TZ(caseValueType, TColumn) CASE(caseValueType, TColumn, GetDataType##caseValueType())
-            #define CASE_TZ_NUMERIC(caseValueType) CASE_TZ(caseValueType, DB::ColumnVector<TTzIntegerType<ESimpleLogicalValueType::caseValueType>>)
-            #define CASE_TZ_DECIMAL(caseValueType) CASE_TZ(caseValueType, DB::ColumnDecimal<DB::DateTime64>)
-
-            CASE_TZ_NUMERIC(TzDate)
-            CASE_TZ_NUMERIC(TzDatetime)
-            CASE_TZ_DECIMAL(TzTimestamp)
-            CASE_TZ_NUMERIC(TzDate32)
-            CASE_TZ_DECIMAL(TzDatetime64)
-            CASE_TZ_DECIMAL(TzTimestamp64)
+            CASE(Timestamp, DB::ColumnDecimal<DB::DateTime64>, std::make_shared<DB::DataTypeDateTime64>(6))
 
             #undef CASE
             #undef CASE_SIMPLE_NUMERIC
             #undef CASE_NUMERIC
-            #undef CASE_TZ
-            #undef CASE_TZ_NUMERIC
-            #undef CASE_TZ_DECIMAL
 
-            case ESimpleLogicalValueType::Timestamp: {
-                DB::DataTypePtr dataType;
-                if (IsReadConversions_) {
-                    // YT Timestamp logical type as well as YT Timestamp64 must have decimal scale equal to 6
-                    dataType = std::make_shared<DB::DataTypeDateTime64>(6);
-                } else {
-                    dataType = GetDataTypeTimestamp();
-                }
-                converter = std::make_unique<TSimpleValueConverter<ESimpleLogicalValueType::Timestamp, DB::ColumnDecimal<DB::DateTime64>>>(
-                    descriptor, dataType);
-                break;
-            }
+            case ESimpleLogicalValueType::Null:
+            case ESimpleLogicalValueType::Void:
+                return createConverter.template operator()<ESimpleLogicalValueType::Void, DB::ColumnNothing>(
+                    std::make_shared<DB::DataTypeNullable>(std::make_shared<DB::DataTypeNothing>()));
 
-            case ESimpleLogicalValueType::Json: {
+            case ESimpleLogicalValueType::Json:
                 ValidateReadOnly(descriptor);
-                converter = std::make_unique<TSimpleValueConverter<ESimpleLogicalValueType::Json, DB::ColumnString>>(
-                    descriptor, std::make_shared<DB::DataTypeString>());
-                break;
-            }
+                return createConverter.template operator()<ESimpleLogicalValueType::Json, DB::ColumnString>(
+                    std::make_shared<DB::DataTypeString>());
 
             default:
+                if (IsTzType(valueType)) {
+                    if (TzAsTuple_) {
+                        return CreateTzTupleConverter(valueType, /*isNullable*/ false);
+                    }
+                    return CreateTzLogicalTypeConverter(valueType, createConverter);
+                }
                 ThrowConversionError(descriptor, "Converting YT simple logical value type %v to ClickHouse is not supported", valueType);
         }
-        return converter;
     }
 
     IConverterPtr CreateLowCardinalityConverter(const TComplexTypeFieldDescriptor& descriptor, bool insideOptional = false)
@@ -1546,6 +2134,17 @@ private:
         auto [innerDescriptor, nestingLevel] = NComplexTypes::UnwrapOptionalAndTagged(descriptor);
         const auto& innerType = innerDescriptor.GetType();
 
+        if (innerType->GetMetatype() == ELogicalMetatype::Simple &&
+            IsTzType(innerType->AsSimpleTypeRef().GetElement()) &&
+            TzAsTuple_)
+        {
+            auto converter = CreateTzTupleConverter(innerType->AsSimpleTypeRef().GetElement(), /*isNullable*/ true);
+            if (nestingLevel > 1) {
+                return std::make_unique<TOptionalConverter<false, true>>(std::move(converter), nestingLevel);
+            }
+            return converter;
+        }
+
         IConverterPtr underlyingConverter;
         if (innerType->GetMetatype() == ELogicalMetatype::Simple &&
             (innerType->AsSimpleTypeRef().GetElement() == ESimpleLogicalValueType::Null ||
@@ -1558,14 +2157,21 @@ private:
             underlyingConverter = CreateConverter(innerDescriptor);
         }
 
+        bool canBeInsideNullable = underlyingConverter->GetDataType()->canBeInsideNullable();
+        if (innerType->GetMetatype() == ELogicalMetatype::AggregateState &&
+            innerType->IsNullable() &&
+            !canBeInsideNullable)
+        {
+            ++nestingLevel;
+        }
+
         YT_VERIFY(nestingLevel > 0);
 
-        bool isV1Optional = isOutermost && nestingLevel == 1 && !IsV3Composite(descriptor.GetType());
-
-        if (!underlyingConverter->GetDataType()->canBeInsideNullable() || nestingLevel >= 2) {
+        if (!canBeInsideNullable || nestingLevel >= 2) {
             ValidateReadOnly(descriptor);
         }
 
+        bool isV1Optional = isOutermost && nestingLevel == 1 && !IsV3Composite(descriptor.GetType());
         if (isV1Optional) {
             if (Settings_->Composite->EnableComplexNullConverison) {
                 return std::make_unique<TOptionalConverter<true, true>>(std::move(underlyingConverter), nestingLevel);
@@ -1652,6 +2258,63 @@ private:
         return std::make_unique<TNothingConverter>();
     }
 
+    template <class TArgument>
+    IConverterPtr CreateAccumulatorStateConverter(
+        EAggregateFunction aggregateFunction,
+        TAggregateStateDataTypePtr dataType)
+    {
+        using TAccumulator = DB::NearestFieldType<TArgument>;
+        if (aggregateFunction == EAggregateFunction::Sum) {
+            using TSum = DB::AggregateFunctionSum<
+                TArgument,
+                TAccumulator,
+                DB::AggregateFunctionSumData<TAccumulator>,
+                DB::AggregateFunctionTypeSum
+            >;
+            YT_VERIFY(dynamic_cast<const TSum*>(dataType->getFunction().get()));
+
+            constexpr auto LogicalType = std::is_floating_point_v<TAccumulator>
+                ? ESimpleLogicalValueType::Double
+                : (std::is_signed_v<TAccumulator> ? ESimpleLogicalValueType::Int64 : ESimpleLogicalValueType::Uint64);
+            using TDestination = TSumStateDestination<TAccumulator>;
+            return std::make_unique<TSimpleValueConverter<LogicalType, TDestination>>(TDestination(std::move(dataType)));
+        }
+
+        YT_VERIFY(aggregateFunction == EAggregateFunction::Avg);
+        YT_VERIFY(dynamic_cast<const DB::AggregateFunctionAvg<TArgument>*>(dataType->getFunction().get()));
+        return std::make_unique<TAvgStateConverter<TAccumulator>>(std::move(dataType));
+    }
+
+    IConverterPtr CreateAggregateStateConverter(const TComplexTypeFieldDescriptor& descriptor)
+    {
+        const auto& aggregate = descriptor.GetType()->AsAggregateStateTypeRef();
+        auto aggregateFunction = aggregate.GetFunction();
+        auto argumentType = aggregate.GetArgumentType()->AsSimpleTypeRef().GetElement();
+        bool usesAccumulator = aggregateFunction == EAggregateFunction::Sum || aggregateFunction == EAggregateFunction::Avg;
+        if (argumentType == ESimpleLogicalValueType::Uuid) {
+            ValidateReadOnly(descriptor);
+            return std::make_unique<TRawYsonToStringConverter>(descriptor, Settings_);
+        }
+        return CreateSimpleLogicalTypeConverter(
+            argumentType,
+            descriptor,
+            [&] <ESimpleLogicalValueType LogicalType, class TColumn> (DB::DataTypePtr dataType) -> IConverterPtr {
+                auto stateType = CreateAggregateStateDataType(aggregateFunction, std::move(dataType));
+                if constexpr (requires { typename TColumn::ValueType; }) {
+                    using TArgument = typename TColumn::ValueType;
+                    if constexpr (std::is_arithmetic_v<TArgument>) {
+                        if (usesAccumulator) {
+                            return CreateAccumulatorStateConverter<TArgument>(aggregateFunction, std::move(stateType));
+                        }
+                    }
+                }
+
+                YT_VERIFY(!usesAccumulator);
+                using TDestination = TAggregateStateDestination<TColumn>;
+                return std::make_unique<TSimpleValueConverter<LogicalType, TDestination>>(TDestination(std::move(stateType)));
+            });
+    }
+
     IConverterPtr CreateConverter(const TComplexTypeFieldDescriptor& descriptor, bool isOutermost = false)
     {
         const auto& type = descriptor.GetType();
@@ -1667,7 +2330,14 @@ private:
                 // the easiest way to treat null and void as optional<nothing>.
                 return CreateOptionalConverter(descriptor, isOutermost);
             } else {
-                return CreateSimpleLogicalTypeConverter(simpleType.GetElement(), descriptor);
+                return CreateSimpleLogicalTypeConverter(
+                    simpleType.GetElement(),
+                    descriptor,
+                    [] <ESimpleLogicalValueType LogicalType, class TColumn> (DB::DataTypePtr dataType) {
+                        using TDestination = TScalarColumnDestination<TColumn>;
+                        return std::make_unique<TSimpleValueConverter<LogicalType, TDestination>>(
+                            TDestination(std::move(dataType)));
+                    });
             }
         } else if (type->GetMetatype() == ELogicalMetatype::Optional) {
             return CreateOptionalConverter(descriptor, isOutermost);
@@ -1681,7 +2351,15 @@ private:
             return CreateStructConverter(descriptor);
         } else if (type->GetMetatype() == ELogicalMetatype::Decimal) {
             return CreateDecimalConverter(descriptor);
+        } else if (type->GetMetatype() == ELogicalMetatype::AggregateState) {
+            return CreateAggregateStateConverter(descriptor);
         } else if (type->GetMetatype() == ELogicalMetatype::Tagged) {
+            if (type->AsTaggedTypeRef().GetTag() == TzAsTupleTag) {
+                auto oldTzAsTuple = std::exchange(TzAsTuple_, true);
+                auto converter = CreateConverter(descriptor.TaggedElement(), isOutermost);
+                TzAsTuple_ = oldTzAsTuple;
+                return converter;
+            }
             if (type->AsTaggedTypeRef().GetTag() == LowCardinalityTag) {
                 if (auto converter = CreateLowCardinalityConverter(descriptor.Detag())) {
                     return converter;

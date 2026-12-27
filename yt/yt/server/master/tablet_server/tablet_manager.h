@@ -218,7 +218,9 @@ struct ITabletManager
 
     virtual void AttachDynamicStoreToTablet(TTablet* tablet, NChunkServer::TDynamicStore* dynamicStore) = 0;
 
-    virtual void FireUponTableReplicaUpdate(TTableReplica* replica) = 0;
+    virtual void FireUponTableReplicaUpdate(
+        TTableReplica* replica,
+        bool initiatedByTracker) = 0;
 
     DECLARE_INTERFACE_SIGNAL_WITH_ACCESSOR(void(TReplicatedTableData), ReplicatedTableCreated);
     DECLARE_INTERFACE_SIGNAL_WITH_ACCESSOR(void(NTableClient::TTableId), ReplicatedTableDestroyed);

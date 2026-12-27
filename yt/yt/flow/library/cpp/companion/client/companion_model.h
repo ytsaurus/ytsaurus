@@ -5,6 +5,7 @@
 #include <yt/yt/flow/library/cpp/common/output_collector.h>
 #include <yt/yt/flow/library/cpp/common/timer.h>
 
+#include <yt/yt/core/actions/callback.h>
 #include <yt/yt/core/misc/error.h>
 #include <yt/yt/core/ytree/yson_struct.h>
 
@@ -14,6 +15,7 @@ namespace NYT::NFlow::NProto::NCompanion {
 
 class TCompanionResourceInstanceReference;
 class TMessageIdSuffix;
+class TStateTimestamp;
 
 } // namespace NYT::NFlow::NProto::NCompanion
 
@@ -54,6 +56,16 @@ TOutputMessageIdSuffix FromProto(
 
 ////////////////////////////////////////////////////////////////////////////////
 
+void ToProto(
+    NProto::NCompanion::TStateTimestamp* protoTimestamp,
+    const TCompanionStateTimestamp& timestamp);
+
+void FromProto(
+    TCompanionStateTimestamp* timestamp,
+    const NProto::NCompanion::TStateTimestamp& protoTimestamp);
+
+////////////////////////////////////////////////////////////////////////////////
+
 //! Creates local stream specs enriched with source stream schemas.
 TStreamSpecsPtr CreateLocalStreamSpecs(
     const THashMap<TStreamId, NTableClient::TTableSchemaPtr>& sourceStreamsSchemas,
@@ -85,7 +97,7 @@ struct TStateItem
 template <typename TStatePayload>
 struct TStateHolder
 {
-    std::string StateName;
+    TStateName StateName;
     std::vector<TStateItem<TStatePayload>> StateItems;
     NTableClient::TTableSchemaPtr Schema;
     //! Wire format of the item payloads; non-default formats are gated by the
@@ -93,6 +105,7 @@ struct TStateHolder
     EStateFormat Format = EStateFormat::SimpleRow;
     //! Fully qualified proto message name of the payloads; set for #EStateFormat::Proto.
     std::string ProtoType;
+    TCompanionStateTimestamp Timestamp;
 };
 
 struct TStreamWatermark
@@ -109,6 +122,15 @@ struct TNewTimer
     std::optional<TStreamId> StreamId;
 };
 
+struct TCompanionThrottlerAttempt
+{
+    NDistributedThrottler::IJobThrottlerFactoryPtr Factory;
+    TInstant Deadline;
+    TFuture<void> SessionExit;
+    TCancelableContextPtr Cancellation;
+    TClosure Close;
+};
+
 struct TCompanionProcessRequest
     : public TRefCounted
 {
@@ -117,14 +139,16 @@ struct TCompanionProcessRequest
     std::vector<TInputMessageConstPtr> Messages;
     std::vector<TInputTimerConstPtr> Timers;
     std::vector<TInputVisitConstPtr> Visits;
-    THashMap<std::string, TStateHolder<std::string>> InternalStates;
+    THashMap<TStateName, TStateHolder<std::string>> InternalStates;
     //! External state payloads are pre-encoded by ICompanionStateAdapter; the wire
     //! carries them verbatim, and the ref travels uncopied to the serializer.
-    THashMap<std::string, TStateHolder<TSharedRef>> ExternalStates;
+    THashMap<TStateName, TStateHolder<TSharedRef>> ExternalStates;
     //! Read-only external state joined from another computation. Sent in the request only;
     //! never written back.
-    THashMap<std::string, TStateHolder<TSharedRef>> JoinedExternalStates;
+    THashMap<TStateName, TStateHolder<TSharedRef>> JoinedExternalStates;
     std::vector<TStreamWatermark> Watermarks;
+    //! The epoch snapshot used to serialize alignment group watermarks.
+    TWatermarkStatePtr WatermarkState;
     // Flag indicating that companion client should send JobInfo along with request.
     bool SendJobInfo{};
     TComputationSpecPtr ComputationSpec;
@@ -140,6 +164,11 @@ struct TCompanionProcessRequest
     TStreamSpecsPtr JobStreamSpecs;
     // StreamSpecs for streams overriding at source computations.
     TStreamSpecsPtr OverrideStreamSpecs;
+
+    bool NoThrottlers = false;
+
+    //! Grants throttler access for one ProcessBatch attempt when supported by the companion.
+    TCallback<TCompanionThrottlerAttempt(TInstant deadline)> OpenThrottlerAttempt;
 
     //! Returns TStreamSpecsPtr for message serialization and deserialization.
     TStreamSpecsPtr GetMessageStreamSpecs() const;
@@ -196,6 +225,8 @@ struct TCompanionInfo
 {
     //! Process serving the client channel used for this request.
     std::optional<i64> ProcessId;
+    bool SupportsThrottlerCallbacks = false;
+    size_t MaxBatchRequestSize = MaxCompanionBatchRpcSize;
     THashMap<TComputationId, TCompanionComputationInfoPtr> Computations;
 
     REGISTER_YSON_STRUCT(TCompanionInfo);
@@ -269,6 +300,7 @@ struct TUnloadResourceCommandArg
     : public NYTree::TYsonStructLite
 {
     TResourceInstanceId IncarnationId;
+    ui64 IncarnationGeneration{};
 
     REGISTER_YSON_STRUCT_LITE(TUnloadResourceCommandArg);
 

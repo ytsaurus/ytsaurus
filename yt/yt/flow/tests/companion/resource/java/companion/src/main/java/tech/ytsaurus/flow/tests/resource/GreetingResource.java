@@ -34,11 +34,11 @@ public class GreetingResource implements FlowResource {
     }
 
     public String getGreeting() {
-        return GreetingDependencyResource.stringParameter(context.parameters(), "greeting");
+        return GreetingValueResource.stringParameter(context.parameters(), "greeting");
     }
 
     public String getSuffix() {
-        return GreetingDependencyResource.stringParameter(context.dynamicParameters(), "suffix");
+        return GreetingValueResource.stringParameter(context.dynamicParameters(), "suffix");
     }
 
     public String getDependencyValue() {

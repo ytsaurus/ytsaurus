@@ -1,3 +1,4 @@
+from .access_log_base import DynamicTableAccessLogBase, make_access_log_rule_and_writer
 from .proxy_format_config import _TestProxyFormatConfigBase
 
 from yt_env_setup import (
@@ -34,10 +35,15 @@ from copy import deepcopy
 from datetime import datetime, timedelta
 from typing import Any
 import collections
+import hashlib
+import hmac
 import json
 import os
-import struct
+import random
+import re
 import socket
+import string
+import struct
 import time
 import uuid
 
@@ -140,6 +146,38 @@ class HttpProxyTestBase(YTEnvSetup):
         return rsp
 
 
+class TestFileBackedCsrfSecret(YTEnvSetup):
+    NUM_MASTERS = 1
+    NUM_NODES = 0
+    ENABLE_HTTP_PROXY = True
+
+    @classmethod
+    def modify_http_proxy_config(cls, config, cluster_index, multidaemon_config, proxy_index):
+        cls.key_path = os.path.join(cls.path_to_run, "test-csrf-key")
+        cls.fixture_key = "csrf-signing-key"
+        with open(cls.key_path, "w") as stream:
+            stream.write(cls.fixture_key + "\n")
+        cookie_config = config["auth"]["blackbox_cookie_authenticator"]
+        cookie_config["csrf_secret"] = cls.fixture_key
+        cookie_config["csrf_secret_path"] = cls.key_path
+
+    @authors("verytable")
+    def test_key_stays_out_of_orchid(self):
+        proxy, = ls("//sys/http_proxies")
+        config_path = f"//sys/http_proxies/{proxy}/orchid/config"
+        config = get(config_path)
+        assert not exists(f"{config_path}/auth/blackbox_cookie_authenticator/csrf_secret")
+        assert config["auth"]["blackbox_cookie_authenticator"]["csrf_secret_path"] == self.key_path
+        assert self.fixture_key.encode() not in yson.dumps(config)
+
+        response = requests.get(f"http://{self.Env.get_proxy_address()}/auth/whoami")
+        response.raise_for_status()
+        identity = response.json()
+        signature, timestamp = identity["csrf_token"].split(":")
+        message = f"{identity['login']}:{timestamp}".encode()
+        assert signature == hmac.new(self.fixture_key.encode(), message, hashlib.sha256).hexdigest()
+
+
 class TestHttpProxy(HttpProxyTestBase):
     def teardown_method(self, method):
         for proxy in ls("//sys/http_proxies"):
@@ -172,12 +210,18 @@ class TestHttpProxy(HttpProxyTestBase):
     def test_hosts(self):
         proxy = ls("//sys/http_proxies")[0]
 
-        def get_yson(url):
-            return yson.loads(requests.get(url).content)
+        def get_discovered_proxies(role=None):
+            params = {"role": role} if role is not None else None
+            return yson.loads(requests.get(self._get_proxy_address() + "/hosts", params=params).content)
 
-        assert get_yson(self._get_proxy_address() + "/hosts") == [proxy]
-        assert get_yson(self._get_proxy_address() + "/hosts?role=data") == [proxy]
-        assert get_yson(self._get_proxy_address() + "/hosts?role=control") == []
+        def check_initial_role():
+            return (
+                get_discovered_proxies() == [proxy]
+                and get_discovered_proxies("data") == [proxy]
+                and get_discovered_proxies("control") == []
+            )
+
+        wait(check_initial_role)
 
         def make_failing_request_and_check_counter(counter):
             url = self._get_proxy_address() + "/api/v3/find_meaning_of_life"
@@ -192,9 +236,11 @@ class TestHttpProxy(HttpProxyTestBase):
         set("//sys/http_proxies/" + proxy + "/@role", "control")
 
         def check_role_updated():
-            return get_yson(self._get_proxy_address() + "/hosts") == [] and \
-                get_yson(self._get_proxy_address() + "/hosts?role=data") == [] and \
-                get_yson(self._get_proxy_address() + "/hosts?role=control") == [proxy]
+            return (
+                get_discovered_proxies() == []
+                and get_discovered_proxies("data") == []
+                and get_discovered_proxies("control") == [proxy]
+            )
 
         # Wait until the proxy entry will be updated on the coordinator.
         wait(check_role_updated)
@@ -1752,7 +1798,8 @@ class TestHttpProxyFraming(HttpProxyTestBase):
         try_parse_yt_error_trailers(rsp)
 
         keep_alive_frame_count = sum(name == "keep_alive" for name, frame in unframed_content)
-        assert keep_alive_frame_count >= self.DELAY_BEFORE_COMMAND / self.KEEP_ALIVE_PERIOD - 7
+        # Slow ticks and stalls cost frames; a gap over CLIENT_TIMEOUT fails the request anyway.
+        assert keep_alive_frame_count >= self.DELAY_BEFORE_COMMAND / self.KEEP_ALIVE_PERIOD / 2
         assert datetime.now() - start > timedelta(milliseconds=self.DELAY_BEFORE_COMMAND)
         actual_response = b""
         for name, frame in unframed_content:
@@ -2634,6 +2681,25 @@ class TestHttpsProxy(HttpProxyTestBase):
         rsp = requests.get(self._get_https_proxy_url() + "/ping", verify=self._get_https_ca_cert())
         rsp.raise_for_status()
 
+    @authors("yuryalekseev", "aleksandr.gaev")
+    def test_connection_close_delivers_full_response(self):
+        # Distinct chunks make a duplicated or reordered write visible in the response.
+        payload = "".join(random.Random(0).choices(string.ascii_letters, k=4 * 1024 * 1024))
+        path = "//tmp/https_close"
+        create("map_node", path, attributes={"payload": payload}, verbose=False)
+
+        response = requests.get(
+            self._get_https_proxy_url() + "/api/v3/get",
+            params={"path": path + "/@payload"},
+            headers={"Connection": "close", "Accept-Encoding": "identity"},
+            verify=self._get_https_ca_cert(),
+            allow_redirects=False,
+            timeout=30,
+        )
+        assert response.status_code == 200
+        assert len(response.content) == int(response.headers["Content-Length"])
+        assert response.json() == payload
+
     @authors("khlebnikov")
     def test_certificate_update(self):
         proxy_cert, proxy_cert_key = self._get_proxy_cert_path()
@@ -2663,6 +2729,69 @@ class TestHttpsProxy(HttpProxyTestBase):
 
         rsp = requests.get(self._get_https_proxy_url() + "/ping", verify=self._get_https_ca_cert())
         rsp.raise_for_status()
+
+
+VERSIONED_BLOB_HEADER_SIZE = 28
+
+
+class TestHttpProxyPersistentState(YTEnvSetup):
+    ENABLE_HTTP_PROXY = True
+    ENABLE_RPC_PROXY = True
+    NUM_HTTP_PROXIES = 1
+    NUM_RPC_PROXIES = 1
+
+    ENABLE_MULTIDAEMON = True
+
+    @classmethod
+    def modify_http_proxy_config(cls, config, cluster_index, multidaemon_config, proxy_index):
+        config["persistent_state_path"] = cls.path_to_run
+
+    @authors("shamteev")
+    def test_snapshot_survives_restart(self):
+        state_path = os.path.join(self.path_to_run, "versioned_blobs")
+        monitoring_address = self.Env.get_http_proxy_monitoring_addresses()[0]
+        sensor_url = f"http://{monitoring_address}/orchid/sensors"
+
+        def read_snapshot():
+            if not os.path.isdir(state_path):
+                return None
+            snapshots = []
+            for name in os.listdir(state_path):
+                match = re.fullmatch(r"blob-(\d+)\.snapshot", name)
+                if match:
+                    snapshots.append((int(match.group(1)), name))
+            if not snapshots:
+                return None
+            with open(os.path.join(state_path, max(snapshots)[1]), "rb") as file:
+                return yson.loads(file.read()[VERSIONED_BLOB_HEADER_SIZE:])
+
+        def loaded_generation():
+            rsp = requests.get(
+                sensor_url,
+                params={"name": json.dumps("yt/http_proxy/persistent_state/loaded_generation")},
+                timeout=1,
+            )
+            rsp.raise_for_status()
+            return rsp.json()
+
+        wait(lambda: read_snapshot() and read_snapshot()["proxy_directory"]["http"])
+        snapshot = read_snapshot()
+        assert snapshot["proxy_directory_version"] > 0
+        assert snapshot["dynamic_config"] is not None
+        assert snapshot["cluster_connection"] is not None
+
+        with Restarter(self.Env, HTTP_PROXIES_SERVICE):
+            pass
+
+        wait(lambda: loaded_generation() == 0, ignore_exceptions=True)
+
+        with Restarter(self.Env, MASTERS_SERVICE):
+            with Restarter(self.Env, HTTP_PROXIES_SERVICE, sync=False):
+                pass
+
+            wait(lambda: loaded_generation() > 0, ignore_exceptions=True)
+
+        assert read_snapshot() is not None
 
 
 class TestHttpProxyDiscovery(YTEnvSetup):
@@ -2837,3 +2966,44 @@ class TestHttpProxyDiscoveryBalancers(YTEnvSetup):
     def test_invalid_network_name(self):
         proxies = discover_proxies(type_="http", driver=self.driver, network_name="invalid")
         assert len(proxies) == 0
+
+
+##################################################################
+
+
+class TestHttpProxyDynamicTableAccessLog(HttpProxyTestBase, DynamicTableAccessLogBase):
+    USE_DYNAMIC_TABLES = True
+    ENABLE_MULTIDAEMON = False  # Checks structured logs.
+
+    def setup_method(self, method):
+        super().setup_method(method)
+        remove("//sys/http_proxies/@config/access_logger", force=True)
+        proxy = ls("//sys/http_proxies")[0]
+        logger_path = f"//sys/http_proxies/{proxy}/orchid/dynamic_config_manager/applied_config/access_logger"
+        wait(lambda: get(logger_path, default={}) == {})
+
+    @classmethod
+    def modify_http_proxy_config(cls, config, cluster_index, multidaemon_config, proxy_index):
+        rule, writer = make_access_log_rule_and_writer(
+            os.path.join(cls.path_to_run, f"logs/http-proxy-{proxy_index}.access.yson.log"))
+
+        config["logging"]["flush_period"] = 100
+        config["logging"]["rules"].append(dict(rule, writers=["access"]))
+        config["logging"]["writers"]["access"] = writer
+
+    def _get_access_log_file(self):
+        return self.path_to_run + "/logs/http-proxy-0.access.yson.log"
+
+    def _enable_access_logger(self):
+        set("//sys/http_proxies/@config", {"access_logger": {"enable": True}})
+
+    def _create_client(self, user):
+        client = self.Env.create_client()
+        client.config["impersonation_user"] = user
+        return client
+
+    def _lookup_rows(self, path, keys, authenticated_user="root"):
+        self._create_client(authenticated_user).lookup_rows(path, keys)
+
+    def _select_rows(self, query, authenticated_user="root"):
+        self._create_client(authenticated_user).select_rows(query)

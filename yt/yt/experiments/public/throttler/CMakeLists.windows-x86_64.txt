@@ -18,7 +18,7 @@ add_executable(throttler)
 target_link_libraries(throttler PUBLIC
   contrib-libs-cxxsupp
   yutil
-  build-cow-on
+  build-cow-off
   library-cpp-cpuid_check
   yt-yt-core
   cpp-getopt-small

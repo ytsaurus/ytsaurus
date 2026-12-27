@@ -9,6 +9,8 @@ items:
     href: resources.md
   - name: Запуск в companion
     href: companion.md
+  - name: Перенос функции из воркера в companion
+    href: move-to-companion.md
   - name: Тестирование
     href: testing.md
   - name: Process function

@@ -1908,6 +1908,7 @@ TCGValue CodegenRelationalBinaryOpExpr(
                 break;
             }
 
+            case EValueType::Composite:
             case EValueType::Any: {
                 Value* lhsLength = lhsValue.GetLength();
                 Value* rhsLength = rhsValue.GetLength();

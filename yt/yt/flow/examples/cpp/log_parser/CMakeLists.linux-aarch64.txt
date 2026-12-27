@@ -38,7 +38,7 @@ target_link_libraries(yt-flow-examples-cpp-log_parser PUBLIC
   linux-headers-generic::linux-headers-generic
   contrib-libs-cxxsupp
   yutil
-  build-cow-on
+  build-cow-off
   cpp-log_parser-lib
   library-cpp-computation
   cpp-connectors-queue

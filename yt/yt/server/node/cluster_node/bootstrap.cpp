@@ -92,10 +92,10 @@
 
 #include <yt/yt/library/coredumper/public.h>
 
+#include <yt/yt/library/profiling/solomon/exporter.h>
+
 #include <yt/yt/library/program/build_attributes.h>
 #include <yt/yt/library/program/helpers.h>
-
-#include <yt/yt/library/profiling/solomon/exporter.h>
 
 #include <yt/yt/library/monitoring/http_integration.h>
 #include <yt/yt/library/monitoring/monitoring_manager.h>
@@ -714,6 +714,8 @@ private:
     IReconfigurableThroughputThrottlerPtr LegacyRawTotalInThrottler_;
     IThroughputThrottlerPtr LegacyTotalInThrottler_;
 
+    TActionQueuePtr FairThrottlerQueue_;
+
     IFairThrottlerPtr InThrottler_;
     IThroughputThrottlerPtr DefaultInThrottler_;
     THashSet<std::string> EnabledInThrottlers_;
@@ -874,18 +876,23 @@ private:
             "StorageLight");
 
         if (Config_->EnableFairThrottler) {
+            FairThrottlerQueue_ = New<TActionQueue>("FairThrottler");
+            const auto& fairThrottlerInvoker = FairThrottlerQueue_->GetInvoker();
+
             Config_->InThrottler->TotalLimit = GetNetworkThrottlerLimit(nullptr, {});
             InThrottler_ = CreateFairThrottler(
                 Config_->InThrottler,
                 ClusterNodeLogger().WithTag("Direction", "In"),
-                ClusterNodeProfiler().WithPrefix("/in_throttler"));
+                ClusterNodeProfiler().WithPrefix("/in_throttler"),
+                fairThrottlerInvoker);
             DefaultInThrottler_ = CreateInThrottler("default");
 
             Config_->OutThrottler->TotalLimit = GetNetworkThrottlerLimit(nullptr, {});
             OutThrottler_ = CreateFairThrottler(
                 Config_->OutThrottler,
                 ClusterNodeLogger().WithTag("Direction", "Out"),
-                ClusterNodeProfiler().WithPrefix("/out_throttler"));
+                ClusterNodeProfiler().WithPrefix("/out_throttler"),
+                fairThrottlerInvoker);
             DefaultOutThrottler_ = CreateOutThrottler("default");
         } else {
             auto getThrottlerConfig = [&] (EDataNodeThrottlerKind kind) {
@@ -914,8 +921,8 @@ private:
         try {
             HugePageManager_ = CreateHugePageManager(
                 Config_->HugePageManager,
-                ClusterNodeProfiler().WithPrefix("/huge_page_manager"),
-                NodeMemoryUsageTracker_->WithCategory(EMemoryCategory::HugePage));
+                NodeMemoryUsageTracker_->WithCategory(EMemoryCategory::HugePage),
+                ClusterNodeProfiler().WithPrefix("/huge_page_manager"));
         } catch (const std::exception& ex) {
             YT_TLOG_WARNING("Failed to initialize huge page manager")
                 .With(ex);
@@ -1399,8 +1406,11 @@ private:
         std::optional<i64> netRxLimit)
     {
         {
-            auto throttlerConfig = New<TFairThrottlerConfig>();
+            auto throttlerConfig = CloneYsonStruct(Config_->InThrottler);
             throttlerConfig->TotalLimit = GetNetworkThrottlerLimit(newConfig, netRxLimit);
+            if (!newConfig->EnableNetworkThrottlerIpc) {
+                throttlerConfig->IpcPath.reset();
+            }
 
             THashMap<std::string, TFairThrottlerBucketConfigPtr> inBucketsConfig;
             for (const auto& bucket : EnabledInThrottlers_) {
@@ -1412,8 +1422,11 @@ private:
             InThrottler_->Reconfigure(throttlerConfig, inBucketsConfig);
         }
         {
-            auto throttlerConfig = New<TFairThrottlerConfig>();
+            auto throttlerConfig = CloneYsonStruct(Config_->OutThrottler);
             throttlerConfig->TotalLimit = GetNetworkThrottlerLimit(newConfig, netTxLimit);
+            if (!newConfig->EnableNetworkThrottlerIpc) {
+                throttlerConfig->IpcPath.reset();
+            }
             THashMap<std::string, TFairThrottlerBucketConfigPtr> outBucketsConfig;
             for (const auto& bucket : EnabledOutThrottlers_) {
                 outBucketsConfig[bucket] = Config_->OutThrottlers[bucket];

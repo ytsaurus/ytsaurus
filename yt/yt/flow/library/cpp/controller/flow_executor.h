@@ -5,6 +5,7 @@
 #include "config.h"
 
 #include <yt/yt/flow/library/cpp/pipeline_helpers/flow_execute/flow_execute.h>
+#include <yt/yt/flow/library/cpp/status_profiler/public.h>
 
 #include <yt/yt/core/http/public.h>
 

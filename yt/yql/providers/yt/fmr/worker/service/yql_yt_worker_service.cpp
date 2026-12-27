@@ -19,6 +19,7 @@
 #include <yql/essentials/utils/log/log_component.h>
 #include <yql/essentials/utils/mem_limit.h>
 #include <yql/essentials/core/file_storage/proto/file_storage.pb.h>
+#include <yql/essentials/core/file_storage/impl/file_storage.h>
 #include <yql/essentials/protos/fmr.pb.h>
 
 #include <library/cpp/getopt/last_getopt.h>

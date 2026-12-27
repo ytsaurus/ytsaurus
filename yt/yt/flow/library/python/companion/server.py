@@ -325,7 +325,7 @@ def _load_companion_config_from_env() -> dict:
     Parse the YT_FLOW_COMPANION_CONFIG environment variable (YSON text format).
 
     Companion startup contract:
-      - YT_FLOW_MODE must equal "Worker".
+      - YT_FLOW_MODE must equal "Worker" or "Controller".
       - YT_FLOW_COMPANION_CONFIG must be set (YSON text).
 
     If neither variable is set, this is treated as an embedded/test usage and an
@@ -335,14 +335,14 @@ def _load_companion_config_from_env() -> dict:
     raw = os.environ.get("YT_FLOW_COMPANION_CONFIG")
 
     # Embedded/test usage: no companion env vars at all — be lenient.
-    if mode is None and not raw:
+    if mode is None and raw is None:
         return {}
 
     # Strict contract.
     if mode is None:
         raise ValueError("YT_FLOW_MODE environment variable is not set")
-    if mode != "Worker":
-        raise ValueError(f"Companion process started in non-worker mode: {mode}")
+    if mode not in ("Worker", "Controller"):
+        raise ValueError(f"Companion process requires Worker or Controller mode, got: {mode}")
     if not raw:
         raise ValueError("YT_FLOW_COMPANION_CONFIG environment variable is not set")
 
@@ -353,7 +353,7 @@ def _load_companion_config_from_env() -> dict:
 
 
 class GrpcServerExecution:
-    """Companion execution entry point. Starts gRPC server and serves requests from worker.
+    """Companion execution entry point. Serves requests from the Flow node over gRPC.
 
     The provided ``PipelineContext`` is a build-phase mutable container: all
     registrations must happen before the pipeline starts serving requests.

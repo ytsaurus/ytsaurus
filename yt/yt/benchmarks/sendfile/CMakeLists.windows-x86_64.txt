@@ -18,7 +18,7 @@ add_executable(sendfile)
 target_link_libraries(sendfile PUBLIC
   contrib-libs-cxxsupp
   yutil
-  build-cow-on
+  build-cow-off
   library-cpp-cpuid_check
 )
 

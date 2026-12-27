@@ -45,6 +45,8 @@ Since columns in YQL are identified by their names, and you can't have two colum
 
 `NULL` is a special value to denote nothing. Hence, `NULL` values on both sides are not treated as equal to each other. This eliminates ambiguity in some types of `JOIN` and avoids a giant Cartesian product otherwise created.
 
+`JOIN` treats `NaN` values in matching key columns as equal.
+
 {% endnote %}
 
 ## Conditions for joining (Join_Condition)

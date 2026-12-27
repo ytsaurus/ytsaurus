@@ -20,15 +20,18 @@ namespace NYT::NServer {
  *  This means that:
  *    1. contenders must be copyable, and copying them must be cheap;
  *    2. comparing two contenders via == must return true iff they're identical,
- *       i.e. represent one and the same contender. (Thus, #AddContender()
- *       shouldn't be called twice with equal arguments.)
- *  Indexes, pointers and iterators make ideal contenders.
+ *       i.e. represent one and the same contender;
+ *    3. contenders must support THash<T>, with equal contenders having equal hashes.
+ *  #AddContender() shouldn't be called twice with equal arguments.
+ *  Indexes and pointers make ideal contenders. Iterators are suitable if
+ *  they have a compatible THash specialization.
  *
- *  The contender with the minimum weight is chosen via #TakeWinner().
- *  #TakeWinnerIf() may be used to find, among contenders matching given
- *  predicate, the one with the minimum weight.
+ *  The contender with the minimum weight is chosen via #ChooseWinner().
  *
- *  To increase the contender's weight, use #AddWeight().
+ *  #ChooseRangeWinner() selects among added contenders in a caller-provided range.
+ *
+ *  To increase the contender's weight, use #AddWeight() for elements known to exist.
+ *  #TryAddContender() may be used to initialize contenders lazily before selection.
  *
  *  Not thread safe.
  */
@@ -38,40 +41,34 @@ class TDecayingMaxMinBalancer
 public:
     TDecayingMaxMinBalancer(W decayFactor, TDuration decayInterval);
 
+    //! Contender must not be already added.
     void AddContender(T contender, W initialWeight = W());
 
-    // Returns null if there're no contenders.
-    std::optional<T> TakeWinner();
+    //! Returns true if the contender was added, false if it was already present.
+    bool TryAddContender(T contender, W initialWeight = W());
 
-    // Returns null if there're no contenders or no contender satisfies #pred.
-    template <typename P>
-    std::optional<T> TakeWinnerIf(P pred);
+    //! Returns null if there aren't any contenders.
+    //! Complexity: linear in the number of stored contenders.
+    std::optional<T> ChooseWinner() const;
+
+    //! All contenders in the range must have been added to the balancer.
+    //! Complexity: linear in the size of the range.
+    template <typename R>
+    std::optional<T> ChooseRangeWinner(R&& range) const;
 
     void AddWeight(T winner, W extraWeight);
 
     void ResetWeights();
 
 private:
-    struct TWeighedContender
-    {
-        T Contender;
-        W Weight;
-
-        TWeighedContender(T contender, W weight);
-
-        bool operator<(const TWeighedContender& rhs) const { return Weight < rhs.Weight; }
-    };
-
     void MaybeDecay();
-
-    typename std::vector<TWeighedContender>::iterator FindContender(T contender);
 
     W DecayFactor_;
     NProfiling::TCpuDuration DecayInterval_;
     NProfiling::TCpuInstant NextDecayInstant_;
 
 protected: // for testing
-    std::vector<TWeighedContender> Contenders_;
+    THashMap<T, W> ContenderToWeight_;
 };
 
 ////////////////////////////////////////////////////////////////////////////////

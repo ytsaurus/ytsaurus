@@ -18,7 +18,7 @@ add_executable(ytserver-dummy)
 target_link_libraries(ytserver-dummy PUBLIC
   contrib-libs-cxxsupp
   yutil
-  build-cow-on
+  build-cow-off
   library-cpp-cpuid_check
 )
 

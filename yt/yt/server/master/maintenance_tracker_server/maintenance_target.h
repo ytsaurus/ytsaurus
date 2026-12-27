@@ -4,6 +4,8 @@
 
 #include <yt/yt/server/master/object_server/object.h>
 
+#include <yt/yt/core/phoenix/yson_decl.h>
+
 namespace NYT::NMaintenanceTrackerServer {
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -29,16 +31,19 @@ public:
     [[nodiscard]] std::optional<EMaintenanceType> RemoveMaintenance(TMaintenanceId id);
 
 protected:
-    // NB: These methods do not persist TObject.
-    void Save(NCellMaster::TSaveContext& context) const;
-    void Load(NCellMaster::TLoadContext& context);
-
     // To avoid virtual inheritance.
     friend class TMaintenanceTracker;
     virtual NObjectServer::TObject* AsObject() = 0;
 
 private:
     TMaintenanceCounts MaintenanceCounts_;
+
+    using TSaveContext = NCellMaster::TSaveContext;
+    using TLoadContext = NCellMaster::TLoadContext;
+
+    // NB: Save/Load do not persist TObject.
+    PHOENIX_DECLARE_TYPE(TNontemplateMaintenanceTargetBase, 0x1b6009b9);
+    PHOENIX_DECLARE_YSON_DUMPABLE_MIXIN(TNontemplateMaintenanceTargetBase);
 };
 
 ////////////////////////////////////////////////////////////////////////////////

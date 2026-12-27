@@ -1,7 +1,3 @@
-import argparse
-import pprint
-import warnings
-
 import lib.spec
 import lib.runner
 from lib.reporter import create_test_run_reporter_config
@@ -10,6 +6,10 @@ import yt.yt.experiments.public.new_stress_test.check_runner as check_runner
 
 import yt.wrapper as yt
 import yt.yson as yson
+
+import argparse
+import logging
+import warnings
 
 
 def main():
@@ -45,7 +45,7 @@ def main():
     if spec is None:
         raise yt.YtError("Failed to generate spec")
 
-    pprint.pprint(spec)
+    logging.info("Resulting spec: %s", spec)
 
     lib.runner.configure_client(yt)
 

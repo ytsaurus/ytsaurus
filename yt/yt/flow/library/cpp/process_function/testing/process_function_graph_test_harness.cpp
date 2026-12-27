@@ -2,6 +2,8 @@
 
 #include "test_runtime_context.h"
 
+#include <yt/yt/flow/library/cpp/process_function/host/computation_runtime_context.h>
+
 #include <yt/yt/flow/library/cpp/computation/computation_base.h>
 #include <yt/yt/flow/library/cpp/computation/event_timestamp_assigner.h>
 #include <yt/yt/flow/library/cpp/computation/meta_setter.h>
@@ -12,6 +14,7 @@
 #include <yt/yt/flow/library/cpp/common/registry.h>
 
 #include <yt/yt/core/misc/collection_helpers.h>
+#include <yt/yt/core/misc/finally.h>
 
 #include <yt/yt/core/ytree/convert.h>
 
@@ -165,7 +168,7 @@ void TProcessFunctionGraphTestHarness::RunEpoch(
         builder.SetWatermark(streamId, watermark);
     }
     if (!swift) {
-        builder.SetEpochUniqueSeqNo(seqNo);
+        builder.SetEpochUniqueSeqNo(seqNo).SetOutputSystemTimestamp(CurrentTimestamp_);
     }
     auto runtime = builder
         // The builder completes a spec without outputs in place, so it gets a copy.
@@ -196,7 +199,13 @@ void TProcessFunctionGraphTestHarness::RunEpoch(
     }
     auto output = New<TRootOutputCollector>(Computation_, setter, /*supportsDistribute*/ host == EProcessFunctionGraphHost::SwiftSource);
     Environment_.PreloadEpoch(input);
-    Function_->Process(input, output->SetParents(input->GetMessages(), input->GetTimers(), {}), runtime);
+    {
+        auto resetTimestamp = Finally([runtime] {
+            StaticPointerCast<TComputationRuntimeContext>(runtime)->SetOutputSystemTimestampProvider({});
+        });
+        Function_->Process(input, output->SetParents(input->GetMessages(), input->GetTimers(), {}), runtime);
+    }
+
     Environment_.CommitEpoch();
 
     auto result = output->CollectResult();

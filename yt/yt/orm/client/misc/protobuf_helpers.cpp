@@ -20,8 +20,9 @@ TAttributeDictionary JsonToAttributeDictionary(
     jsonStream.Finish();
 
     TStringStream ysonStream;
-    NYson::TYsonWriter ysonWriter(&ysonStream, NYson::EYsonFormat::Binary);
+    NYson::TBufferedYsonWriter ysonWriter(&ysonStream, NYson::EYsonFormat::Binary);
     NJson::ParseJson(&jsonStream, &ysonWriter);
+    ysonWriter.Flush();
     ysonStream.Finish();
 
     return NYTree::ConvertTo<TAttributeDictionary>(NYTree::ConvertToNode(&ysonStream));

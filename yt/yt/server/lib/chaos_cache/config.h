@@ -19,6 +19,7 @@ struct TChaosCacheConfig
     TDuration UnwatchedLeaseExpirationDelay;
     int WorkerThreadCount;
     NChaosClient::TChaosReplicationCardUpdatesBatcherConfigPtr ReplicationCardUpdateBatcher;
+    NChaosClient::TChaosLeasePingsBatcherConfigPtr ChaosLeasePingsBatcher;
 
     REGISTER_YSON_STRUCT(TChaosCacheConfig);
 
@@ -26,6 +27,20 @@ struct TChaosCacheConfig
 };
 
 DEFINE_REFCOUNTED_TYPE(TChaosCacheConfig)
+
+////////////////////////////////////////////////////////////////////////////////
+
+struct TChaosCacheServiceDynamicConfig
+    : public NYTree::TYsonStruct
+{
+    NChaosClient::TChaosLeasePingsBatcherDynamicConfigPtr ChaosLeasePingsBatcher;
+
+    REGISTER_YSON_STRUCT(TChaosCacheServiceDynamicConfig);
+
+    static void Register(TRegistrar registrar);
+};
+
+DEFINE_REFCOUNTED_TYPE(TChaosCacheServiceDynamicConfig)
 
 ////////////////////////////////////////////////////////////////////////////////
 

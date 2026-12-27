@@ -20,7 +20,7 @@ add_executable(row_io)
 target_link_libraries(row_io PUBLIC
   contrib-libs-cxxsupp
   yutil
-  build-cow-on
+  build-cow-off
   library-cpp-cpuid_check
   cpp-testing-gbenchmark
   benchmarks-row_io-dataset

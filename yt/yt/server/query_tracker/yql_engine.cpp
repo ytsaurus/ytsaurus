@@ -84,6 +84,7 @@ struct TYqlSettings
     std::optional<std::string> Stage;
     EExecuteMode ExecuteMode;
     EQueryType QueryType;
+    bool BuildRawResult;
 
     REGISTER_YSON_STRUCT(TYqlSettings);
 
@@ -95,6 +96,8 @@ struct TYqlSettings
             .Default(EExecuteMode::Run);
         registrar.Parameter("query_type", &TThis::QueryType)
             .Default(EQueryType::Regular);
+        registrar.Parameter("build_raw_result", &TThis::BuildRawResult)
+            .Default(false);
     }
 };
 
@@ -253,11 +256,15 @@ private:
         auto optionalProgressTruncated = rsp.has_progress_truncated() ? std::optional(rsp.progress_truncated()) : std::nullopt;
         auto optionalTaskInfo = YT_PROTO_YSON_OPTIONAL(rsp, task_info);
         auto optionalAst = rsp.has_ast() ? std::optional(rsp.ast()) : std::nullopt;
+        std::optional<TError> issues;
+        if (rsp.has_issues()) {
+            issues = ConvertTo<TError>(TYsonString(rsp.issues()));
+        }
 
         if (!optionalMainRevision && !optionalProgressRevision) {
             const bool hasContent = optionalPlan || optionalStatistics || optionalTaskInfo || optionalAst || optionalProgressTruncated ||
                 (optionalProgress && optionalProgress->AsStringBuf() != "{}");
-            if (hasContent) {
+            if (hasContent || issues) {
                 auto progress = BuildYsonStringFluently()
                     .BeginMap()
                         .OptionalItem(FormatEnum(EProgressPart::YqlPlan), optionalPlan)
@@ -267,7 +274,7 @@ private:
                         .OptionalItem(FormatEnum(EProgressPart::YqlTaskInfo), optionalTaskInfo)
                         .OptionalItem(FormatEnum(EProgressPart::YqlAst), optionalAst)
                     .EndMap();
-                TQueryHandlerBase::OnProgress(std::move(progress));
+                TQueryHandlerBase::OnProgress(std::move(progress), std::move(issues));
             }
             return;
         }
@@ -294,6 +301,10 @@ private:
         }
 
         auto guard = Guard(ProgressSpinLock_);
+        if (issues) {
+            Issues_ = std::move(issues);
+            ++ProgressVersion_;
+        }
         if (optionalProgressRevision &&
             (!LastInMemoryProgressRevision_ || *optionalProgressRevision > *LastInMemoryProgressRevision_))
         {
@@ -321,6 +332,8 @@ private:
         bool inPartsMode;
         std::optional<ui32> lastInMemoryProgressRevision;
         std::optional<ui32> lastInMemoryMainRevision;
+        std::optional<TError> issues;
+        int progressVersion;
         bool progressTruncated = false;
         THashMap<std::string, std::pair<ui32, TYsonString>> progressSubPartsToSave;
         THashMap<EProgressPart, std::pair<ui32, TYsonString>> mainPartsToSave;
@@ -328,6 +341,10 @@ private:
             auto guard = Guard(ProgressSpinLock_);
             lastInMemoryProgressRevision = LastInMemoryProgressRevision_;
             lastInMemoryMainRevision = LastInMemoryMainRevision_;
+            progressVersion = ProgressVersion_;
+            if (LastSavedProgressVersion_ != progressVersion) {
+                issues = Issues_;
+            }
             inPartsMode = lastInMemoryProgressRevision.has_value() || lastInMemoryMainRevision.has_value();
             progressTruncated = ProgressTruncatedRevision_ &&
                 (!LastSavedProgressRevision_ || *LastSavedProgressRevision_ < *ProgressTruncatedRevision_);
@@ -394,7 +411,7 @@ private:
             }
         }
 
-        if (!newRows.empty()) {
+        if (!newRows.empty() || issues) {
             try {
                 auto transaction = StartIncarnationTransaction().first;
                 // Prevent progress writes from racing with incarnation changes or query completion.
@@ -407,10 +424,25 @@ private:
                     std::vector<std::string>{"query_tracker"},
                     NTableClient::ELockType::SharedStrong);
 
-                transaction->WriteRows(
-                    StateRoot_ + "/active_query_progresses",
-                    NRecords::TQueryProgressDescriptor::Get()->GetNameTable(),
-                    MakeSharedRange(std::move(newRows), rowBuffer));
+                if (!newRows.empty()) {
+                    transaction->WriteRows(
+                        StateRoot_ + "/active_query_progresses",
+                        NRecords::TQueryProgressDescriptor::Get()->GetNameTable(),
+                        MakeSharedRange(std::move(newRows), rowBuffer));
+                }
+                if (issues) {
+                    NRecords::TActiveQueryPartial newRecord{
+                        .Key = {.QueryId = QueryId_},
+                        .Issues = std::move(*issues),
+                    };
+                    std::vector issueRows{
+                        newRecord.ToUnversionedRow(rowBuffer, NRecords::TActiveQueryDescriptor::Get()->GetPartialIdMapping()),
+                    };
+                    transaction->WriteRows(
+                        StateRoot_ + "/active_queries",
+                        NRecords::TActiveQueryDescriptor::Get()->GetNameTable(),
+                        MakeSharedRange(std::move(issueRows), rowBuffer));
+                }
 
                 WaitFor(transaction->Commit())
                     .ThrowOnError();
@@ -419,6 +451,7 @@ private:
                     auto guard = Guard(ProgressSpinLock_);
                     LastSavedProgressRevision_ = lastInMemoryProgressRevision;
                     LastSavedMainRevision_ = lastInMemoryMainRevision;
+                    LastSavedProgressVersion_ = progressVersion;
                 }
             } catch (const std::exception& ex) {
                 return OnProgressWriteFailed(ex);
@@ -441,6 +474,7 @@ private:
         auto startQueryReq = proxy.StartQuery();
         SetAuthenticationIdentity(startQueryReq, TAuthenticationIdentity(User_));
         auto* yqlRequest = startQueryReq->mutable_yql_request();
+        startQueryReq->set_build_raw_result(Settings_->BuildRawResult);
         startQueryReq->set_row_count_limit(Config_->RowCountLimit);
         ToProto(startQueryReq->mutable_query_id(), QueryId_);
         yqlRequest->set_query(Query_);
@@ -565,18 +599,49 @@ private:
         const auto& rsp = rspOrError.Value();
         OnProgress(rsp->yql_response());
 
+        auto wrapError = [&] (TError&& error) {
+            return TError("Failed to run query")
+                .With("query_id", QueryId_)
+                .With(std::move(error));
+        };
+
+        std::optional<TError> issues;
+        if (rsp->yql_response().has_issues()) {
+            issues = ConvertTo<TError>(TYsonString(rsp->yql_response().issues()));
+        }
+
         if (rsp->yql_response().has_error()) {
             WriteProgress();
 
-            auto error = ConvertTo<TError>(TYsonString(rsp->yql_response().error()));
-            OnQueryFailed(TError("Failed to run query")
-                .With("query_id", QueryId_)
-                .With(std::move(error)));
+            std::optional<TError> wrappedIssues;
+            if (issues) {
+                wrappedIssues = wrapError(std::move(*issues));
+            }
+            OnQueryFailed(
+                wrapError(ConvertTo<TError>(TYsonString(rsp->yql_response().error()))),
+                std::move(wrappedIssues));
             return;
         }
 
-        std::vector<TErrorOr<TWireRowset>> wireRowsetOrErrors;
-        for (int index = 0; index < rsp->rowset_errors_size(); ++index) {
+        auto resultCount = rsp->rowset_errors_size();
+        auto attachmentCount = std::ssize(rsp->Attachments());
+        auto hasRawResults = attachmentCount == 2 * resultCount;
+        if (attachmentCount != resultCount && !hasRawResults) {
+            WriteProgress();
+            OnQueryFailed(TError("Unexpected YQL result attachment count")
+                .With("expected_attachment_counts", std::vector{resultCount, 2 * resultCount})
+                .With("actual_attachment_count", attachmentCount));
+            return;
+        }
+
+        std::vector<TQueryResultData> results;
+        for (int index = 0; index < resultCount; ++index) {
+            TQueryResultData result;
+            if (hasRawResults) {
+                const auto& rawResult = rsp->Attachments()[resultCount + index];
+                result.RawResult = rawResult && !rawResult.Empty() ? TYsonString(rawResult) : TYsonString();
+                result.IsRawTruncated = index < rsp->raw_result_incomplete_size() && rsp->raw_result_incomplete(index);
+            }
             auto error = FromProto<TError>(rsp->rowset_errors()[index]);
             if (error.IsOK()) {
                 TYsonString fullResult;
@@ -585,17 +650,18 @@ private:
                         fullResult = TYsonString(rawFullResult);
                     }
                 }
-                wireRowsetOrErrors.push_back(TWireRowset{
+                result.WireRowset = TWireRowset{
                     .Rowset = rsp->Attachments()[index],
                     .IsTruncated = rsp->incomplete()[index],
                     .FullResult = std::move(fullResult),
-                });
+                };
             } else {
-                wireRowsetOrErrors.push_back(error);
+                result.WireRowset = error;
             }
+            results.push_back(std::move(result));
         }
         WriteProgress();
-        OnQueryCompletedWire(wireRowsetOrErrors);
+        OnQueryCompletedWire(results, std::move(issues));
     }
 };
 

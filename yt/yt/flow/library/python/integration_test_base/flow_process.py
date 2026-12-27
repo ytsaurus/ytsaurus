@@ -13,6 +13,7 @@ from typing import Callable
 
 import yatest.common
 
+from yt.common import wait
 from yt.wrapper import yson
 from yt.yt.flow.library.python.bullied_process import BulliedProcess, ProblemsConfig
 
@@ -28,6 +29,16 @@ RUNNER_LOG_LEVEL = yatest.common.get_param("RUNNER_LOG_LEVEL", None)
 # Dumps thread and fiber backtraces if flow processes are finishing with active exception from `wait` function.
 # Can not be enabled by default because of https://nda.ya.ru/t/C-RYA0Ch7a3i5M.
 DUMP_BACKTRACES_IF_HANGS = yatest.common.get_param("DUMP_BACKTRACES_IF_HANGS", "0") == "1"
+
+
+def patch_cpu_environment(env: dict[str, str]) -> dict[str, str]:
+    env = dict(env)
+    env.setdefault("YTFLOW_CPU_LIMIT", "6000")
+    for name in ("YTFLOW_CPU_LIMIT", "YTFLOW_CPU_TO_VCPU_FACTOR"):
+        value = yatest.common.get_param(name, None)
+        if value is not None:
+            env[name] = str(value)
+    return env
 
 
 class FlowProcessMode(str, Enum):
@@ -189,7 +200,7 @@ class FlowSimpleProcessFederation:
         self._node_config_path = os.path.join(self._logs_dir, "config.yson")
         dump_yson_config(node_config, self._node_config_path)
 
-        self._env = dict(env if env is not None else os.environ)
+        self._env = patch_cpu_environment(env if env is not None else os.environ)
         # Every flow process hashes its own binary at startup to identify it, which reads all
         # of it — hundreds of megabytes under relwithdebinfo and the sanitizers. With the whole
         # test machine starting federations at once that turns into an IO storm, and processes
@@ -306,7 +317,7 @@ class FlowSimpleProcessFederation:
         self._pipeline.start()
 
     def wait(self, **kwargs):
-        self._pipeline.wait(**kwargs)
+        wait(lambda: not self._pipeline.is_running(), **kwargs)
 
     def stop(self):
         for process in self.controllers + self.workers:

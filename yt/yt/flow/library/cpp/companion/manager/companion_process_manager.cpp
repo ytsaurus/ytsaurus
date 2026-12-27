@@ -4,7 +4,7 @@
 
 #include <yt/yt/flow/library/cpp/companion/client/config.h>
 
-#include <yt/yt/flow/library/cpp/misc/status_profiler.h>
+#include <yt/yt/flow/library/cpp/status_profiler/status_profiler.h>
 
 #include <yt/yt/core/misc/fs.h>
 #include <yt/yt/library/process/process.h>
@@ -24,8 +24,22 @@ TCompanionProcessManager::TCompanionProcessManager(
     const NLogging::TLogger logger,
     const NProfiling::TProfiler profiler,
     const IStatusProfilerPtr& statusProfiler,
-    const TCompanionEntrypointPtr& entrypoint)
-    : TProcessManagerBase(invoker, companionClient, backoffOptions, restartDelay, healthCheckInterval, startupGracePeriod, metricsCollectionInterval, logger, profiler, statusProfiler)
+    const TCompanionEntrypointPtr& entrypoint,
+    TCompanionExecutionConfigPtr companionConfig,
+    std::shared_ptr<TTempDir> socketDirectory)
+    : TProcessManagerBase(
+        invoker,
+        companionClient,
+        backoffOptions,
+        restartDelay,
+        healthCheckInterval,
+        startupGracePeriod,
+        metricsCollectionInterval,
+        logger,
+        profiler,
+        statusProfiler,
+        std::move(companionConfig),
+        std::move(socketDirectory))
     , Entrypoint_(entrypoint)
 { }
 
@@ -50,7 +64,8 @@ TIntrusivePtr<TProcessBase> TCompanionProcessManager::CreateProcessIncarnation(c
     YT_TLOG_INFO("Spawning companion process")
         .With("Executable", Entrypoint_->Executable)
         .With("Args", Entrypoint_->Args)
-        .With("CompanionPort", CompanionConfig_->Port);
+        .With("CompanionPort", config->Port)
+        .With("UnixDomainSocketPath", config->UnixDomainSocketPath);
 
     auto process = CreateProcessWithEnvironment(Entrypoint_->Executable, Entrypoint_->Env, config);
     process->AddArguments(Entrypoint_->Args);

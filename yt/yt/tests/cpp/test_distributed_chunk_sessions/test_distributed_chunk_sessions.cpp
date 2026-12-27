@@ -22,6 +22,9 @@
 #include <yt/yt/ytlib/api/native/config.h>
 #include <yt/yt/ytlib/api/native/connection.h>
 
+#include <yt/yt/ytlib/cell_master_client/cell_directory.h>
+#include <yt/yt/ytlib/cell_master_client/cell_directory_synchronizer.h>
+
 #include <yt/yt/ytlib/journal_client/chunk_reader.h>
 
 #include <yt/yt/client/chunk_client/chunk_replica.h>
@@ -197,6 +200,15 @@ protected:
         WriterOptions_ = New<TJournalChunkWriterOptions>();
 
         WriterOptions_->ReplicationFactor = 3;
+    }
+
+    TNonEmpty<TCellTagList> GetChunkHostCellTags() const
+    {
+        WaitFor(NativeConnection_->GetMasterCellDirectorySynchronizer()->RecentSync())
+            .ThrowOnError();
+        return TNonEmpty(NativeConnection_
+            ->GetMasterCellDirectory()
+            ->GetMasterCellTagsWithRole(NCellMasterClient::EMasterCellRole::ChunkHost));
     }
 
     IChunkReaderPtr CreateQuorumReader(TChunkId chunkId)
@@ -383,6 +395,7 @@ protected:
             NativeClient_,
             ControllerConfig_,
             Transaction_->GetId(),
+            GetChunkHostCellTags(),
             WriterOptions_,
             WriterConfig_,
             ActionQueue_->GetInvoker());
@@ -426,6 +439,7 @@ protected:
             NativeClient_,
             ControllerConfig_,
             Transaction_->GetId(),
+            GetChunkHostCellTags(),
             WriterOptions_,
             WriterConfig_,
             controllerActionQueue->GetInvoker());
@@ -541,6 +555,7 @@ TEST_F(TDistributedChunkSessionTest, StartSessionReturnsStartedSessionInfo)
         NativeClient_,
         ControllerConfig_,
         Transaction_->GetId(),
+        GetChunkHostCellTags(),
         WriterOptions_,
         WriterConfig_,
         ActionQueue_->GetInvoker());
@@ -592,6 +607,7 @@ TEST_F(TDistributedChunkSessionTest, MasterSealSummaryFetchOmitsUnsealedChunk)
         NativeClient_,
         ControllerConfig_,
         Transaction_->GetId(),
+        GetChunkHostCellTags(),
         WriterOptions_,
         WriterConfig_,
         ActionQueue_->GetInvoker());
@@ -639,6 +655,7 @@ TEST_F(TDistributedChunkSessionTest, ReportsProgressBeforeAndAfterClose)
         NativeClient_,
         ControllerConfig_,
         Transaction_->GetId(),
+        GetChunkHostCellTags(),
         WriterOptions_,
         WriterConfig_,
         ActionQueue_->GetInvoker());
@@ -726,6 +743,7 @@ TEST_F(TDistributedChunkSessionTest, CloseDoesNotPublishFinalProgressAsInFlight)
         NativeClient_,
         ControllerConfig_,
         Transaction_->GetId(),
+        GetChunkHostCellTags(),
         WriterOptions_,
         WriterConfig_,
         ActionQueue_->GetInvoker());
@@ -775,6 +793,7 @@ TEST_F(TDistributedChunkSessionTest, SingleWriter)
         NativeClient_,
         ControllerConfig_,
         Transaction_->GetId(),
+        GetChunkHostCellTags(),
         WriterOptions_,
         WriterConfig_,
         ActionQueue_->GetInvoker());
@@ -816,6 +835,7 @@ TEST_F(TDistributedChunkSessionTest, MultipleWriters)
         NativeClient_,
         ControllerConfig_,
         Transaction_->GetId(),
+        GetChunkHostCellTags(),
         WriterOptions_,
         WriterConfig_,
         ActionQueue_->GetInvoker());
@@ -887,6 +907,7 @@ TEST_F(TDistributedChunkSessionTest, MultipleWritersPipelinedFlushes)
         NativeClient_,
         ControllerConfig_,
         Transaction_->GetId(),
+        GetChunkHostCellTags(),
         WriterOptions_,
         WriterConfig_,
         ActionQueue_->GetInvoker());
@@ -944,6 +965,7 @@ TEST_F(TDistributedChunkSessionTest, SessionTimeout)
         NativeClient_,
         ControllerConfig_,
         Transaction_->GetId(),
+        GetChunkHostCellTags(),
         WriterOptions_,
         WriterConfig_,
         ActionQueue_->GetInvoker());
@@ -988,6 +1010,7 @@ TEST_F(TDistributedChunkSessionTest, NotEnoughNodesToWrite)
         NativeClient_,
         ControllerConfig_,
         Transaction_->GetId(),
+        GetChunkHostCellTags(),
         WriterOptions_,
         WriterConfig_,
         ActionQueue_->GetInvoker());
@@ -1026,6 +1049,7 @@ TEST_F(TDistributedChunkSessionTest, DoubleClose)
         NativeClient_,
         ControllerConfig_,
         Transaction_->GetId(),
+        GetChunkHostCellTags(),
         WriterOptions_,
         WriterConfig_,
         ActionQueue_->GetInvoker());
@@ -1050,6 +1074,7 @@ TEST_F(TDistributedChunkSessionTest, GetClosedFutureIsUncancelable)
         NativeClient_,
         ControllerConfig_,
         Transaction_->GetId(),
+        GetChunkHostCellTags(),
         WriterOptions_,
         WriterConfig_,
         ActionQueue_->GetInvoker());
@@ -1075,6 +1100,7 @@ TEST_F(TDistributedChunkSessionTest, CloseIsUncancelable)
         NativeClient_,
         ControllerConfig_,
         Transaction_->GetId(),
+        GetChunkHostCellTags(),
         WriterOptions_,
         WriterConfig_,
         ActionQueue_->GetInvoker());
@@ -1113,6 +1139,7 @@ TEST_F(TDistributedChunkSessionTest, StartSessionWithNotEnoughNodes)
         NativeClient_,
         ControllerConfig_,
         Transaction_->GetId(),
+        GetChunkHostCellTags(),
         WriterOptions_,
         WriterConfig_,
         ActionQueue_->GetInvoker());
@@ -1147,6 +1174,7 @@ TEST_F(TDistributedChunkSessionTest, GetClosedFutureResolvedOnSessionExpiry)
         NativeClient_,
         ControllerConfig_,
         Transaction_->GetId(),
+        GetChunkHostCellTags(),
         WriterOptions_,
         WriterConfig_,
         ActionQueue_->GetInvoker());
@@ -1184,6 +1212,7 @@ TEST_F(TDistributedChunkSessionTest, SequencerNodeDiesAfterWrite)
         NativeClient_,
         ControllerConfig_,
         Transaction_->GetId(),
+        GetChunkHostCellTags(),
         WriterOptions_,
         WriterConfig_,
         ActionQueue_->GetInvoker());
@@ -1246,6 +1275,7 @@ TEST_F(TDistributedChunkSessionTest, PoolRetryCreatesSeveralChunksForOneSlot)
         poolConfig,
         ControllerConfig_,
         Transaction_->GetId(),
+        GetChunkHostCellTags(),
         /*slotCount*/ 1,
         WriterOptions_,
         WriterConfig_,
@@ -1278,6 +1308,7 @@ TEST_F(TDistributedChunkSessionTest, FinalizeSlotEventuallySealsAllChunks)
         poolConfig,
         ControllerConfig_,
         Transaction_->GetId(),
+        GetChunkHostCellTags(),
         /*slotCount*/ 1,
         WriterOptions_,
         WriterConfig_,

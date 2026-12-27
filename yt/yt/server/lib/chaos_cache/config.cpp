@@ -17,6 +17,9 @@ void TChaosCacheConfig::Register(TRegistrar registrar)
     registrar.Parameter("replication_cards_update_batcher", &TThis::ReplicationCardUpdateBatcher)
         .DefaultNew();
 
+    registrar.Parameter("chaos_lease_pings_batcher", &TThis::ChaosLeasePingsBatcher)
+        .DefaultNew();
+
     registrar.Parameter("unwatched_cards_expiration_delay", &TThis::UnwatchedCardExpirationDelay)
         .Default(TDuration::Minutes(15));
 
@@ -26,6 +29,14 @@ void TChaosCacheConfig::Register(TRegistrar registrar)
     registrar.Parameter("worker_thread_count", &TThis::WorkerThreadCount)
         .Default(1)
         .GreaterThan(0);
+}
+
+////////////////////////////////////////////////////////////////////////////////
+
+void TChaosCacheServiceDynamicConfig::Register(TRegistrar registrar)
+{
+    registrar.Parameter("chaos_lease_pings_batcher", &TThis::ChaosLeasePingsBatcher)
+        .DefaultNew();
 }
 
 ////////////////////////////////////////////////////////////////////////////////

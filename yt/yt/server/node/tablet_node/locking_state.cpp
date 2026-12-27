@@ -70,6 +70,12 @@ bool TLockingState::Unlock(TTransactionId transactionId, EObjectLockMode lockMod
     bool unlocked = false;
     switch (lockMode) {
         case EObjectLockMode::Exclusive:
+            YT_TLOG_ALERT_IF(ExclusiveLockTransactionId_ && ExclusiveLockTransactionId_ != transactionId,
+                "Attempt to unlock locking state held by another transaction")
+                .With("ObjectId", ObjectId_)
+                .With("TransactionId", transactionId)
+                .With("ExclusiveLockTransactionId", ExclusiveLockTransactionId_);
+
             unlocked = ExclusiveLockTransactionId_ == transactionId;
             ExclusiveLockTransactionId_ = NullTransactionId;
             break;

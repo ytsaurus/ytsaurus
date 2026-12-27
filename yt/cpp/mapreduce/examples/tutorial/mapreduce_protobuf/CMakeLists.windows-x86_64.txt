@@ -32,7 +32,7 @@ add_executable(mapreduce_protobuf)
 target_link_libraries(mapreduce_protobuf PUBLIC
   contrib-libs-cxxsupp
   yutil
-  build-cow-on
+  build-cow-off
   library-cpp-cpuid_check
   cpp-mapreduce-client
   contrib-libs-protobuf

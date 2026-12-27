@@ -180,18 +180,16 @@ inline TChunkRequisitionIndex TChunk::GetLocalRequisitionIndex() const
     return LocalRequisitionIndex_;
 }
 
-// COMPAT(theevilbird)
 inline void TChunk::SetLocalRequisitionIndex(
     TChunkRequisitionIndex requisitionIndex,
     TChunkRequisitionRegistry* registry,
-    const NObjectServer::IObjectManagerPtr& objectManager,
-    bool forceAggregatedRequisitionUpdate)
+    const NObjectServer::IObjectManagerPtr& objectManager)
 {
     registry->Unref(LocalRequisitionIndex_, objectManager);
     LocalRequisitionIndex_ = requisitionIndex;
     registry->Ref(LocalRequisitionIndex_);
 
-    UpdateAggregatedRequisitionIndex(registry, objectManager, forceAggregatedRequisitionUpdate);
+    UpdateAggregatedRequisitionIndex(registry, objectManager);
 }
 
 inline TChunkRequisitionIndex TChunk::GetExternalRequisitionIndex(
@@ -221,14 +219,12 @@ inline void TChunk::SetExternalRequisitionIndex(
     UpdateAggregatedRequisitionIndex(registry, objectManager);
 }
 
-// COMPAT(theevilbird)
 inline void TChunk::UpdateAggregatedRequisitionIndex(
     TChunkRequisitionRegistry* registry,
-    const NObjectServer::IObjectManagerPtr& objectManager,
-    bool forceAggregatedRequisitionUpdate)
+    const NObjectServer::IObjectManagerPtr& objectManager)
 {
     auto requisition = ComputeAggregatedRequisition(registry);
-    if (!forceAggregatedRequisitionUpdate && requisition.GetAllEntryCount() == 0) {
+    if (requisition.GetAllEntryCount() == 0) {
         // This doesn't mean the chunk is no longer needed; this may be a
         // temporary contingency. The aggregated requisition should never
         // be made empty as this may confuse the replicator.

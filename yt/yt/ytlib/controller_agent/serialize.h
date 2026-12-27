@@ -140,6 +140,12 @@ DEFINE_ENUM(ESnapshotVersion,
     // 27.1 starts here
     ((BumpTo_27_1)                           (302500))
     ((SharedJobSizeAdjuster)                 (302501))
+    ((SlowStart)                             (302502))
+    ((UseReadLimitInInputChunk)              (302503))
+    ((AutoMergeRemainingInput)               (302504))
+    ((FixMissingFieldPersistence)            (302505))
+    ((InputChunkProbation)                   (302506))
+    ((StableChunkPoolOutputCookies)          (302507))
 );
 
 ////////////////////////////////////////////////////////////////////////////////

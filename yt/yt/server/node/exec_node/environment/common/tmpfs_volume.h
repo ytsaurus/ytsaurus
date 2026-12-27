@@ -34,6 +34,8 @@ public:
 
     const std::string& GetPath() const override final;
 
+    std::vector<std::string> GetMountPaths() const override final;
+
 private:
     const NProfiling::TTagSet TagSet_;
     const std::string Path_;

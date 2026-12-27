@@ -358,7 +358,11 @@ void PrepareQuery(
             }
         }
 
-        bool canOmitOrderBy = CanOmitOrderBy(0, orderClause->OrderItems, query->GetKeyColumns());
+        bool canOmitOrderBy = CanOmitOrderBy(
+            /*keyPrefix*/ 0,
+            orderClause->OrderItems,
+            query->GetKeyColumns(),
+            mergeVersionedRows);
         if (!canOmitOrderBy) {
             query->OrderClause = std::move(orderClause);
             query->ScanOrder = EScanOrder::Unordered;
@@ -431,7 +435,7 @@ public:
 
     void OnDoubleScalar(double value) override
     {
-        Builder_->AppendFormat("%lf", value);
+        Builder_->AppendString(NAst::FormatLiteralValue(value));
     }
 
     void OnBooleanScalar(bool value) override

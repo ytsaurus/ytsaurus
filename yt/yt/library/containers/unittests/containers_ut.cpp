@@ -37,6 +37,16 @@ IPortoExecutorPtr CreatePortoExecutor()
     return CreatePortoExecutor(New<TPortoExecutorDynamicConfig>(), "default");
 }
 
+TEST(TPortoPlaceDeathTest, RejectsHostPlaceInVolumeAndLayerRequests)
+{
+    EXPECT_DEATH({
+        WaitFor(CreatePortoExecutor()->CreateVolume("", {{"place", "/place"}})).ValueOrThrow();
+    }, "starts_with");
+    EXPECT_DEATH({
+        WaitFor(CreatePortoExecutor()->ListLayers("/place")).ValueOrThrow();
+    }, "starts_with");
+}
+
 TEST_F(TContainersTest, ListSubcontainers)
 {
     auto executor = CreatePortoExecutor();

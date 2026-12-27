@@ -18,11 +18,12 @@ add_executable(profiling-example)
 target_link_libraries(profiling-example PUBLIC
   contrib-libs-cxxsupp
   yutil
-  build-cow-on
+  build-cow-off
   library-cpp-cpuid_check
   library-profiling-solomon
   library-profiling-tcmalloc
   library-profiling-perf
+  yt-yt-core
 )
 
 target_allocator(profiling-example

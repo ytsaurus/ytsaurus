@@ -30,29 +30,26 @@ protected:
         return StoreManager_;
     }
 
-
-    TOrderedDynamicRowRef WriteRow(
+    void WriteRow(
         TTransaction* transaction,
         TUnversionedRow row)
     {
         TWriteContext context;
         context.Phase = EWritePhase::Commit;
         context.Transaction = transaction;
-        return StoreManager_->WriteRow(row, &context);
+        StoreManager_->WriteRow(row, &context);
     }
 
-    TOrderedDynamicRowRef WriteRow(const TUnversionedOwningRow& row)
+    void WriteRow(const TUnversionedOwningRow& row)
     {
         auto transaction = StartTransaction();
 
-        auto rowRef = WriteRow(transaction.get(), row);
+        WriteRow(transaction.get(), row);
 
         PrepareTransaction(transaction.get());
         CommitTransaction(transaction.get());
 
         Tablet_->UpdateTotalRowCount();
-
-        return rowRef;
     }
 
     using TOrderedDynamicStoreTestBase::GetRow;
@@ -81,8 +78,8 @@ TEST_F(TOrderedStoreManagerTest, WriteRows)
 
     for (int i = 0; i < 100; ++i) {
         auto row = Format("a=%v", i);
-        auto rowRef = WriteRow(BuildRow(row));
-        EXPECT_EQ(store, rowRef.Store);
+        WriteRow(BuildRow(row));
+        EXPECT_EQ(store, GetActiveStore());
         GetStoreManager()->UpdateCommittedStoreRowCount();
         EXPECT_TRUE(AreRowsEqual(GetRow(i), row));
     }

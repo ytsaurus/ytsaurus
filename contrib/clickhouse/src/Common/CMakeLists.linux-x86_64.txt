@@ -63,6 +63,7 @@ target_include_directories(clickhouse-src-Common PRIVATE
   ${PROJECT_SOURCE_DIR}/contrib/libs/libunwind/include
   ${PROJECT_SOURCE_DIR}/contrib/libs/lz4
   ${PROJECT_SOURCE_DIR}/contrib/libs/miniselect/include
+  ${PROJECT_SOURCE_DIR}/contrib/libs/protobuf/src
   ${PROJECT_SOURCE_DIR}/contrib/libs/simdjson/include
   ${PROJECT_SOURCE_DIR}/contrib/libs/zstd/include
   ${PROJECT_SOURCE_DIR}/contrib/restricted/cityhash-1.0.2
@@ -91,6 +92,8 @@ target_link_libraries(clickhouse-src-Common PUBLIC
   contrib-libs-lz4
   contrib-libs-lzma
   contrib-libs-miniselect
+  contrib-libs-protobuf
+  contrib-libs-protoc
   contrib-libs-re2
   contrib-libs-simdjson
   contrib-libs-snappy

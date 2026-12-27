@@ -1,5 +1,6 @@
 #pragma once
 
+#include "message_meta_columns.h"
 #include "payload_converter.h"
 #include "public.h"
 
@@ -10,6 +11,15 @@
 namespace NYT::NFlow {
 
 ////////////////////////////////////////////////////////////////////////////////
+
+struct TGroupByEvaluationSchema
+{
+    NTableClient::TTableSchemaPtr Schema;
+    TMessageMetaColumnIndices MessageMetaColumnIndices;
+};
+
+TGroupByEvaluationSchema BuildGroupByEvaluationSchema(
+    const NTableClient::TTableSchemaPtr& schema);
 
 void ValidateStreamSchema(const NTableClient::TTableSchema& schema);
 void ValidateIsGroupable(

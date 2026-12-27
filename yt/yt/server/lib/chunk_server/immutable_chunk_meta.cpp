@@ -4,7 +4,16 @@
 
 #include <yt/yt_proto/yt/client/chunk_client/proto/chunk_meta.pb.h>
 
+#include <yt/yt/core/misc/error.h>
+
+#include <yt/yt/core/yson/protobuf_interop.h>
+
+#include <yt/yt/core/ytree/fluent.h>
+#include <yt/yt/core/ytree/serialize.h>
+
 #include <library/cpp/yt/malloc/malloc.h>
+
+#include <google/protobuf/message.h>
 
 namespace NYT::NChunkServer {
 
@@ -163,6 +172,48 @@ void ToProto(
         auto data = meta->GetExtensionData(descriptor);
         protoExtension->set_data(data.Begin(), data.Size());
     }
+}
+
+////////////////////////////////////////////////////////////////////////////////
+
+void Serialize(
+    const TImmutableChunkMetaPtr& meta,
+    NYson::IYsonConsumer* consumer)
+{
+    if (!meta) {
+        consumer->OnEntity();
+        return;
+    }
+
+    NYTree::BuildYsonFluently(consumer)
+        .BeginMap()
+            .Item("type").Value(FormatEnum(meta->GetType()))
+            .Item("format").Value(FormatEnum(meta->GetFormat()))
+            .Item("features").Value(FormatEnum(meta->GetFeatures()))
+            .Item("extensions").DoMapFor(meta->ExtensionDescriptors_, [&] (NYTree::TFluentMap fluent, const auto& descriptor) {
+                auto data = meta->GetExtensionData(descriptor);
+                const auto* extensionDescriptor = IProtobufExtensionRegistry::Get()->FindDescriptorByTag(descriptor.Tag);
+                if (!extensionDescriptor) {
+                    fluent.Item(Format("unknown-tag-%v", descriptor.Tag)).Value(data.ToStringBuf());
+                    return;
+                }
+
+                fluent.Item(extensionDescriptor->Name)
+                    .Do([&] (NYTree::TFluentAny fluentAny) {
+                        const auto* prototype = google::protobuf::MessageFactory::generated_factory()->GetPrototype(
+                            extensionDescriptor->MessageDescriptor);
+                        std::unique_ptr<google::protobuf::Message> message(prototype->New());
+                        if (!message->ParsePartialFromArray(data.Begin(), data.Size())) {
+                            THROW_ERROR_EXCEPTION("Failed to parse chunk meta extension %Qv", extensionDescriptor->Name)
+                                .With("extension_tag", descriptor.Tag);
+                        }
+                        NYTree::SerializeProtobufMessage(
+                            *message,
+                            NYson::ReflectProtobufMessageType(extensionDescriptor->MessageDescriptor),
+                            fluentAny.GetConsumer());
+                    });
+            })
+        .EndMap();
 }
 
 ////////////////////////////////////////////////////////////////////////////////

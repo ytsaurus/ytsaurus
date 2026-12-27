@@ -10,6 +10,7 @@ SET(YT_CLUSTER_NAMES primary)
 INCLUDE(${ARCADIA_ROOT}/yt/yt/flow/library/python/integration_test_base/recipe.inc)
 
 PEERDIR(
+    yt/yt/flow/library/python/integration_test_base/yt_sync_preset
     yt/yt/flow/library/python/queue
 )
 
@@ -17,6 +18,7 @@ DEPENDS(
     ${MODDIR}/pipeline
 )
 
+DATA(arcadia/${MODDIR}/pipeline/pipeline_active_profiles.yson)
 DATA(arcadia/${MODDIR}/pipeline/pipeline_same_key.yson)
 DATA(arcadia/${MODDIR}/pipeline/pipeline_override.yson)
 

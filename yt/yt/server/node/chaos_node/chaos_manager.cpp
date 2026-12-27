@@ -41,6 +41,8 @@
 
 #include <yt/yt/client/object_client/helpers.h>
 
+#include <yt/yt/client/security_client/public.h>
+
 #include <yt/yt/client/tablet_client/helpers.h>
 
 #include <yt/yt/client/transaction_client/timestamp_provider.h>
@@ -335,12 +337,7 @@ public:
 
     TFuture<void> ExecuteAlterTableReplica(const NChaosClient::NProto::TReqAlterTableReplica& request) override
     {
-        auto mutation = CreateMutation(
-            HydraManager_,
-            request,
-            &TChaosManager::HydraExecuteAlterTableReplica,
-            this);
-        return mutation
+        return CreateMutation(HydraManager_, request)
             ->CommitAndLog(Logger)
             .AsVoid();
     }
@@ -610,7 +607,6 @@ private:
 
         ReplicationCardMap_.SaveKeys(context);
         CollocationMap_.SaveKeys(context);
-        // COMPAT(gryzlov-ad)
         ChaosLeaseMap_.SaveKeys(context);
     }
 
@@ -622,7 +618,6 @@ private:
 
         ReplicationCardMap_.SaveValues(context);
         CollocationMap_.SaveValues(context);
-        // COMPAT(gryzlov-ad)
         ChaosLeaseMap_.SaveValues(context);
         Save(context, CoordinatorCellIds_);
         Save(context, SuspendedCoordinators_);
@@ -637,10 +632,7 @@ private:
 
         ReplicationCardMap_.LoadKeys(context);
         CollocationMap_.LoadKeys(context);
-        // COMPAT(gryzlov-ad)
-        if (context.GetVersion() >= EChaosReign::IntroduceChaosObjectAndLease) {
-            ChaosLeaseMap_.LoadKeys(context);
-        }
+        ChaosLeaseMap_.LoadKeys(context);
     }
 
     void LoadValues(TLoadContext& context)
@@ -651,10 +643,7 @@ private:
 
         ReplicationCardMap_.LoadValues(context);
         CollocationMap_.LoadValues(context);
-        // COMPAT(gryzlov-ad)
-        if (context.GetVersion() >= EChaosReign::IntroduceChaosObjectAndLease) {
-            ChaosLeaseMap_.LoadValues(context);
-        }
+        ChaosLeaseMap_.LoadValues(context);
 
         Load(context, CoordinatorCellIds_);
         Load(context, SuspendedCoordinators_);
@@ -1104,11 +1093,6 @@ private:
             YT_VERIFY(collocation->GetState() == EReplicationCardCollocationState::Immigrating);
             if (std::ssize(collocation->ReplicationCards()) == collocation->GetSize()) {
                 collocation->SetState(EReplicationCardCollocationState::Normal);
-                // COMPAT(osidorkin)
-                int reign = GetCurrentMutationContext()->Request().Reign;
-                if (reign < static_cast<int>(EChaosReign::NoDetachOnDistributedCollocationAttach)) {
-                    BindReplicationCardCollocationToRtt(collocation);
-                }
             }
         }
 
@@ -1410,15 +1394,13 @@ private:
     }
 
     void HydraAlterTableReplica(
-        const TCtxAlterTableReplicaPtr& /*context*/,
+        const TCtxAlterTableReplicaPtr& context,
         NChaosClient::NProto::TReqAlterTableReplica* request,
         NChaosClient::NProto::TRspAlterTableReplica* /*response*/)
     {
-        HydraExecuteAlterTableReplica(request);
-    }
+        auto initiatedByTracker = !context ||
+            context->GetAuthenticationIdentity().User == NSecurityClient::ReplicatedTableTrackerUserName;
 
-    void HydraExecuteAlterTableReplica(NChaosClient::NProto::TReqAlterTableReplica* request)
-    {
         auto replicationCardId = FromProto<TReplicationCardId>(request->replication_card_id());
         auto replicaId = FromProto<TReplicaId>(request->replica_id());
         auto mode = request->has_mode()
@@ -1461,7 +1443,6 @@ private:
 
         // COMPAT(osidorkin)
         int reign = GetCurrentMutationContext()->Request().Reign;
-        bool shouldThrowOnLowQueuesCount = reign >= static_cast<int>(EChaosReign::ForbidSyncQueuesCountBelowLimit);
         bool earlyCheckReplicaPathDuplication = reign >= static_cast<int>(EChaosReign::CheckReplicaPathBeforeApplying) ||
             (reign >= static_cast<int>(EChaosReign::CheckReplicaPathBeforeApplying_26_1) && reign < static_cast<int>(EChaosReign::Start_26_2));
 
@@ -1490,7 +1471,7 @@ private:
 
                 case ETableReplicaMode::Async:
                     if (shouldForbidReplicaSwitchToAsync) {
-                        if (!force && shouldThrowOnLowQueuesCount) {
+                        if (!force) {
                             THROW_ERROR_EXCEPTION(
                                 "Queue replica cannot be switched to async mode because there will not be enough sync queues")
                                 .With("replication_card_id", replicationCardId)
@@ -1513,13 +1494,17 @@ private:
             }
 
             revoke = true;
-            FireTableReplicaCreatedOrUpdated(replicationCardId, replicaId, *replicaInfo);
+            FireTableReplicaCreatedOrUpdated(
+                replicationCardId,
+                replicaId,
+                *replicaInfo,
+                initiatedByTracker);
         }
 
         bool currentlyEnabled = replicaInfo->State == ETableReplicaState::Enabled;
         if (enabled && *enabled != currentlyEnabled) {
             if (!(*enabled) && shouldForbidReplicaSwitchToAsync) {
-                if (!force && shouldThrowOnLowQueuesCount) {
+                if (!force) {
                     THROW_ERROR_EXCEPTION(
                         "Queue replica cannot be disabled because there will not be enough sync queues")
                             .With("replication_card_id", replicationCardId)
@@ -2641,11 +2626,7 @@ private:
             return;
         }
 
-        // COMPAT(gryzlov-ad)
-        auto reign = static_cast<EChaosReign>(GetCurrentMutationContext()->Request().Reign);
-        if (reign < EChaosReign::DoNotSkipCommenceNewEraIfNoReplicas ||
-            !replicationCard->Replicas().empty())
-        {
+        if (!replicationCard->Replicas().empty()) {
             int minSyncQueueCount = GetMinRequiredSyncQueueCount(*replicationCard);
             int syncQueueCount = CountSyncQueueReplicas(*replicationCard);
             if (syncQueueCount < minSyncQueueCount) {
@@ -3146,10 +3127,23 @@ private:
             EReplicationCardState::Normal);
     }
 
+    static void ValidateSecondaryIndexCorrespondence(
+        ESecondaryIndexKind kind,
+        ETableToIndexCorrespondence correspondence)
+    {
+        THROW_ERROR_EXCEPTION_IF(
+            correspondence == ETableToIndexCorrespondence::Injective &&
+            (kind == ESecondaryIndexKind::Unique || kind == ESecondaryIndexKind::Projection),
+            "Secondary index of %Qlv kind cannot have injective correspondence",
+            kind);
+    }
+
     void CreateSecondaryIndex(
         TReplicationCard* replicationCard,
         NApi::TCreateSecondaryIndex* alteration)
     {
+        ValidateSecondaryIndexCorrespondence(alteration->Kind, alteration->Correspondence);
+
         THROW_ERROR_EXCEPTION_IF(alteration->IndexReplicationCardId == replicationCard->GetId(),
             "Cannot create index to itself");
 
@@ -3221,6 +3215,8 @@ private:
             "Replication card %v has no secondary index to %v",
             replicationCard->GetId(),
             alteration->IndexReplicationCardId);
+
+        ValidateSecondaryIndexCorrespondence(secondaryIndexIt->Kind, alteration->NewCorrespondence);
 
         YT_TLOG_DEBUG("Staging secondary index correspondence progress, to be applied once the new era commences")
             .With("ReplicationCardId", replicationCard->GetId())
@@ -3694,7 +3690,8 @@ private:
     void FireTableReplicaCreatedOrUpdated(
         TReplicationCardId replicationCardId,
         TReplicaId replicaId,
-        const TReplicaInfo& replicaInfo)
+        const TReplicaInfo& replicaInfo,
+        bool initiatedByTracker = false)
     {
         ReplicaCreated_.Fire(TReplicaData{
             .TableId = replicationCardId,
@@ -3705,6 +3702,7 @@ private:
             .TablePath = replicaInfo.ReplicaPath,
             .TrackingEnabled = replicaInfo.EnableReplicatedTableTracker,
             .ContentType = replicaInfo.ContentType,
+            .ModeChangeInitiatedByTracker = initiatedByTracker,
         });
     }
 

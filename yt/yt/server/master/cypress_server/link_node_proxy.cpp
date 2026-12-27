@@ -147,7 +147,12 @@ private:
             const auto& cypressManager = Bootstrap_->GetCypressManager();
             const auto* linkNode = GetThisImpl();
             const auto& client = Bootstrap_->GetRootClient();
-            auto rsp = client->NodeExists(cypressManager->ComputeEffectiveLinkNodeTargetPath(linkNode));
+
+            NApi::TNodeExistsOptions options;
+            if (auto* transaction = GetTransaction()) {
+                options.TransactionId = transaction->GetId();
+            }
+            auto rsp = client->NodeExists(cypressManager->ComputeEffectiveLinkNodeTargetPath(linkNode), options);
             return rsp.Apply(BIND([] (const TErrorOr<bool>& rspOrError) {
                 if (!rspOrError.IsOK()) {
                     return MakeFuture(true);

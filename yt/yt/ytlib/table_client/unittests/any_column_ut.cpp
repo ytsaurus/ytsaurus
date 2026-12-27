@@ -64,7 +64,12 @@ TEST(TAnyColumnTest, Simple)
 
     TDataBlockWriter blockWriter;
     auto memoryTracker = New<TTestNodeMemoryTracker>(std::numeric_limits<i64>::max());
-    auto columnWriter = CreateUnversionedAnyColumnWriter(0, TColumnSchema(), &blockWriter, memoryTracker);
+    auto columnWriter = CreateUnversionedAnyColumnWriter(
+        /*columnIndex*/ 0,
+        TColumnSchema(),
+        &blockWriter,
+        memoryTracker,
+        /*maxValueCount*/ 128 * 1024);
 
     columnWriter->WriteUnversionedValues(TRange(expected));
     EXPECT_GT(memoryTracker->GetUsed(), 4_KB);

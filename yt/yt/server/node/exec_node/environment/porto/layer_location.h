@@ -55,16 +55,18 @@ public:
         TNbdConfigPtr nbdConfig,
         TCreateNbdVolumeOptions options);
 
+    //! Porto stores the writable layer at storagePlacePath. Exec-node places the mount point
+    //! and metadata under slotPlacePath, falling back to the layer location when it is absent.
     TFuture<TVolumeMeta> CreateOverlayVolume(
         TGuid tag,
         NProfiling::TTagSet tagSet,
         NProfiling::TEventTimerGuard volumeCreateTimeGuard,
         int userId,
-        const std::optional<std::string>& placePath,
+        const std::optional<std::string>& storagePlacePath,
+        const std::optional<std::string>& slotPlacePath,
         std::optional<i64> diskSpaceLimit,
         std::optional<i64> inodeLimit,
-        const std::vector<TOverlayData>& overlayDataArray,
-        bool placeInUserSlot);
+        const std::vector<TOverlayData>& overlayDataArray);
 
     TFuture<TVolumeMeta> CreateSquashFSVolume(
         TGuid tag,
@@ -77,13 +79,15 @@ public:
         TGuid tag,
         NProfiling::TTagSet tagSet,
         NProfiling::TEventTimerGuard volumeCreateTimeGuard,
-        TLocalDiskVolumeParamsPtr tmpfsVolume);
+        TLocalDiskVolumeParamsPtr localVolume,
+        const std::string& placePath);
 
     TFuture<TVolumeMeta> CreateTmpfsVolume(
         TGuid tag,
         NProfiling::TTagSet tagSet,
         NProfiling::TEventTimerGuard volumeCreateTimeGuard,
-        TTmpfsVolumeParamsPtr tmpfsVolume);
+        TTmpfsVolumeParamsPtr tmpfsVolume,
+        const std::string& placePath);
 
     void Disable(const TError& error, bool persistentDisable = true);
 
@@ -247,11 +251,11 @@ private:
         NProfiling::TTagSet tagSet,
         NProfiling::TEventTimerGuard volumeCreateTimeGuard,
         int userId,
-        const std::optional<std::string>& placePath,
+        const std::optional<std::string>& storagePlacePath,
+        const std::optional<std::string>& slotPlacePath,
         std::optional<i64> diskSpaceLimit,
         std::optional<i64> inodeLimit,
-        const std::vector<TOverlayData>& overlayDataArray,
-        bool placeInUserSlot);
+        const std::vector<TOverlayData>& overlayDataArray);
 
     TVolumeMeta DoCreateSquashFSVolume(
         TGuid tag,
@@ -264,13 +268,15 @@ private:
         TGuid tag,
         NProfiling::TTagSet tagSet,
         NProfiling::TEventTimerGuard volumeCreateTimeGuard,
-        TLocalDiskVolumeParamsPtr volumeParams);
+        TLocalDiskVolumeParamsPtr volumeParams,
+        const std::string& placePath);
 
     TVolumeMeta DoCreateTmpfsVolume(
         TGuid tag,
         NProfiling::TTagSet tagSet,
         NProfiling::TEventTimerGuard volumeCreateTimeGuard,
-        TTmpfsVolumeParamsPtr volumeParams);
+        TTmpfsVolumeParamsPtr volumeParams,
+        const std::string& placePath);
 
     void DoRemoveVolume(
         NProfiling::TTagSet tagSet,

@@ -18,7 +18,7 @@ add_executable(deps)
 target_link_libraries(deps PUBLIC
   contrib-libs-cxxsupp
   yutil
-  build-cow-on
+  build-cow-off
   library-cpp-cpuid_check
   yt-library-profiling
 )

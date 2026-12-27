@@ -1122,7 +1122,12 @@ public:
         auto update = ConvertTo<TOperationRuntimeParametersUpdatePtr>(parameters);
 
         if (update->IsAllowedForPoolManagers()) {
-            ValidateOperationManagementAccess(user, operation, EPermissionSet(EPermission::Manage), EOperationManagementAction::UpdateParameters);
+            ValidateOperationManagementAccess(
+                user,
+                operation,
+                EPermissionSet(EPermission::Manage),
+                EOperationManagementAction::UpdateParameters,
+                NStrategy::TPoolPermissionValidationFilter(*update));
         } else {
             WaitFor(ValidateOperationAccess(user, operation->GetId(), update->GetRequiredPermissions()))
                 .ThrowOnError();
@@ -4209,11 +4214,16 @@ private:
         const std::string& user,
         const TOperationPtr& operation,
         EPermissionSet permissions,
-        EOperationManagementAction action)
+        EOperationManagementAction action,
+        const NStrategy::TPoolPermissionValidationFilter& poolPermissionFilter = {})
     {
         std::vector<TFuture<void>> futures{ValidateOperationAccess(user, operation->GetId(), permissions)};
         if (Config_->OperationActionsAllowedForPoolManagers.contains(action)) {
-            futures.push_back(Strategy_->ValidateOperationPoolPermissions(operation.Get(), user, permissions));
+            futures.push_back(Strategy_->ValidateOperationPoolPermissions(
+                operation.Get(),
+                user,
+                permissions,
+                poolPermissionFilter));
         }
 
         auto error = WaitFor(AnySucceeded(futures));

@@ -39,6 +39,7 @@ struct TCypressResolveResult
 {
     //! Cypress path which should be resolved by master.
     NYPath::TYPath Path;
+    bool LookupSequoiaObjectById = false;
 };
 
 struct TUnreachableSequoiaResolveResult

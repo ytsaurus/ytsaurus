@@ -2,6 +2,7 @@ GO_LIBRARY()
 
 SRCS(
     call.go
+    concatenate.go
     decoder.go
     encoder.go
     error_wrapper.go
@@ -14,6 +15,7 @@ SRCS(
     proxy_set.go
     retrier.go
     stop_group.go
+    table_reader.go
     tracing.go
     transaction.go
     unmapper.go

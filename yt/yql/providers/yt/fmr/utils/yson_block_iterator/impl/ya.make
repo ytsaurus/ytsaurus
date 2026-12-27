@@ -10,7 +10,7 @@ PEERDIR(
     library/cpp/yt/yson
     library/cpp/threading/future
     yql/essentials/utils
-    yt/cpp/mapreduce/interface
+    yt/cpp/mapreduce/interface/raw_io_interface
     yt/yql/providers/yt/fmr/request_options
     yt/yql/providers/yt/fmr/table_data_service/interface
     yt/yql/providers/yt/fmr/utils

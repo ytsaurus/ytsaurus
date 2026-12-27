@@ -52,6 +52,9 @@ void TDynamicCypressManagerConfig::Register(TRegistrar registrar)
     registrar.Parameter("max_attribute_size", &TThis::MaxAttributeSize)
         .GreaterThan(256)
         .Default(16_MB);
+    registrar.Parameter("max_document_fragment_size", &TThis::MaxDocumentFragmentSize)
+        .Default()
+        .GreaterThan(0);
     registrar.Parameter("max_map_node_key_length", &TThis::MaxMapNodeKeyLength)
         .GreaterThan(256)
         .Default(4096);
@@ -68,9 +71,6 @@ void TDynamicCypressManagerConfig::Register(TRegistrar registrar)
         .Default(TDuration::Seconds(10));
     registrar.Parameter("enable_authorized_expiration", &TThis::EnableAuthorizedExpiration)
         .Default(false);
-
-    registrar.Parameter("tree_serialization_codec", &TThis::TreeSerializationCodec)
-        .Default(NCompression::ECodec::Lz4);
 
     registrar.Parameter("recursive_resource_usage_cache_expiration_timeout", &TThis::RecursiveResourceUsageCacheExpirationTimeout)
         .Default(TDuration::Seconds(30));
@@ -90,10 +90,6 @@ void TDynamicCypressManagerConfig::Register(TRegistrar registrar)
     registrar.Parameter("symlink_backfill_max_link_count", &TThis::SymlinkBackfillMaxLinkCount)
         .Default(10'000)
         .GreaterThan(0)
-        .DontSerializeDefault();
-
-    registrar.Parameter("use_better_check_when_rewriting_path", &TThis::UseBetterCheckWhenRewritingPath)
-        .Default(false)
         .DontSerializeDefault();
 
     registrar.Parameter("graft_synchronization_period", &TThis::GraftSynchronizationPeriod)
@@ -127,6 +123,10 @@ void TDynamicCypressManagerConfig::Register(TRegistrar registrar)
     // COMPAT(koloshmet)
     registrar.Parameter("enable_preserve_acl_during_move", &TThis::EnablePreserveAclDuringMove)
         .Default(true);
+
+    registrar.Parameter("enable_acl_reset_on_copy_to_sequoia", &TThis::EnableAclResetOnCopyToSequoia)
+        .Default(false)
+        .DontSerializeDefault();
 
     registrar.Parameter("max_attribute_filter_size_to_log", &TThis::MaxAttributeFilterSizeToLog)
         .Default(20)

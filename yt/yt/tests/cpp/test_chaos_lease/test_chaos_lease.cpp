@@ -24,7 +24,6 @@
 #include <util/random/random.h>
 
 #include <atomic>
-#include <optional>
 
 namespace NYT::NCppTests {
 
@@ -61,7 +60,7 @@ protected:
 
     TCellId EnabledCell_;
     TCellId DisabledCell_;
-    std::optional<TCellId> SuspendedCoordinator_;
+    TCellId SuspendedCoordinator_;
 
     static void SetUpTestCase()
     {
@@ -86,7 +85,7 @@ protected:
     void TearDown() override
     {
         if (SuspendedCoordinator_) {
-            WaitFor(Client_->ResumeCoordinator(*SuspendedCoordinator_))
+            WaitFor(Client_->ResumeCoordinator(SuspendedCoordinator_))
                 .ThrowOnError();
         }
 

@@ -35,7 +35,8 @@ TQueryEvaluationContextPtr CreateQueryEvaluationContext(
 
 Y_WEAK TQueryEvaluationContextPtr CreateQueryEvaluationContext(
     TConstExpressionPtr /*expression*/,
-    const TTableSchemaPtr& /*schema*/)
+    const TTableSchemaPtr& /*schema*/,
+    const TConstFunctionProfilerMapPtr& /*functionProfilers*/)
 {
     YT_UNIMPLEMENTED();
 }

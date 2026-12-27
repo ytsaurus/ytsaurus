@@ -1,16 +1,22 @@
-#include <yt/yt/tools/trigrep/lib/zstd_reader.h>
+#include <yt/yt/tools/trigrep/lib/io/zstd_reader.h>
 
 #include <yt/yt/core/test_framework/framework.h>
 
 #include <yt/yt/core/actions/invoker_util.h>
 
 #include <yt/yt/core/logging/appendable_compressed_file.h>
+#include <yt/yt/core/logging/log_codec.h>
 #include <yt/yt/core/logging/stream_output.h>
 #include <yt/yt/core/logging/zstd_log_codec.h>
 
-#include <util/stream/file.h>
+#include <library/cpp/streams/zstd/zstd.h>
 
-namespace NYT::NTrigrep {
+#include <util/generic/buffer.h>
+
+#include <util/stream/file.h>
+#include <util/stream/str.h>
+
+namespace NYT::NTrigrep::NIO {
 namespace {
 
 using namespace NLogging;
@@ -68,6 +74,33 @@ TEST(TZstdReaderTest, EmptyFile)
     EXPECT_EQ(reader->TryBeginNextFrame(), nullptr);
 }
 
+TEST(TZstdReaderTest, RejectsTruncatedFrameBeforeSyncTag)
+{
+    TStringStream compressed;
+    TZstdCompress compressor(&compressed);
+    compressor.Write("one log line\n");
+    compressor.Finish();
+    auto frame = compressed.Str();
+    i64 damageOffset = std::ssize(frame) - 1;
+
+    TBuffer syncTag;
+    CreateZstdLogCodec()->AddSyncTag(damageOffset, &syncTag);
+
+    auto fileName = GenerateRandomLogFileName();
+    {
+        TFileOutput output{TString(fileName)};
+        output.Write(frame.data(), damageOffset);
+        output.Write(syncTag.Data(), syncTag.Size());
+        output.Write(frame);
+        output.Finish();
+    }
+
+    auto reader = CreateSequentialZstdReader(fileName);
+    auto firstFrame = reader->TryBeginNextFrame();
+    ASSERT_TRUE(firstFrame);
+    EXPECT_THROW_WITH_SUBSTRING(firstFrame->ReadAll(), "Incomplete block");
+}
+
 TEST(TZstdReaderTest, AllowBreakLines)
 {
     auto fileName = GenerateRandomLogFileName();
@@ -91,4 +124,4 @@ TEST(TZstdReaderTest, TryNotBreakLines)
 ////////////////////////////////////////////////////////////////////////////////
 
 } // namespace
-} // namespace NYT::NTrigrep
+} // namespace NYT::NTrigrep::NIO

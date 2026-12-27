@@ -47,6 +47,7 @@ namespace {
 struct TBenchmarkCase
 {
     int BatchRowCount = 0;
+    EArrowDictionaryEncoding ArrowDictionaryEncoding = EArrowDictionaryEncoding::Allowed;
     std::function<TDataset()> DatasetFactory;
     std::string DatasetLabel;
 };
@@ -81,6 +82,10 @@ void ReportStatistics(
     state->counters["output_blocks"] = benchmark::Counter(
         totals.OutputBlockCount,
         benchmark::Counter::kAvgIterations);
+    state->counters["output_chunks"] = benchmark::Counter(
+        totals.OutputChunkCount,
+        benchmark::Counter::kAvgIterations);
+    state->counters["desired_chunk_size"] = OutputDesiredChunkSize;
     state->counters["input_bytes"] = input.Size();
     if (arrowStatistics) {
         for (auto encoding : TEnumTraits<EArrowEncoding>::GetDomainValues()) {
@@ -113,7 +118,12 @@ void RunBenchmark(
         ? New<TArrowWriterStatistics>()
         : nullptr;
     auto input = BIND([&] {
-        return PrepareInputStream(format, dataset, config.BatchRowCount, arrowStatistics);
+        return PrepareInputStream(
+            format,
+            dataset,
+            config.BatchRowCount,
+            arrowStatistics,
+            config.ArrowDictionaryEncoding);
     }).AsyncVia(coordinator->GetInvoker()).Run().BlockingGet()
         .ValueOrThrow();
     TRunResult totals;
@@ -132,7 +142,10 @@ void RunBenchmark(
         validated = true;
         totals.OutputBytes += statistics.OutputBytes;
         totals.OutputBlockCount += statistics.OutputBlockCount;
+        totals.OutputChunkCount += statistics.OutputChunkCount;
     }
+    state->counters["sort_key_count"] = dataset.Schema->GetKeyColumnCount();
+    state->counters["sort_validation_enabled"] = 1;
     ReportStatistics(
         state,
         dataset,
@@ -159,21 +172,60 @@ void RegisterCase(
 
 ////////////////////////////////////////////////////////////////////////////////
 
-void RegisterRandomCases(const std::string& formatName, const std::string& formatYson)
+void RegisterRandomCases(
+    const std::string& formatName,
+    const std::string& formatYson,
+    EArrowDictionaryEncoding dictionaryEncoding)
 {
     for (const auto& [columnCount, rowCount] : {std::pair{8, 32768}, std::pair{32, 8192}}) {
         for (int batchRowCount : {128, 1024}) {
+            for (bool sortKeys : {false, true}) {
+                auto name = Format(
+                    "%v/columns:%v/rows:%v/batch_rows:%v/sort_keys:%v",
+                    formatName,
+                    columnCount,
+                    rowCount,
+                    batchRowCount,
+                    static_cast<int>(sortKeys));
+                RegisterCase(name, formatYson, {
+                    .BatchRowCount = batchRowCount,
+                    .ArrowDictionaryEncoding = dictionaryEncoding,
+                    .DatasetFactory = [columnCount, rowCount, sortKeys] {
+                        return GenerateRandomDataset(columnCount, rowCount, sortKeys);
+                    },
+                });
+            }
+        }
+    }
+}
+
+////////////////////////////////////////////////////////////////////////////////
+
+void RegisterCases(
+    const std::string& formatName,
+    const std::string& formatYson,
+    EArrowDictionaryEncoding dictionaryEncoding = EArrowDictionaryEncoding::Allowed)
+{
+    auto datasetPath = GetEnv("ROW_IO_DATASET");
+    if (datasetPath.empty()) {
+        RegisterRandomCases(formatName, formatYson, dictionaryEncoding);
+        return;
+    }
+
+    for (int batchRowCount : {128, 1024, 4096}) {
+        for (bool sortKeys : {false, true}) {
             auto name = Format(
-                "%v/columns:%v/rows:%v/batch_rows:%v",
+                "%v/batch_rows:%v/sort_keys:%v",
                 formatName,
-                columnCount,
-                rowCount,
-                batchRowCount);
+                batchRowCount,
+                static_cast<int>(sortKeys));
             RegisterCase(name, formatYson, {
                 .BatchRowCount = batchRowCount,
-                .DatasetFactory = [columnCount, rowCount] {
-                    return GenerateRandomDataset(columnCount, rowCount);
+                .ArrowDictionaryEncoding = dictionaryEncoding,
+                .DatasetFactory = [datasetPath, sortKeys] {
+                    return ReadLocalDataset(datasetPath, sortKeys);
                 },
+                .DatasetLabel = datasetPath,
             });
         }
     }
@@ -181,24 +233,16 @@ void RegisterRandomCases(const std::string& formatName, const std::string& forma
 
 ////////////////////////////////////////////////////////////////////////////////
 
-void RegisterCases(const std::string& formatName, const std::string& formatYson)
+void RegisterArrowCases(const std::string& formatName, const std::string& formatYson)
 {
-    auto datasetPath = GetEnv("ROW_IO_DATASET");
-    if (datasetPath.empty()) {
-        RegisterRandomCases(formatName, formatYson);
-        return;
-    }
-
-    for (int batchRowCount : {128, 1024, 4096}) {
-        auto name = Format("%v/batch_rows:%v", formatName, batchRowCount);
-        RegisterCase(name, formatYson, {
-            .BatchRowCount = batchRowCount,
-            .DatasetFactory = [datasetPath] {
-                return ReadLocalDataset(datasetPath);
-            },
-            .DatasetLabel = datasetPath,
-        });
-    }
+    RegisterCases(
+        formatName + "/dictionaries:allowed",
+        formatYson,
+        EArrowDictionaryEncoding::Allowed);
+    RegisterCases(
+        formatName + "/dictionaries:disabled",
+        formatYson,
+        EArrowDictionaryEncoding::Disabled);
 }
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -206,7 +250,10 @@ void RegisterCases(const std::string& formatName, const std::string& formatYson)
 [[maybe_unused]] const bool BenchmarksRegistered = [] {
     RegisterCases("Yson", "<format=binary>yson");
     RegisterCases("YsonText", "<format=text>yson");
-    RegisterCases("Arrow", "arrow");
+    RegisterArrowCases("Arrow", "arrow");
+    RegisterArrowCases(
+        "ArrowColumnar",
+        "<use_columnar_batch=%true;enable_integral_type_conversion=%false>arrow");
     RegisterCases("Json", "<annotate_with_types=%true>json");
     return true;
 }();

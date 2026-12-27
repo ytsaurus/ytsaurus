@@ -2,6 +2,8 @@
 
 #include <yt/yt/core/misc/collection_helpers.h>
 
+#include <util/generic/ymath.h>
+
 #include <algorithm>
 #include <cmath>
 #include <functional>
@@ -17,6 +19,25 @@ const NLogging::TLogger Logger("FlowThroughput");
 std::optional<double> FilterInvalidValue(std::optional<double> value)
 {
     return value && std::isfinite(*value) && *value >= 0 ? value : std::nullopt;
+}
+
+void AdjustLocalDemandForReadLimit(
+    const TThroughputSpecPtr& config,
+    TThroughputDemand* demand,
+    std::optional<double> readRateLimit,
+    std::optional<double> processed)
+{
+    if (!readRateLimit || !processed || !demand->CatchUpDemand) {
+        return;
+    }
+
+    double threshold = config->ReadRateLimitThreshold * *readRateLimit;
+    if (*processed >= threshold || FuzzyEquals(*processed, threshold, 1e-9)) {
+        // More partitions cannot drain this backlog faster. Keep the forecast for downstream consumers.
+        demand->CatchUpDemand = std::min(*demand->CatchUpDemand, *processed);
+        demand->NormalBacklog = 0;
+        demand->ExcessBacklog = 0;
+    }
 }
 
 } // namespace
@@ -163,18 +184,18 @@ void TThroughputAutoscaler::PropagateDemand(const TThroughputSpecPtr& config)
 {
     using TStreamDemand = TThroughputDemand;
 
+    constexpr TStreamDemand zeroDemand{
+        .SteadyDemand = 0.0,
+        .CatchUpDemand = 0.0,
+        .NormalBacklog = 0.0,
+        .ExcessBacklog = 0.0,
+    };
     THashMap<TStreamId, TComputationId> producers;
     for (const auto& [computationId, registered] : Computations_) {
         for (const auto& outputStreamId : registered.Spec->OutputStreamIds) {
             producers[outputStreamId] = computationId;
         }
-        auto& computation = GetOrCrash(Prepared_, computationId);
-        computation.Demand = {
-            .SteadyDemand = 0.0,
-            .CatchUpDemand = 0.0,
-            .NormalBacklog = 0.0,
-            .ExcessBacklog = 0.0,
-        };
+        GetOrCrash(Prepared_, computationId).Demand = zeroDemand;
     }
 
     auto add = [] (std::optional<double>* total, const std::optional<double>& value) {
@@ -195,11 +216,14 @@ void TThroughputAutoscaler::PropagateDemand(const TThroughputSpecPtr& config)
                 return *target;
             }
         }
+        const auto& computation = GetOrCrash(Prepared_, computationId);
+        if (computation.Observation.PartitionCount == 0) {
+            return zeroDemand;
+        }
         if (!activeTargets[computationId].insert(streamId).second) {
             return TStreamDemand{};
         }
 
-        const auto& computation = GetOrCrash(Prepared_, computationId);
         const auto& registered = GetOrCrash(Computations_, computationId);
         const auto* stream = computation.Observation.Streams.FindPtr(streamId);
         const bool fromUpstream = registered.Spec->InputStreamIds.contains(streamId) && producers.contains(streamId);
@@ -213,7 +237,8 @@ void TThroughputAutoscaler::PropagateDemand(const TThroughputSpecPtr& config)
                 stream->Offered,
                 stream->Ready,
                 computation.Observation.ActualBatchDuration,
-                fromUpstream ? &upstream : nullptr);
+                fromUpstream ? &upstream : nullptr,
+                stream->ReadRateLimit);
         }
         activeTargets[computationId].erase(streamId);
         targets[computationId][streamId] = result;
@@ -234,21 +259,25 @@ void TThroughputAutoscaler::PropagateDemand(const TThroughputSpecPtr& config)
         const auto* parents = registered.Spec->StreamsDependency.FindPtr(outputStreamId);
         const auto* lineageRatios = computation.Observation.LineageRatios.FindPtr(outputStreamId);
         TStreamDemand forecast;
-        if (parents && lineageRatios) {
+        if (parents) {
             forecast.CatchUpDemand = 0.0;
             forecast.SteadyDemand = 0.0;
             for (const auto& parentStreamId : *parents) {
-                const auto* lineage = lineageRatios->FindPtr(parentStreamId);
+                const auto* lineage = lineageRatios ? lineageRatios->FindPtr(parentStreamId) : nullptr;
                 const auto parent = getTarget(*producer, parentStreamId);
-                auto convert = [&] (const std::optional<double>& demand) {
-                    std::optional<double> result;
-                    const auto ratio = lineage ? lineage->Count : std::nullopt;
-                    if (ratio && ratio->Weight > 0 &&
-                        FilterInvalidValue(ratio->Ratio) && demand)
-                    {
-                        result = FilterInvalidValue(*demand * ratio->Ratio);
+                auto convert = [&] (const std::optional<double>& demand) -> std::optional<double> {
+                    if (!demand || *demand == 0.0) {
+                        return demand;
                     }
-                    return result;
+                    // A residual input rate can outlive its lineage sample. Keep the forecast from other inputs.
+                    if (!lineage || !lineage->Count) {
+                        return 0.0;
+                    }
+                    const auto& ratio = *lineage->Count;
+                    if (ratio.Weight > 0 && FilterInvalidValue(ratio.Ratio)) {
+                        return FilterInvalidValue(*demand * ratio.Ratio);
+                    }
+                    return std::nullopt;
                 };
                 add(&forecast.CatchUpDemand, convert(parent.CatchUpDemand));
                 add(&forecast.SteadyDemand, convert(parent.SteadyDemand));
@@ -272,7 +301,17 @@ void TThroughputAutoscaler::PropagateDemand(const TThroughputSpecPtr& config)
         }
         auto& computation = GetOrCrash(Prepared_, computationId);
         for (const auto& streamId : workStreams) {
-            const auto demand = getTarget(computationId, streamId);
+            auto demand = getTarget(computationId, streamId);
+            const auto* stream = computation.Observation.Streams.FindPtr(streamId);
+            if (stream && stream->ReadRateLimit) {
+                auto limit = FilterInvalidValue(stream->ReadRateLimit);
+                // Only a single stream can use the full computation measurement window.
+                if (workStreams.size() == 1) {
+                    computation.SingleStreamReadRateLimit = limit;
+                } else {
+                    AdjustLocalDemandForReadLimit(config, &demand, limit, FilterInvalidValue(stream->Processed));
+                }
+            }
             add(&computation.Demand.CatchUpDemand, demand.CatchUpDemand);
             add(&computation.Demand.SteadyDemand, demand.SteadyDemand);
             add(&computation.Demand.NormalBacklog, demand.NormalBacklog);
@@ -378,6 +417,8 @@ void TThroughputAutoscaler::EvaluateComputation(
     }
     const auto [minPartitionCount, maxPartitionCount] = registered.PartitioningSpec->GetPartitionCountBounds();
     auto makeObservation = [&] (const TThroughputProcessingMeasurement& measured) {
+        auto demand = prepared.Demand;
+        AdjustLocalDemandForReadLimit(config, &demand, prepared.SingleStreamReadRateLimit, measured.Processed);
         return TThroughputPartitioningObservation{
             .PartitionCount = current.PartitionCount,
             .MinPartitionCount = minPartitionCount,
@@ -386,11 +427,11 @@ void TThroughputAutoscaler::EvaluateComputation(
             .Processed = *measured.Processed,
             .ProcessedCredit = measured.ProcessedCredit,
             .BusyPartitionShare = measured.BusyPartitionShare,
-            .SteadyDemand = *prepared.Demand.SteadyDemand,
+            .SteadyDemand = *demand.SteadyDemand,
             .PeakSteadyDemand = prepared.PeakSteadyDemand,
-            .Demand = *prepared.Demand.CatchUpDemand,
-            .NormalBacklog = *prepared.Demand.NormalBacklog,
-            .ExcessBacklog = *prepared.Demand.ExcessBacklog,
+            .Demand = *demand.CatchUpDemand,
+            .NormalBacklog = *demand.NormalBacklog,
+            .ExcessBacklog = *demand.ExcessBacklog,
         };
     };
     auto observation = makeObservation(*measurement);
@@ -430,6 +471,7 @@ void TThroughputAutoscaler::EvaluateComputation(
             }
         }
     }
+    prepared.Demand.CatchUpDemand = observation.Demand;
     observation.AllowScaleUp = runtime.ShortageSince && measurement->End >= *runtime.ShortageSince + period;
     if (runtime.ScaleDownRecommendation &&
         std::abs(observation.Capacity - runtime.ScaleDownRecommendation->Capacity) >

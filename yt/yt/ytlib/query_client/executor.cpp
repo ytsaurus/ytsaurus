@@ -1405,6 +1405,7 @@ private:
         middleQuery->Schema = frontQuery->Schema;
         middleQuery->OrderClause = frontQuery->OrderClause;
         middleQuery->Offset = 0;
+
         if (frontQuery->Limit) {
             THROW_ERROR_EXCEPTION_IF(
                 frontQuery->Offset > std::numeric_limits<i64>::max() - *frontQuery->Limit,
@@ -1413,6 +1414,7 @@ private:
                 *frontQuery->Limit);
             middleQuery->Limit = frontQuery->Offset + *frontQuery->Limit;
         }
+
         middleQuery->ScanOrder = frontQuery->ScanOrder;
         middleQuery->Prefetching = frontQuery->Prefetching;
         middleQuery->IsFinal = false;

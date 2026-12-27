@@ -4,6 +4,8 @@
 
 #include <yt/yt/core/misc/collection_helpers.h>
 
+#include <library/cpp/iterator/zip.h>
+
 #include <algorithm>
 
 namespace NYT::NFlow {
@@ -23,6 +25,9 @@ struct TStreamAccumulator
 {
     TRateAccumulator ReadyCount;
     TRateAccumulator OfferedCountRate;
+    TRateAccumulator ReadRateLimit;
+    TRateAccumulator ProcessedCountRate;
+    i64 ReportCount = 0;
 };
 
 } // namespace
@@ -40,7 +45,10 @@ TProcessingMeter::TObservations TProcessingMeter::Collect(
     });
     TObservations result;
 
-    const auto& layout = committedState->ExecutionSpec->Layout;
+    const auto& execution = committedState->ExecutionSpec;
+    const auto& layout = execution->Layout;
+    const auto& pipelineSpec = execution->PipelineSpec->GetValue();
+    const bool windowMode = pipelineSpec->ExperimentalProgressMode == EProgressMode::InflightWindows;
     const auto& statuses = flowView->Feedback->PartitionJobStatuses;
     const auto observationNow = flowView->Feedback->UpdateTime;
     THashMap<TComputationId, TDuration> retentionPeriods;
@@ -61,7 +69,6 @@ TProcessingMeter::TObservations TProcessingMeter::Collect(
     {
         THashMap<TStreamId, TStreamAccumulator> Streams;
         THashMap<TPartitionId, TProcessingObservationWindow> Jobs;
-        i64 CompletedPartitionCount = 0;
         i64 UnchangedJobCount = 0;
         bool AllJobsHealthy = true;
     };
@@ -77,26 +84,17 @@ TProcessingMeter::TObservations TProcessingMeter::Collect(
         if (!registered) {
             continue;
         }
-        auto& sample = result[partition->ComputationId];
-        auto& accumulator = computationAccumulators[partition->ComputationId];
-        if (partition->State == EPartitionState::Interrupting) {
-            sample.Repartitioning = true;
-            continue;
-        }
-        if (partition->State == EPartitionState::Completed) {
-            ++accumulator.CompletedPartitionCount;
-            continue;
-        }
         if (!partition->IsWorking()) {
             continue;
         }
-        ++sample.PartitionCount;
+        auto& sample = result[partition->ComputationId];
         if (partition->State != EPartitionState::Executing) {
             sample.Repartitioning = true;
-            accumulator.AllJobsHealthy = false;
             continue;
         }
 
+        ++sample.PartitionCount;
+        auto& accumulator = computationAccumulators[partition->ComputationId];
         if (!partition->CurrentJobId) {
             accumulator.AllJobsHealthy = false;
             continue;
@@ -122,7 +120,7 @@ TProcessingMeter::TObservations TProcessingMeter::Collect(
         }
 
         const auto& jobStatus = (*partitionStatus)->CurrentJobStatus;
-        if (jobStatus->JobId != *partition->CurrentJobId) {
+        if (NYT::FromProto<TJobId>(jobStatus->job_id()) != *partition->CurrentJobId) {
             accumulator.AllJobsHealthy = false;
             continue;
         }
@@ -135,20 +133,23 @@ TProcessingMeter::TObservations TProcessingMeter::Collect(
             accumulator.AllJobsHealthy = false;
             continue;
         }
-        if (!jobStatus->FromPartitionTraverseData || !jobStatus->FromPartitionTraverseData->Node) {
+        if (windowMode ? jobStatus->stream_reports().ids().empty() : !jobStatus->has_traverse()) {
             accumulator.AllJobsHealthy = false;
             continue;
         }
-
-        const auto& node = jobStatus->FromPartitionTraverseData->Node;
-        for (const auto& [streamId, stream] : node->Streams) {
-            if (!stream || !stream->InflightMetrics) {
+        const auto& streams = windowMode ? jobStatus->stream_reports() : jobStatus->traverse().streams();
+        for (const auto& [streamId, stream] : Zip(streams.ids(), streams.values())) {
+            if (!stream.has_inflight_metrics()) {
                 continue;
             }
-            const auto& metrics = stream->InflightMetrics;
-            auto& streamAccumulator = accumulator.Streams[streamId];
-            streamAccumulator.ReadyCount.Add(metrics->ReadyCount);
-            streamAccumulator.OfferedCountRate.Add(metrics->OfferedCountPerSec);
+            const auto& metrics = stream.inflight_metrics();
+            auto& streamAccumulator = accumulator.Streams[TStreamId(streamId)];
+            streamAccumulator.ReadyCount.Add(YT_OPTIONAL_FROM_PROTO(metrics, ready_count));
+            // A partition without a rate sample contributes zero to the offered rate.
+            streamAccumulator.OfferedCountRate.Add(metrics.offered_count_per_sec());
+            streamAccumulator.ReadRateLimit.Add(YT_OPTIONAL_FROM_PROTO(metrics, read_rate_limit));
+            streamAccumulator.ProcessedCountRate.Add(YT_OPTIONAL_FROM_PROTO(metrics, processed_count_per_sec));
+            ++streamAccumulator.ReportCount;
         }
     }
 
@@ -197,14 +198,9 @@ TProcessingMeter::TObservations TProcessingMeter::Collect(
             auto& stream = sample.Streams[streamId];
             stream.Ready = sample.AllJobsHealthy ? streamAccumulator.ReadyCount.Sum : std::nullopt;
             stream.Offered = sample.AllJobsHealthy ? streamAccumulator.OfferedCountRate.Sum : std::nullopt;
-        }
-
-        if (sample.PartitionCount == 0 && !sample.Repartitioning && accumulator.CompletedPartitionCount > 0) {
-            for (const auto& [streamId, _] : registered.Spec->SourceStreams) {
-                sample.Streams[streamId] = {
-                    .Ready = 0,
-                    .Offered = 0,
-                };
+            if (sample.AllJobsHealthy && streamAccumulator.ReportCount == sample.PartitionCount) {
+                stream.ReadRateLimit = streamAccumulator.ReadRateLimit.Sum;
+                stream.Processed = streamAccumulator.ProcessedCountRate.Sum;
             }
         }
 

@@ -9,6 +9,9 @@ PROTO_NAMESPACE(yt)
 
 SRCS(
     api/connection.cpp
+    api/internal_proxy/config.cpp
+    api/internal_proxy/export_queue.cpp
+    api/internal_proxy/internal_api_service_proxy.cpp
     api/native/backup_session.cpp
     api/native/bundle_controller_client_impl.cpp
     api/native/cell_commit_session.cpp
@@ -120,6 +123,7 @@ SRCS(
     chaos_client/banned_replica_tracker.cpp
     chaos_client/chaos_cell_channel_factory.cpp
     chaos_client/chaos_cell_directory_synchronizer.cpp
+    chaos_client/chaos_lease_pings_batcher.cpp
     chaos_client/chaos_lease_serialization.cpp
     chaos_client/chaos_leases_watcher.cpp
     chaos_client/chaos_leases_watcher_client.cpp
@@ -277,6 +281,9 @@ SRCS(
 
     driver/config.cpp
 
+    dynamic_table_access_log/access_logger.cpp
+    dynamic_table_access_log/config.cpp
+
     election/cell_manager.cpp
     election/config.cpp
     election/public.cpp
@@ -344,6 +351,7 @@ SRCS(
     journal_client/helpers.cpp
     journal_client/journal_chunk_writer.cpp
     journal_client/journal_hunk_chunk_writer.cpp
+    journal_client/journal_hunk_record.cpp
     journal_client/public.cpp
 
     journal_client/proto/format.proto
@@ -411,10 +419,13 @@ SRCS(
     queue_client/dynamic_state.cpp
     queue_client/helpers.cpp
     queue_client/path.cpp
+    queue_client/protobuf_helpers.cpp
     queue_client/queue_producer_init.cpp
     queue_client/registration_manager.cpp
     queue_client/registration_manager_base.cpp
     queue_client/registration_manager_new.cpp
+
+    queue_client/proto/queue_export.proto
 
     replicated_table_tracker_client/proto/replicated_table_tracker_client.proto
 
@@ -448,6 +459,7 @@ SRCS(
     security_client/proto/user_ypath.proto
 
     sequoia_client/client.cpp
+    sequoia_client/client_cache.cpp
     sequoia_client/connection.cpp
     sequoia_client/helpers.cpp
     sequoia_client/ground_channel_wrapper.cpp
@@ -457,6 +469,7 @@ SRCS(
     sequoia_client/table_descriptor.cpp
     sequoia_client/transaction.cpp
     sequoia_client/transaction_options.cpp
+    sequoia_client/weak_client.cpp
     sequoia_client/write_set.cpp
     sequoia_client/ypath_detail.cpp
 
@@ -544,6 +557,7 @@ SRCS(
     table_client/sorting_reader.cpp
     table_client/table_columnar_statistics_cache.cpp
     table_client/table_read_spec.cpp
+    table_client/table_row_range_index.cpp
     table_client/timing_reader.cpp
     table_client/versioned_block_reader.cpp
     table_client/versioned_block_writer.cpp
@@ -859,6 +873,7 @@ PEERDIR(
     yt/yt/library/min_hash_digest
     yt/yt/library/numeric
     yt/yt/library/quantile_digest
+    yt/yt/library/re2
     yt/yt/library/tvm/service
     yt/yt/library/xor_filter
     yt/yt/client

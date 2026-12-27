@@ -34,18 +34,39 @@ target_link_libraries(tools-trigrep-lib PUBLIC
   contrib-libs-cxxsupp
   yutil
   yt-yt-core
+  yt-library-log_parser
+  yt-library-fast_zstd
   cpp-containers-absl
   cpp-yt-coding
+  contrib-libs-re2
   contrib-libs-zstd
 )
 
 target_sources(tools-trigrep-lib PRIVATE
-  ${PROJECT_SOURCE_DIR}/yt/yt/tools/trigrep/lib/uncompressed_reader.cpp
-  ${PROJECT_SOURCE_DIR}/yt/yt/tools/trigrep/lib/zstd_reader.cpp
-  ${PROJECT_SOURCE_DIR}/yt/yt/tools/trigrep/lib/index_builder.cpp
-  ${PROJECT_SOURCE_DIR}/yt/yt/tools/trigrep/lib/line_reader.cpp
-  ${PROJECT_SOURCE_DIR}/yt/yt/tools/trigrep/lib/matcher.cpp
-  ${PROJECT_SOURCE_DIR}/yt/yt/tools/trigrep/lib/posting_codec.cpp
-  ${PROJECT_SOURCE_DIR}/yt/yt/tools/trigrep/lib/helpers.cpp
+  ${PROJECT_SOURCE_DIR}/yt/yt/tools/trigrep/lib/index/frame_selector.cpp
+  ${PROJECT_SOURCE_DIR}/yt/yt/tools/trigrep/lib/index/helpers.cpp
+  ${PROJECT_SOURCE_DIR}/yt/yt/tools/trigrep/lib/index/index_builder.cpp
+  ${PROJECT_SOURCE_DIR}/yt/yt/tools/trigrep/lib/index/index_io_policy.cpp
+  ${PROJECT_SOURCE_DIR}/yt/yt/tools/trigrep/lib/index/posting_codec.cpp
+  ${PROJECT_SOURCE_DIR}/yt/yt/tools/trigrep/lib/index/trigram_query.cpp
+  ${PROJECT_SOURCE_DIR}/yt/yt/tools/trigrep/lib/index/trindex_reader.cpp
+  ${PROJECT_SOURCE_DIR}/yt/yt/tools/trigrep/lib/io/frame_buffer_pool.cpp
+  ${PROJECT_SOURCE_DIR}/yt/yt/tools/trigrep/lib/io/frame_decoder.cpp
+  ${PROJECT_SOURCE_DIR}/yt/yt/tools/trigrep/lib/io/frame_read_ahead.cpp
+  ${PROJECT_SOURCE_DIR}/yt/yt/tools/trigrep/lib/io/line_reader.cpp
+  ${PROJECT_SOURCE_DIR}/yt/yt/tools/trigrep/lib/io/read_throttler.cpp
+  ${PROJECT_SOURCE_DIR}/yt/yt/tools/trigrep/lib/io/uncompressed_reader.cpp
+  ${PROJECT_SOURCE_DIR}/yt/yt/tools/trigrep/lib/io/zstd_frame_walker.cpp
+  ${PROJECT_SOURCE_DIR}/yt/yt/tools/trigrep/lib/io/zstd_reader.cpp
+  ${PROJECT_SOURCE_DIR}/yt/yt/tools/trigrep/lib/matcher/block_matcher.cpp
+  ${PROJECT_SOURCE_DIR}/yt/yt/tools/trigrep/lib/matcher/line_matcher.cpp
+  ${PROJECT_SOURCE_DIR}/yt/yt/tools/trigrep/lib/matcher/match_writer.cpp
+  ${PROJECT_SOURCE_DIR}/yt/yt/tools/trigrep/lib/matcher/regexp_depth.cpp
+  ${PROJECT_SOURCE_DIR}/yt/yt/tools/trigrep/lib/search/frame_writer.cpp
+  ${PROJECT_SOURCE_DIR}/yt/yt/tools/trigrep/lib/search/index_search.cpp
+  ${PROJECT_SOURCE_DIR}/yt/yt/tools/trigrep/lib/search/session.cpp
+  ${PROJECT_SOURCE_DIR}/yt/yt/tools/trigrep/lib/search/zstd_search.cpp
+  ${PROJECT_SOURCE_DIR}/yt/yt/tools/trigrep/lib/query.cpp
+  ${PROJECT_SOURCE_DIR}/yt/yt/tools/trigrep/lib/search.cpp
 )
 

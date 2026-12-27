@@ -77,7 +77,7 @@ constexpr auto DefaultGatewaySettings = std::to_array<std::pair<TStringBuf, TStr
     {"UseAggPhases", "true"},
     {"EnforceJobUtc", "true"},
     {"_EnforceRegexpProbabilityFail", "0"},
-    {"_ForceJobSizeAdjuster", "true"},
+    {"ForceJobSizeAdjuster", "true"},
     {"_EnableWriteReorder", "true"},
     {"_EnableYtPartitioning", "true"},
     {"HybridDqExecution", "true"},
@@ -110,6 +110,9 @@ constexpr auto DefaultDQGatewaySettings = std::to_array<std::pair<TStringBuf, TS
     {"UseFastPickleTransport","true"},
     {"UseOOBTransport","true"},
     {"_MaxAttachmentsSize","3221225472"},
+    {"EnableDqReplicate", "true"},
+    {"UseFinalizeByKey", "true"},
+    {"ValuePackerVersion","V1"},
 });
 
 constexpr auto DefaultClusterSettings = std::to_array<std::pair<TStringBuf, TStringBuf>>({

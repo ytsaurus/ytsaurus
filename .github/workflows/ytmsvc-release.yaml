@@ -60,12 +60,19 @@ jobs:
         id: tag
         run: |
           echo "RELEASE_VERSION=$(echo ${GITHUB_REF#refs/*/docker/ytmsvc/})" >> $GITHUB_OUTPUT
+      - name: Set up Go toolchain
+        id: go-toolchain
+        run: |
+          goroot=$(bash .github/scripts/setup_go_toolchain.sh "$GITHUB_WORKSPACE" "$RUNNER_TEMP/go")
+          echo "GOROOT=$goroot" >> $GITHUB_OUTPUT
+
       - name: Build And Push Docker Image And Helm Chart
         run: |
           make -C yt/docker/ytmsvc release-all \
             VERSION=${{ steps.tag.outputs.RELEASE_VERSION }} \
             DOCKER_REPOSITORY=ytmsvc \
-            CHART_REPOSITORY=ytmsvc-chart
+            CHART_REPOSITORY=ytmsvc-chart \
+            BUILD_FLAGS="-r -DGO_TOOLS_ROOT=${{ steps.go-toolchain.outputs.GOROOT }}"
 
   stop-vm:
     name: Stop VM

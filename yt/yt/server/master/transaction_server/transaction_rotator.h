@@ -6,6 +6,8 @@
 
 #include <yt/yt/server/master/object_server/object.h>
 
+#include <yt/yt/core/phoenix/yson_decl.h>
+
 namespace NYT::NTransactionServer {
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -28,8 +30,6 @@ public:
     //! Clear all persistent fields. See AutomatonPart::Clear().
     void Clear();
 
-    void Persist(const NCellMaster::TPersistenceContext& context);
-
     //! Returns previous transaction id or |NullTransactionId| if none.
     TTransactionId GetPreviousTransactionId() const;
     //! Returns current transaction id or |NullTransactionId| if none.
@@ -51,6 +51,12 @@ private:
     TTransactionWeakPtr PreviousTransaction_;
 
     static TTransactionId TransactionIdFromPtr(const TTransactionWeakPtr& ptr);
+
+    using TSaveContext = NCellMaster::TSaveContext;
+    using TLoadContext = NCellMaster::TLoadContext;
+
+    PHOENIX_DECLARE_TYPE(TTransactionRotator, 0x694003a8);
+    PHOENIX_DECLARE_YSON_DUMPABLE_MIXIN(TTransactionRotator);
 };
 
 ////////////////////////////////////////////////////////////////////////////////

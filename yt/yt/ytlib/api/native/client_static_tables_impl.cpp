@@ -231,6 +231,7 @@ TMultiTablePartitions TClient::DoPartitionTables(
         /*client*/ this,
         paths,
         options,
+        Connection_->GetConfig()->UsePrecomputedInputSizeInPartitionTables,
         Options_.GetAuthenticatedUser(),
         // TODO(galtsev): OperationId
         Logger()

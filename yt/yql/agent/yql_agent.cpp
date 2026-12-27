@@ -20,6 +20,8 @@
 #include <yt/yt/client/security_client/acl.h>
 #include <yt/yt/client/security_client/public.h>
 
+#include <yt/yt/core/ypath/helpers.h>
+
 #include <yt/yt/core/ytree/ephemeral_node_factory.h>
 #include <yt/yt/core/ytree/fluent.h>
 
@@ -151,6 +153,50 @@ struct TDiscoveredSecret
     std::optional<TYsonString> Category;
     std::optional<TYsonString> Subcategory;
 };
+
+////////////////////////////////////////////////////////////////////////////////
+
+TYqlResponse BuildYqlProgress(const TQueryResult& result)
+{
+    TYqlResponse response;
+    if (result.Plan) {
+        response.set_plan(*result.Plan);
+    }
+
+    if (result.Statistics) {
+        response.set_statistics(*result.Statistics);
+    }
+
+    if (result.Progress) {
+        response.set_progress(*result.Progress);
+    }
+
+    if (result.ProgressTruncated) {
+        response.set_progress_truncated(*result.ProgressTruncated);
+    }
+
+    if (result.TaskInfo) {
+        response.set_task_info(*result.TaskInfo);
+    }
+
+    if (result.Ast) {
+        response.set_ast(*result.Ast);
+    }
+
+    if (result.MainRevision) {
+        response.set_main_revision(*result.MainRevision);
+    }
+
+    if (result.ProgressRevision) {
+        response.set_progress_revision(*result.ProgressRevision);
+    }
+
+    if (result.YsonIssues) {
+        response.set_issues(*result.YsonIssues);
+    }
+
+    return response;
+}
 
 ////////////////////////////////////////////////////////////////////////////////
 
@@ -340,6 +386,7 @@ public:
             /*enableClique*/ Config_->UseQtWorkerYqlPlugin,
             Config_->UseTokenResolver,
             tokenServiceSocketPath);
+        options.DqProfiler = YqlAgentProfiler().WithPrefix("/dq");
 
         if (Config_->UseQtWorkerYqlPlugin) {
             auto qtOptions = ConvertToQtWorkerPluginOptions(
@@ -370,7 +417,7 @@ public:
                             singletonsConfigDefaultLogging,
                             pluginInitialDynamicConfig,
                             bootstrap->GetClusterConnectionConfig(),
-                            YqlAgentProfiler().WithPrefix("/process_yql_plugin"),
+                            YqlAgentProfiler(),
                             self->Config_->UseTokenResolver,
                             tokenServiceSocketPath)
                         : CreateYqlPlugin(std::move(options));
@@ -542,29 +589,18 @@ public:
 
         try {
             auto result = YqlPlugin_->GetProgress(queryId, progressOptions);
+
             if (result.YsonError) {
                 auto error = ConvertTo<TError>(TYsonString(*result.YsonError));
                 THROW_ERROR error;
             }
             YT_TLOG_DEBUG("Successfully got query progress from YQL plugin");
 
-            if (result.Plan || result.Statistics || result.Progress || result.ProgressTruncated || result.Ast || result.MainRevision || result.ProgressRevision) {
-                TYqlResponse yqlResponse;
-                ValidateAndFillYqlResponseField(yqlResponse, result.Plan, &TYqlResponse::mutable_plan);
-                ValidateAndFillYqlResponseField(yqlResponse, result.Statistics, &TYqlResponse::mutable_statistics);
-                ValidateAndFillYqlResponseField(yqlResponse, result.Progress, &TYqlResponse::mutable_progress);
-                if (result.ProgressTruncated) {
-                    yqlResponse.set_progress_truncated(*result.ProgressTruncated);
-                }
-                ValidateAndFillYqlResponseField(yqlResponse, result.Ast, &TYqlResponse::mutable_ast);
-                if (result.MainRevision) {
-                    yqlResponse.set_main_revision(*result.MainRevision);
-                }
-                if (result.ProgressRevision) {
-                    yqlResponse.set_progress_revision(*result.ProgressRevision);
-                }
-                response.mutable_yql_response()->Swap(&yqlResponse);
+            auto progress = BuildYqlProgress(result);
+            if (progress.ByteSizeLong() != 0) {
+                response.mutable_yql_response()->Swap(&progress);
             }
+
             return response;
         } catch (const std::exception& ex) {
             static constexpr auto Message = "Failed to get query progress"_sb;
@@ -609,6 +645,7 @@ public:
                 .Item("declare_params").Value(true)
                 .Item("yql_runner").Value(true)
                 .Item("progress_v2").Value(Config_->UseQtWorkerYqlPlugin)
+                .Item("issues").Value(true)
             .EndMap();
         response.set_supported_features(supportedFeatures.ToString());
 
@@ -708,7 +745,7 @@ private:
         YT_TLOG_INFO("Running query via YQL plugin")
             .With("QueryType", queryType);
 
-        std::vector<TSharedRef> wireRowsets;
+        std::vector<TSharedRef> attachments;
 
         auto queryState = TQueryState{
             .QueryId = queryId,
@@ -741,6 +778,7 @@ private:
         });
 
         try {
+            auto userContext = FetchUserContext(user);
             auto query = TString(yqlRequest.query());
             auto settings = yqlRequest.has_settings() ? TYsonString(yqlRequest.settings()) : EmptyMap;
             flavor = DetectFlavorFromSettings(settings);
@@ -808,7 +846,7 @@ private:
                 switch (queryType) {
                 case EQueryType::Regular: {
                     if (!Config_->UseTokenResolver) {
-                        auto clustersResult = YqlPlugin_->GetUsedClusters(queryState.QueryId, query, settings, files);
+                        auto clustersResult = YqlPlugin_->GetUsedClusters(queryState.QueryId, userContext, query, settings, files);
                         if (clustersResult.YsonError) {
                             auto error = ConvertTo<TError>(TYsonString(*clustersResult.YsonError));
                             THROW_ERROR error;
@@ -864,7 +902,7 @@ private:
             // This is a long blocking call.
             const auto result = YqlPlugin_->Run(
                 queryId,
-                user,
+                std::move(userContext),
                 queryState.QueryIdentity->Token,
                 ConvertToYsonString(credentials),
                 query,
@@ -886,24 +924,17 @@ private:
                 YT_TLOG_INFO("YQL plugin query run completed");
             }
 
-            TYqlResponse yqlResponse;
-            ValidateAndFillYqlResponseField(yqlResponse, result.YsonResult, &TYqlResponse::mutable_result);
-            ValidateAndFillYqlResponseField(yqlResponse, result.Plan, &TYqlResponse::mutable_plan);
-            ValidateAndFillYqlResponseField(yqlResponse, result.Statistics, &TYqlResponse::mutable_statistics);
-            ValidateAndFillYqlResponseField(yqlResponse, result.Progress, &TYqlResponse::mutable_progress);
-            if (result.ProgressTruncated) {
-                yqlResponse.set_progress_truncated(*result.ProgressTruncated);
+            const auto issues = result.YsonIssues ? result.YsonIssues : result.YsonError;
+
+            auto yqlResponse = BuildYqlProgress(result);
+            if (result.YsonError) {
+                yqlResponse.set_error(*result.YsonError);
             }
-            ValidateAndFillYqlResponseField(yqlResponse, result.TaskInfo, &TYqlResponse::mutable_task_info);
-            ValidateAndFillYqlResponseField(yqlResponse, result.Ast, &TYqlResponse::mutable_ast);
-            ValidateAndFillYqlResponseField(yqlResponse, result.YsonError, &TYqlResponse::mutable_error);
-            if (result.MainRevision) {
-                yqlResponse.set_main_revision(*result.MainRevision);
+            if (issues) {
+                yqlResponse.set_issues(*issues);
             }
-            if (result.ProgressRevision) {
-                yqlResponse.set_progress_revision(*result.ProgressRevision);
-            }
-            if (request.build_rowsets() && result.YsonResult && !result.YsonError) {
+
+            if (result.YsonResult && !result.YsonError) {
                 std::vector<TWireYqlRowset> rowsets;
                 switch (queryType) {
                 case EQueryType::Regular:
@@ -913,7 +944,8 @@ private:
                         user,
                         queryState.QueryIdentity->ExecutionId,
                         *result.YsonResult,
-                        request.row_count_limit());
+                        request.row_count_limit(),
+                        request.build_raw_result());
                     break;
 
                 case EQueryType::UdfMeta:
@@ -922,10 +954,10 @@ private:
                 }
 
                 for (const auto& rowset : rowsets) {
+                    response.add_incomplete(rowset.Incomplete);
                     if (rowset.Error.IsOK()) {
-                        wireRowsets.push_back(rowset.WireRowset);
+                        attachments.push_back(rowset.WireRowset);
                         response.add_rowset_errors();
-                        response.add_incomplete(rowset.Incomplete);
 
                         if (!rowset.References || rowset.References->Reference.size() != 3 || rowset.References->Reference[0] != "yt") {
                             response.add_full_result();
@@ -940,10 +972,15 @@ private:
                             ToProto(response.add_full_result(), fullResult.AsStringBuf());
                         }
                     } else {
-                        wireRowsets.push_back(TSharedRef());
+                        attachments.push_back(TSharedRef());
                         ToProto(response.add_rowset_errors(), rowset.Error);
-                        response.add_incomplete(false);
                         response.add_full_result();
+                    }
+                }
+                if (request.build_raw_result()) {
+                    for (const auto& rowset : rowsets) {
+                        response.add_raw_result_incomplete(rowset.RawResultIncomplete);
+                        attachments.push_back(rowset.RawResult ? rowset.RawResult.ToSharedRef() : TSharedRef());
                     }
                 }
             }
@@ -973,7 +1010,7 @@ private:
             THROW_ERROR queryState.Error;
         }
 
-        return {response, wireRowsets};
+        return {response, attachments};
     }
 
     TRspGetDeclaredParametersInfo DoGetDeclaredParametersInfo(const TString& user, const TString& query, const TYsonString& settings)
@@ -994,6 +1031,7 @@ private:
         };
 
         try {
+            auto userContext = FetchUserContext(user);
             queryState.QueryIdentity = TokenManager_->RegisterQuery(
                 queryState.QueryId,
                 user,
@@ -1006,7 +1044,7 @@ private:
             // TODO(ngc224): revise after proper auth support in UI
             THashMap<TString, THashMap<TString, TString>> credentials;
             if (!Config_->UseTokenResolver) {
-                auto clustersResult = YqlPlugin_->GetUsedClusters(queryState.QueryId, query, settings, {});
+                auto clustersResult = YqlPlugin_->GetUsedClusters(queryState.QueryId, userContext, query, settings, {});
                 if (clustersResult.YsonError) {
                     auto error = ConvertTo<TError>(TYsonString(*clustersResult.YsonError));
                     THROW_ERROR error;
@@ -1032,7 +1070,7 @@ private:
 
             const auto result = YqlPlugin_->GetDeclaredParametersInfo(
                 queryState.QueryId,
-                user,
+                std::move(userContext),
                 queryState.QueryIdentity->Token,
                 query,
                 settings,
@@ -1091,13 +1129,25 @@ private:
         }
     }
 
-    void ValidateAndFillYqlResponseField(TYqlResponse& yqlResponse, const std::optional<TString>& rawField, TString* (TYqlResponse::*mutableProtoFieldAccessor)())
+    TUserContext FetchUserContext(const TString& user)
     {
-        if (!rawField) {
-            return;
+        NApi::TGetNodeOptions options;
+        options.Attributes = TAttributeFilter({"member_of_closure", "tags", "user_attributes"});
+        auto nodeOrError = WaitFor(Client_->GetNode(
+            "//sys/users/" + NYPath::ToYPathLiteral(user),
+            options));
+        if (nodeOrError.FindMatching(NYTree::EErrorCode::ResolveError)) {
+            return TUserContext{.User = user};
         }
-        // TODO(max42): original YSON tends to unnecessary pretty.
-        *((&yqlResponse)->*mutableProtoFieldAccessor)() = *rawField;
+
+        auto node = ConvertTo<INodePtr>(nodeOrError.ValueOrThrow());
+        const auto& attributes = node->Attributes();
+        return TUserContext{
+            .User = user,
+            .Groups = attributes.Get<std::vector<TString>>("member_of_closure"),
+            .Tags = attributes.Get<std::vector<TString>>("tags"),
+            .Attributes = ConvertToAttributes(attributes.GetYson("user_attributes")),
+        };
     }
 
     THashSet<std::string> FetchAllowedReadSubjects(

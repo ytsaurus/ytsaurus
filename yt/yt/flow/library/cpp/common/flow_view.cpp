@@ -1,5 +1,6 @@
 #include "flow_view.h"
 
+#include "computation.h"
 #include "computation_statistics.h"
 
 #include "private.h"
@@ -303,21 +304,21 @@ void TAggregatedNodePerformanceMetrics::Register(TRegistrar registrar)
 template <typename TAggregator>
 static void NodePerformanceMetricsApply(
     const TNodePerformanceMetricsPtr& result,
-    const TNodePerformanceMetricsPtr& metrics,
+    const TJobStatus::TNodePerformanceMetrics& metrics,
     TAggregator&& aggregator)
 {
-    result->CpuUsageCurrent = aggregator(result->CpuUsageCurrent.value_or(0), metrics->CpuUsageCurrent.value_or(0));
-    result->CpuUsage30s = aggregator(result->CpuUsage30s.value_or(0), metrics->CpuUsage30s.value_or(0));
-    result->CpuUsage10m = aggregator(result->CpuUsage10m.value_or(0), metrics->CpuUsage10m.value_or(0));
-    result->MemoryUsageCurrent = aggregator(result->MemoryUsageCurrent.value_or(0), metrics->MemoryUsageCurrent.value_or(0));
-    result->MemoryUsage30s = aggregator(result->MemoryUsage30s.value_or(0), metrics->MemoryUsage30s.value_or(0));
-    result->MemoryUsage10m = aggregator(result->MemoryUsage10m.value_or(0), metrics->MemoryUsage10m.value_or(0));
+    result->CpuUsageCurrent = aggregator(result->CpuUsageCurrent.value_or(0), metrics.cpu_usage_current());
+    result->CpuUsage30s = aggregator(result->CpuUsage30s.value_or(0), metrics.cpu_usage_30s());
+    result->CpuUsage10m = aggregator(result->CpuUsage10m.value_or(0), metrics.cpu_usage_10m());
+    result->MemoryUsageCurrent = aggregator(result->MemoryUsageCurrent.value_or(0), metrics.memory_usage_current());
+    result->MemoryUsage30s = aggregator(result->MemoryUsage30s.value_or(0), metrics.memory_usage_30s());
+    result->MemoryUsage10m = aggregator(result->MemoryUsage10m.value_or(0), metrics.memory_usage_10m());
     // The message rates stay unset unless some job reports them (older workers do not).
-    if (metrics->MessagesPerSecond30s) {
-        result->MessagesPerSecond30s = aggregator(result->MessagesPerSecond30s.value_or(0), *metrics->MessagesPerSecond30s);
+    if (metrics.has_messages_per_second_30s()) {
+        result->MessagesPerSecond30s = aggregator(result->MessagesPerSecond30s.value_or(0), metrics.messages_per_second_30s());
     }
-    if (metrics->MessagesPerSecond10m) {
-        result->MessagesPerSecond10m = aggregator(result->MessagesPerSecond10m.value_or(0), *metrics->MessagesPerSecond10m);
+    if (metrics.has_messages_per_second_10m()) {
+        result->MessagesPerSecond10m = aggregator(result->MessagesPerSecond10m.value_or(0), metrics.messages_per_second_10m());
     }
     // MetricsStartTime and the version fields describe a single job and have no aggregate.
 }
@@ -325,20 +326,20 @@ static void NodePerformanceMetricsApply(
 template <typename TAggregator>
 static void AggregateNodePerformanceMetrics(
     const TNodePerformanceMetricsPtr& result,
-    const std::vector<TNodePerformanceMetricsPtr>& metrics,
+    const std::vector<const TJobStatus::TNodePerformanceMetrics*>& metrics,
     TAggregator&& aggregator)
 {
     for (const auto& metricsElement : metrics) {
-        NodePerformanceMetricsApply(result, metricsElement, aggregator);
+        NodePerformanceMetricsApply(result, *metricsElement, aggregator);
     }
 }
 
-void NodePerformanceMetricsAdd(const TNodePerformanceMetricsPtr& result, const TNodePerformanceMetricsPtr& metrics)
+void NodePerformanceMetricsAdd(const TNodePerformanceMetricsPtr& result, const TJobStatus::TNodePerformanceMetrics& metrics)
 {
     NodePerformanceMetricsApply(result, metrics, std::plus<>());
 }
 
-TAggregatedNodePerformanceMetricsPtr AggregateNodePerformanceMetrics(const std::vector<TNodePerformanceMetricsPtr>& metrics)
+TAggregatedNodePerformanceMetricsPtr AggregateNodePerformanceMetrics(const std::vector<const TJobStatus::TNodePerformanceMetrics*>& metrics)
 {
     auto result = New<TAggregatedNodePerformanceMetrics>();
     AggregateNodePerformanceMetrics(result->Total, metrics, std::plus<>());
@@ -393,17 +394,17 @@ void TAggregatedNodeInputStreamMetrics::Register(TRegistrar registrar)
 
 ////////////////////////////////////////////////////////////////////////////////
 
-TAggregatedNodeInputStreamMetricsPtr AggregateNodeInputStreamMetrics(const std::vector<TNodeInputStreamMetrics>& metrics)
+TAggregatedNodeInputStreamMetricsPtr AggregateNodeInputStreamMetrics(const std::vector<const TJobStatus::TInputStreamMetrics*>& metrics)
 {
     auto result = New<TAggregatedNodeInputStreamMetrics>();
 
     for (const auto& metric : metrics) {
-        result->Total.MessagesPerSecond += metric.MessagesPerSecond;
-        result->Total.BytesPerSecond += metric.BytesPerSecond;
-        result->Max.MessagesPerSecond = std::max(result->Max.MessagesPerSecond, metric.MessagesPerSecond);
-        result->Max.BytesPerSecond = std::max(result->Max.BytesPerSecond, metric.BytesPerSecond);
-        for (const auto& [part, key] : metric.HeavyHitters) {
-            result->Total.HeavyHitters.emplace_back(part * metric.MessagesPerSecond, key);
+        result->Total.MessagesPerSecond += metric->messages_per_second();
+        result->Total.BytesPerSecond += metric->bytes_per_second();
+        result->Max.MessagesPerSecond = std::max(result->Max.MessagesPerSecond, metric->messages_per_second());
+        result->Max.BytesPerSecond = std::max(result->Max.BytesPerSecond, metric->bytes_per_second());
+        for (const auto& entry : metric->heavy_hitters()) {
+            result->Total.HeavyHitters.emplace_back(entry.frequency() * metric->messages_per_second(), DecodeJobStatusKey(entry.key()));
         }
     }
     for (auto& [part, key] : result->Total.HeavyHitters) {
@@ -435,15 +436,15 @@ void TAggregatedNodeInputMetrics::Register(TRegistrar registrar)
         .Default();
 }
 
-TAggregatedNodeInputMetricsPtr AggregateNodeInputMetrics(const std::vector<TNodeInputMetricsPtr>& metrics)
+TAggregatedNodeInputMetricsPtr AggregateNodeInputMetrics(const std::vector<const TJobStatus::TInputMetrics*>& metrics)
 {
     auto result = New<TAggregatedNodeInputMetrics>();
-    std::vector<TNodeInputStreamMetrics> globals;
-    THashMap<TStreamId, std::vector<TNodeInputStreamMetrics>> streams;
+    std::vector<const TJobStatus::TInputStreamMetrics*> globals;
+    THashMap<TStreamId, std::vector<const TJobStatus::TInputStreamMetrics*>> streams;
     for (const auto& metric : metrics) {
-        globals.push_back(metric->Global);
-        for (const auto& [streamId, stream] : metric->Streams) {
-            streams[streamId].push_back(stream);
+        globals.push_back(&metric->global());
+        for (const auto& [streamId, stream] : metric->streams()) {
+            streams[TStreamId(streamId)].push_back(&stream);
         }
     }
     result->Global = AggregateNodeInputStreamMetrics(globals);
@@ -458,14 +459,14 @@ THashMap<TComputationId, TAggregatedNodeInputMetricsPtr> AggregateInputMetricsBy
     TInstant minJobStatusUpdateTime)
 {
     const auto& flowLayout = flowView->State->ExecutionSpec->Layout;
-    THashMap<TComputationId, std::vector<TNodeInputMetricsPtr>> groupedMetrics;
+    THashMap<TComputationId, std::vector<const TJobStatus::TInputMetrics*>> groupedMetrics;
     for (const auto& [partitionId, partition] : flowLayout->Partitions) {
         if (partition->State == EPartitionState::Executing || partition->State == EPartitionState::Completing || partition->State == EPartitionState::Interrupting) {
             const auto& status = flowView->Feedback->GetFreshCurrentJobStatus(partitionId, minJobStatusUpdateTime);
-            if (!status || !status->InputMetrics) {
+            if (!status) {
                 continue;
             }
-            groupedMetrics[partition->ComputationId].push_back(status->InputMetrics);
+            groupedMetrics[partition->ComputationId].push_back(&status->input_metrics());
         }
     }
     THashMap<TComputationId, TAggregatedNodeInputMetricsPtr> result;
@@ -490,67 +491,6 @@ void TJobEntityLimitStatus::Register(TRegistrar registrar)
     registrar.Parameter("blocked_time_share", &TThis::BlockedTimeShare)
         .DontSerializeDefault()
         .Default(0.0);
-}
-
-////////////////////////////////////////////////////////////////////////////////
-
-void TJobStatus::Register(TRegistrar registrar)
-{
-    registrar.Parameter("job_id", &TThis::JobId);
-
-    registrar.Parameter("is_finished", &TThis::IsFinished)
-        .Default(false);
-
-    registrar.Parameter("error", &TThis::Error)
-        .Default();
-
-    registrar.Parameter("retryable_errors", &TThis::RetryableErrors)
-        .Default();
-
-    registrar.Parameter("start_time", &TThis::StartTime)
-        .Default();
-
-    registrar.Parameter("finish_time", &TThis::FinishTime)
-        .Default();
-
-    registrar.Parameter("update_time", &TThis::UpdateTime)
-        .Default();
-
-    registrar.Parameter("inited_time", &TThis::InitedTime)
-        .Default();
-
-    registrar.Parameter("epoch", &TThis::Epoch)
-        .Default(0);
-
-    registrar.Parameter("from_partition_traverse_data", &TThis::FromPartitionTraverseData)
-        .Default();
-    registrar.Parameter("observed_keys", &TThis::ObservedKeys)
-        .Optional()
-        .DontSerializeDefault();
-    registrar.Parameter("processing_observation", &TThis::ProcessingObservation)
-        .DontSerializeDefault()
-        .Default();
-
-    registrar.Parameter("performance_metrics", &TThis::PerformanceMetrics)
-        .DefaultNew();
-
-    registrar.Parameter("input_metrics", &TThis::InputMetrics)
-        .DefaultNew();
-
-    registrar.Parameter("partition_status", &TThis::PartitionStatus)
-        .Default();
-
-    registrar.Parameter("epoch_part_times", &TThis::EpochPartTimes)
-        .DontSerializeDefault()
-        .Default();
-
-    registrar.Parameter("input_limits", &TThis::InputLimits)
-        .DontSerializeDefault()
-        .Default();
-
-    registrar.Parameter("output_limits", &TThis::OutputLimits)
-        .DontSerializeDefault()
-        .Default();
 }
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -1028,36 +968,51 @@ TSystemTimestamp TWatermarkState::GetAlignmentSystemWatermark(const TWatermarkAl
 
 namespace {
 
-i64 ComputeExecutionSpecEpoch(
-    i64 pipelineStateVersion,
-    i64 pipelineSpecVersion,
-    i64 extendedPipelineSpecVersion,
-    i64 dynamicPipelineSpecVersion,
-    i64 layoutVersion)
+TVersion ResolveExecutionConfigVersion(
+    TVersion executionConfigVersion,
+    TVersion pipelineStateVersion,
+    TVersion pipelineSpecVersion,
+    TVersion extendedPipelineSpecVersion,
+    TVersion dynamicPipelineSpecVersion)
 {
-    const auto clockVersion = std::max({
+    if (executionConfigVersion != TVersion(0)) {
+        return executionConfigVersion;
+    }
+
+    // Preserve the epoch of snapshots written before execution config versioning.
+    return std::max({
         pipelineStateVersion,
         pipelineSpecVersion,
         extendedPipelineSpecVersion,
         dynamicPipelineSpecVersion,
     });
-    YT_VERIFY(layoutVersion >= 0);
-    YT_VERIFY(clockVersion <= std::numeric_limits<i64>::max() - layoutVersion);
-    return clockVersion + layoutVersion;
+}
+
+i64 ComputeExecutionSpecEpoch(TVersion executionConfigVersion, TVersion layoutVersion)
+{
+    YT_VERIFY(layoutVersion >= TVersion(0));
+    YT_VERIFY(executionConfigVersion.Underlying() <= std::numeric_limits<i64>::max() - layoutVersion.Underlying());
+
+    return executionConfigVersion.Underlying() + layoutVersion.Underlying();
 }
 
 } // namespace
 
 ////////////////////////////////////////////////////////////////////////////////
 
+TVersion TExecutionSpec::GetEffectiveExecutionConfigVersion() const
+{
+    return ResolveExecutionConfigVersion(
+        ExecutionConfigVersion,
+        PipelineState->GetVersion(),
+        PipelineSpec->GetVersion(),
+        ExtendedPipelineSpec->GetVersion(),
+        DynamicPipelineSpec->GetVersion());
+}
+
 i64 TExecutionSpec::GetEpoch() const
 {
-    return ComputeExecutionSpecEpoch(
-        PipelineState->GetVersion().Underlying(),
-        PipelineSpec->GetVersion().Underlying(),
-        ExtendedPipelineSpec->GetVersion().Underlying(),
-        DynamicPipelineSpec->GetVersion().Underlying(),
-        Layout->GetVersion().Underlying());
+    return ComputeExecutionSpecEpoch(GetEffectiveExecutionConfigVersion(), Layout->GetVersion());
 }
 
 void TExecutionSpec::AttachToControl(TPersistedStateControlPtr<std::string> control)
@@ -1102,6 +1057,9 @@ void TExecutionSpec::CommitMutation(TPersistedStateCommitContext* context)
 
 void TExecutionSpec::Register(TRegistrar registrar)
 {
+    registrar.Parameter("execution_config_version", &TThis::ExecutionConfigVersion)
+        .Default();
+
     registrar.Parameter("pipeline_state", &TThis::PipelineState)
         .DefaultNew();
 
@@ -1124,6 +1082,9 @@ void TExecutionSpec::Register(TRegistrar registrar)
         .DefaultNew();
 
     registrar.Parameter("input_streams_traverse", &TThis::InputStreamsTraverse)
+        .DefaultNew();
+
+    registrar.Parameter("input_streams_progress", &TThis::InputStreamsProgress)
         .DefaultNew();
 
     registrar.Parameter("watermark_state", &TThis::WatermarkState)
@@ -1168,16 +1129,20 @@ bool CheckFlowCoreTarget(const TFlowViewPtr& flowView, const std::string& actual
 
 i64 TExecutionSpecVersions::GetEpoch() const
 {
-    return ComputeExecutionSpecEpoch(
-        PipelineStateVersion.Underlying(),
-        PipelineSpecVersion.Underlying(),
-        ExtendedPipelineSpecVersion.Underlying(),
-        DynamicPipelineSpecVersion.Underlying(),
-        LayoutVersion.Underlying());
+    auto configVersion = ResolveExecutionConfigVersion(
+        ExecutionConfigVersion,
+        PipelineStateVersion,
+        PipelineSpecVersion,
+        ExtendedPipelineSpecVersion,
+        DynamicPipelineSpecVersion);
+    return ComputeExecutionSpecEpoch(configVersion, LayoutVersion);
 }
 
 void TExecutionSpecVersions::Register(TRegistrar registrar)
 {
+    registrar.Parameter("execution_config_version", &TThis::ExecutionConfigVersion)
+        .Default();
+
     registrar.Parameter("pipeline_state_version", &TThis::PipelineStateVersion)
         .Default();
 
@@ -1202,6 +1167,9 @@ void TExecutionSpecVersions::Register(TRegistrar registrar)
     registrar.Parameter("input_traverse_data_version", &TThis::InputStreamsTraverseVersion)
         .Default();
 
+    registrar.Parameter("input_streams_progress_version", &TThis::InputStreamsProgressVersion)
+        .Default();
+
     registrar.Parameter("watermark_state_version", &TThis::WatermarkStateVersion)
         .Default();
 
@@ -1212,6 +1180,7 @@ void TExecutionSpecVersions::Register(TRegistrar registrar)
 TExecutionSpecVersionsPtr BuildExecutionSpecVersions(const TExecutionSpecPtr& executionSpec)
 {
     auto versions = New<TExecutionSpecVersions>();
+    versions->ExecutionConfigVersion = executionSpec->ExecutionConfigVersion;
     versions->PipelineStateVersion = executionSpec->PipelineState->GetVersion();
     versions->PipelineSpecVersion = executionSpec->PipelineSpec->GetVersion();
     versions->ExtendedPipelineSpecVersion = executionSpec->ExtendedPipelineSpec->GetVersion();
@@ -1220,6 +1189,7 @@ TExecutionSpecVersionsPtr BuildExecutionSpecVersions(const TExecutionSpecPtr& ex
     versions->FlowCoreTargetVersion = executionSpec->FlowCoreTarget->GetVersion();
     versions->StreamSpecStorageStateVersion = executionSpec->StreamSpecStorageState->GetVersion();
     versions->InputStreamsTraverseVersion = executionSpec->InputStreamsTraverse->GetVersion();
+    versions->InputStreamsProgressVersion = executionSpec->InputStreamsProgress->GetVersion();
     versions->WatermarkStateVersion = executionSpec->WatermarkState->GetVersion();
     versions->ResourceTargetRevisionsVersion = executionSpec->ResourceTargetRevisions->GetVersion();
     return versions;
@@ -1228,6 +1198,10 @@ TExecutionSpecVersionsPtr BuildExecutionSpecVersions(const TExecutionSpecPtr& ex
 std::pair<TExecutionSpecPtr, std::vector<TPersistedStateStorageRow<std::string>>> PrepareExecutionSpecUpdate(const TExecutionSpecPtr& current, const TExecutionSpecVersionsPtr& versions)
 {
     auto update = New<TExecutionSpec>();
+
+    if (versions->ExecutionConfigVersion != current->ExecutionConfigVersion) {
+        update->ExecutionConfigVersion = current->ExecutionConfigVersion;
+    }
 
 #define FLOW_VIEW_PREPARE_UPDATE(Field)                             \
     if (versions->Field##Version != current->Field->GetVersion()) { \
@@ -1241,6 +1215,7 @@ std::pair<TExecutionSpecPtr, std::vector<TPersistedStateStorageRow<std::string>>
     FLOW_VIEW_PREPARE_UPDATE(FlowCoreTarget);
     FLOW_VIEW_PREPARE_UPDATE(StreamSpecStorageState);
     FLOW_VIEW_PREPARE_UPDATE(InputStreamsTraverse);
+    FLOW_VIEW_PREPARE_UPDATE(InputStreamsProgress);
     FLOW_VIEW_PREPARE_UPDATE(WatermarkState);
     FLOW_VIEW_PREPARE_UPDATE(ResourceTargetRevisions);
 
@@ -1258,6 +1233,10 @@ TExecutionSpecPtr ApplyExecutionSpecUpdate(const TExecutionSpecPtr& current, con
 {
     auto newExecutionSpec = New<TExecutionSpec>();
 
+    newExecutionSpec->ExecutionConfigVersion = update->ExecutionConfigVersion != TVersion(0)
+        ? update->ExecutionConfigVersion
+        : current->ExecutionConfigVersion;
+
 #define FLOW_VIEW_APPLY_UPDATE(Field)                 \
     if (update->Field->GetVersion() != TVersion(0)) { \
         newExecutionSpec->Field = update->Field;      \
@@ -1272,6 +1251,7 @@ TExecutionSpecPtr ApplyExecutionSpecUpdate(const TExecutionSpecPtr& current, con
     FLOW_VIEW_APPLY_UPDATE(FlowCoreTarget);
     FLOW_VIEW_APPLY_UPDATE(StreamSpecStorageState);
     FLOW_VIEW_APPLY_UPDATE(InputStreamsTraverse);
+    FLOW_VIEW_APPLY_UPDATE(InputStreamsProgress);
     FLOW_VIEW_APPLY_UPDATE(WatermarkState);
     FLOW_VIEW_APPLY_UPDATE(ResourceTargetRevisions);
 
@@ -1330,6 +1310,9 @@ void TJobManagerState::Register(TRegistrar registrar)
 {
     registrar.Parameter("computations", &TThis::Computations)
         .Default();
+    registrar.Parameter("projected_legacy_sink_states", &TThis::ProjectedLegacySinkStates)
+        .Default()
+        .DontSerializeDefault();
 }
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -1338,6 +1321,9 @@ void TPartitionJobStatus::Register(TRegistrar registrar)
 {
     registrar.BaseClassParameter("last_traverse_data", &TThis::LastTraverseData)
         .Default();
+    registrar.BaseClassParameter("last_completed_output_stream_ids", &TThis::LastCompletedOutputStreamIds)
+        .Default()
+        .DontSerializeDefault();
     registrar.BaseClassParameter("last_partition_status", &TThis::LastPartitionStatus)
         .Default();
     registrar.BaseClassParameter("current_job_id", &TThis::CurrentJobId)
@@ -1412,11 +1398,23 @@ void TDynamicPartitionSpec::Register(TRegistrar registrar)
 {
     registrar.Parameter("finish_after_current_epoch", &TThis::FinishAfterCurrentEpoch)
         .Default(false);
+    registrar.Parameter("blocked_output_streams", &TThis::BlockedOutputStreams)
+        .Default();
+    registrar.Parameter("availability_group_unavailable", &TThis::AvailabilityGroupUnavailable)
+        .Default(false);
+    registrar.Parameter("active_source", &TThis::ActiveSource)
+        .Default();
     registrar.Parameter("computation_partition_spec", &TThis::ComputationPartitionSpec)
         .Default();
 }
 
 ////////////////////////////////////////////////////////////////////////////////
+
+void TPartitionEphemeralState::ClearGracefulRebalance()
+{
+    PendingGracefulRebalanceWorkerAddress.reset();
+    DynamicPartitionSpec->FinishAfterCurrentEpoch = false;
+}
 
 void TPartitionEphemeralState::Register(TRegistrar registrar)
 {
@@ -1499,6 +1497,8 @@ void TFlowEphemeralState::Register(TRegistrar registrar)
         .Default();
     registrar.Parameter("key_count_partitioning", &TThis::KeyCountPartitioning)
         .Default();
+    registrar.Parameter("partition_missing_traverse_data", &TThis::PartitionMissingTraverseData)
+        .Default();
     registrar.Parameter("traverse_uncovered_computations", &TThis::TraverseUncoveredComputations)
         .Default();
     registrar.Parameter("lineage_ratios", &TThis::LineageRatios)
@@ -1567,6 +1567,9 @@ void TFlowState::Register(TRegistrar registrar)
 
     registrar.Parameter("traverse_data", &TThis::TraverseData)
         .DefaultNew();
+    registrar.Parameter("progress", &TThis::Progress)
+        .Default()
+        .DontSerializeDefault();
 
     registrar.Parameter("job_manager_state", &TThis::JobManagerState)
         .DefaultNew();

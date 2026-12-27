@@ -557,6 +557,9 @@ void TEraseOperationOptions::Register(TRegistrar /*registrar*/)
 
 void TPushBasedShuffleOptions::Register(TRegistrar registrar)
 {
+    registrar.Parameter("enable", &TThis::Enable)
+        .Default(false);
+
     registrar.Parameter("seal_fallback_compression_ratio", &TThis::SealFallbackCompressionRatio)
         .GreaterThan(0.0)
         .LessThanOrEqual(1.0)
@@ -610,6 +613,9 @@ void TSortOperationOptionsBase::Register(TRegistrar registrar)
     registrar.Parameter("max_partition_factor", &TThis::MaxPartitionFactor)
         .Default(500)
         .GreaterThan(1);
+
+    registrar.Parameter("use_actual_partition_count_for_memory_estimation", &TThis::UseActualPartitionCountForMemoryEstimation)
+        .Default(false);
 
     registrar.Parameter("max_sample_size", &TThis::MaxSampleSize)
         .Default(10_KB)
@@ -1238,6 +1244,8 @@ void TControllerAgentConfig::Register(TRegistrar registrar)
 
     registrar.Parameter("chunk_scraper", &TThis::ChunkScraper)
         .DefaultNew();
+    registrar.Parameter("enable_chunk_probation_for_fail_tactics", &TThis::EnableChunkProbationForFailTactics)
+        .Default(false);
 
     registrar.Parameter("max_total_slice_count", &TThis::MaxTotalSliceCount)
         .Default((i64) 10'000'000)
@@ -1481,6 +1489,9 @@ void TControllerAgentConfig::Register(TRegistrar registrar)
     registrar.Parameter("rpc_server", &TThis::RpcServer)
         .DefaultNew();
 
+    registrar.Parameter("solomon_exporter", &TThis::SolomonExporter)
+        .DefaultNew();
+
     registrar.Parameter("master_cell_directory_synchronizer", &TThis::MasterCellDirectorySynchronizer)
         .DefaultNew();
 
@@ -1531,6 +1542,9 @@ void TControllerAgentConfig::Register(TRegistrar registrar)
 
     registrar.Parameter("forbid_operations_on_offshore_media", &TThis::ForbidOperationsOnOffshoreMedia)
         .Default(true);
+
+    registrar.Parameter("layer_media_restrictions", &TThis::LayerMediaRestrictions)
+        .Default();
 
     registrar.Parameter("use_lazy_transaction_externalization", &TThis::UseLazyTransactionExternalization)
         .Default(false);

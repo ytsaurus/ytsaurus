@@ -10,6 +10,8 @@
 
 #include <yt/yt/ytlib/api/native/config.h>
 
+#include <yt/yt/ytlib/dynamic_table_access_log/config.h>
+
 #include <yt/yt/ytlib/misc/memory_usage_tracker.h>
 
 #include <yt/yt/ytlib/security_client/config.h>
@@ -378,6 +380,14 @@ void TProxyBootstrapConfig::Register(TRegistrar registrar)
     registrar.Parameter("dynamic_config_manager", &TThis::DynamicConfigManager)
         .DefaultNew();
 
+    registrar.Parameter("persistent_state_path", &TThis::PersistentStatePath)
+        .Optional();
+    registrar.Parameter("persistent_state_master_check_timeout", &TThis::PersistentStateMasterCheckTimeout)
+        .Default(TDuration::Seconds(5))
+        .GreaterThan(TDuration::Zero());
+    registrar.Parameter("versioned_blob_storage", &TThis::VersionedBlobStorage)
+        .DefaultNew();
+
     registrar.Parameter("dynamic_config_path", &TThis::DynamicConfigPath)
         .Default("//sys/http_proxies/@config");
     registrar.Parameter("use_tagged_dynamic_config", &TThis::UseTaggedDynamicConfig)
@@ -465,6 +475,9 @@ void TProxyDynamicConfig::Register(TRegistrar registrar)
     registrar.Parameter("access_checker", &TThis::AccessChecker)
         .DefaultNew();
 
+    registrar.Parameter("access_logger", &TThis::AccessLogger)
+        .DefaultNew();
+
     registrar.Parameter("bus_server", &TThis::BusServer)
         .DefaultNew();
 
@@ -487,6 +500,9 @@ void TProxyDynamicConfig::Register(TRegistrar registrar)
     registrar.Parameter("heavy_command_thread_pool_size", &TThis::HeavyCommandThreadPoolSize)
         .GreaterThan(0)
         .Optional();
+
+    registrar.Parameter("solomon_exporter", &TThis::SolomonExporter)
+        .DefaultNew();
 }
 
 ////////////////////////////////////////////////////////////////////////////////

@@ -24,7 +24,7 @@ IF (OPENSOURCE)
 ENDIF()
 
 IF (YT_TEAMCITY)
-    TAG(ya:yt ya:fat)
+    TAG(ya:yt ya:fat ya:strip_global_resources)
 
     YT_SPEC(yt/yt/tests/integration/spec_teamcity.yson)
 

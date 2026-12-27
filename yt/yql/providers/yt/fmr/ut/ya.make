@@ -17,6 +17,7 @@ PEERDIR(
     yql/essentials/core/services
     yql/essentials/core/services/mounts
     yql/essentials/core/file_storage
+    yql/essentials/core/file_storage/impl
     yql/essentials/providers/common/udf_resolve
     yql/essentials/public/udf
     yql/essentials/public/udf/service/exception_policy

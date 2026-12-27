@@ -5,6 +5,9 @@
 #include <yt/yt/core/ytree/convert.h>
 #include <yt/yt/core/ytree/fluent.h>
 
+#include <yt/yt/core/phoenix/type_def.h>
+#include <yt/yt/core/phoenix/yson_def.h>
+
 namespace NYT::NChunkServer {
 
 using namespace NObjectServer;
@@ -14,12 +17,11 @@ using namespace NYson;
 
 ////////////////////////////////////////////////////////////////////////////////
 
-void TCumulativeStatisticsEntry::Persist(const NYT::TStreamPersistenceContext& context)
+void TCumulativeStatisticsEntry::RegisterMetadata(auto&& registrar)
 {
-    using NYT::Persist;
-    Persist(context, RowCount);
-    Persist(context, ChunkCount);
-    Persist(context, DataSize);
+    PHOENIX_REGISTER_FIELD(1, RowCount);
+    PHOENIX_REGISTER_FIELD(2, ChunkCount);
+    PHOENIX_REGISTER_FIELD(3, DataSize);
 }
 
 TCumulativeStatisticsEntry::TCumulativeStatisticsEntry()
@@ -67,6 +69,10 @@ TCumulativeStatisticsEntry& TCumulativeStatisticsEntry::operator-=(const TCumula
     return *this;
 }
 
+PHOENIX_DEFINE_TYPE(TCumulativeStatisticsEntry);
+
+////////////////////////////////////////////////////////////////////////////////
+
 void FormatValue(TStringBuilderBase* builder, const TCumulativeStatisticsEntry& entry, TStringBuf /*spec*/)
 {
     FormatValue(builder, ConvertToYsonString(entry, EYsonFormat::Text), TStringBuf{"v"});
@@ -102,10 +108,9 @@ void TCumulativeStatistics::DeclareTrimmable()
     Statistics_.emplace<TrimmableAlternativeIndex>(1);
 }
 
-void TCumulativeStatistics::Persist(const NCellMaster::TPersistenceContext& context)
+void TCumulativeStatistics::RegisterMetadata(auto&& registrar)
 {
-    using NYT::Persist;
-    Persist(context, Statistics_);
+    PHOENIX_REGISTER_FIELD(1, Statistics_);
 }
 
 void TCumulativeStatistics::PushBack(const TCumulativeStatisticsEntry& entry)
@@ -428,6 +433,10 @@ const TCumulativeStatistics::TTrimmableCumulativeStatistics& TCumulativeStatisti
     YT_VERIFY(IsTrimmable());
     return std::get<TrimmableAlternativeIndex>(Statistics_);
 }
+
+PHOENIX_DEFINE_TYPE(TCumulativeStatistics);
+
+////////////////////////////////////////////////////////////////////////////////
 
 void Serialize(const TCumulativeStatistics& statistics, IYsonConsumer* consumer)
 {

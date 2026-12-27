@@ -807,7 +807,11 @@ def add_set_attribute_parser(add_parser):
 
 
 def add_remove_parser(add_parser):
-    parser = add_parser("remove", yt.remove)
+    parser = add_parser("remove", cli_impl._remove)
+    parser.add_argument("--to-trash", action="store_true",
+                        help="Move the node and its contents to its account's trash and record the original path.")
+    parser.add_argument("--trash-account", metavar="ACCOUNT",
+                        help="Override the account directory used by --to-trash. Defaults to the node's account.")
     add_ypath_argument(parser, "path", hybrid=True)
     parser.add_argument("-r", "--recursive", action="store_true")
     parser.add_argument("-f", "--force", action="store_true")
@@ -900,12 +904,6 @@ def add_concatenate_parser(add_parser):
 
 def add_externalize_parser(add_parser):
     parser = add_parser("externalize", yt.externalize)
-    add_ypath_argument(parser, "path", hybrid=True)
-    parser.add_argument("--cell-tag", type=int, required=True)
-
-
-def add_internalize_parser(add_parser):
-    parser = add_parser("internalize", yt.internalize)
     add_ypath_argument(parser, "path", hybrid=True)
     parser.add_argument("--cell-tag", type=int, required=True)
 
@@ -2530,6 +2528,9 @@ if HAS_IDM_CLI_HELPERS:
         parser.add_argument(
             "--immediate", "-i", help="Show only immediate IDM information (not inherited)",
             action="store_true", default=False)
+        parser.add_argument(
+            "--links", help="Show the IDM link of each role",
+            action="store_true", default=False)
         parser.set_defaults(func=idm.show)
 
     def add_idm_request_or_revoke_parser(parser):
@@ -2821,6 +2822,51 @@ def add_flow_parser(root_subparsers):
     add_flow_describe_parser(add_flow_subparser)
     add_flow_read_states_parser(add_flow_subparser)
     add_flow_delete_states_parser(add_flow_subparser)
+    add_flow_failed_messages_parser(add_flow_subparser)
+
+
+def show_flow_failed_message_result(
+    pipeline_path, action, computation_id, message_id, stream_id=None, key=None, payload=None, event_timestamp=None
+):
+    """Persist a repair request or discard a failed message."""
+    # YSON strings preserve binary message IDs without shell encoding ambiguities.
+    argument = {
+        "computation_id": computation_id,
+        "message_id": yson.loads(message_id.encode("utf-8"), encoding=None),
+    }
+    if stream_id is not None:
+        argument["stream_id"] = stream_id
+    if key is not None:
+        argument["key"] = yson.loads(key.encode("utf-8"), encoding=None)
+    if payload is not None:
+        data = yson.loads(payload.encode("utf-8"), encoding=None)
+        if not isinstance(data, bytes):
+            raise yt.YtError("--payload expects a quoted YSON string containing serialized Flow payload bytes")
+        argument["payload"] = data
+    if event_timestamp is not None:
+        argument["event_timestamp"] = yson.YsonUint64(event_timestamp)
+    result = yt.flow_execute(pipeline_path, flow_command=action + "-failed-message", flow_argument=argument)
+    print_to_output(dump_data(result))
+
+
+def add_flow_failed_messages_parser(add_parser):
+    for action in ("repair", "discard"):
+        command = add_parser(
+            action + "-failed-message", show_flow_failed_message_result, help=f"{action.capitalize()} a failed message"
+        )
+        command.set_defaults(action=action)
+        add_ypath_argument(command, "pipeline_path", hybrid=True)
+        command.add_argument("--computation-id", required=True)
+        command.add_argument("--stream-id", help="Optional stream filter to disambiguate matching failed messages")
+        command.add_argument("--key", help="Optional original grouping key as a positional YSON list")
+        command.add_argument(
+            "--message-id",
+            required=True,
+            help="Original message ID as a quoted YSON string; use YSON escapes for binary bytes",
+        )
+        if action == "repair":
+            command.add_argument("--payload", required=True, help="Serialized Flow payload bytes as a quoted YSON string")
+            command.add_argument("--event-timestamp", type=int, help="Optional replacement event timestamp, in seconds")
 
 
 def wait_pipeline_change(operation, state):
@@ -2880,7 +2926,7 @@ def add_flow_set_pipeline_spec_parser(add_parser):
     parser.add_argument("--expected-version", type=int,
                         help="Pipeline spec expected version")
     parser.add_argument("--force", action="store_true",
-                        help="Set spec even if pipeline is paused")
+                        help="Set spec even if pipeline is not stopped, restarting its jobs")
     parser.add_argument("--spec-path", help="Path inside pipeline spec yson struct, starting with /")
     add_hybrid_argument(parser, "value", group_required=False,
                         help="New spec attribute value; if it is not set, it will be read from stdin")
@@ -2893,7 +2939,7 @@ def add_flow_remove_pipeline_spec_parser(add_parser):
     parser.add_argument("--expected-version", type=int,
                         help="Pipeline spec expected version")
     parser.add_argument("--force", action="store_true",
-                        help="Remove spec even if pipeline is paused")
+                        help="Remove spec even if pipeline is not stopped, restarting its jobs")
     parser.add_argument("--spec-path", help="Path inside pipeline spec yson struct, starting with /")
 
 
@@ -3330,7 +3376,6 @@ def _prepare_parser():
     add_remove_parser(add_parser)
     add_remove_attribute_parser(add_parser)
     add_externalize_parser(add_parser)
-    add_internalize_parser(add_parser)
     add_concatenate_parser(add_parser)
 
     add_mount_table_parser(add_parser)

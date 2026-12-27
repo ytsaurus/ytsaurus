@@ -26,8 +26,7 @@ struct IJournalDispatcher
     virtual TFuture<NHydra::IFileChangelogPtr> CreateJournal(
         const TStoreLocationPtr& location,
         TChunkId chunkId,
-        bool enableMultiplexing,
-        const TWorkloadDescriptor& workloadDescriptor) = 0;
+        const TCreateJournalOptions& options) = 0;
 
     //! Asynchronously removes files of a given journal chunk.
     virtual TFuture<void> RemoveJournal(

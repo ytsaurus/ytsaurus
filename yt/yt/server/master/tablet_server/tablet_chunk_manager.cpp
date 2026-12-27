@@ -443,6 +443,9 @@ public:
                 }
 
                 auto referencedHunkChunks = GetReferencedHunkChunks(chunk);
+                i64 chunkSize = chunk->GetCompressedDataSize();
+
+                TCompactFlatMap<int, TCompactVector<int, 2>, 2> descendantsByOldTablet;
 
                 auto tabletsRange = GetIntersectingTablets(newTablets, readRange, comparator);
                 for (auto it = tabletsRange.Begin(); it != tabletsRange.End(); ++it) {
@@ -481,7 +484,7 @@ public:
                         relativeOldTabletIndex < endRelativeOldTabletIndex;
                         ++relativeOldTabletIndex)
                     {
-                        inheritedTabletSizes[relativeNewTabletIndex][relativeOldTabletIndex] += chunk->GetCompressedDataSize();
+                        descendantsByOldTablet[relativeOldTabletIndex].push_back(relativeNewTabletIndex);
                     }
 
                     // Chunks or chunk views created directly from chunks may be attached to tablets as is.
@@ -520,6 +523,16 @@ public:
                         }
                     } else {
                         YT_ABORT();
+                    }
+                }
+
+                for (const auto& [oldTabletIndex, descendants] : descendantsByOldTablet) {
+                    i64 share = chunkSize / std::ssize(descendants);
+                    i64 remainder = chunkSize % std::ssize(descendants);
+
+                    // Give the first descendants one extra byte each to preserve the chunk size.
+                    for (int index = 0; index < std::ssize(descendants); ++index) {
+                        inheritedTabletSizes[descendants[index]][oldTabletIndex] += share + (index < remainder);
                     }
                 }
             }
@@ -570,9 +583,9 @@ public:
                 originatorTablets.reserve(inheritedTabletSizes[relativeNewTabletIndex].size());
 
                 auto lowerPivot = newTablet->GetPivotKeyBound();
-                auto upperPivot = relativeNewTabletIndex == std::ssize(newTablets) - 1
+                auto upperPivot = newTablet->GetIndex() == std::ssize(tablets) - 1
                     ? TOwningKeyBound::MakeEmpty(/*isUpper*/ false)
-                    : tablets[relativeNewTabletIndex + 1]->As<TTablet>()->GetPivotKeyBound();
+                    : tablets[newTablet->GetIndex() + 1]->As<TTablet>()->GetPivotKeyBound();
 
                 auto [relativeOldTabletIndex, endRelativeOldTabletIndex] = GetIntersectingTablets(
                     TRange(oldPivotKeyBounds.begin(), std::prev(oldPivotKeyBounds.end())),
@@ -797,8 +810,17 @@ public:
             validateHunkChunkType(FromProto<TChunkId>(descriptor.chunk_id()), "attach");
         }
 
+        const auto& chunkManager = Bootstrap_->GetChunkManager();
         for (const auto& descriptor : request->hunk_chunks_to_remove()) {
-            validateHunkChunkType(FromProto<TChunkId>(descriptor.chunk_id()), "detach");
+            auto chunkId = FromProto<TChunkId>(descriptor.chunk_id());
+            validateHunkChunkType(chunkId, "detach");
+
+            auto* chunk = chunkManager->GetChunkOrThrow(chunkId);
+            if (!tablet->GetHunkChunkList()->HasChild(chunk)) {
+                THROW_ERROR_EXCEPTION("Hunk chunk %v does not belong to tablet %v",
+                    chunkId,
+                    tablet->GetId());
+            }
         }
 
         auto* table = tablet->GetTable();
@@ -1034,17 +1056,20 @@ public:
 
         AttachChunksToTablet(tablet, hunkChunksToAttach);
 
-        // Hunk chunks may have been detached from the tablet concurrently (e.g. by bulk insert overwrite).
+        // COMPAT(akozhikhov): Now we have proper check in Prepare, drop this next version.
+        Y_UNUSED(EMasterReign::ValidateHunkChunksRemovalDuringPrepare);
         std::erase_if(hunkChunksToDetach, [&] (TChunkTreeRawPtr chunk) {
             if (HasParent(chunk, GetTabletChildParent(tablet, chunk))) {
                 return false;
             }
+
             YT_LOG_ALERT("Hunk chunk to detach does not belong to tablet; skipped "
                 "(TableId: %v, TabletId: %v, ChunkId: %v, UpdateReason: %v)",
                 table->GetId(),
                 tablet->GetId(),
                 chunk->GetId(),
                 updateReason);
+
             return true;
         });
 

@@ -66,6 +66,9 @@
 
 #include <yt/yt/core/misc/random_access_queue.h>
 
+#include <yt/yt/core/phoenix/type_def.h>
+#include <yt/yt/core/phoenix/yson_def.h>
+
 namespace NYT::NTableServer {
 
 using namespace NCellMaster;
@@ -104,15 +107,13 @@ class TTableManager;
 
 ////////////////////////////////////////////////////////////////////////////////
 
-void TStatisticsUpdateRequest::Persist(const NCellMaster::TPersistenceContext& context)
+void TStatisticsUpdateRequest::RegisterMetadata(auto&& registrar)
 {
-    using NYT::Persist;
-
-    Persist(context, UpdateDataStatistics);
-    Persist(context, UpdateTabletResourceUsage);
-    Persist(context, UpdateModificationTime);
-    Persist(context, UpdateAccessTime);
-    Persist(context, UseNativeContentRevisionCas);
+    PHOENIX_REGISTER_FIELD(1, UpdateDataStatistics);
+    PHOENIX_REGISTER_FIELD(2, UpdateTabletResourceUsage);
+    PHOENIX_REGISTER_FIELD(3, UpdateModificationTime);
+    PHOENIX_REGISTER_FIELD(4, UpdateAccessTime);
+    PHOENIX_REGISTER_FIELD(5, UseNativeContentRevisionCas);
 }
 
 TStatisticsUpdateRequest& TStatisticsUpdateRequest::operator|=(const TStatisticsUpdateRequest& rhs)
@@ -124,6 +125,11 @@ TStatisticsUpdateRequest& TStatisticsUpdateRequest::operator|=(const TStatistics
     UseNativeContentRevisionCas |= rhs.UseNativeContentRevisionCas;
     return *this;
 }
+
+PHOENIX_DEFINE_TYPE(TStatisticsUpdateRequest);
+PHOENIX_DEFINE_YSON_DUMPABLE_TYPE_MIXIN(TStatisticsUpdateRequest);
+
+////////////////////////////////////////////////////////////////////////////////
 
 void FormatValue(TStringBuilderBase* builder, const TStatisticsUpdateRequest& req, TStringBuf /*spec*/)
 {
@@ -999,7 +1005,8 @@ public:
                 .With("TableId", tableId)
                 .With("IndexTableId", indexTableId);
 
-            THROW_ERROR_EXCEPTION(NObjectClient::EErrorCode::RequestInvolvesSequoia,
+            THROW_ERROR_EXCEPTION(
+                NObjectClient::EErrorCode::RequestInvolvesSequoia,
                 "In Sequoia secondary index must be created via dedicated 2-phase commit initiated by Cypress proxy");
         }
 
@@ -1945,7 +1952,6 @@ private:
         // Getting rid of an artificial ref.
         objectManager->UnrefObject(schema);
     }
-
 
     void Clear() override
     {

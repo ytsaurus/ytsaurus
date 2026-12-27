@@ -247,8 +247,13 @@ struct TSetPipelineSpecsArg
     std::optional<NYTree::INodePtr> DynamicSpec;
     std::optional<TVersion> ExpectedSpecVersion;
     std::optional<TVersion> ExpectedDynamicSpecVersion;
+    //! Deprecated: sets #AllowSpecUpdateWithoutStop.
     bool AllowSpecUpdateOnPause{};
+    //! Allows a static spec change in any pipeline state but Completed; outside Paused, requires
+    //! FlowCoreTarget to be set.
+    bool AllowSpecUpdateWithoutStop{};
     bool ValidateStrict{};
+    //! Sets #AllowSpecUpdateWithoutStop and disables #ValidateStrict.
     bool Force{};
 
     REGISTER_YSON_STRUCT_LITE(TSetPipelineSpecsArg);

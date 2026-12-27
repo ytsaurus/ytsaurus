@@ -7,7 +7,12 @@
 
 from ..common.sensors import FlowController, FlowWorker
 
-from .common import build_event_lag_percentile, create_dashboard
+from .common import (
+    add_ready_backlog_count_cell,
+    add_ready_backlog_size_cell,
+    build_event_lag_percentile,
+    create_dashboard,
+)
 
 from yt_dashboard_generator.dashboard import Rowset
 from yt_dashboard_generator.backends.grafana import GrafanaTextboxDashboardParameter
@@ -49,6 +54,30 @@ def build_lags():
                     .alias("{{stream_id}}")
                     .unit("UNIT_SECONDS")
                     .precision(1))
+    )
+
+
+def build_backlog():
+    return (Rowset()
+        .stack(False)
+        .all("stream_id")
+        .row()
+            .cell(
+                "Total backlog (messages)",
+                MonitoringExpr(FlowController("yt.flow.controller.streams.count_lag"))
+                    .alias("{{stream_id}}")
+                    .unit("UNIT_COUNT"),
+                description="Number of unprocessed messages, including timers whose trigger condition is not yet met.")
+            .apply_func(add_ready_backlog_count_cell)
+            .cell(
+                "Total backlog (bytes)",
+                MonitoringExpr(FlowController("yt.flow.controller.streams.byte_size_lag"))
+                    .alias("{{stream_id}}")
+                    .unit("UNIT_BYTES_SI"),
+                description=(
+                    "Sum of available size estimates in bytes for unprocessed messages, "
+                    "including timers whose trigger condition is not yet met."))
+            .apply_func(add_ready_backlog_size_cell)
     )
 
 
@@ -111,6 +140,7 @@ def build_event_lag_per_computation(backend="monitoring"):
 def build_flow_event_time(backend="monitoring"):
     def fill(d):
         d.add(build_lags())
+        d.add(build_backlog())
         d.add(build_late_messages())
         d.add(build_event_lag_per_computation(backend))
 

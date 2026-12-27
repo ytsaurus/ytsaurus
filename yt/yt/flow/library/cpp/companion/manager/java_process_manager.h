@@ -2,7 +2,9 @@
 
 #include "process_manager_base.h"
 #include "public.h"
+
 #include <yt/yt/core/misc/config.h>
+#include <yt/yt/flow/library/cpp/status_profiler/public.h>
 
 namespace NYT::NFlow::NCompanion {
 
@@ -31,7 +33,8 @@ public:
         const std::string& jdkBinPath,
         const std::string& classpath,
         const std::string& mainClass,
-        const THashMap<std::string, std::string>& environment = {});
+        const THashMap<std::string, std::string>& environment,
+        TCompanionExecutionConfigPtr companionConfig);
 
 protected:
     //! Validates that JDK binary path, main class, and classpath are properly configured.

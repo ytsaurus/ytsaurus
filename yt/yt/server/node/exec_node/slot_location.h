@@ -62,7 +62,7 @@ public:
     void TakeIntoAccountNonRootVolumes(
         int slotIndex,
         const IVolumePtr& rootVolume,
-        const std::vector<TVolumeResultPtr>& volumeResults,
+        const std::vector<TBaseVolumeParamsPtr>& volumeParams,
         const std::vector<TVolumeMountPtr>& volumeMounts);
 
     TFuture<void> MakeSandboxCopy(
@@ -159,7 +159,7 @@ public:
 
     void OnDynamicConfigChanged(const TSlotManagerDynamicConfigPtr& config);
 
-    TFuture<void> ValidateRootFS(const IVolumePtr& rootVolume) const;
+    TFuture<void> ValidateJobRootFS(const IVolumePtr& rootVolume) const;
 
     void ValidateEnabled() const;
 

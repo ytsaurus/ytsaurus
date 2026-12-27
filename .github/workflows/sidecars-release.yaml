@@ -25,6 +25,13 @@ jobs:
         run: |
           echo "RELEASE_VERSION=$(echo ${GITHUB_REF#refs/*/docker/sidecars/})" >> $GITHUB_OUTPUT
 
+      - name: Set up Go toolchain
+        id: go-toolchain
+        run: |
+          goroot=$(bash .github/scripts/setup_go_toolchain.sh "$GITHUB_WORKSPACE" "$RUNNER_TEMP/go")
+          echo "GOROOT=$goroot" >> $GITHUB_OUTPUT
+
       - name: Build And Push Docker Image
         run: |
-          make -C yt/docker/sidecars release-all IMAGE_TAG=${{ steps.tag.outputs.RELEASE_VERSION }} DOCKER_REPOSITORY=sidecars
+          make -C yt/docker/sidecars release-all IMAGE_TAG=${{ steps.tag.outputs.RELEASE_VERSION }} DOCKER_REPOSITORY=sidecars \
+            BUILD_FLAGS="-r -DGO_TOOLS_ROOT=${{ steps.go-toolchain.outputs.GOROOT }}"

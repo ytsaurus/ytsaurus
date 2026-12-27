@@ -5,7 +5,9 @@
 #include "coordinator.h"
 #include "dynamic_config_manager.h"
 #include "api.h"
+#include "helpers.h"
 #include "http_authenticator.h"
+#include "persistent_state.h"
 #include "private.h"
 #include "solomon_proxy.h"
 
@@ -25,6 +27,9 @@
 #include <yt/yt/ytlib/api/native/helpers.h>
 
 #include <yt/yt/ytlib/cell_master_client/cell_directory_synchronizer.h>
+
+#include <yt/yt/ytlib/dynamic_table_access_log/access_logger.h>
+#include <yt/yt/ytlib/dynamic_table_access_log/config.h>
 
 #include <yt/yt/ytlib/hive/cluster_directory_synchronizer.h>
 
@@ -175,9 +180,12 @@ void TBootstrap::DoInitialize()
         orchidRoot,
         "http_proxy");
 
+    AccessLogger_ = NDynamicTableAccessLog::CreateAccessLogger(New<NDynamicTableAccessLog::TAccessLoggerConfig>());
+
     NNative::TConnectionOptions connectionOptions;
     connectionOptions.RetryRequestQueueSizeLimitExceeded = Config_->RetryRequestQueueSizeLimitExceeded;
     connectionOptions.CreateQueueConsumerRegistrationManager = true;
+    connectionOptions.AccessLogger = AccessLogger_;
 
     MemoryUsageTracker_ = CreateNodeMemoryTracker(
         Config_->MemoryLimits->Total.value_or(std::numeric_limits<i64>::max()),
@@ -220,7 +228,7 @@ void TBootstrap::DoInitialize()
         SetNodeByYPath(
             orchidRoot,
             "/config",
-            CreateVirtualNode(ConfigNode_));
+            CreateVirtualNode(HideCsrfSecret(ConfigNode_)));
         SetNodeByYPath(
             orchidRoot,
             "/dynamic_config_manager",
@@ -423,6 +431,16 @@ void TBootstrap::DoInitialize()
     HttpProxyHeapUsageProfiler_ = New<TProxyHeapUsageProfiler>(
         GetControlInvoker(),
         Config_->HeapProfiler);
+
+    if (Config_->PersistentStatePath) {
+        PersistentStateManager_ = New<TPersistentStateManager>(
+            *Config_->PersistentStatePath,
+            Config_->VersionedBlobStorage,
+            RootClient_,
+            GetControlInvoker());
+        DynamicConfigManager_->SubscribeAfterConfigChanged(
+            BIND_NO_PROPAGATE(&TBootstrap::OnDynamicConfigApplied, MakeWeak(this)));
+    }
 }
 
 bool TBootstrap::IsChytApiServerAddress(const NNet::TNetworkAddress& address) const
@@ -460,6 +478,8 @@ void TBootstrap::OnDynamicConfigChanged(
     const TProxyDynamicConfigPtr& newConfig)
 {
     TSingletonManager::Reconfigure(newConfig);
+
+    AccessLogger_->Reconfigure(newConfig->AccessLogger);
 
     i64 memoryLimit = Config_->MemoryLimits->Total.value_or(std::numeric_limits<i64>::max());
     if (newConfig->MemoryLimits->Total) {
@@ -503,6 +523,24 @@ void TBootstrap::OnDynamicConfigChanged(
     if (TvmOnlyAuthenticationManager_) {
         TvmOnlyAuthenticationManager_->Reconfigure(newConfig->Auth);
     }
+
+    ServiceLocator_->GetServiceOrThrow<TSolomonExporterPtr>()->Reconfigure(newConfig->SolomonExporter);
+}
+
+void TBootstrap::OnDynamicConfigApplied(const TProxyDynamicConfigPtr& /*oldConfig*/)
+{
+    PersistentStateManager_->UpdateDynamicConfig(DynamicConfigManager_->GetConfigNode());
+}
+
+void TBootstrap::OnInitialDynamicConfigLoaded(const TError& error)
+{
+    if (!error.IsOK()) {
+        YT_TLOG_WARNING("Failed to load initial dynamic config for HTTP proxy snapshot")
+            .With(error);
+        return;
+    }
+
+    PersistentStateManager_->UpdateDynamicConfig(DynamicConfigManager_->GetConfigNode());
 }
 
 void TBootstrap::HandleRequest(
@@ -535,6 +573,29 @@ void TBootstrap::DoStart()
 {
     DynamicConfigManager_->Start();
 
+    if (PersistentStateManager_) {
+        auto updateError = WaitFor(DynamicConfigManager_->GetConfigLoadedFuture()
+            .ToUncancelable()
+            .WithTimeout(Config_->PersistentStateMasterCheckTimeout));
+        if (!updateError.IsOK()) {
+            YT_TLOG_WARNING("Failed to complete initial dynamic config update")
+                .With(updateError);
+        }
+
+        if (!DynamicConfigManager_->IsConfigLoaded()) {
+            if (auto state = PersistentStateManager_->Load()) {
+                if (DynamicConfigManager_->LoadConfigFromSnapshot(state->DynamicConfig)) {
+                    PersistentStateManager_->MarkSnapshotApplied();
+                }
+            }
+        }
+
+        PersistentStateManager_->Start();
+        DynamicConfigManager_->GetConfigLoadedFuture().Subscribe(
+            BIND(&TBootstrap::OnInitialDynamicConfigLoaded, MakeWeak(this))
+                .Via(GetControlInvoker()));
+    }
+
     MonitoringServer_->Start();
     if (MonitoringHttpsServer_) {
         YT_TLOG_INFO("Listening for HTTPS monitoring requests")
@@ -542,7 +603,6 @@ void TBootstrap::DoStart()
         MonitoringHttpsServer_->Start();
     }
 
-    // Apply the first dynamic config before starting key rotation.
     // NB(pavook):
     // We don't wait for key rotation completion anywhere in bootstrap, because proxy bootstrap
     // should be possible even in master read-only mode.

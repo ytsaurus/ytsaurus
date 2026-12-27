@@ -3,13 +3,20 @@ import os
 
 import yatest.common
 
-from yql_utils import get_gateway_cfg_patch, get_langver, get_table_clusters
-from test_utils import get_case_file
+from yql_utils import get_gateway_cfg_patch, get_langver, get_table_clusters, pytest_get_current_part
+from test_utils import get_case_file, pytest_generate_tests_for_run
 
 SUITES_PATH = 'yt/yql/tests/sql/suites'
 DATA_PATH = yatest.common.source_path(SUITES_PATH)
 
-DEFAULT_LANG_VER = '2025.01'
+DEFAULT_LANG_VER = '2026.01'
+
+
+def collect_tests(metafunc, test_file, suites=None):
+    current_part, part_count = pytest_get_current_part(test_file)
+    return pytest_generate_tests_for_run(
+        metafunc, currentPart=current_part, partsCount=part_count, data_path=DATA_PATH, suites=suites
+    )
 
 
 def table_attr_file(yqlrun_file):
@@ -22,10 +29,10 @@ def maybe_append_table_attr_canon(to_canonize, yqlrun_file, diff_tool):
         to_canonize.append(yatest.common.canonical_file(attr_file, diff_tool=diff_tool))
 
 
-def resolve_langver(config):
+def resolve_langver(config, default_langver=DEFAULT_LANG_VER):
     langver = get_langver(config)
     if langver is None:
-        return DEFAULT_LANG_VER
+        return default_langver
     return langver
 
 

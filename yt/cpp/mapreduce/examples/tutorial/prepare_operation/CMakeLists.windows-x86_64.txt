@@ -32,7 +32,7 @@ add_executable(prepare_operation)
 target_link_libraries(prepare_operation PUBLIC
   contrib-libs-cxxsupp
   yutil
-  build-cow-on
+  build-cow-off
   library-cpp-cpuid_check
   cpp-mapreduce-client
   contrib-libs-protobuf

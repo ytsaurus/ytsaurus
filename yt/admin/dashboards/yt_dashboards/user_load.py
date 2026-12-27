@@ -5,7 +5,7 @@
 # [E128] continuation line under-indented for visual indent
 
 from .common.sensors import (
-    Master, HttpProxy,
+    Master, HttpProxy, CypressProxy, CypressProxyRpc,
     # Scheduler, SchedulerMemory, SchedulerCpu, SchedulerPools, SchedulerInternal, SchedulerRpc,
     # CA, CAMemory, CACpu, CAInternal, CARpc,
     yt_host,
@@ -65,6 +65,62 @@ def _build_master_metrics(d):
     )
 
 
+def _build_cypress_proxy_metrics(d):
+    def total_usage_sensor(type):
+        return MultiSensor(
+            CypressProxy("yt.cypress_proxy.distributed_throttler.total_usage.rate")
+                .legend_format("Clusterwide RPS")
+                .value("throttler_id", f"{{{{user}}}}_{type}_weight_throttler")
+                .value("host", "Aggr"),
+            CypressProxy("yt.cypress_proxy.distributed_throttler.limit")
+                .legend_format("Clusterwide RPS limit")
+                .value("throttler_id", f"{{{{user}}}}_{type}_weight_throttler")
+                .value("host", "Aggr"),
+        )
+
+    def failed_or_timed_out_request_count(type):
+        return MultiSensor(
+            CypressProxyRpc("yt.rpc.server.failed_request_count.rate")
+                .value("queue", f"{{{{user}}}}_{type}")
+                .value("method", "{{method}}")
+                .value("host", "Aggr")
+                .all("yt_service"),
+            CypressProxyRpc("yt.rpc.server.timed_out_request_count.rate")
+                .value("queue", f"{{{{user}}}}_{type}")
+                .value("method", "{{method}}")
+                .value("host", "Aggr")
+                .all("yt_service")
+        )
+
+    def queue_size(type):
+        return CypressProxyRpc("yt.rpc.server.request_queue_size")\
+                .value("queue", f"{{{{user}}}}_{type}")\
+                .value("method", "{{method}}")\
+                .value("host", "Aggr")\
+                .all("yt_service")
+
+    d.add(Rowset()
+        .row(height=2).cell("", Title("Cypress proxies metrics", size="TITLE_SIZE_L"))
+    )
+    d.add(Rowset()
+        .row()
+            .stack(False)
+            .min(0)
+            .cell("Read RPS", total_usage_sensor("read"))
+            .cell("Write RPS", total_usage_sensor("write"))
+        .row()
+            .stack(False)
+            .min(0)
+            .cell("Failed or timed out read request count", failed_or_timed_out_request_count("read"))
+            .cell("Failed or timed out write request count", failed_or_timed_out_request_count("write"))
+        .row()
+            .stack(False)
+            .min(0)
+            .cell("Read queue size", queue_size("read"))
+            .cell("Write queue size", queue_size("write"))
+    )
+
+
 def _build_http_proxy_metrics(d):
     def api_error_count():
         return HttpProxy("yt.http_proxy.api_error_count.rate")
@@ -93,9 +149,15 @@ def _build_http_proxy_metrics(d):
                     .all("proxy_role")
             )
         .row()
-            .cell("Request rate",
+            .cell("Control proxy request rate",
+                HttpProxy("yt.http_proxy.request_count.rate")
+                    .all("command")
+                    .value("proxy_role", "control")
+            )
+            .cell("Non-control proxy request rate",
                 HttpProxy("yt.http_proxy.request_count.rate")
                     .all("proxy_role", "command")
+                    .value("proxy_role", "!control")
             )
         .row()
             .all("proxy_role")
@@ -122,6 +184,7 @@ def _build_http_proxy_metrics(d):
 def build_user_load():
     d = Dashboard()
     _build_master_metrics(d)
+    _build_cypress_proxy_metrics(d)
     _build_http_proxy_metrics(d)
 
     d.set_description("User load")
@@ -142,5 +205,12 @@ def build_user_load():
             "yt",
             "user",
             "-"))
+    d.add_parameter(
+        "method",
+        "Method",
+        MonitoringLabelDashboardParameter(
+            "yt",
+            "method",
+            "*"))
 
     return d

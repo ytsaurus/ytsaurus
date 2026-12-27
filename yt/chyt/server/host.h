@@ -52,6 +52,7 @@ public:
     void HandleIncomingGossip(const TString& instanceId, EInstanceState state);
 
     TFuture<void> StopDiscovery();
+    TFuture<void> StopElectionManager(TDuration timeout);
 
     void ValidateCliquePermission(const std::string& user, NYTree::EPermission permission) const;
 
@@ -127,7 +128,7 @@ public:
     int GetInstanceCookie() const;
 
     //! Returns |true| if this instance currently holds the per-clique leader lock,
-    //! or if the election is not configured (in which case it always returns |true|).
+    //! or if the election is not configured.
     bool IsLeader() const;
 
     //! Returns nullopt outside leadership, or a null transaction id if election is disabled.
@@ -174,6 +175,8 @@ public:
     void ReloadDictionaryGlobally(const std::string& configPath) const;
 
     TCypressObjectRepositoryPtr GetCypressObjectRepository() const;
+
+    const TBrokerMetadataFetcherPtr& GetBrokerMetadataFetcher() const;
 
     TMaterializedViewCoordinatorPtr GetMaterializedViewCoordinator() const;
 

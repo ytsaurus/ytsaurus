@@ -33,6 +33,9 @@ void TPushShuffleConfig::Register(TRegistrar registrar)
         .DefaultNew();
     registrar.Parameter("session_pool", &TThis::SessionPool)
         .DefaultNew();
+    registrar.Parameter("master_cell_count", &TThis::MasterCellCount)
+        .GreaterThan(0)
+        .Default(4);
 }
 
 ////////////////////////////////////////////////////////////////////////////////

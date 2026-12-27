@@ -25,7 +25,7 @@ set_property(TARGET yt-flow-examples-cpp-external_state_join PROPERTY OUTPUT_NAM
 target_link_libraries(yt-flow-examples-cpp-external_state_join PUBLIC
   contrib-libs-cxxsupp
   yutil
-  build-cow-on
+  build-cow-off
   library-cpp-cpuid_check
   cpp-external_state_join-lib
   cpp-process_function-host

@@ -3,6 +3,7 @@
 #include "config.h"
 #include "instance.h"
 #include "porto_executor.h"
+#include "porto_helpers.h"
 #include "private.h"
 
 #include <yt/yt/core/actions/future.h>
@@ -155,7 +156,7 @@ TError TContainerDevicesChecker::CreateTestContainer()
 
         THashMap<std::string, std::string> volumeProperties = {
             {"backend", "overlay"},
-            {"place", TestDirectoryPath_},
+            {"place", MakePortoPlacePath(TestDirectoryPath_)},
             {"layers", mountPath}
         };
 

@@ -90,6 +90,7 @@ target_link_libraries(yt-yt-ytlib PUBLIC
   yt-library-min_hash_digest
   yt-library-numeric
   yt-library-quantile_digest
+  yt-library-re2
   library-tvm-service
   yt-library-xor_filter
   yt-client-federated
@@ -115,6 +116,9 @@ target_link_libraries(yt-yt-ytlib PUBLIC
 
 target_sources(yt-yt-ytlib PRIVATE
   ${PROJECT_SOURCE_DIR}/yt/yt/ytlib/api/connection.cpp
+  ${PROJECT_SOURCE_DIR}/yt/yt/ytlib/api/internal_proxy/config.cpp
+  ${PROJECT_SOURCE_DIR}/yt/yt/ytlib/api/internal_proxy/export_queue.cpp
+  ${PROJECT_SOURCE_DIR}/yt/yt/ytlib/api/internal_proxy/internal_api_service_proxy.cpp
   ${PROJECT_SOURCE_DIR}/yt/yt/ytlib/api/native/backup_session.cpp
   ${PROJECT_SOURCE_DIR}/yt/yt/ytlib/api/native/bundle_controller_client_impl.cpp
   ${PROJECT_SOURCE_DIR}/yt/yt/ytlib/api/native/cell_commit_session.cpp
@@ -206,6 +210,7 @@ target_sources(yt-yt-ytlib PRIVATE
   ${PROJECT_SOURCE_DIR}/yt/yt/ytlib/chaos_client/banned_replica_tracker.cpp
   ${PROJECT_SOURCE_DIR}/yt/yt/ytlib/chaos_client/chaos_cell_channel_factory.cpp
   ${PROJECT_SOURCE_DIR}/yt/yt/ytlib/chaos_client/chaos_cell_directory_synchronizer.cpp
+  ${PROJECT_SOURCE_DIR}/yt/yt/ytlib/chaos_client/chaos_lease_pings_batcher.cpp
   ${PROJECT_SOURCE_DIR}/yt/yt/ytlib/chaos_client/chaos_lease_serialization.cpp
   ${PROJECT_SOURCE_DIR}/yt/yt/ytlib/chaos_client/chaos_leases_watcher.cpp
   ${PROJECT_SOURCE_DIR}/yt/yt/ytlib/chaos_client/chaos_leases_watcher_client.cpp
@@ -312,6 +317,8 @@ target_sources(yt-yt-ytlib PRIVATE
   ${PROJECT_SOURCE_DIR}/yt/yt/ytlib/distributed_chunk_session_client/session_controller.cpp
   ${PROJECT_SOURCE_DIR}/yt/yt/ytlib/distributed_chunk_session_client/session_reader.cpp
   ${PROJECT_SOURCE_DIR}/yt/yt/ytlib/driver/config.cpp
+  ${PROJECT_SOURCE_DIR}/yt/yt/ytlib/dynamic_table_access_log/access_logger.cpp
+  ${PROJECT_SOURCE_DIR}/yt/yt/ytlib/dynamic_table_access_log/config.cpp
   ${PROJECT_SOURCE_DIR}/yt/yt/ytlib/election/cell_manager.cpp
   ${PROJECT_SOURCE_DIR}/yt/yt/ytlib/election/config.cpp
   ${PROJECT_SOURCE_DIR}/yt/yt/ytlib/election/public.cpp
@@ -354,6 +361,7 @@ target_sources(yt-yt-ytlib PRIVATE
   ${PROJECT_SOURCE_DIR}/yt/yt/ytlib/journal_client/helpers.cpp
   ${PROJECT_SOURCE_DIR}/yt/yt/ytlib/journal_client/journal_chunk_writer.cpp
   ${PROJECT_SOURCE_DIR}/yt/yt/ytlib/journal_client/journal_hunk_chunk_writer.cpp
+  ${PROJECT_SOURCE_DIR}/yt/yt/ytlib/journal_client/journal_hunk_record.cpp
   ${PROJECT_SOURCE_DIR}/yt/yt/ytlib/journal_client/public.cpp
   ${PROJECT_SOURCE_DIR}/yt/yt/ytlib/misc/memory_usage_tracker.cpp
   ${PROJECT_SOURCE_DIR}/yt/yt/ytlib/misc/synchronizer_detail.cpp
@@ -401,6 +409,7 @@ target_sources(yt-yt-ytlib PRIVATE
   ${PROJECT_SOURCE_DIR}/yt/yt/ytlib/queue_client/dynamic_state.cpp
   ${PROJECT_SOURCE_DIR}/yt/yt/ytlib/queue_client/helpers.cpp
   ${PROJECT_SOURCE_DIR}/yt/yt/ytlib/queue_client/path.cpp
+  ${PROJECT_SOURCE_DIR}/yt/yt/ytlib/queue_client/protobuf_helpers.cpp
   ${PROJECT_SOURCE_DIR}/yt/yt/ytlib/queue_client/queue_producer_init.cpp
   ${PROJECT_SOURCE_DIR}/yt/yt/ytlib/queue_client/registration_manager.cpp
   ${PROJECT_SOURCE_DIR}/yt/yt/ytlib/queue_client/registration_manager_base.cpp
@@ -421,6 +430,7 @@ target_sources(yt-yt-ytlib PRIVATE
   ${PROJECT_SOURCE_DIR}/yt/yt/ytlib/security_client/query_pool_permission_cache.cpp
   ${PROJECT_SOURCE_DIR}/yt/yt/ytlib/security_client/user_attribute_cache.cpp
   ${PROJECT_SOURCE_DIR}/yt/yt/ytlib/sequoia_client/client.cpp
+  ${PROJECT_SOURCE_DIR}/yt/yt/ytlib/sequoia_client/client_cache.cpp
   ${PROJECT_SOURCE_DIR}/yt/yt/ytlib/sequoia_client/connection.cpp
   ${PROJECT_SOURCE_DIR}/yt/yt/ytlib/sequoia_client/helpers.cpp
   ${PROJECT_SOURCE_DIR}/yt/yt/ytlib/sequoia_client/ground_channel_wrapper.cpp
@@ -430,6 +440,7 @@ target_sources(yt-yt-ytlib PRIVATE
   ${PROJECT_SOURCE_DIR}/yt/yt/ytlib/sequoia_client/table_descriptor.cpp
   ${PROJECT_SOURCE_DIR}/yt/yt/ytlib/sequoia_client/transaction.cpp
   ${PROJECT_SOURCE_DIR}/yt/yt/ytlib/sequoia_client/transaction_options.cpp
+  ${PROJECT_SOURCE_DIR}/yt/yt/ytlib/sequoia_client/weak_client.cpp
   ${PROJECT_SOURCE_DIR}/yt/yt/ytlib/sequoia_client/write_set.cpp
   ${PROJECT_SOURCE_DIR}/yt/yt/ytlib/sequoia_client/ypath_detail.cpp
   ${PROJECT_SOURCE_DIR}/yt/yt/ytlib/shuffle_client/config.cpp
@@ -509,6 +520,7 @@ target_sources(yt-yt-ytlib PRIVATE
   ${PROJECT_SOURCE_DIR}/yt/yt/ytlib/table_client/sorting_reader.cpp
   ${PROJECT_SOURCE_DIR}/yt/yt/ytlib/table_client/table_columnar_statistics_cache.cpp
   ${PROJECT_SOURCE_DIR}/yt/yt/ytlib/table_client/table_read_spec.cpp
+  ${PROJECT_SOURCE_DIR}/yt/yt/ytlib/table_client/table_row_range_index.cpp
   ${PROJECT_SOURCE_DIR}/yt/yt/ytlib/table_client/timing_reader.cpp
   ${PROJECT_SOURCE_DIR}/yt/yt/ytlib/table_client/versioned_block_reader.cpp
   ${PROJECT_SOURCE_DIR}/yt/yt/ytlib/table_client/versioned_block_writer.cpp
@@ -670,6 +682,7 @@ target_sources(yt-yt-ytlib PRIVATE
   ${PROJECT_BINARY_DIR}/yt/yt/ytlib/object_client/proto/object_service.pb.h
   ${PROJECT_BINARY_DIR}/yt/yt/ytlib/object_client/proto/object_ypath.pb.h
   ${PROJECT_BINARY_DIR}/yt/yt/ytlib/object_client/proto/user_directory.pb.h
+  ${PROJECT_BINARY_DIR}/yt/yt/ytlib/queue_client/proto/queue_export.pb.h
   ${PROJECT_BINARY_DIR}/yt/yt/ytlib/replicated_table_tracker_client/proto/replicated_table_tracker_client.pb.h
   ${PROJECT_BINARY_DIR}/yt/yt/ytlib/scheduler/proto/allocation.pb.h
   ${PROJECT_BINARY_DIR}/yt/yt/ytlib/scheduler/proto/input_query.pb.h
@@ -763,6 +776,7 @@ target_proto_messages(yt-yt-ytlib PRIVATE
   ${PROJECT_SOURCE_DIR}/yt/yt/ytlib/object_client/proto/object_service.proto
   ${PROJECT_SOURCE_DIR}/yt/yt/ytlib/object_client/proto/object_ypath.proto
   ${PROJECT_SOURCE_DIR}/yt/yt/ytlib/object_client/proto/user_directory.proto
+  ${PROJECT_SOURCE_DIR}/yt/yt/ytlib/queue_client/proto/queue_export.proto
   ${PROJECT_SOURCE_DIR}/yt/yt/ytlib/replicated_table_tracker_client/proto/replicated_table_tracker_client.proto
   ${PROJECT_SOURCE_DIR}/yt/yt/ytlib/scheduler/proto/allocation.proto
   ${PROJECT_SOURCE_DIR}/yt/yt/ytlib/scheduler/proto/input_query.proto
@@ -1943,6 +1957,7 @@ target_link_libraries(yt-yt-ytlib.global PUBLIC
   yt-library-min_hash_digest
   yt-library-numeric
   yt-library-quantile_digest
+  yt-library-re2
   library-tvm-service
   yt-library-xor_filter
   yt-client-federated

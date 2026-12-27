@@ -733,6 +733,24 @@ DEFINE_REFCOUNTED_TYPE(TJobSplitterConfig)
 
 ////////////////////////////////////////////////////////////////////////////////
 
+struct TSlowStartConfig
+    : public NYTree::TYsonStruct
+{
+    bool Enable;
+
+    int StartingJobCount;
+    double SampleRatio;
+    int GrowthFactor;
+
+    REGISTER_YSON_STRUCT(TSlowStartConfig);
+
+    static void Register(TRegistrar registrar);
+};
+
+DEFINE_REFCOUNTED_TYPE(TSlowStartConfig)
+
+////////////////////////////////////////////////////////////////////////////////
+
 DEFINE_ENUM(ESingleChunkTeleportStrategy,
     ((Disabled) (0))
     ((Enabled)  (1))
@@ -768,6 +786,9 @@ struct TAutoMergeConfig
     i64 ShallowMergeMinDataWeightPerChunk;
 
     ESingleChunkTeleportStrategy SingleChunkTeleportStrategy;
+
+    //! On forced completion, teleport unmerged chunks to output tables.
+    bool EnableTeleportRemainingChunks;
 
     REGISTER_YSON_STRUCT(TAutoMergeConfig);
 
@@ -1098,8 +1119,6 @@ struct TOperationSpecBase
     //! Maximum number of saved coredumps info per job type.
     int MaxCoreInfoCount;
 
-    std::optional<i64> JobProxyMemoryOvercommitLimit;
-
     TDuration JobProxyRefCountedTrackerLogPeriod;
 
     //! An arbitrary user-provided string that is, however, logged by the scheduler.
@@ -1154,6 +1173,9 @@ struct TOperationSpecBase
 
     TLogDigestConfigPtr JobProxyMemoryDigest;
     std::optional<double> JobProxyResourceOverdraftMemoryMultiplier;
+
+    //! Allow memory reservations below tmpfs capacity.
+    bool EnableAdaptiveTmpfsMemoryReserve;
 
     //! If set to true, any aborted/failed job will result in operation fail.
     bool FailOnJobRestart;
@@ -1254,6 +1276,8 @@ struct TOperationSpecBase
     std::vector<TJobShellPtr> JobShells;
 
     TJobSplitterConfigPtr JobSplitter;
+
+    TSlowStartConfigPtr SlowStart;
 
     //! Explicitly specified names of experiments.
     std::optional<std::vector<std::string>> ExperimentOverrides;
@@ -2505,6 +2529,9 @@ struct TOperationRuntimeParametersUpdate
     bool ContainsPool() const;
 
     bool IsAllowedForPoolManagers() const;
+
+    //! |std::nullopt| denotes all pool trees.
+    std::optional<THashSet<std::string>> ComputePoolTreeIdsForPermissionValidation() const;
 
     NYTree::EPermissionSet GetRequiredPermissions() const;
 

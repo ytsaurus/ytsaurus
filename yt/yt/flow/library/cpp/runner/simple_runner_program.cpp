@@ -5,7 +5,7 @@
 #include "public.h"
 #include "root_clients_cache.h"
 
-#include <yt/yt/flow/library/cpp/common/internal_urls.h>
+#include <yt/yt/flow/library/cpp/common/pipeline_ui_link.h>
 #include <yt/yt/flow/library/cpp/common/process_function_graph.h>
 #include <yt/yt/flow/library/cpp/common/registry.h>
 #include <yt/yt/flow/library/cpp/common/spec.h>
@@ -19,7 +19,6 @@
 
 #include <yt/yt/core/concurrency/scheduler_api.h>
 #include <yt/yt/core/logging/log_manager.h>
-#include <yt/yt/core/net/address.h>
 
 #include <yt/yt/library/program/program.h>
 #include <yt/yt/library/program/program_config_mixin.h>
@@ -38,24 +37,23 @@ using namespace NLogging;
 
 namespace {
 
-// Prints the pipeline graph URL in the YT UI as a colored, framed banner so the user can quickly
-// open the running pipeline. Skipped when the cluster name cannot be inferred (e.g. a local
-// cluster) or the UI prefix is not configured (open-source build).
+// The pipeline is already running. A missing UI address must not interrupt the wait for it.
 void PrintPipelineUiUrl(const std::string& clusterUrl, const NYPath::TYPath& path)
 {
-    const std::string_view ytUrlPrefix = NInternalUrls::YtUrlPrefix;
-    auto clusterName = NNet::InferYTClusterFromClusterUrl(clusterUrl);
-    if (ytUrlPrefix.empty() || !clusterName || clusterName->empty()) {
+    auto link = BuildPipelineUiGraphLink(clusterUrl, path);
+    if (!link) {
         return;
     }
-
-    auto url = Format("%v%v/flows/graph?path=%v", ytUrlPrefix, *clusterName, path);
+    auto url = BuildAbsoluteFlowUiUrl(*link);
+    if (!url) {
+        return;
+    }
 
     const auto& colors = NColorizer::StdErr();
     static constexpr TStringBuf frame = "========================================================================";
     Cerr << '\n'
          << frame << '\n'
-         << colors.LightGreenColor() << "  Pipeline UI: " << url << colors.OldColor() << '\n'
+         << colors.LightGreenColor() << "  Pipeline UI: " << *url << colors.OldColor() << '\n'
          << frame << Endl;
 }
 
@@ -107,6 +105,11 @@ TSimpleRunnerProgram::TSimpleRunnerProgram(TSimpleRunnerProgram::TPrepareSpecCal
         "Validate the pipeline spec and exit.")
         .NoArgument()
         .StoreValue(&ValidateOnly_, true);
+    Opts_.AddLongOption("dump-config",
+        "Print the prepared static pipeline spec to stdout as YSON and exit before connecting to YT.")
+        .NoArgument()
+        .StoreValue(&DumpConfig_, true);
+    Opts_.MutuallyExclusive("validate-only", "dump-config");
 }
 
 void TSimpleRunnerProgram::DoRun()
@@ -137,16 +140,9 @@ void TSimpleRunnerProgram::DoRun()
     }
     ResolveProcessFunctionGraphs(config->Spec);
 
-    {
-        auto specErrors = TRegistry::Get()->ValidatePipelineSpecParseability(ConvertTo<IMapNodePtr>(config->Spec));
-        auto dynamicSpecErrors = TRegistry::Get()->ValidateDynamicPipelineSpecParseability(config->Spec, ConvertTo<IMapNodePtr>(config->DynamicSpec));
-        for (const auto& error : Concatenate(specErrors, dynamicSpecErrors)) {
-            YT_TLOG_ERROR("Found specs parseability error")
-                .With(error);
-        }
-        if (config->AbortOnSpecsParseabilityErrors && specErrors.size() + dynamicSpecErrors.size() > 0) {
-            YT_ABORT(Format("Found specs parseability errors (ErrorCount: %v)", specErrors.size() + dynamicSpecErrors.size()));
-        }
+    if (DumpConfig_) {
+        Cout << ConvertToYsonString(config->Spec, NYson::EYsonFormat::Pretty).ToString() << Endl;
+        return;
     }
 
     NYPath::TRichYPath pipelinePath(config->Path);
@@ -165,12 +161,28 @@ void TSimpleRunnerProgram::DoRun()
         "Root clients cache returned no client for cluster %Qv",
         config->ClusterUrl);
 
-    // Validate the full spec before any side effects (vanilla operation submission, prior-op
-    // shutdown, pipeline spec update) so an invalid spec fails fast with nothing changed.
-    // The pipeline cluster is the one #RunPipeline() validates with: the client's cluster name.
-    ValidatePipelineSpec(config->Spec, client->GetConnection()->GetClusterName());
-    ValidateDynamicPipelineSpec(config->DynamicSpec);
-    ValidateProcessFunctionGraphDynamicSpec(config->Spec, config->DynamicSpec);
+    {
+        const TSpecValidationContext validationContext(client->GetConnection()->GetClusterName());
+
+        {
+            auto specErrors = TRegistry::Get()->ValidatePipelineSpecParseability(ConvertTo<IMapNodePtr>(config->Spec), /*parsedParameters*/ nullptr, validationContext);
+            auto dynamicSpecErrors = TRegistry::Get()->ValidateDynamicPipelineSpecParseability(config->Spec, ConvertTo<IMapNodePtr>(config->DynamicSpec));
+            for (const auto& error : Concatenate(specErrors, dynamicSpecErrors)) {
+                YT_TLOG_ERROR("Found specs parseability error")
+                    .With(error);
+            }
+            if (config->AbortOnSpecsParseabilityErrors && specErrors.size() + dynamicSpecErrors.size() > 0) {
+                YT_ABORT(Format("Found specs parseability errors (ErrorCount: %v)", specErrors.size() + dynamicSpecErrors.size()));
+            }
+        }
+
+        // Validate the full spec before any side effects (vanilla operation submission, prior-op
+        // shutdown, pipeline spec update) so an invalid spec fails fast with nothing changed.
+        // The pipeline cluster is the one #RunPipeline() validates with: the client's cluster name.
+        ValidatePipelineSpec(config->Spec, validationContext);
+        ValidateDynamicPipelineSpec(config->DynamicSpec);
+        ValidateProcessFunctionGraphDynamicSpec(config->Spec, config->DynamicSpec);
+    }
 
     if (ValidateOnly_) {
         YT_TLOG_INFO("Pipeline spec is valid; exiting without side effects because run with --validate-only");
@@ -185,6 +197,9 @@ void TSimpleRunnerProgram::DoRun()
 
     std::optional<TVanillaOperationHandle> vanillaOperation;
     if (config->Vanilla && config->Vanilla->Enable) {
+        config->Vanilla->Controller->PortCount = NDetail::GetVanillaControllerPortCount(
+            config->Vanilla->Controller->PortCount,
+            config->Spec);
         vanillaOperation = LaunchInVanillaJob(
             pipelinePath,
             config->ProxyRole,

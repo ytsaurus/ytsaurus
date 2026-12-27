@@ -220,6 +220,29 @@ Memory limit per controller job in vanilla operation on `Ytflow.RuntimeCluster`.
 PRAGMA Ytflow.ControllerMemoryLimit = '5G';
 ```
 
+## Ytflow.PipelineCreateMode {#pipeline-create-mode}
+
+| Possible values | Default value | Type |
+| --- | --- | --- |
+| `'replace'`, `'fail_if_exists'`, `'skip_if_exists'`, `'update_only'` | `'replace'` | Static |
+
+A physical query plan can include at most one deployment. To write to multiple outputs of the same pipeline, use several `INSERT` statements without a `COMMIT` between them. A `COMMIT` between these statements splits the writes into two deployments. Even if both deployments target the same pipeline path, the query fails before either starts.
+
+A YQL pipeline exists as soon as its directory is created in Cypress. If resource preparation or startup then fails, the name remains in use. The pipeline also continues to exist after it stops or its scheduler operation finishes.
+
+| Mode | Pipeline does not exist | Pipeline exists |
+| --- | --- | --- |
+| `replace` | Create and start the pipeline | Replace the pipeline |
+| `fail_if_exists` | Create and start the pipeline | Fail the query |
+| `skip_if_exists` | Create and start the pipeline | Skip this deployment |
+| `update_only` | Fail the query | Replace the pipeline |
+
+In every mode, the query fails if another kind of object occupies the path or the pipeline format is unsupported. When replacing a pipeline, [Ytflow.GracefulUpdate](#graceful-update) controls how the previous run stops.
+
+```yql
+PRAGMA Ytflow.PipelineCreateMode = 'skip_if_exists';
+```
+
 ## Ytflow.GracefulUpdate {#graceful-update}
 
 | Possible values | Default value | Type |

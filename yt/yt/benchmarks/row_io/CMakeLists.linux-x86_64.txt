@@ -33,7 +33,7 @@ target_link_libraries(row_io PUBLIC
   linux-headers-generic::linux-headers-generic
   contrib-libs-cxxsupp
   yutil
-  build-cow-on
+  build-cow-off
   library-cpp-cpuid_check
   cpp-testing-gbenchmark
   benchmarks-row_io-dataset

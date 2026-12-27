@@ -1,5 +1,7 @@
 #pragma once
 
+#include <yt/cpp/mapreduce/interface/raw_io_interface/fwd.h>
+
 #include <yt/yql/providers/yt/fmr/request_options/yql_yt_request_options.h>
 #include <yt/yql/providers/yt/fmr/table_data_service/interface/yql_yt_table_data_service.h>
 #include <yt/yql/providers/yt/fmr/yt_job_service/interface/yql_yt_job_service.h>

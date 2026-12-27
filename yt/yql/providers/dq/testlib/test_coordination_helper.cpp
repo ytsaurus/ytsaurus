@@ -1,8 +1,9 @@
 #include "test_coordination_helper.h"
 
+#include <yt/yql/providers/dq/actors/events/events.h>
+
 #include <contrib/ydb/library/actors/core/actor.h>
 #include <contrib/ydb/library/actors/core/hfunc.h>
-#include <contrib/ydb/library/yql/providers/dq/actors/events/events.h>
 
 using namespace NActors;
 using namespace NYql;
@@ -126,7 +127,8 @@ void TTestCoordinationHelper::StartRegistrator(NActors::TActorSystem* actorSyste
 void TTestCoordinationHelper::StartGlobalWorker(
     NActors::TActorSystem* actorSystem,
     const TVector<TResourceManagerOptions>& resourceUploaderOptions,
-    IMetricsRegistryPtr metricsRegistry)
+    IMetricsRegistryPtr metricsRegistry,
+    TGlobalWorkerManagerSchedulingOptions /*schedulingOptions*/)
 {
     Y_UNUSED(actorSystem);
     Y_UNUSED(resourceUploaderOptions);

@@ -6,8 +6,9 @@ StateAccessor, ResponseContext, RequestContext.
 import copy
 import logging
 import os
+from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Any, Dict, List, Optional, Set
+from typing import TYPE_CHECKING, Any, Dict, List, Optional, Set, final
 
 from google.protobuf.message import DecodeError, EncodeError, Message as ProtoMessage
 
@@ -30,6 +31,7 @@ from .state import (
     StatesHolder,
 )
 from .stream import FlowStream, FlowStreamsContext, StreamSpecs
+from .wire_protocol import ColumnValueType
 
 if TYPE_CHECKING:
     from .http_client import HttpClient
@@ -302,7 +304,21 @@ class ProtoStateAccessor(StateAccessor):
         return value.SerializeToString()
 
 
-class ExternalStateAccessor(Payload):
+class _TimestampedStateAccessor(ABC):
+    @abstractmethod
+    def get_timestamp(self) -> int: ...
+
+    @abstractmethod
+    def set_timestamp(self, seconds: int) -> None: ...
+
+    @final
+    def advance_timestamp(self, seconds: int) -> None:
+        """Write Unix seconds only if they exceed the current timestamp."""
+        if seconds > self.get_timestamp():
+            self.set_timestamp(seconds)
+
+
+class ExternalStateAccessor(Payload, _TimestampedStateAccessor):
     """Accessor for external state that behaves as a Payload.
 
     Returned by ``ctx.external_state(name, message)``.  You can read
@@ -329,6 +345,28 @@ class ExternalStateAccessor(Payload):
 
         return PayloadBuilder(self._states_holder.state_schema).finish()
 
+    def get_timestamp(self) -> int:
+        """Read the configured column in Unix seconds, or zero for an absent value."""
+        timestamp = self._states_holder.require_timestamp()
+        return timestamp.decode(self._resolve().get(timestamp.column))
+
+    def set_timestamp(self, seconds: int) -> None:
+        """Write Unix seconds to the configured column. Zero clears only that column."""
+        timestamp = self._states_holder.require_timestamp()
+        value = timestamp.encode(seconds)
+        row = self._resolve()
+        index = row.schema.find_column(timestamp.column)
+        if index is None:
+            raise ValueError(f"State timestamp column not found: {timestamp.column}")
+        kind = row.schema.get_column_type(index)
+        if kind not in (ColumnValueType.INT64, ColumnValueType.UINT64):
+            raise ValueError(f"Expected an integer state timestamp column: {timestamp.column}")
+        if value >= 1 << (63 if kind == ColumnValueType.INT64 else 64):
+            raise OverflowError(f"State timestamp out of range for {timestamp.column}")
+        updated = row.to_builder().set(timestamp.column, None if seconds == 0 else value).finish()
+        self.set(updated)
+        self.row = updated.row
+
     def set(self, value: Payload):
         self._states_holder.set(self._row_key, ExternalState(reset=False, state=value))
 
@@ -349,6 +387,10 @@ class ReadOnlyExternalStateAccessor(ExternalStateAccessor):
     no row was joined), but any write is rejected: joiners never write back.
     """
 
+    def set_timestamp(self, seconds: int) -> None:
+        """Always raise ReadOnlyExternalStateError because joined states cannot be updated."""
+        raise ReadOnlyExternalStateError("joined external state is read-only; joiners never write back")
+
     def set(self, value: Payload):
         raise ReadOnlyExternalStateError("joined external state is read-only; joiners never write back")
 
@@ -356,11 +398,11 @@ class ReadOnlyExternalStateAccessor(ExternalStateAccessor):
         raise ReadOnlyExternalStateError("joined external state is read-only; joiners never write back")
 
 
-class ProtoExternalStateAccessor:
+class ProtoExternalStateAccessor(_TimestampedStateAccessor):
     """External protobuf state with explicit snapshot writes through set().
 
-    get() returns an independent message or None. Editing it has no effect until set();
-    set() replaces the whole profile, including clearing fields absent from the message.
+    get() returns an independent message or None. Editing it has no effect until set().
+    Within the batch, get() sees the last snapshot passed to set(), even an empty one.
     """
 
     def __init__(self, states_holder: StatesHolder, key: Payload, proto_class, *, read_only: bool = False):
@@ -400,8 +442,45 @@ class ProtoExternalStateAccessor:
         message = self.get()
         return message if message is not None else self._proto_class()
 
+    def _timestamp_field(self):
+        timestamp = self._states_holder.require_timestamp()
+        field = self._proto_class.DESCRIPTOR.fields_by_number.get(timestamp.proto_field_number)
+        if (
+            field is None
+            or (field.is_repeated if hasattr(field, "is_repeated") else field.label == field.LABEL_REPEATED)
+            or field.cpp_type
+            not in (field.CPPTYPE_INT32, field.CPPTYPE_UINT32, field.CPPTYPE_INT64, field.CPPTYPE_UINT64)
+        ):
+            raise ValueError(f"Expected an integer timestamp field for {timestamp.column}")
+        return timestamp, field
+
+    def get_timestamp(self) -> int:
+        """Read the configured profile field in Unix seconds, or zero if absent."""
+        timestamp, field = self._timestamp_field()
+        message = self.get()
+        if message is None or (field.has_default_value and not message.HasField(field.name)):
+            return 0
+        return timestamp.decode(getattr(message, field.name))
+
+    def set_timestamp(self, seconds: int) -> None:
+        """Write Unix seconds to the configured field. Zero clears only that field."""
+        self._validate_writable()
+        timestamp, field = self._timestamp_field()
+        value = timestamp.encode(seconds)
+        message = self.get_or_default()
+        if seconds == 0:
+            message.ClearField(field.name)
+        else:
+            setattr(message, field.name, value)
+        self.set(message)
+
     def set(self, value):
-        """Save a snapshot of value; subsequent edits to value are independent."""
+        """Replace all mapped profile fields with a snapshot of value.
+
+        The worker applies the last operation in the batch. An empty or key-only
+        message never creates a row. It deletes an existing row if the profile
+        covers the table, or clears just the mapped fields otherwise.
+        """
         self._validate_writable()
         if not isinstance(value, self._proto_class):
             raise TypeError(
@@ -415,7 +494,7 @@ class ProtoExternalStateAccessor:
         self._states_holder.set(self._row_key, ProtoExternalState(state=payload))
 
     def clear(self):
-        """Reset the profile, distinct from storing an empty message."""
+        """Delete the entire profile row, including unmapped columns."""
         self._validate_writable()
         self._states_holder.set(self._row_key, ProtoExternalState(reset=True))
 
@@ -446,13 +525,19 @@ class DefaultRuntimeContext:
         resources: Optional[Dict[str, Any]] = None,
         http_client: Optional["HttpClient"] = None,
         https_client: Optional["HttpClient"] = None,
+        system_watermarks: Optional[Dict[str, int]] = None,
+        min_input_watermark: Optional[int] = None,
     ):
         self._internal_state_names = internal_state_names
         self._stream_specs = stream_specs
         self._internal_states = internal_states
         self._external_states = external_states
         self._watermarks = watermarks
-        self._min_watermark = min_watermark
+        self._system_watermarks = system_watermarks or {}
+        self._min_reported_watermark = min_watermark
+        self._min_input_watermark = (
+            min(watermarks.values(), default=0) if min_input_watermark is None else min_input_watermark
+        )
         self._computation_parameters = computation_parameters
         self._computation_dynamic_parameters = computation_dynamic_parameters
         self._key_schema = key_schema or EMPTY_SCHEMA
@@ -527,12 +612,35 @@ class DefaultRuntimeContext:
 
     @property
     def min_watermark(self) -> int:
-        """Minimum input event watermark across all streams."""
-        return self._min_watermark
+        """Alias for min_input_watermark."""
+        return self.min_input_watermark
+
+    @property
+    def min_input_watermark(self) -> int:
+        """Minimum event watermark across input_stream_ids in the job spec.
+
+        A missing input watermark counts as 0, and an empty input stream list gives 2**64 - 1.
+        If job info omits input_stream_ids, take the minimum of the last reported value for each
+        stream, or 0 if none were reported.
+        """
+        return self._min_input_watermark
+
+    @property
+    def min_reported_watermark(self) -> int:
+        """Legacy minimum across all event watermarks reported for the batch.
+
+        The companion caps this value at 2**63 - 1 and uses that value when no watermarks
+        are reported. The test harness uses the minimum supplied value, or 0 if there is none.
+        """
+        return self._min_reported_watermark
 
     def watermark(self, stream_id: str) -> Optional[int]:
         """Event watermark for a specific stream."""
         return self._watermarks.get(stream_id)
+
+    def system_watermark(self, stream_id: str) -> Optional[int]:
+        """System watermark for a specific stream."""
+        return self._system_watermarks.get(stream_id)
 
     def message_builder(self, stream_id: str) -> MessageBuilder:
         """Create a MessageBuilder for the given stream."""
@@ -630,6 +738,8 @@ class RequestContext:
     external_states: Dict[str, StatesHolder] = field(default_factory=dict)
     joined_external_states: Dict[str, StatesHolder] = field(default_factory=dict)
     watermarks: Dict[str, int] = field(default_factory=dict)
+    system_watermarks: Dict[str, int] = field(default_factory=dict)
+    # Aggregate of all reported event watermarks, exposed as min_reported_watermark in callbacks.
     min_watermark: int = 0
     job: Any = None
     stream_specs_override: Optional[StreamSpecs] = None

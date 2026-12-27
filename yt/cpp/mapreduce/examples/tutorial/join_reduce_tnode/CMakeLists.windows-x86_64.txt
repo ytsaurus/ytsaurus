@@ -18,7 +18,7 @@ add_executable(join_reduce_tnode)
 target_link_libraries(join_reduce_tnode PUBLIC
   contrib-libs-cxxsupp
   yutil
-  build-cow-on
+  build-cow-off
   library-cpp-cpuid_check
   cpp-mapreduce-client
   cpp-regex-pcre

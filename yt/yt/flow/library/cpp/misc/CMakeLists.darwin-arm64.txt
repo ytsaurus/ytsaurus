@@ -13,9 +13,9 @@
 # changes in this file.
 
 add_subdirectory(proto)
+add_subdirectory(testing)
 add_subdirectory(unittests)
 add_subdirectory(benchmarks)
-add_subdirectory(testing)
 
 add_library(library-cpp-misc)
 
@@ -37,6 +37,7 @@ target_link_libraries(library-cpp-misc PUBLIC
   contrib-libs-openssl
   contrib-libs-pdqsort
   library-cpp-build_info
+  library-cpp-int128
   cpp-yt-error
   cpp-yt-memory
   cpp-yt-misc
@@ -44,6 +45,7 @@ target_link_libraries(library-cpp-misc PUBLIC
   yt-yt-core
   cpp-misc-proto
   library-cpp-client
+  library-cpp-status_profiler
   yt-library-backtrace_introspector
 )
 
@@ -54,9 +56,10 @@ target_sources(library-cpp-misc PRIVATE
   ${PROJECT_SOURCE_DIR}/yt/yt/flow/library/cpp/misc/decayed_sum.cpp
   ${PROJECT_SOURCE_DIR}/yt/yt/flow/library/cpp/misc/debug_build_warning.cpp
   ${PROJECT_SOURCE_DIR}/yt/yt/flow/library/cpp/misc/destruction_context.cpp
+  ${PROJECT_SOURCE_DIR}/yt/yt/flow/library/cpp/misc/deploy_info.cpp
   ${PROJECT_SOURCE_DIR}/yt/yt/flow/library/cpp/misc/deploy_url_provider.cpp
+  ${PROJECT_SOURCE_DIR}/yt/yt/flow/library/cpp/misc/hash_range_throttler.cpp
   ${PROJECT_SOURCE_DIR}/yt/yt/flow/library/cpp/misc/identifier.cpp
-  ${PROJECT_SOURCE_DIR}/yt/yt/flow/library/cpp/misc/cow_tree.cpp
   ${PROJECT_SOURCE_DIR}/yt/yt/flow/library/cpp/misc/crash_recorder.cpp
   ${PROJECT_SOURCE_DIR}/yt/yt/flow/library/cpp/misc/cpu_accounting.cpp
   ${PROJECT_SOURCE_DIR}/yt/yt/flow/library/cpp/misc/indexed_yson_string.cpp
@@ -67,12 +70,12 @@ target_sources(library-cpp-misc PRIVATE
   ${PROJECT_SOURCE_DIR}/yt/yt/flow/library/cpp/misc/node_address_provider.cpp
   ${PROJECT_SOURCE_DIR}/yt/yt/flow/library/cpp/misc/node_info.cpp
   ${PROJECT_SOURCE_DIR}/yt/yt/flow/library/cpp/misc/ordered_memory.cpp
+  ${PROJECT_SOURCE_DIR}/yt/yt/flow/library/cpp/misc/read_plan.cpp
   ${PROJECT_SOURCE_DIR}/yt/yt/flow/library/cpp/misc/reconfigurable.cpp
   ${PROJECT_SOURCE_DIR}/yt/yt/flow/library/cpp/misc/retryable_client_spec.cpp
   ${PROJECT_SOURCE_DIR}/yt/yt/flow/library/cpp/misc/retryable_client.cpp
   ${PROJECT_SOURCE_DIR}/yt/yt/flow/library/cpp/misc/retryable_transaction.cpp
   ${PROJECT_SOURCE_DIR}/yt/yt/flow/library/cpp/misc/self_signed_certificate.cpp
-  ${PROJECT_SOURCE_DIR}/yt/yt/flow/library/cpp/misc/status_profiler.cpp
   ${PROJECT_SOURCE_DIR}/yt/yt/flow/library/cpp/misc/weighted_random.cpp
 )
 
@@ -98,6 +101,7 @@ target_link_libraries(library-cpp-misc.global PUBLIC
   contrib-libs-openssl
   contrib-libs-pdqsort
   library-cpp-build_info
+  library-cpp-int128
   cpp-yt-error
   cpp-yt-memory
   cpp-yt-misc
@@ -105,6 +109,7 @@ target_link_libraries(library-cpp-misc.global PUBLIC
   yt-yt-core
   cpp-misc-proto
   library-cpp-client
+  library-cpp-status_profiler
   yt-library-backtrace_introspector
 )
 

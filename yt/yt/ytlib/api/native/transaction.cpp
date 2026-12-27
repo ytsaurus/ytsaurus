@@ -110,6 +110,11 @@ TTypeErasedRow GetTypeErasedRow(const TRowModification& modification)
         });
 }
 
+bool IsVersionedRow(bool isVersionedWrite, const TTableMountInfoPtr& tableInfo)
+{
+    return isVersionedWrite && tableInfo->IsSorted();
+}
+
 TLockMask GetLocks(const TRowModification& modification)
 {
     return Visit(modification,
@@ -616,10 +621,6 @@ public:
         TCellTag cellTag,
         const TExternalizeNodeOptions& options),
         (path, cellTag, options))
-    DELEGATE_TRANSACTIONAL_METHOD(TFuture<void>, InternalizeNode, (
-        const TYPath& path,
-        const TInternalizeNodeOptions& options),
-        (path, options))
     DELEGATE_TRANSACTIONAL_METHOD(TFuture<bool>, NodeExists, (
         const TYPath& path,
         const TNodeExistsOptions& options),
@@ -791,6 +792,7 @@ private:
             }
 
             const auto& tableInfo = TableSession_->GetInfo();
+
             if (Options_.UpstreamReplicaId && tableInfo->IsReplicated()) {
                 THROW_ERROR_EXCEPTION(
                     NTabletClient::EErrorCode::TableMustNotBeReplicated,
@@ -978,7 +980,7 @@ private:
                 auto& modificationData = ModificationsData_[modificationIndex];
 
                 auto isVersionedWrite = std::holds_alternative<NRowModifications::TVersionedWriteRow>(modification);
-                if (tableInfo->IsSorted() && isVersionedWrite) {
+                if (IsVersionedRow(isVersionedWrite, tableInfo)) {
                     auto capturedRow = rowBuffer->CaptureAndPermuteRow(
                         TVersionedRow(GetTypeErasedRow(modification)),
                         *primarySchema,
@@ -999,9 +1001,9 @@ private:
                 }
 
                 if (tableInfo->IsUsingHunkStorage()) {
-                    auto rowPayloads = ExtractHunks(
-                        TUnversionedRow(modificationData.CapturedRow),
-                        modificationSchema);
+                    auto rowPayloads = IsVersionedRow(isVersionedWrite, tableInfo)
+                        ? ExtractHunks(TVersionedRow(modificationData.CapturedRow), modificationSchema)
+                        : ExtractHunks(TUnversionedRow(modificationData.CapturedRow), modificationSchema);
                     modificationData.HunkCount = std::ssize(rowPayloads);
                     HunkPayloads_.insert(
                         HunkPayloads_.end(),
@@ -1153,7 +1155,10 @@ private:
                     auto command = GetCommand(modification);
                     auto locks = GetLocks(modification);
 
-                    if (!tableInfo->Indices.empty()) {
+                    bool hasIndex = !tableInfo->Indices.empty() ||
+                        (Options_.ReplicationCard && !Options_.ReplicationCard->SecondaryIndices.empty());
+
+                    if (hasIndex) {
                         for (int index = 0; index < locks.GetSize(); ++index) {
                             THROW_ERROR_EXCEPTION_IF(locks.Get(index) == ELockType::SharedWrite,
                                 "Unsupported %Qlv lock for table %v with a secondary index",
@@ -1161,6 +1166,7 @@ private:
                                 tableInfo->Path);
                         }
                     }
+
                     if (tableInfo->IsPhysicallyLog() && command == EWireProtocolCommand::WriteAndLockRow) {
                         if (tableInfo->IsChaosReplica() &&
                             capturedRow.GetCount() == static_cast<ui32>(modificationSchema->GetKeyColumnCount()))
@@ -1172,11 +1178,15 @@ private:
                         locks = {};
                     }
 
-                    auto session = transaction->GetOrCreateTabletSession(tabletInfo, tableInfo, TableSession_);
+                    auto session = transaction->GetOrCreateTabletSession(
+                        tabletInfo,
+                        tableInfo,
+                        TableSession_,
+                        Options_.ReplicationStreamId);
                     if (modificationData.HunkCount != 0) {
                         PrepareHunks(
                             transaction.Get(),
-                            modificationData.CapturedRow,
+                            capturedRow,
                             modificationSchema,
                             modificationData.HunkCount,
                             session,
@@ -1223,15 +1233,29 @@ private:
                             true);
                     }
 
-                    auto session = transaction->GetOrCreateTabletSession(tabletInfo, tableInfo, TableSession_);
+                    auto session = transaction->GetOrCreateTabletSession(
+                        tabletInfo,
+                        tableInfo,
+                        TableSession_,
+                        Options_.ReplicationStreamId);
                     if (modificationData.HunkCount != 0) {
-                        PrepareHunks(
-                            transaction.Get(),
-                            modificationData.CapturedRow,
-                            modificationSchema,
-                            modificationData.HunkCount,
-                            session,
-                            &currentHunkDescriptorIndex);
+                        if (tableInfo->IsSorted()) {
+                            PrepareHunks(
+                                transaction.Get(),
+                                TMutableVersionedRow(modificationData.CapturedRow),
+                                modificationSchema,
+                                modificationData.HunkCount,
+                                session,
+                                &currentHunkDescriptorIndex);
+                        } else {
+                            PrepareHunks(
+                                transaction.Get(),
+                                TMutableUnversionedRow(modificationData.CapturedRow),
+                                modificationSchema,
+                                modificationData.HunkCount,
+                                session,
+                                &currentHunkDescriptorIndex);
+                        }
                     }
 
                     session->SubmitVersionedRow(modificationData.CapturedRow);
@@ -1264,9 +1288,10 @@ private:
         std::vector<TRef> HunkPayloads_;
         std::vector<THunkDescriptor> HunkDescriptors_;
 
+        template <class TRow>
         void PrepareHunks(
             TTransaction* transaction,
-            TTypeErasedRow capturedRow,
+            TRow capturedRow,
             const TTableSchemaPtr& schema,
             int hunkCount,
             const ITabletCommitSessionPtr& session,
@@ -1301,7 +1326,7 @@ private:
             }
 
             ReplaceHunks(
-                TMutableUnversionedRow(capturedRow),
+                capturedRow,
                 schema,
                 descriptors,
                 HunkMemoryPool_);
@@ -1564,7 +1589,7 @@ private:
             // Note also that this is not a compat. The key here requests "write"
             // permission, so it should never receive row-level acl in the response.
             auto future = permissionCache->Get(permissionKey).AsVoid();
-            if (auto result = future.TryGet(); result && result->IsOK()) {
+            if (future.IsSetOK()) {
                 return;
             }
             if (UpstreamReplicaId_) {
@@ -1881,13 +1906,15 @@ private:
     ITabletCommitSessionPtr GetOrCreateTabletSession(
         const TTabletInfoPtr& tabletInfo,
         const TTableMountInfoPtr& tableInfo,
-        const TTableCommitSessionPtr& tableSession)
+        const TTableCommitSessionPtr& tableSession,
+        TReplicationStreamId replicationStreamId)
     {
         auto tabletId = tabletInfo->TabletId;
         auto it = TabletIdToSession_.find(tabletId);
         if (it == TabletIdToSession_.end()) {
             TTabletCommitOptions options{
                 .UpstreamReplicaId = tableSession->GetUpstreamReplicaId(),
+                .ReplicationStreamId = replicationStreamId,
                 .ReplicationCard = tableSession->GetReplicationCard(),
                 .PrerequisiteTransactionIds = CommitOptions_.PrerequisiteTransactionIds,
             };
@@ -1901,6 +1928,13 @@ private:
                     tabletInfo,
                     tableInfo,
                     Logger)).first;
+        } else if (it->second->GetReplicationStreamId() != replicationStreamId) {
+            THROW_ERROR_EXCEPTION(
+                "Cannot have two different replication streams in transaction %v",
+                Transaction_->GetId())
+                .With("tablet_id", tabletId)
+                .With("existing_replication_stream_id", it->second->GetReplicationStreamId())
+                .With("replication_stream_id", replicationStreamId);
         }
         return it->second;
     }
@@ -2162,22 +2196,127 @@ private:
         THashMap<TTableId, TTableMountInfoPtr> mountInfosByTable;
         std::vector<TSharedRange<TUnversionedSubmittedRow>> holders;
 
+        struct TChaosIndexModifierData
+        {
+            TReplicationCardPtr ReplicationCard;
+            TTableMountInfoPtr MountInfo;
+            std::vector<TUnversionedSubmittedRow> MergedRows;
+            std::vector<TIndexInfo> IndexInfos;
+            std::vector<TYPath> IndexSyncReplicaPaths;
+        };
+
+        THashMap<TReplicationCardId, TChaosIndexModifierData> chaosIndexModifierDataByCardId;
+        THashSet<TReplicationCardId> indexlessCards;
+
         for (const auto& [tabletId, tabletSession] : TabletIdToSession_) {
             auto tableMountInfo = tabletSession->GetTableMountInfo();
-            if (tableMountInfo->Indices.empty()) {
-                continue;
+            if (auto cardId = tableMountInfo->ReplicationCardId) {
+                if (indexlessCards.contains(cardId)) {
+                    continue;
+                }
+                TReplicationCardPtr replicationCard;
+                if (auto it = chaosIndexModifierDataByCardId.find(cardId); it != chaosIndexModifierDataByCardId.end()) {
+                    replicationCard = it->second.ReplicationCard;
+                } else {
+                    replicationCard = WaitFor(Client_
+                        ->GetReplicationCardCache()
+                        ->GetReplicationCard({.CardId = cardId}))
+                        .ValueOrThrow();
+                }
+                if (replicationCard->SecondaryIndices.empty()) {
+                    indexlessCards.insert(cardId);
+                    continue;
+                }
+
+                auto [it, inserted] = chaosIndexModifierDataByCardId.insert({cardId, {}});
+                if (inserted) {
+                    // TODO(sabdenovch): Relax this condition if lookup will not be needed.
+                    if (!tableMountInfo->IsPhysicallyLog()) {
+                        it->second.MountInfo = tableMountInfo;
+                    }
+                    it->second.ReplicationCard = std::move(replicationCard);
+                    if (!it->second.MountInfo) {
+                        continue;
+                    }
+                } else if (!it->second.MountInfo && !tableMountInfo->IsPhysicallyLog()) {
+                    it->second.MountInfo = tableMountInfo;
+                } else if (!it->second.MountInfo || it->second.MountInfo->TableId != tableMountInfo->TableId) {
+                    continue;
+                }
+
+                auto sessionMergedRows = tabletSession->PrepareRequests();
+
+                it->second.MergedRows.insert(
+                    it->second.MergedRows.end(),
+                    sessionMergedRows.begin(),
+                    sessionMergedRows.end());
+                holders.push_back(std::move(sessionMergedRows));
+            } else {
+                if (tableMountInfo->Indices.empty()) {
+                    continue;
+                }
+
+                auto tableId = tableMountInfo->TableId;
+                auto sessionMergedRows = tabletSession->PrepareRequests();
+                auto& tableMergedRows = mergedRowsByTable[tableId];
+                mountInfosByTable.insert({tableId, std::move(tableMountInfo)});
+
+                tableMergedRows.insert(tableMergedRows.end(), sessionMergedRows.begin(), sessionMergedRows.end());
+                holders.push_back(std::move(sessionMergedRows));
             }
-
-            auto tableId = tableMountInfo->TableId;
-            auto sessionMergedRows = tabletSession->PrepareRequests();
-            auto& tableMergedRows = mergedRowsByTable[tableId];
-            mountInfosByTable.insert({tableId, std::move(tableMountInfo)});
-
-            tableMergedRows.insert(tableMergedRows.end(), sessionMergedRows.begin(), sessionMergedRows.end());
-            holders.push_back(std::move(sessionMergedRows));
         }
 
-        if (mergedRowsByTable.empty()) {
+        for (const auto& [cardId, chaosIndexModifierData] : chaosIndexModifierDataByCardId) {
+            if (!chaosIndexModifierData.MountInfo) {
+                THROW_ERROR_EXCEPTION(NTabletClient::EErrorCode::NoInSyncReplicas,
+                    "No in-sync data replicas found for replication card %v with secondary indices",
+                    cardId);
+            }
+        }
+
+        for (auto& [_, chaosIndexModifierData] : chaosIndexModifierDataByCardId) {
+            std::vector<TIndexInfo> indexInfos;
+            std::vector<TYPath> indexSyncReplicaPaths;
+            for (const auto& [indexReplicationCardId, indexInfo] :
+                chaosIndexModifierData.ReplicationCard->SecondaryIndices)
+            {
+                auto indexReplicationCard = WaitFor(Client_
+                    ->GetReplicationCardCache()
+                    ->GetReplicationCard({
+                        .CardId = indexReplicationCardId,
+                        .FetchOptions = MinimalFetchOptions,
+                    }))
+                    .ValueOrThrow();
+
+                TYPath indexSyncReplicaPath;
+                for (const auto& [_, replica] : indexReplicationCard->Replicas) {
+                    // Can filter by client's native cluster due to replication collocation of table and index.
+                    // Otherwise, modifier would have to allow for the clusters other than the native one.
+                    if (replica.ClusterName == Client_->GetNativeConnection()->GetClusterName() &&
+                        replica.ContentType == NTabletClient::ETableReplicaContentType::Data &&
+                        IsReplicaReallySync(replica.Mode, replica.State, replica.History))
+                    {
+                        indexSyncReplicaPath = replica.ReplicaPath;
+                        break;
+                    }
+                }
+
+                if (indexSyncReplicaPath.empty()) {
+                    THROW_ERROR_EXCEPTION(NTabletClient::EErrorCode::NoInSyncReplicas,
+                        "No in-sync replicas for index replication card %v",
+                        indexReplicationCardId);
+                }
+
+                indexSyncReplicaPaths.push_back(std::move(indexSyncReplicaPath));
+
+                indexInfos.push_back(indexInfo);
+            }
+
+            chaosIndexModifierData.IndexInfos = std::move(indexInfos);
+            chaosIndexModifierData.IndexSyncReplicaPaths = std::move(indexSyncReplicaPaths);
+        }
+
+        if (mergedRowsByTable.empty() && chaosIndexModifierDataByCardId.empty()) {
             return;
         }
 
@@ -2204,8 +2343,35 @@ private:
             auto indexModifier = CreateSecondaryIndexModifier(
                 this,
                 mountInfo,
+                mountInfo->Indices,
                 std::move(indexTableInfos),
                 mergedRows,
+                connection->GetColumnEvaluatorCache(),
+                Logger);
+
+            lookupRowsFutures.push_back(indexModifier->LookupRows());
+            indexModifiers.push_back(std::move(indexModifier));
+        }
+
+        for (const auto& [_, chaosIndexModifierData] : chaosIndexModifierDataByCardId) {
+            std::vector<TFuture<TTableMountInfoPtr>> indexMountInfoFutures;
+            indexMountInfoFutures.reserve(chaosIndexModifierData.IndexSyncReplicaPaths.size());
+            for (const auto& indexSyncReplicaPath : chaosIndexModifierData.IndexSyncReplicaPaths) {
+                indexMountInfoFutures.push_back(Client_
+                    ->GetNativeConnection()
+                    ->GetTableMountCache()
+                    ->GetTableInfo(indexSyncReplicaPath));
+            }
+
+            auto indexMountInfos = WaitFor(AllSucceeded(indexMountInfoFutures))
+                .ValueOrThrow();
+
+            auto indexModifier = CreateSecondaryIndexModifier(
+                this,
+                chaosIndexModifierData.MountInfo,
+                chaosIndexModifierData.IndexInfos,
+                std::move(indexMountInfos),
+                chaosIndexModifierData.MergedRows,
                 connection->GetColumnEvaluatorCache(),
                 Logger);
 
@@ -2503,7 +2669,8 @@ private:
                         .With("CoordinatorCellIds", coordinatorCellIds);
 
                     if (coordinatorCellIds.empty()) {
-                        THROW_ERROR_EXCEPTION(NTransactionClient::EErrorCode::ChaosCoordinatorsAreNotAvailable,
+                        THROW_ERROR_EXCEPTION(
+                            NTransactionClient::EErrorCode::ChaosCoordinatorsAreNotAvailable,
                             "Coordinators are not available")
                             .With("chaos_lease_id", chaosLeaseId);
                     }

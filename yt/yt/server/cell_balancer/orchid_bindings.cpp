@@ -282,7 +282,7 @@ TBundlesInfo GetBundlesInfo(const TSchedulerInputState& state, const TSchedulerM
     }
 
     for (const auto& alert : mutations.AlertsToFire) {
-        if (!alert.BundleName || !result[*alert.BundleName]) {
+        if (!alert.BundleName || !result.contains(*alert.BundleName)) {
             continue;
         }
 

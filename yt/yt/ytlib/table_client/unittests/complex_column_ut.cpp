@@ -38,7 +38,12 @@ TEST(TComplexColumnTest, Simple)
     }
 
     TDataBlockWriter blockWriter;
-    auto columnWriter = CreateUnversionedCompositeColumnWriter(0, TColumnSchema(), &blockWriter, GetNullMemoryUsageTracker());
+    auto columnWriter = CreateUnversionedCompositeColumnWriter(
+        /*columnIndex*/ 0,
+        TColumnSchema(),
+        &blockWriter,
+        GetNullMemoryUsageTracker(),
+        /*maxValueCount*/ 128 * 1024);
     columnWriter->WriteUnversionedValues(TRange(rows));
     columnWriter->FinishCurrentSegment();
 
@@ -84,10 +89,20 @@ void TestCompatibility()
     TDataBlockWriter blockWriter;
     std::unique_ptr<IValueColumnWriter> columnWriter;
     if constexpr (WriterType == EValueType::Composite) {
-        columnWriter = CreateUnversionedCompositeColumnWriter(0, TColumnSchema(), &blockWriter, GetNullMemoryUsageTracker());
+        columnWriter = CreateUnversionedCompositeColumnWriter(
+            /*columnIndex*/ 0,
+            TColumnSchema(),
+            &blockWriter,
+            GetNullMemoryUsageTracker(),
+            /*maxValueCount*/ 128 * 1024);
     } else {
         static_assert(WriterType == EValueType::Any);
-        columnWriter = CreateUnversionedAnyColumnWriter(0, TColumnSchema(), &blockWriter, GetNullMemoryUsageTracker());
+        columnWriter = CreateUnversionedAnyColumnWriter(
+            /*columnIndex*/ 0,
+            TColumnSchema(),
+            &blockWriter,
+            GetNullMemoryUsageTracker(),
+            /*maxValueCount*/ 128 * 1024);
     }
     columnWriter->WriteUnversionedValues(TRange(rows));
     columnWriter->FinishCurrentSegment();

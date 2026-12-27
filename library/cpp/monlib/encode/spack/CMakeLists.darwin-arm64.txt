@@ -29,7 +29,6 @@ target_link_libraries(monlib-encode-spack PUBLIC
 target_sources(monlib-encode-spack PRIVATE
   ${PROJECT_SOURCE_DIR}/library/cpp/monlib/encode/spack/spack_v1_decoder.cpp
   ${PROJECT_SOURCE_DIR}/library/cpp/monlib/encode/spack/spack_v1_encoder.cpp
-  ${PROJECT_SOURCE_DIR}/library/cpp/monlib/encode/spack/varint.cpp
   ${PROJECT_SOURCE_DIR}/library/cpp/monlib/encode/spack/compression.cpp
 )
 

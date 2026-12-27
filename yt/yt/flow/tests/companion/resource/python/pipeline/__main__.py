@@ -11,7 +11,7 @@ import os
 from yt.yt.flow.library.python.companion import FlowResource, Pipeline
 
 
-class GreetingDependencyResource(FlowResource):
+class GreetingValueResource(FlowResource):
     def load(self, context):
         self._context = context
 
@@ -21,6 +21,14 @@ class GreetingDependencyResource(FlowResource):
 
     def get_value(self):
         return self._context.dynamic_parameters.get("value", "")
+
+
+class GreetingDependencyResource(FlowResource):
+    def load(self, context):
+        self._value = context.dependencies["source"].get_value()
+
+    def get_value(self):
+        return self._value
 
 
 class GreetingResource(FlowResource):
@@ -67,6 +75,7 @@ def map_row(message, output, ctx):
 def main():
     pipeline = Pipeline()
     pipeline.add("mapper", map_row)
+    pipeline.add_resource(GreetingValueResource)
     pipeline.add_resource(GreetingDependencyResource)
     pipeline.add_resource(GreetingResource)
     pipeline.run()

@@ -22,6 +22,14 @@ using namespace NYson;
 
 ////////////////////////////////////////////////////////////////////////////////
 
+constexpr const char* MessageMetaColumnNames[] = {
+    "$message_id",
+    "$stream_id",
+    "$system_timestamp",
+    "$event_timestamp",
+    "$alignment_timestamp",
+};
+
 TEST(TSchemaTest, ConvertMessage)
 {
     auto sourceSchema = ConvertTo<NTableClient::TTableSchemaPtr>(TYsonString(TStringBuf(R""""(
@@ -75,7 +83,71 @@ TEST(TSchemaTest, ValidateSchemaExpressionsValid)
                 {name="hash"; type="uint64"; required=%true; expression="farm_hash(order_id)"; sort_order="ascending";};
                 {name="order_id"; type="uint64"; sort_order="ascending";};
             ]
+    )""")))));
+}
+
+TEST(TSchemaTest, ValidateSchemaExpressionsWithMessageMeta)
+{
+    EXPECT_NO_THROW(ValidateGroupBySchema(
+        ConvertTo<NTableClient::TTableSchemaPtr>(TYsonString(TStringBuf(R"""(
+            [
+                {
+                    name="hash";
+                    type="uint64";
+                    required=%true;
+                    expression="farm_hash([$message_id])";
+                };
+            ]
         )""")))));
+}
+
+TEST(TSchemaTest, PayloadOnlyExpressionsRejectMessageMeta)
+{
+    for (auto name : MessageMetaColumnNames) {
+        auto schema = ConvertTo<NTableClient::TTableSchemaPtr>(TYsonString(Format(R"""(
+            [
+                {
+                    name="hash";
+                    type="uint64";
+                    required=%%true;
+                    expression=%Qv;
+                };
+            ]
+        )""",
+            Format("farm_hash([%v])", name))));
+
+        EXPECT_THROW_WITH_SUBSTRING(
+            ValidateSchemaExpressions(schema),
+            "Invalid expression in schema");
+
+        EXPECT_NO_THROW(ValidateGroupBySchema(schema));
+    }
+}
+
+TEST(TSchemaTest, GroupByEvaluationSchemaContainsOnlyReferencedMessageMeta)
+{
+    auto schema = ConvertTo<NTableClient::TTableSchemaPtr>(TYsonString(TStringBuf(R"""(
+        [
+            {name="first"; type="uint64";
+                expression="farm_hash([$alignment_timestamp], \"$event_timestamp\")";};
+            {name="second"; type="uint64";
+                expression="farm_hash([$message_id], [$alignment_timestamp])";};
+        ]
+    )""")));
+
+    auto evaluationSchema = BuildGroupByEvaluationSchema(schema).Schema;
+    auto expectedSchema = ConvertTo<NTableClient::TTableSchemaPtr>(TYsonString(TStringBuf(R"""(
+        [
+            {name="first"; type="uint64";
+                expression="farm_hash([$alignment_timestamp], \"$event_timestamp\")";};
+            {name="second"; type="uint64";
+                expression="farm_hash([$message_id], [$alignment_timestamp])";};
+            {name="$message_id"; type="string";};
+            {name="$alignment_timestamp"; type="uint64";};
+        ]
+    )""")));
+
+    EXPECT_EQ(*evaluationSchema, *expectedSchema);
 }
 
 TEST(TSchemaTest, ValidateSchemaExpressionsColumnNotInSchema)
@@ -395,6 +467,39 @@ TEST(TSchemaTest, ValidateGroupBySchemaDoubleNotAllowed)
             ]
         )""")))),
         "double");
+}
+
+TEST(TSchemaTest, RejectsMessageMetaColumnsInGroupBySchema)
+{
+    auto sourceSchema = ConvertTo<NTableClient::TTableSchemaPtr>(TYsonString(TStringBuf(R"""(
+        [
+            {name="value"; type="string";};
+        ]
+    )""")));
+
+    for (auto name : MessageMetaColumnNames) {
+        auto groupBySchema = ConvertTo<NTableClient::TTableSchemaPtr>(TYsonString(
+            Format("[{name=%Qv; type=string;}]", name)));
+
+        EXPECT_THROW_WITH_SUBSTRING(
+            ValidateGroupBySchema(groupBySchema),
+            "may only be referenced in expressions");
+        EXPECT_THROW_WITH_SUBSTRING(
+            ValidateIsGroupable(*sourceSchema, *groupBySchema),
+            "may only be referenced in expressions");
+    }
+}
+
+TEST(TSchemaTest, RejectsMessageMetaColumnsInStreamSchema)
+{
+    for (auto name : MessageMetaColumnNames) {
+        auto streamSchema = ConvertTo<NTableClient::TTableSchemaPtr>(TYsonString(
+            Format("[{name=%Qv; type=string;}]", name)));
+
+        EXPECT_THROW_WITH_SUBSTRING(
+            ValidateStreamSchema(*streamSchema),
+            "may only be referenced in expressions");
+    }
 }
 
 ////////////////////////////////////////////////////////////////////////////////

@@ -18,11 +18,12 @@ add_executable(cpp-integration-test-sequoia)
 target_link_libraries(cpp-integration-test-sequoia PUBLIC
   contrib-libs-cxxsupp
   yutil
-  build-cow-on
+  build-cow-off
   library-cpp-cpuid_check
   cpp-testing-gtest
   cpp-testing-gtest_main
   tests-cpp-test_base
+  yt-server-cypress_proxy
   yt-yt-ytlib
   yt-core-test_framework
   yt-library-named_value

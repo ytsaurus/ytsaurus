@@ -105,6 +105,7 @@ Many entities implement `Taggable` interface. It has a method `value(k, v)` that
 *   `all(k)`: add a label `k=*`;
 *   `top(n=10, aggregation="max")`: filter top-10 entries with maximum value of maximum;
 *   `stack(value=True)`: enable/disable stacking;
+*   `nan_as_zero()`: display missing points as zeros. Works in Grafana 9.1 and later, but only for a sensor that is displayed directly or with `alias`. A cell that uses such a sensor in any other expression is rendered as "Not Supported". With `query_transformation`, Grafana puts zeros in place of the missing results of the transformation. NaN values returned by the query may still be displayed as gaps in Grafana. YTsaurus UI ignores this setting;
 *   `range(min, max)`: specify min/max values for Y-axes;
 *   `min(x)`, `.max(x)`: shorthand for `range` in case if only min/max should be specified.
 

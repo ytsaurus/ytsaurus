@@ -11,6 +11,9 @@
 
 #include <yt/yt/core/ytree/fluent.h>
 
+#include <yt/yt/core/phoenix/type_def.h>
+#include <yt/yt/core/phoenix/yson_def.h>
+
 namespace NYT::NCypressServer {
 
 using namespace NCellMaster;
@@ -33,11 +36,14 @@ bool TCypressShardAccountStatistics::IsZero() const
     return NodeCount == 0;
 }
 
-void TCypressShardAccountStatistics::Persist(const NCellMaster::TPersistenceContext& context)
+void TCypressShardAccountStatistics::RegisterMetadata(auto&& registrar)
 {
-    using NYT::Persist;
-    Persist(context, NodeCount);
+    PHOENIX_REGISTER_FIELD(1, NodeCount);
 }
+
+PHOENIX_DEFINE_TYPE(TCypressShardAccountStatistics);
+
+////////////////////////////////////////////////////////////////////////////////
 
 void Serialize(const TCypressShardAccountStatistics& statistics, IYsonConsumer* consumer)
 {
@@ -86,27 +92,16 @@ std::string TCypressShard::GetCapitalizedObjectName() const
     return Format("Cypress shard %v", GetId());
 }
 
-void TCypressShard::Save(NCellMaster::TSaveContext& context) const
+void TCypressShard::RegisterMetadata(auto&& registrar)
 {
-    TObject::Save(context);
+    registrar.template BaseType<TObject>();
 
-    using NYT::Save;
-    Save(context, AccountStatistics_);
-    Save(context, Root_);
-    Save(context, Name_);
+    PHOENIX_REGISTER_FIELD(1, AccountStatistics_);
+    PHOENIX_REGISTER_FIELD(2, Root_);
+    PHOENIX_REGISTER_FIELD(3, Name_);
 }
 
-void TCypressShard::Load(NCellMaster::TLoadContext& context)
-{
-    TObject::Load(context);
-
-    using NYT::Load;
-    Load(context, AccountStatistics_);
-    Load(context, Root_);
-    Load(context, Name_);
-}
-
-NYPath::TYPath TCypressShard::MaybeRewritePath(const NYPath::TYPath& path, bool useBetterCheckWhenRewritingPath)
+NYPath::TYPath TCypressShard::MaybeRewritePath(const NYPath::TYPath& path)
 {
     auto rootNode = GetRoot();
     if (rootNode->GetType() != NCypressClient::EObjectType::PortalExit) {
@@ -115,15 +110,6 @@ NYPath::TYPath TCypressShard::MaybeRewritePath(const NYPath::TYPath& path, bool 
     }
 
     auto exitNode = rootNode->As<TPortalExitNode>();
-
-    if (!useBetterCheckWhenRewritingPath) {
-        auto pathPrefix = exitNode->GetPath();
-        if (path.length() != pathPrefix.length() && path.StartsWith(pathPrefix)) {
-            return NObjectClient::FromObjectId(exitNode->GetId()) + path.substr(pathPrefix.length());
-        }
-
-        return path;
-    }
 
     TTokenizer prefixTokenizer(exitNode->GetPath());
     TTokenizer pathTokenizer(path);
@@ -162,6 +148,9 @@ NYPath::TYPath TCypressShard::MaybeRewritePath(const NYPath::TYPath& path, bool 
 
     return FromObjectId(exitNode->GetId()) + pathTokenizer.GetInput();
 }
+
+PHOENIX_DEFINE_TYPE(TCypressShard);
+PHOENIX_DEFINE_YSON_DUMPABLE_TYPE_MIXIN(TCypressShard);
 
 ////////////////////////////////////////////////////////////////////////////////
 

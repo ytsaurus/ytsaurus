@@ -5,6 +5,8 @@
 
 #include <yt/yt/library/auth_server/private.h>
 
+#include <yt/yt/library/tvm/service/tvm_manager.h>
+
 namespace NYT::NAuth {
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -57,9 +59,13 @@ void TNativeAuthenticationManager::Reconfigure(const TNativeAuthenticationManage
     }
 }
 
-IDynamicTvmServicePtr TNativeAuthenticationManager::GetTvmService() const
+IDynamicTvmServicePtr TNativeAuthenticationManager::TryGetTvmService() const
 {
-    return TvmService_.Acquire();
+    if (auto service = TvmService_.Acquire()) {
+        return service;
+    }
+
+    return TTvmManager::Get()->TryGetDynamicTvmService();
 }
 
 void TNativeAuthenticationManager::SetTvmService(IDynamicTvmServicePtr tvmService)

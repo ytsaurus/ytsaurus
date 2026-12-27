@@ -33,6 +33,7 @@
 #include <yt/yt/server/master/security_server/account.h>
 #include <yt/yt/server/master/security_server/acl.h>
 #include <yt/yt/server/master/security_server/config.h>
+#include <yt/yt/server/master/security_server/helpers.h>
 #include <yt/yt/server/master/security_server/security_manager.h>
 #include <yt/yt/server/master/security_server/user.h>
 #include <yt/yt/server/master/security_server/group.h>
@@ -555,6 +556,8 @@ void TObjectProxyBase::ListSystemAttributes(std::vector<TAttributeDescriptor>* d
         .SetMandatory(true));
     descriptors->push_back(TAttributeDescriptor(EInternedAttributeKey::EstimatedCreationTime)
         .SetOpaque(true));
+    descriptors->push_back(TAttributeDescriptor(EInternedAttributeKey::SnapshotDump)
+        .SetOpaque(true));
 }
 
 const THashSet<TInternedAttributeKey>& TObjectProxyBase::GetBuiltinAttributeKeys()
@@ -729,6 +732,11 @@ bool TObjectProxyBase::GetBuiltinAttribute(TInternedAttributeKey key, IYsonConsu
                 .EndMap();
             return true;
         }
+
+        case EInternedAttributeKey::SnapshotDump:
+            ValidateSuperuserOnAttributeAccess(securityManager, key.Unintern());
+            Serialize(*Object_, consumer);
+            return true;
 
         default:
             break;

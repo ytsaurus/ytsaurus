@@ -78,8 +78,7 @@ public:
     TFuture<IFileChangelogPtr> CreateJournal(
         const TStoreLocationPtr& location,
         TChunkId chunkId,
-        bool enableMultiplexing,
-        const TWorkloadDescriptor& workloadDescriptor) override;
+        const TCreateJournalOptions& options) override;
 
     TFuture<void> RemoveJournal(
         const TJournalChunkPtr& chunk,
@@ -315,8 +314,7 @@ IFileChangelogPtr TJournalDispatcher::OnChangelogOpenedOrCreated(
 TFuture<IFileChangelogPtr> TJournalDispatcher::CreateJournal(
     const TStoreLocationPtr& location,
     TChunkId chunkId,
-    bool enableMultiplexing,
-    const TWorkloadDescriptor& workloadDescriptor)
+    const TCreateJournalOptions& options)
 {
     try {
         auto cookie = BeginInsert({location, chunkId});
@@ -326,16 +324,13 @@ TFuture<IFileChangelogPtr> TJournalDispatcher::CreateJournal(
         }
 
         const auto& journalManager = location->GetJournalManager();
-        auto changelogFuture = journalManager->CreateChangelog(
-            chunkId,
-            enableMultiplexing,
-            workloadDescriptor);
+        auto changelogFuture = journalManager->CreateChangelog(chunkId, options);
         return changelogFuture.Apply(BIND(
             &TJournalDispatcher::OnChangelogOpenedOrCreated,
             MakeStrong(this),
             location,
             chunkId,
-            enableMultiplexing,
+            options.EnableMultiplexing,
             Passed(std::move(cookie))));
     } catch (const std::exception& ex) {
         return MakeFuture<IFileChangelogPtr>(ex);

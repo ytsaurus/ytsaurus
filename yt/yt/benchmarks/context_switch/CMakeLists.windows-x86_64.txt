@@ -18,7 +18,7 @@ add_executable(context_switch)
 target_link_libraries(context_switch PUBLIC
   contrib-libs-cxxsupp
   yutil
-  build-cow-on
+  build-cow-off
   library-cpp-cpuid_check
   yt-yt-core
 )

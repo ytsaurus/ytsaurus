@@ -8,7 +8,9 @@
 
 #include <yt/yt/server/lib/misc/config.h>
 
-#include <yt/yt/server/lib/rpc_proxy/config.h>
+#include <yt/yt/server/lib/api_service/config.h>
+
+#include <yt/yt/ytlib/api/internal_proxy/public.h>
 
 #include <yt/yt/ytlib/api/native/public.h>
 
@@ -116,8 +118,6 @@ struct TObjectServiceDynamicConfig
     // For testing purposes.
     bool EnableFastPathPrerequisiteTransactionCheck;
 
-    bool SyncGroundUpdateQueueOnEveryRequest;
-
     REGISTER_YSON_STRUCT(TObjectServiceDynamicConfig);
 
     static void Register(TRegistrar registrar);
@@ -170,6 +170,9 @@ struct TCypressProxyDynamicConfig
 
     NRpcProxy::TApiServiceDynamicConfigPtr ApiService;
 
+    //! Configures queue exports served by the internal API service.
+    NApi::NInternalProxy::TQueueExportConfigPtr QueueExport;
+
     int ThreadPoolSize;
 
     int DefaultGetResponseSizeLimit;
@@ -181,6 +184,9 @@ struct TCypressProxyDynamicConfig
     THashMap<ETreeScope, int> VectorizedSubbatchSizeOverrides;
 
     bool EnableAccessLog;
+    bool EnableRecursiveCopyAccessLog;
+
+    NProfiling::TSolomonExporterDynamicConfigPtr SolomonExporter;
 
     constexpr static int DefaultThreadPoolSize = 2;
 

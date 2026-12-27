@@ -1,0 +1,64 @@
+{
+    "spec" = {
+        "computations" = {
+            "reader" = {
+                "computation_class_name" = "NYT::NFlow::TSwiftPassthroughOrderedSourceComputation";
+                "output_stream_ids" = ["input"];
+                "source_streams" = {
+                    "queue" = {
+                        "source_class_name" = "NYT::NFlow::TQueueSource";
+                        "parameters" = {
+                            "queue_path" = "//<to_be_overridden>";
+                            "consumer_path" = "//<to_be_overridden>";
+                            "finite" = %false;
+                        };
+                    };
+                };
+            };
+            "state-migration-counter" = {
+                "computation_class_name" = "NYT::NFlow::TProcessFunctionComputation";
+                "processing_function" = "NYT::NFlow::NCompanionTest::TStateMigrationCounter";
+                "input_stream_ids" = ["input"];
+                "output_stream_ids" = ["output"];
+                "group_by_schema" = [
+                    {"name" = "hash"; "expression" = "farm_hash(key)"; "type" = "uint64"; "required" = %true;};
+                    {"name" = "key"; "type" = "string";};
+                ];
+                "sinks" = {
+                    "queue" = {
+                        "sink_class_name" = "NYT::NFlow::TSyncQueueSink";
+                        "input_stream_ids" = ["output"];
+                        "parameters" = {
+                            "queue_path" = "//<to_be_overridden>";
+                        };
+                    };
+                };
+            };
+        };
+        "streams" = {
+            "input" = {
+                "schema" = [
+                    {"name" = "key"; "type" = "string";};
+                ];
+            };
+            "output" = {
+                "schema" = [
+                    {"name" = "count"; "type" = "int64";};
+                ];
+            };
+        };
+        "resources" = {
+            "CompanionManager" = {
+                "resource_class_name" = "NYT::NFlow::NCompanion::TCompanionManager";
+                "parameters" = {"transport" = "yt_rpc";};
+            };
+        };
+    };
+    "dynamic_spec" = {
+        "computations" = {
+            "state-migration-counter" = {
+                "parameters" = {"desired_partition_count" = 1;};
+            };
+        };
+    };
+}

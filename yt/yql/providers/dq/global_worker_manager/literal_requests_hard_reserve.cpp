@@ -2,7 +2,18 @@
 
 #include <util/generic/yexception.h>
 
+#include <limits>
+
 namespace NYql {
+
+namespace {
+
+TString GetWorkerClusterName(const TResourceManagerOptions& options)
+{
+    return options.AnnounceClusterName.GetOrElse(options.YtBackend.GetClusterName());
+}
+
+} // namespace
 
 ui64 TLiteralRequestsHardReserveSettings::TClusterSettings::CalculateReserve(ui64 capacity) const
 {
@@ -17,9 +28,7 @@ TLiteralRequestsHardReserveSettings::TLiteralRequestsHardReserveSettings(
 {
     THashMap<TString, ui32> backendCountByCluster;
     for (const auto& options : backendOptions) {
-        const TString clusterName = options.AnnounceClusterName.GetOrElse(
-            options.YtBackend.GetClusterName());
-        ++backendCountByCluster[clusterName];
+        ++backendCountByCluster[GetWorkerClusterName(options)];
     }
 
     for (const auto& options : backendOptions) {
@@ -30,8 +39,7 @@ TLiteralRequestsHardReserveSettings::TLiteralRequestsHardReserveSettings(
             continue;
         }
 
-        const TString clusterName = options.AnnounceClusterName.GetOrElse(
-            backend.GetClusterName());
+        const TString clusterName = GetWorkerClusterName(options);
         if (clusterName.empty()) {
             ythrow yexception() << "DQ literal requests hard reserve requires a non-empty backend cluster name";
         }
@@ -57,6 +65,20 @@ const TLiteralRequestsHardReserveSettings::TClusterSettings*
 TLiteralRequestsHardReserveSettings::Find(const TString& clusterName) const
 {
     return Clusters.FindPtr(clusterName);
+}
+
+size_t TLiteralRequestsHardReserveSettings::CalculateTargetReservedSlots(
+    const TVector<TResourceManagerOptions>& backendOptions) const
+{
+    size_t total = 0;
+    for (const auto& options : backendOptions) {
+        if (const auto* settings = Find(GetWorkerClusterName(options))) {
+            const auto reserved = settings->CalculateReserve(options.GetTargetCapacity());
+            Y_ENSURE(reserved <= std::numeric_limits<size_t>::max() - total, "DQ target literal reserve overflow");
+            total += reserved;
+        }
+    }
+    return total;
 }
 
 } // namespace NYql

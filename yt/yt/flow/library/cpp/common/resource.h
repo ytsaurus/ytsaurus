@@ -5,7 +5,6 @@
 #include "resource_controller.h"
 #include "spec_validation.h"
 
-#include <yt/yt/core/actions/cancelable_context.h>
 #include <yt/yt/core/actions/future.h>
 
 #include <yt/yt/core/logging/log.h>
@@ -13,6 +12,7 @@
 #include <yt/yt/core/ytree/yson_struct.h>
 
 #include <yt/yt/flow/library/cpp/file_storage/public.h>
+#include <yt/yt/flow/library/cpp/status_profiler/public.h>
 #include <yt/yt/library/profiling/sensor.h>
 
 namespace NYT::NFlow {
@@ -89,6 +89,7 @@ struct TResourceContext
     NYPath::TRichYPath PipelinePath;
     NFileStorage::IFileStoragePtr FileStorage;
     IInvokerPtr Invoker;
+    bool IsController = false;
 
     // Observability.
     NLogging::TLogger Logger;
@@ -113,6 +114,14 @@ DEFINE_REFCOUNTED_TYPE(TDynamicResourceContext);
 
 ////////////////////////////////////////////////////////////////////////////////
 
+struct TResourceStatus
+{
+    TResourceRevisionState RevisionState;
+    TError Error;
+};
+
+////////////////////////////////////////////////////////////////////////////////
+
 //! Base interface for all Flow resource implementations.
 /*!
  *  Resources are components that can be loaded before computation construction and used during job execution.
@@ -122,6 +131,7 @@ DEFINE_REFCOUNTED_TYPE(TDynamicResourceContext);
  */
 struct IResource
     : public virtual TRefCounted
+    , public virtual TReconfigurable<TDynamicResourceContext>
 {
     // Provide TParameter[Ptr] aliases. It is type of spec `Parameters` field.
     // This type is used in resource registration for future parsing.
@@ -140,9 +150,10 @@ struct IResource
     //! @see IResourceController.
     using TController = TNullResourceController;
 
-    //! Requests cancellation of background work when the owner retires this instance.
-    //! Idempotent; does not wait for destruction or invalidate published data.
-    virtual void Stop() = 0;
+    //! Lifetime cancellation context; cancel with a non-OK error before releasing the resource.
+    virtual const TCancelableContextPtr& GetCancelableContext() const = 0;
+
+    void Stop(const TError& error = TError(NYT::EErrorCode::Canceled, "Resource instance stopped"));
 
     //! Completes after the derived resource has been destroyed.
     virtual TFuture<void> GetDestroyedFuture() const = 0;
@@ -162,16 +173,8 @@ struct IResource
      */
     virtual TFuture<void> Load(const THashMap<TResourceId, IResourcePtr>& dependencies) = 0;
 
-    //! Reconfigures the resource.
-    /*!
-     *  This method is called by TResourceManager when resource dynamic spec is updated.
-     *
-     *  Important! Reconfiguration of a resource is scoped to that resource only.
-     *  It does NOT trigger reconfiguration of dependent resources.
-     *
-     *  \param dynamicSpec - The new dynamic resource spec.
-     */
-    virtual void Reconfigure(const TDynamicResourceContextPtr& dynamicContext) = 0;
+    //! Returns status.
+    virtual TResourceStatus GetStatus() const = 0;
 
     //! Revision state of this instance.
     /*!
@@ -199,27 +202,6 @@ struct IResource
 };
 
 DEFINE_REFCOUNTED_TYPE(IResource);
-
-////////////////////////////////////////////////////////////////////////////////
-
-class TResourceLifecycleBase
-    : public IResource
-{
-public:
-    TResourceLifecycleBase();
-    ~TResourceLifecycleBase() override;
-
-    void Stop() final;
-    TFuture<void> GetDestroyedFuture() const final;
-
-protected:
-    //! Cancellation scope for instance-owned background futures and invokers.
-    const TCancelableContextPtr& GetCancelableContext() const;
-
-private:
-    const TCancelableContextPtr CancelableContext_;
-    const TPromise<void> DestroyedPromise_;
-};
 
 ////////////////////////////////////////////////////////////////////////////////
 

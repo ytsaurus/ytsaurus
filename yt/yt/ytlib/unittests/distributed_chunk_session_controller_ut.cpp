@@ -408,6 +408,7 @@ protected:
             Client_,
             std::move(config),
             TransactionId_,
+            /*cellTags*/ {TestCellTag},
             std::move(writerOptions),
             New<TJournalChunkWriterConfig>(),
             Invoker_);

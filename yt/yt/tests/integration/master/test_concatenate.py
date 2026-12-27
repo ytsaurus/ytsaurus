@@ -1,5 +1,7 @@
 from yt_env_setup import YTEnvSetup, with_portals_dir
 
+from yt_sequoia_helpers import cannot_be_implemented_in_sequoia
+
 from yt_commands import (
     authors, create, get, set, remove, concatenate, start_transaction, abort_transaction,
     commit_transaction, lock,
@@ -729,6 +731,25 @@ class TestConcatenate(YTEnvSetup):
 
         assert read_table("//tmp/out") == [{"foo": "bar"}]
 
+    @authors("babenko")
+    @pytest.mark.parametrize("use_command_transaction", [False, True])
+    @pytest.mark.parametrize("create_destination_in_transaction", [False, True])
+    def test_output_with_custom_transaction(self, use_command_transaction, create_destination_in_transaction):
+        tx = start_transaction()
+        create("table", "//tmp/in")
+        write_table("//tmp/in", [{"foo": "new"}])
+
+        destination_options = {"tx": tx} if create_destination_in_transaction else {}
+        create("table", "//tmp/out", **destination_options)
+        write_table("//tmp/out", [{"foo": "old"}], **destination_options)
+
+        concatenate_options = {"tx": tx} if use_command_transaction else {}
+        with raises_yt_error("Transaction ID in destination path is not supported for concatenation"):
+            concatenate(["//tmp/in"], f'<transaction_id="{tx}">//tmp/out', **concatenate_options)
+
+        assert read_table("//tmp/out", **destination_options) == [{"foo": "old"}]
+        abort_transaction(tx)
+
     @authors("levysotsky")
     def test_concatenate_renamed_columns(self):
         schema1 = make_schema([{"name": "a", "type": "int64"}])
@@ -890,6 +911,7 @@ class TestConcatenateMulticell(TestConcatenate):
         {"src": {"external": False}, "dst": {"external": False}},
         {"src": {"external_cell_tag": 12}, "dst": {"external": False}},
     ])
+    @cannot_be_implemented_in_sequoia("non-external tables")
     def test_concatenate_externality(self, attributes):
         create("table", "//tmp/t1", attributes=attributes["src"])
         write_table("//tmp/t1", [{"a": "b"}])

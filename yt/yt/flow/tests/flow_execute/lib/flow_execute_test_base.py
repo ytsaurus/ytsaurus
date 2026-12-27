@@ -40,6 +40,10 @@ else:
     EVENT_COUNT = 1000
 
 
+NOT_A_FLOW_PIPELINE_ERROR_CODE = 3310
+UNSUPPORTED_FLOW_PIPELINE_FORMAT_ERROR_CODE = 3311
+
+
 def generate_data(event_count, tablet_count):
     result = []
     for i in range(event_count):
@@ -84,6 +88,8 @@ class FlowExecuteTestBase(FlowTestBase):
     CHECK_SPEC_VERSIONS = _env_flag("FLOW_EXECUTE_CHECK_SPEC_VERSIONS")
     TEST_FLOW_CORE_TARGET = _env_flag("FLOW_EXECUTE_TEST_FLOW_CORE_TARGET")
     TEST_LEGACY_SPEC_RECOVERY = _env_flag("FLOW_EXECUTE_TEST_LEGACY_SPEC_RECOVERY")
+    CHECK_PIPELINE_MARKER_ERRORS = _env_flag("FLOW_EXECUTE_CHECK_PIPELINE_MARKER_ERRORS")
+    CHECK_CONTROLLER_CERTIFICATE_PINNING = _env_flag("FLOW_EXECUTE_CHECK_CONTROLLER_CERTIFICATE_PINNING")
 
     def setup_method(self, method):
         super(FlowExecuteTestBase, self).setup_method(method)
@@ -174,6 +180,19 @@ class FlowExecuteTestBase(FlowTestBase):
         with pytest.raises(YtResponseError, match="Cannot discover pipeline controller"):
             self.client.flow_execute(self.pipeline_path, flow_command="list")
 
+        if self.CHECK_PIPELINE_MARKER_ERRORS:
+            not_a_pipeline = f"{self.work_yt_path}/not_a_pipeline"
+            self.client.create("map_node", not_a_pipeline)
+            with pytest.raises(YtResponseError) as error:
+                self.client.get_pipeline_state(not_a_pipeline)
+            assert error.value.contains_code(NOT_A_FLOW_PIPELINE_ERROR_CODE)
+
+            future_pipeline = f"{self.work_yt_path}/future_pipeline"
+            self.client.create("map_node", future_pipeline, attributes={"pipeline_format_version": 2})
+            with pytest.raises(YtResponseError) as error:
+                self.client.get_pipeline_state(future_pipeline)
+            assert error.value.contains_code(UNSUPPORTED_FLOW_PIPELINE_FORMAT_ERROR_CODE)
+
         # Require the controller to validate the proxy signature on every
         # incoming RPC. Combined with `flow_proxy_signature_enabled` on the
         # RPC proxy side this exercises the full sign/validate path end-to-end.
@@ -226,6 +245,8 @@ class FlowExecuteTestBase(FlowTestBase):
                 "update-worker",  # No test logic for this stub right now.
                 "get-worker-backtraces",  # Tested in working_pipeline_telemetry test.
                 "read-states",  # Tested in test_read_states.
+                "repair-failed-message",  # Tested in failed_messages.
+                "discard-failed-message",  # Tested in failed_messages.
                 "delete-states",  # Tested in test_delete_states.
                 "get-flow-core-target",
                 "set-flow-core-target",
@@ -238,7 +259,7 @@ class FlowExecuteTestBase(FlowTestBase):
                 assert res == known_commands
 
             features = self.client.flow_execute(self.pipeline_path, flow_command="get-supported-features")
-            assert features == ["dynamic_spec_patches"]
+            assert features == ["dynamic_spec_patches", "spec_update_without_stop"]
 
             # Test get-command-required-permission.
             res = self.client.flow_execute(
@@ -462,7 +483,20 @@ class FlowExecuteTestBase(FlowTestBase):
             )
 
             remove_path = "/computations/reader/watermark_strategy"
-            wait(lambda: self.client.get_pipeline_state(self.pipeline_path) == "paused")
+
+            def paused_flow_view_is_synced_with_new_static_spec():
+                flow_view = self.client.get_flow_view(self.pipeline_path, cache=False)
+                execution_spec = flow_view["state"]["execution_spec"]
+                return (
+                    execution_spec["pipeline_state"]["value"].lower() == "paused"
+                    and flow_view["current_spec"]["version"]
+                    == execution_spec["pipeline_spec"]["version"]
+                    == new_static_spec_version
+                    and flow_view["current_dynamic_spec"]["version"]
+                    == execution_spec["dynamic_pipeline_spec"]["version"]
+                )
+
+            wait(paused_flow_view_is_synced_with_new_static_spec)
             with pytest.raises(YtResponseError, match="stop the pipeline"):
                 self.client.remove_pipeline_spec(self.pipeline_path, spec_path=remove_path)
             with pytest.raises(YtResponseError, match="Spec version mismatch"):
@@ -890,7 +924,7 @@ class FlowExecuteTestBase(FlowTestBase):
                 flow_argument={
                     "spec": static_spec,
                     "dynamic_spec": invalid_dynamic_spec,
-                    "allow_spec_update_on_pause": True,
+                    "allow_spec_update_without_stop": True,
                     "validate_strict": True,
                 },
             )
@@ -901,7 +935,7 @@ class FlowExecuteTestBase(FlowTestBase):
             flow_argument={
                 "spec": static_spec,
                 "dynamic_spec": dynamic_spec,
-                "allow_spec_update_on_pause": True,
+                "allow_spec_update_without_stop": True,
                 "validate_strict": True,
             },
         )
@@ -965,8 +999,13 @@ class FlowExecuteTestBase(FlowTestBase):
             pipeline_binary_args={"--config": pipeline_config_path},
             workers_count=1,
             controllers_count=1,
-            problems=False,
+            additional_env={"YT_FLOW_WAIT": "0"},
         ) as federation:
+            # The fixture and the runner poll for Working independently. If we pause before the runner
+            # sees Working, the controller restart below can make it retry startup and resubmit the
+            # original dynamic spec over our edits. With YT_FLOW_WAIT=0 the runner exits after it sees
+            # Working, so waiting for its exit closes this race.
+            federation.wait(timeout=180)
             self.client.pause_pipeline(self.pipeline_path)
             self.wait_pipeline_state("paused")
 
@@ -988,16 +1027,26 @@ class FlowExecuteTestBase(FlowTestBase):
             assert pin_id == get_spec()["version"]
             patch = get_patches(pin_id)["patches"][0]
             assert patch["patch_id"] == pin_id
+            assert patch["author"] == self.client.get_current_user()["user"]
             assert patch["comment"] == "Pin period / причина"
             assert patch["changes"] == [{"path": period_path, "value": 1001}]
+            assert patch["zero_diff"]
+            assert get_patches()["patches"][0]["zero_diff"]
             assert "operation" not in patch
             blame = get_spec(blame=True)["blame"]
             assert blame[period_path]["patch_id"] == pin_id
-            assert console("get-pipeline-dynamic-spec-patches", "--patch", pin_id)["patches"][0]["patch_id"] == pin_id
+            console_patch = console("get-pipeline-dynamic-spec-patches", "--patch", pin_id)["patches"][0]
+            assert console_patch["patch_id"] == pin_id
+            assert console_patch["zero_diff"]
+            assert console("get-pipeline-dynamic-spec-patches", "--patch", pin_id, output_format="json")["patches"][0][
+                "zero_diff"
+            ]
 
             execute("set-pipeline-dynamic-spec", {"path": period_path, "spec": 1002})
             assert get_spec()["spec"]["job_tracker"]["load_throughput_throttler"]["period"] == 1001
             assert get_spec("base")["spec"]["job_tracker"]["load_throughput_throttler"]["period"] == 1002
+            assert not get_patches(pin_id)["patches"][0]["zero_diff"]
+            assert not console("get-pipeline-dynamic-spec-patches", "--patch", pin_id)["patches"][0]["zero_diff"]
 
             future_id = patch_dynamic_spec(set_path=future_path, set_value="pinned", comment="Pin future")
             execute("set-pipeline-dynamic-spec", {"path": future_path, "spec": "from release"})
@@ -1435,6 +1484,53 @@ class FlowExecuteTestBase(FlowTestBase):
         assert len(rows) == 1
         return rows[0]["value"]
 
+    def _check_proxy_certificate_pinning(self, leader, foreign_certificate):
+        bus_config = self.client.get("//sys/@cluster_connection/bus_client")
+        assert bus_config["encryption_mode"] == "required"
+        assert bus_config["verification_mode"] == "full"
+        assert foreign_certificate != leader["certificate_pem"]
+
+        proxy_url = self.client.config["proxy"]["url"]
+        clients = {
+            backend: yt_wrapper.YtClient(
+                proxy=proxy_url,
+                token="",
+                config={
+                    "backend": backend,
+                    "proxy": {"request_timeout": 5000, "retries": {"count": 1}},
+                    "driver_config": {
+                        "connection_type": "rpc",
+                        "cluster_url": proxy_url,
+                        "proxy_role": self.RPC_PROXY_ROLE,
+                        "rpc_timeout": 5000,
+                    },
+                },
+            )
+            for backend in ("http", "rpc")
+        }
+        argument = {"path": "/node_info/certificate_sha256"}
+        for backend, client in clients.items():
+            result = client.flow_execute(self.pipeline_path, "get-controller-orchid", argument)
+            assert result["value"] == leader["certificate_sha256"], backend
+
+        foreign_leader = deepcopy(leader)
+        foreign_leader["certificate_pem"] = foreign_certificate
+        try:
+            self.client.insert_rows(
+                f"{self.pipeline_path}/flow_control", [{"key": "leader_controller", "value": foreign_leader}]
+            )
+            for backend, client in clients.items():
+                with pytest.raises(YtResponseError) as error:
+                    client.flow_execute(self.pipeline_path, "get-controller-orchid", argument)
+                assert error.value.contains_text("Failed to establish TLS/SSL session"), (backend, str(error.value))
+        finally:
+            self.client.insert_rows(
+                f"{self.pipeline_path}/flow_control", [{"key": "leader_controller", "value": leader}]
+            )
+        for backend, client in clients.items():
+            result = client.flow_execute(self.pipeline_path, "get-controller-orchid", argument)
+            assert result["value"] == leader["certificate_sha256"], backend
+
     @pytest.mark.authors(["timoninmaxim"])
     def test_controller_certificate_published(self):
         self.prepare_environment()
@@ -1497,6 +1593,9 @@ class FlowExecuteTestBase(FlowTestBase):
                 new_leader["certificate_sha256"]
                 == hashlib.sha256(ssl.PEM_cert_to_DER_cert(new_leader["certificate_pem"])).hexdigest().upper()
             )
+
+            if self.CHECK_CONTROLLER_CERTIFICATE_PINNING and self.external_yt_config is None:
+                self._check_proxy_certificate_pinning(new_leader, pem)
 
     @pytest.mark.authors(["pechatnov"])
     def test_legacy_spec_recovery_without_flow_view(self):
@@ -1716,7 +1815,7 @@ class FlowExecuteTestBase(FlowTestBase):
                     flow_argument={
                         "spec": new_spec,
                         "dynamic_spec": current_dynamic_spec["spec"],
-                        "allow_spec_update_on_pause": True,
+                        "allow_spec_update_without_stop": True,
                     },
                 )
 

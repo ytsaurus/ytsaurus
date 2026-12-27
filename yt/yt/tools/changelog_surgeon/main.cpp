@@ -50,9 +50,9 @@ std::pair<i64, i64> GetSequenceNumberRange(const TVector<std::string>& changelog
     for (const auto& fileName : changelogFileNames) {
         auto currentChangelog = CreateUnbufferedFileChangelog(
             ioEngine,
-            /*memoryUsageTracker*/ nullptr,
             fileName,
-            config);
+            config,
+            {.WorkloadDescriptor = TWorkloadDescriptor(EWorkloadCategory::UserBatch)});
         currentChangelog->Open();
 
         auto recordCount = currentChangelog->GetRecordCount();
@@ -180,9 +180,9 @@ void PerformSurgery(const TSurgeonParams& params)
     for (const auto& fileName : changelogFileNames) {
         auto currentChangelog = CreateUnbufferedFileChangelog(
             ioEngine,
-            /*memoryUsageTracker*/ nullptr,
             fileName,
-            config);
+            config,
+            {.WorkloadDescriptor = TWorkloadDescriptor(EWorkloadCategory::UserBatch)});
         currentChangelog->Open();
         auto guard = Finally([=] {
             currentChangelog->Close();
@@ -253,9 +253,9 @@ void PerformSurgery(const TSurgeonParams& params)
     auto resultingChangelogName = params.ResultingChangelogName + ".log";
     auto resultingChangelog = CreateUnbufferedFileChangelog(
         ioEngine,
-        /*memoryUsageTracker*/ nullptr,
         resultingChangelogName,
-        config);
+        config,
+        {.WorkloadDescriptor = TWorkloadDescriptor(EWorkloadCategory::UserBatch)});
     resultingChangelog->Create(/*meta*/ {});
     resultingChangelog->Append(0, resultingRecords);
     resultingChangelog->Close();

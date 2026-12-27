@@ -3,6 +3,9 @@ GTEST(unittester-fair-share-update)
 INCLUDE(${ARCADIA_ROOT}/yt/ya_cpp.make.inc)
 
 SRCS(
+    discrete_demand_ut.cpp
+    discrete_fair_share_ut.cpp
+    fair_share_update_test.cpp
     fair_share_update_ut.cpp
     resource_vector_ut.cpp
 )

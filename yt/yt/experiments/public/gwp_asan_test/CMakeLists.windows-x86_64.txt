@@ -18,7 +18,7 @@ add_executable(gwp_asan_test)
 target_link_libraries(gwp_asan_test PUBLIC
   contrib-libs-cxxsupp
   yutil
-  build-cow-on
+  build-cow-off
   library-cpp-cpuid_check
   yt-library-program
   yt-library-tcmalloc

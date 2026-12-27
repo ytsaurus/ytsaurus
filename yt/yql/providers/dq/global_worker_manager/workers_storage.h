@@ -2,9 +2,9 @@
 
 #include "worker_filter.h"
 
-#include <contrib/ydb/library/yql/providers/dq/worker_manager/interface/worker_info.h>
-
 #include <yt/yql/providers/dq/scheduler/dq_scheduler.h>
+
+#include <yt/yql/providers/dq/worker_manager/interface/worker_info.h>
 
 namespace NYql {
 
@@ -23,6 +23,12 @@ public:
         THashMap<TString, TCluster> Clusters;
     };
 
+    struct TFreeSlots
+    {
+        size_t Total = 0;
+        THashMap<TString, size_t> PerCluster;
+    };
+
     TWorkersStorage(
         ui32 nodeId,
         TSensorsGroupPtr metrics,
@@ -39,6 +45,9 @@ public:
     const TSlotsSnapshot& GetSlotsSnapshot() const;
 
     void SetStopping(const NDqs::TWorkerInfo::TPtr& workerInfo, bool stopping = true);
+
+    // Physical free slots excluding dead/stopping workers, used by allocation timeouts.
+    TFreeSlots CountFreeSlotsForAllocation() const;
 
     std::tuple<NDqs::TWorkerInfo::TPtr, bool> CreateOrUpdate(ui32 nodeId, TGUID workerId, Yql::DqsProto::RegisterNodeRequest& request);
 

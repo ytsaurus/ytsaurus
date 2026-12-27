@@ -6,6 +6,11 @@
 
 #include <yt/yt/server/master/cell_master/serialize.h>
 
+#include <yt/yt/core/ytree/fluent.h>
+#include <yt/yt/core/ytree/serialize.h>
+
+#include <library/cpp/yt/yson/consumer.h>
+
 namespace NYT::NCypressServer {
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -179,10 +184,9 @@ TClonableBuiltinAttributePtr<T> TVersionedBuiltinAttributeTraits<TClonableBuilti
 ////////////////////////////////////////////////////////////////////////////////
 
 template <class T>
-void TVersionedBuiltinAttribute<T>::Persist(const NCellMaster::TPersistenceContext& context)
+void TVersionedBuiltinAttribute<T>::RegisterMetadata(auto&& registrar)
 {
-    using NYT::Persist;
-    Persist(context, BoxedValue_);
+    PHOENIX_REGISTER_FIELD(1, BoxedValue_);
 }
 
 template <class T>
@@ -428,47 +432,23 @@ TCypressNode::TExpirationProperties<TTime> TCypressNode::TExpirationProperties<T
 }
 
 template <std::copyable TTime>
-void TCypressNode::TExpirationProperties<TTime>::TValue::Save(NCellMaster::TSaveContext& context) const
+void TExpirationValue<TTime>::RegisterMetadata(auto&& registrar)
 {
-    using NYT::Save;
-    Save(context, User);
-    Save(context, Expiration);
-    Save(context, ArmingTime);
-}
-
-template <std::copyable TTime>
-void TCypressNode::TExpirationProperties<TTime>::TValue::Load(NCellMaster::TLoadContext& context)
-{
-    using NYT::Load;
-
+    PHOENIX_REGISTER_FIELD(1, User);
+    PHOENIX_REGISTER_FIELD(2, Expiration);
     // COMPAT(theevilbird)
-    auto version = context.GetVersion();
-    if (version < NCellMaster::EMasterReign::ExpirationArmingTime_26_1 ||
-        (NCellMaster::EMasterReign::Start_26_2 <= version && version < NCellMaster::EMasterReign::ExpirationArmingTime_26_2)) {
-        std::pair<NSecurityServer::TUserPtr, TTime> tmp;
-        Load(context, tmp);
-        User = std::move(tmp.first);
-        Expiration = std::move(tmp.second);
-        ArmingTime = TInstant::Zero();
-    } else {
-        Load(context, User);
-        Load(context, Expiration);
-        Load(context, ArmingTime);
-    }
+    PHOENIX_REGISTER_FIELD(3, ArmingTime,
+        .InVersions([] (NCellMaster::EMasterReign version) {
+            return !(
+                version < NCellMaster::EMasterReign::ExpirationArmingTime_26_1 ||
+                (NCellMaster::EMasterReign::Start_26_2 <= version && version < NCellMaster::EMasterReign::ExpirationArmingTime_26_2));
+        }));
 }
 
 template <std::copyable TTime>
-void TCypressNode::TExpirationProperties<TTime>::Save(NCellMaster::TSaveContext& context) const
+void TCypressNode::TExpirationProperties<TTime>::RegisterMetadata(auto&& registrar)
 {
-    using NYT::Save;
-    Save(context, ExpirationValue_);
-}
-
-template <std::copyable TTime>
-void TCypressNode::TExpirationProperties<TTime>::Load(NCellMaster::TLoadContext& context)
-{
-    using NYT::Load;
-    Load(context, ExpirationValue_);
+    PHOENIX_REGISTER_FIELD(1, ExpirationValue_);
 }
 
 template <std::copyable TTime>
@@ -529,6 +509,53 @@ std::optional<TInstant> TCypressNode::TExpirationProperties<TTime>::GetArmingTim
 
     const auto& [user, expiration, armingTime] = std::get<TValue>(ExpirationValue_);
     return armingTime;
+}
+
+template <class T>
+void Serialize(const TClonableBuiltinAttributePtr<T>& ptr, NYson::IYsonConsumer* consumer)
+{
+    using NYTree::Serialize;
+
+    if (ptr) {
+        Serialize(*ptr.Get(), consumer);
+    } else {
+        consumer->OnEntity();
+    }
+}
+
+template <class T>
+void Serialize(const TVersionedBuiltinAttribute<T>& attribute, NYson::IYsonConsumer* consumer)
+{
+    using NYTree::Serialize;
+
+    if (attribute.IsSet()) {
+        Serialize(attribute.Unbox(), consumer);
+    } else if (attribute.IsTombstoned()) {
+        NYTree::BuildYsonFluently(consumer)
+            .BeginAttributes()
+                .Item("tombstone").Value(true)
+            .EndAttributes()
+            .Entity();
+    } else {
+        consumer->OnEntity();
+    }
+}
+
+template <std::copyable TTime>
+void Serialize(const TCypressNode::TExpirationProperties<TTime>& properties, NYson::IYsonConsumer* consumer)
+{
+    NYTree::BuildYsonFluently(consumer)
+        .DoMap([&] (NYTree::TFluentMap fluent) {
+            if (auto view = properties.AsView()) {
+                const auto& [user, expiration, armingTime] = *view;
+                fluent
+                    .Item("user").Value(user)
+                    .Item("expiration").Value(expiration)
+                    .Item("arming_time").Value(armingTime);
+            } else if (auto lastResetTime = properties.GetLastResetTime()) {
+                fluent.Item("last_reset_time").Value(*lastResetTime);
+            }
+        });
 }
 
 ////////////////////////////////////////////////////////////////////////////////

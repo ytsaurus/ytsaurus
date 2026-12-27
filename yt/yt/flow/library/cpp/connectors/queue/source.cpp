@@ -7,7 +7,7 @@
 #include <yt/yt/flow/library/cpp/connectors/common/flow_queue_meta.h>
 #include <yt/yt/flow/library/cpp/connectors/common/sync_replica.h>
 
-#include <yt/yt/flow/library/cpp/misc/status_profiler.h>
+#include <yt/yt/flow/library/cpp/status_profiler/status_profiler.h>
 
 #include <yt/yt/client/queue_client/consumer_client.h>
 
@@ -160,13 +160,17 @@ TQueueSourceImpl::TQueueSourceImpl(
             .WithTag("QueuePath", GetParameters()->QueuePath)
             .WithTag("ConsumerPath", GetParameters()->ConsumerPath)
             .WithTag("PartitionIndex", PartitionIndex_))
-    , ConsumerClient_(GetContext()->ClientsCache->GetClient(*GetParameters()->ConsumerPath.GetCluster()))
+    , ConsumerClient_(GetParameters()->ConsumerPath
+            ? GetContext()->ClientsCache->GetClient(*GetParameters()->ConsumerPath->GetCluster())
+            : nullptr)
     , QueueClient_(GetContext()->ClientsCache->GetClient(*GetParameters()->QueuePath.GetCluster()))
-    , SubConsumerClient_(NQueueClient::CreateSubConsumerClient(
-        ConsumerClient_,
-        QueueClient_,
-        GetParameters()->ConsumerPath.GetPath(),
-        GetParameters()->QueuePath.GetPath()))
+    , SubConsumerClient_(ConsumerClient_
+            ? NQueueClient::CreateSubConsumerClient(
+                ConsumerClient_,
+                QueueClient_,
+                GetParameters()->ConsumerPath->GetPath(),
+                GetParameters()->QueuePath.GetPath())
+            : nullptr)
     , UpdatePartitionInfoErrorState_(GetContext()->StatusProfiler->ErrorState("/update_partition_info"))
     , InitialCommittedOffset_(NewPromise<i64>())
 { }
@@ -273,14 +277,23 @@ void TQueueSourceImpl::TryUpdatePartitionInfo()
                 .ValueOrThrow();
         }
 
-        auto consumerInfoFuture = SubConsumerClient_->CollectPartitions(std::vector<int>{PartitionIndex_});
+        TFuture<std::vector<NQueueClient::TPartitionInfo>> futureConsumerInfo;
+        if (SubConsumerClient_) {
+            futureConsumerInfo = SubConsumerClient_->CollectPartitions(std::vector<int>{PartitionIndex_});
+        }
+
         const auto trimInfo = FetchTrimInfo();
-        const auto consumerInfo = NConcurrency::WaitFor(consumerInfoFuture).ValueOrThrow();
 
-        YT_VERIFY(consumerInfo.size() == 1);
-        YT_VERIFY(consumerInfo[0].PartitionIndex == PartitionIndex_);
+        i64 committedOffset = PersistedOffsetExclusive_.load();
+        if (futureConsumerInfo) {
+            const auto consumerInfo = NConcurrency::WaitFor(futureConsumerInfo).ValueOrThrow();
 
-        const i64 committedOffset = consumerInfo[0].NextRowIndex;
+            YT_VERIFY(consumerInfo.size() == 1);
+            YT_VERIFY(consumerInfo[0].PartitionIndex == PartitionIndex_);
+
+            committedOffset = consumerInfo[0].NextRowIndex;
+        }
+
         InitialCommittedOffset_.TrySet(committedOffset);
 
         // The trim point is a valid read lower bound: it keeps lag falling on trims while stopped and avoids reading
@@ -302,11 +315,12 @@ void TQueueSourceImpl::TryUpdatePartitionInfo()
                 .UpdateInstant = startInstant,
             });
 
-        if (PersistedOffsetExclusive_.load() > committedOffset) {
+        if (SubConsumerClient_ && PersistedOffsetExclusive_.load() > committedOffset) {
             auto transaction = NConcurrency::WaitFor(ConsumerClient_->StartTransaction(NTransactionClient::ETransactionType::Tablet)).ValueOrThrow();
             SubConsumerClient_->Advance(transaction, PartitionIndex_, committedOffset, PersistedOffsetExclusive_.load());
             NConcurrency::WaitFor(transaction->Commit()).ThrowOnError();
         }
+
         UpdatePartitionInfoErrorState_->ClearError();
     } catch (const std::exception& ex) {
         auto error = TError("Failed to update partition info").With(ex);
@@ -358,14 +372,21 @@ void TQueueSourceImpl::StartPull(const TMessageBatcherSettingsPtr& settings)
             options.ReplicaConsistency = NApi::EReplicaConsistency::Sync;
 
             // Optimistically start reading from pullOffset (drop messages with offset less than initial later).
-            // TODO(mikari): consumer or queue client?
-            return ConsumerClient_->PullQueueConsumer(
-                GetParameters()->ConsumerPath,
-                GetParameters()->QueuePath,
-                pullOffset,
-                PartitionIndex_,
-                rowBatchReadOptions,
-                options)
+            auto futurePull = ConsumerClient_
+                ? ConsumerClient_->PullQueueConsumer(
+                    *GetParameters()->ConsumerPath,
+                    GetParameters()->QueuePath,
+                    pullOffset,
+                    PartitionIndex_,
+                    rowBatchReadOptions,
+                    options)
+                : QueueClient_->PullQueue(
+                    GetParameters()->QueuePath,
+                    pullOffset,
+                    PartitionIndex_,
+                    rowBatchReadOptions,
+                    options);
+            return futurePull
                 .Apply(BIND([this, this_ = MakeStrong(this), settings, initialOffset, pullOffset] (const NApi::TPullQueueResult& result) {
                     return ParsePullResult(result.Rowset, settings, initialOffset, pullOffset);
                 })
@@ -385,7 +406,10 @@ bool TQueueSourceImpl::ConsumePullResult()
     ReadErrorState_->ClearError();
 
     auto& result = resultOrError.Value();
-    ReadAhead_.LastPullFull = result.Full;
+    // The server may return fewer rows than requested while more are available, e.g. it reads one tablet store per
+    // pull, so a short pull counts as full when the known backlog extends past it.
+    ReadAhead_.LastPullFull = result.Full ||
+        (result.NextOffset > ReadAhead_.PullOffset && result.NextOffset < MaxOffsetExclusive_.load());
     ReadAhead_.PullOffset = result.NextOffset;
     for (auto& row : result.Rows) {
         ReadAhead_.DataWeight += row.DataWeight;
@@ -395,7 +419,35 @@ bool TQueueSourceImpl::ConsumePullResult()
 }
 
 auto TQueueSourceImpl::DoReadNextBatch(
-    const TMessageBatcherSettingsPtr& settings, TOffset nextOffsetAsKey, std::optional<TOffset> offsetLimitAsKey) -> TFuture<std::vector<TRecord>>
+    const TMessageBatcherSettingsPtr& settings,
+    TOffset nextOffset,
+    std::optional<TOffset> offsetLimit) -> TFuture<std::vector<TRecord>>
+{
+    return ReadRecords(settings, std::move(nextOffset), std::move(offsetLimit), /*wholeRange*/ false);
+}
+
+auto TQueueSourceImpl::DoReadRange(
+    const TMessageBatcherSettingsPtr& settings,
+    TOffset nextOffset,
+    TOffset endExclusive) -> TFuture<std::vector<TRecord>>
+{
+    return ReadRecords(settings, std::move(nextOffset), std::move(endExclusive), /*wholeRange*/ true);
+}
+
+TFuture<std::optional<TOffset>> TQueueSourceImpl::DoFetchTrimmedOffset()
+{
+    return BIND([this, this_ = MakeStrong(this)] () -> std::optional<TOffset> {
+        return IntToOffset(FetchTrimInfo().TrimmedRowCount);
+    })
+        .AsyncVia(GetContext()->SerializedInvoker)
+        .Run();
+}
+
+auto TQueueSourceImpl::ReadRecords(
+    const TMessageBatcherSettingsPtr& settings,
+    TOffset nextOffsetAsKey,
+    std::optional<TOffset> offsetLimitAsKey,
+    bool wholeRange) -> TFuture<std::vector<TRecord>>
 {
     YT_VERIFY(GetCurrentInvoker() == GetContext()->SerializedInvoker);
 
@@ -411,7 +463,7 @@ auto TQueueSourceImpl::DoReadNextBatch(
     i64 messageCount = 0;
     i64 byteSize = 0;
     auto isBatchFull = [&] {
-        return messageCount >= settings->MaxRowsPerBatch || byteSize >= settings->MaxBytesPerBatch;
+        return !wholeRange && (messageCount >= settings->MaxRowsPerBatch || byteSize >= settings->MaxBytesPerBatch);
     };
     auto isOffsetLimitReached = [&] {
         i64 offset = ReadAhead_.Rows.empty() ? ReadAhead_.PullOffset : ReadAhead_.Rows.front().Offset;
@@ -449,23 +501,32 @@ auto TQueueSourceImpl::DoReadNextBatch(
     const TCpuInstant deadline = LastBatchInstant_.value_or(GetCpuInstant()) + DurationToCpuDuration(settings->BatchDuration);
     bool finalPull = false;
     bool failed = false;
+    // A whole-range pull that brings nothing new means nothing more is available now.
+    bool exhausted = false;
     while (!Terminated_) {
-        if (ReadAhead_.PullFuture && ReadAhead_.PullFuture.IsSet() && !ConsumePullResult()) {
-            failed = true;
-            break;
+        if (ReadAhead_.PullFuture && ReadAhead_.PullFuture.IsSet()) {
+            const auto pullOffset = ReadAhead_.PullOffset;
+            const auto rowCount = ReadAhead_.Rows.size();
+            if (!ConsumePullResult()) {
+                failed = true;
+                break;
+            }
+
+            exhausted = wholeRange && ReadAhead_.PullOffset == pullOffset && ReadAhead_.Rows.size() == rowCount;
         }
         if (!takeRows()) {
             failed = true;
             break;
         }
-        if (isBatchFull() || isOffsetLimitReached() || finalPull) {
+        if (isBatchFull() || isOffsetLimitReached() || finalPull || exhausted) {
             break;
         }
 
         // With nothing collected, the pull is waited for up to batch duration to avoid an empty epoch.
         auto waitDuration = settings->BatchDuration;
         const TCpuInstant now = GetCpuInstant();
-        if (!ReadAhead_.PullFuture && !ReadAhead_.LastPullFull) {
+        // A whole range was read before, so a short pull only means that the server cut it.
+        if (!wholeRange && !ReadAhead_.PullFuture && !ReadAhead_.LastPullFull) {
             // There is not much data, so do not pull repeatedly: wait out the batch duration and pull once more.
             if (now < deadline) {
                 TDelayedExecutor::WaitForDuration(CpuDurationToDuration(deadline - now));
@@ -493,12 +554,12 @@ auto TQueueSourceImpl::DoReadNextBatch(
         }
     }
 
-    // Read ahead while the batch is processed.
+    // Read ahead while the batch is processed. After a whole range the next read starts at its end.
     if (!Terminated_ &&
         !failed &&
         !ReadAhead_.PullFuture &&
         ReadAhead_.LastPullFull &&
-        !isOffsetLimitReached() &&
+        (wholeRange || !isOffsetLimitReached()) &&
         std::ssize(ReadAhead_.Rows) < settings->MaxRowsPerBatch &&
         ReadAhead_.DataWeight < settings->MaxBytesPerBatch)
     {

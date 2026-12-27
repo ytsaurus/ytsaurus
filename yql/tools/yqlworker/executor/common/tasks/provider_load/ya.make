@@ -10,6 +10,7 @@ PEERDIR(
     yql/essentials/core/credentials
     yql/essentials/core/facade
     yql/essentials/core/file_storage
+    yql/essentials/core/file_storage/defs
     yql/essentials/core/layers
     yql/essentials/core/qplayer/storage/interface
     yql/essentials/core/url_lister/interface

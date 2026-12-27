@@ -8,6 +8,34 @@
 
 **Релизы:**
 
+{% cut "**25.4.2**" %}
+
+**Дата релиза:** 2026-09-23
+
+
+**Страница релиза:** [25.4.2](https://github.com/ytsaurus/ytsaurus/releases/tag/docker/ytsaurus/25.4.2)
+
+
+**Docker-образ:** [ghcr.io/ytsaurus/ytsaurus:stable-25.4.2](https://github.com/orgs/ytsaurus/packages/container/ytsaurus/1289959221?tag=stable-25.4.2)
+
+
+#### Обзор
+
+YTsaurus 25.4.2 — это патч-релиз на основе версии 25.4.1. Полный список изменений, новых возможностей и
+примечаний по миграции см. в [примечаниях к релизу 25.4.0](https://github.com/ytsaurus/ytsaurus/releases/tag/docker%2Fytsaurus%2F25.4.0).
+
+YTsaurus server 25.4.x поддерживается начиная с версии 0.27.0 Kubernetes-оператора.
+
+#### Что изменилось с версии 25.4.1
+
+#### Kafka-прокси
+
+- Различные исправления, [22e6287](https://github.com/ytsaurus/ytsaurus/commit/22e6287).
+
+{% endcut %}
+
+
+
 {% cut "**25.4.1**" %}
 
 **Дата релиза:** 2026-09-03

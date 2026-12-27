@@ -150,7 +150,7 @@ public:
     static TSequoiaSessionPtr Start(
         IBootstrap* bootstrap,
         const NRpc::TAuthenticationIdentity& authenticationIdentity,
-        std::string description,
+        const std::string& description,
         NCypressClient::TTransactionId cypressTransactionId = NCypressClient::NullTransactionId,
         const std::vector<NCypressClient::TTransactionId>& cypressPrerequisiteTransactionIds = {});
 
@@ -190,7 +190,8 @@ public:
         NCypressClient::TNodeId destinationSubtreeRootParentId,
         const NYTree::IAttributeDictionary* destinationInheritedAttributes,
         const std::vector<NSequoiaClient::TResolvedPrerequisiteRevision>& prerequisiteRevisions,
-        const TCopyOptions& options);
+        const TCopyOptions& options,
+        std::vector<NCypressClient::TNodeId>* clonedNodeIds = nullptr);
 
     //! Removes only the content of map-node.
     //! Detaches all removed nodes from their parents.

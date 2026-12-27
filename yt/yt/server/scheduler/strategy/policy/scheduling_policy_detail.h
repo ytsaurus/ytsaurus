@@ -449,14 +449,11 @@ private:
 
     std::optional<EDeactivationReason> CheckBlocked(const TPoolTreeOperationElement* element) const;
 
+    bool IsDefaultGpuFullHostOperation(const TPoolTreeOperationElement* element) const;
     bool IsSchedulingSegmentCompatibleWithNode(const TPoolTreeOperationElement* element) const;
 
     bool IsOperationResourceUsageOutdated(const TPoolTreeOperationElement* element) const;
     void UpdateOperationResourceUsage(TPoolTreeOperationElement* element);
-
-    bool HasAllocationsSatisfyingResourceLimits(
-        const TPoolTreeOperationElement* element,
-        TEnumIndexedArray<EJobResourceWithDiskQuotaType, bool>* unsatisfiedResources) const;
 
     TStrategyPackingConfigPtr GetPackingConfig() const;
     bool CheckPacking(const TPoolTreeOperationElement* element, const TPackingHeartbeatSnapshot& heartbeatSnapshot) const;
@@ -633,6 +630,10 @@ public:
         TAllocationId allocationId) const;
 
     TFuture<void> Stop();
+
+    static bool IsDefaultGpuFullHostOperation(
+        const TPoolTreeOperationElement* element,
+        const TOperationState& operationState);
 
 private:
     const std::string TreeId_;

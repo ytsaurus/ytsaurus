@@ -44,7 +44,8 @@ void LogAccess(
     std::optional<NYPath::TYPathBuf> path,
     const NTransactionServer::TTransaction* transaction,
     const TAccessLogAttributes& additionalAttributes = {},
-    const std::optional<std::string>& methodOverride = std::nullopt);
+    const std::optional<std::string>& methodOverride = std::nullopt,
+    NYPath::TYPathBuf relativePath = {});
 
 void LogAccess(
     NCellMaster::TBootstrap* bootstrap,
@@ -64,6 +65,8 @@ void LogAccess(
 bool IsAccessLoggedType(const NCypressClient::EObjectType type);
 
 bool IsAccessLoggedMethod(TStringBuf method);
+
+bool IsRecursiveCopyAccessLogEnabled(NCellMaster::TBootstrap* bootstrap);
 
 ////////////////////////////////////////////////////////////////////////////////
 

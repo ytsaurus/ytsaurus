@@ -164,6 +164,7 @@ SRCS(
     chunk_server/sequoia_chunk_refresher.cpp
     chunk_server/sequoia_replicas_modifier.cpp
     chunk_server/stored_chunk_replica.cpp
+    chunk_server/used_medium_index_set.cpp
 
     cypress_server/access_control_object_namespace_type_handler.cpp
     cypress_server/access_control_object_namespace.cpp

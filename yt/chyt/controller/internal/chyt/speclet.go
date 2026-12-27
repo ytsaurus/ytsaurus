@@ -59,7 +59,6 @@ const (
 	ClusterConnectionFromStaticConfig ClusterConnectionDynamicConfigMode = "from_static_config"
 	ClusterConnectionFromDirectory    ClusterConnectionDynamicConfigMode = "from_cluster_directory"
 
-	DefaultCHYTVersion       = "ytserver-clickhouse"
 	DefaultTrampolineVersion = "clickhouse-trampoline"
 
 	DefaultGeodataPath = ypath.Path("//sys/clickhouse/geodata/geodata.tgz")
@@ -67,8 +66,6 @@ const (
 	DefaultRuntimeDataExpirationTimeout = 12 * 7 * (24 * time.Hour)
 
 	DefaultQueryStickyGroupSize = 2
-
-	DefaultRestartOnVersionDrift = false
 )
 
 func (speclet *Speclet) ClusterConnectionDynamicConfigModeOrDefault(defaultValue ClusterConnectionDynamicConfigMode) ClusterConnectionDynamicConfigMode {
@@ -78,11 +75,11 @@ func (speclet *Speclet) ClusterConnectionDynamicConfigModeOrDefault(defaultValue
 	return defaultValue
 }
 
-func (speclet *Speclet) CHYTVersionOrDefault() string {
+func (speclet *Speclet) CHYTVersionOrDefault(defaultValue string) string {
 	if speclet.CHYTVersion != nil {
 		return *speclet.CHYTVersion
 	}
-	return DefaultCHYTVersion
+	return defaultValue
 }
 
 func (speclet *Speclet) TrampolineVersionOrDefault() string {
@@ -136,11 +133,11 @@ func (speclet *Speclet) ExportSystemLogTablesOrDefault(defaultValue bool) bool {
 	return defaultValue
 }
 
-func (speclet *Speclet) RestartOnVersionDriftOrDefault() bool {
+func (speclet *Speclet) RestartOnVersionDriftOrDefault(defaultValue bool) bool {
 	if speclet.RestartOnVersionDrift != nil {
 		return *speclet.RestartOnVersionDrift
 	}
-	return DefaultRestartOnVersionDrift
+	return defaultValue
 }
 
 func (speclet *Speclet) QueryStickyGroupSizeOrDefault() int {

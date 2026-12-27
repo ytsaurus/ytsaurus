@@ -37,7 +37,7 @@ target_link_libraries(yt-server-rpc_proxy PUBLIC
   ytserver
   server-lib-chunk_pools
   server-lib-cypress_registrar
-  server-lib-rpc_proxy
+  server-lib-api_service
   server-lib-shuffle_server
   yt-yt-ytlib
   yt-client-arrow

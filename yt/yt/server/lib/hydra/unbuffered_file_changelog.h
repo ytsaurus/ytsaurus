@@ -6,6 +6,8 @@
 
 #include <yt/yt/ytlib/hydra/proto/hydra_manager.pb.h>
 
+#include <yt/yt/client/misc/workload.h>
+
 #include <library/cpp/yt/memory/ref.h>
 
 namespace NYT::NHydra {
@@ -115,11 +117,17 @@ DEFINE_REFCOUNTED_TYPE(IUnbufferedFileChangelog)
 
 ////////////////////////////////////////////////////////////////////////////////
 
+struct TUnbufferedFileChangelogOptions
+{
+    IMemoryUsageTrackerPtr MemoryUsageTracker;
+    TWorkloadDescriptor WorkloadDescriptor;
+};
+
 IUnbufferedFileChangelogPtr CreateUnbufferedFileChangelog(
     NIO::IIOEnginePtr ioEngine,
-    IMemoryUsageTrackerPtr memoryUsageTracker,
     std::string fileName,
-    TFileChangelogConfigPtr config);
+    TFileChangelogConfigPtr config,
+    TUnbufferedFileChangelogOptions options = {});
 
 ////////////////////////////////////////////////////////////////////////////////
 

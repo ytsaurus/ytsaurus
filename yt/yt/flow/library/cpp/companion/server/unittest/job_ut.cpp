@@ -78,9 +78,9 @@ TEST(TJobTest, ParsesJobInfo)
 
     EXPECT_EQ(
         job->GetInternalStateNames(),
-        (THashSet<std::string>{"count_state", "sum_state"}));
-    EXPECT_EQ(job->GetExternalStateNames(), (THashSet<std::string>{"geo_dict"}));
-    EXPECT_EQ(job->GetJoinedStateNames(), (THashSet<std::string>{"user_profile"}));
+        (THashSet<TStateName>{"count_state", "sum_state"}));
+    EXPECT_EQ(job->GetExternalStateNames(), (THashSet<TStateName>{"geo_dict"}));
+    EXPECT_EQ(job->GetJoinedStateNames(), (THashSet<TStateName>{"user_profile"}));
 
     const auto& streamSpecs = job->GetStreamSpecs();
     EXPECT_EQ(streamSpecs->GetLastSpecId(TStreamId("input")), TStreamSpecId(5));

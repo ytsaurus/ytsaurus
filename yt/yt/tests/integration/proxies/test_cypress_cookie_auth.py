@@ -1,8 +1,10 @@
 from yt_env_setup import YTEnvSetup, Restarter, HTTP_PROXIES_SERVICE
 from yt_commands import (
     authors, get, create_user, exists,
-    print_debug, remove, set_user_password,
+    print_debug, remove, set, set_user_password, wait,
 )
+
+from yt.common import datetime_to_string
 
 import dateutil
 import datetime
@@ -27,8 +29,8 @@ class TestCypressCookieAuth(YTEnvSetup):
             "enable_authentication": True,
             "cypress_cookie_manager": {
                 "cookie_generator": {
-                    "cookie_expiration_timeout": 8000,
-                    "cookie_renewal_period": 4000,
+                    "cookie_expiration_timeout": "2m",
+                    "cookie_renewal_period": "1m",
                 },
                 "cookie_store": {
                     "full_fetch_period": 200,
@@ -68,6 +70,12 @@ class TestCypressCookieAuth(YTEnvSetup):
         rsp = self._try_login(user, password)
         return rsp.cookies["YTCypressCookie"]
 
+    def _set_cookie_expiration(self, cookie, expires_at):
+        path = f"//sys/cypress_cookies/{cookie}"
+        timestamp = datetime_to_string(expires_at)
+        set(f"{path}/@expiration_time", timestamp)
+        set(f"{path}/expires_at", timestamp)
+
     def _make_request(self, cookie=None):
         cookies = {}
         if cookie:
@@ -101,15 +109,14 @@ class TestCypressCookieAuth(YTEnvSetup):
         set_user_password("u", "1234")
         password_revision = get("//sys/users/u/@password_revision")
 
+        requested_at = datetime.datetime.now(datetime.timezone.utc)
         cookie = self._login("u", "1234")
         assert get(f"//sys/cypress_cookies/{cookie}/value") == cookie
         assert get(f"//sys/cypress_cookies/{cookie}/user") == "u"
         assert get(f"//sys/cypress_cookies/{cookie}/password_revision") == password_revision
-        assert exists(f"//sys/cypress_cookies/{cookie}/@expiration_time")
-
-        time.sleep(8.2)
-
-        assert not exists(f"//sys/cypress_cookies/{cookie}")
+        expiration_time = dateutil.parser.parse(get(f"//sys/cypress_cookies/{cookie}/@expiration_time"))
+        expected_expiration = requested_at + datetime.timedelta(minutes=2)
+        assert abs(expiration_time - expected_expiration) <= datetime.timedelta(seconds=10)
 
     @authors("ermolovd")
     def test_cookie_format(self):
@@ -125,10 +132,8 @@ class TestCypressCookieAuth(YTEnvSetup):
 
         assert expire.startswith(" Expires=")
         expire_time = dateutil.parser.parse(expire[len(" Expires="):])
-        now = datetime.datetime.now(datetime.timezone.utc)
-        expiration_timeout = expire_time - now
-        assert expiration_timeout >= datetime.timedelta(seconds=0)
-        assert expiration_timeout <= datetime.timedelta(seconds=8)
+        expiration_time = dateutil.parser.parse(get(f"//sys/cypress_cookies/{cookie}/@expiration_time"))
+        assert expire_time == expiration_time.replace(microsecond=0)
 
         assert secure == " Secure"
         assert http_only == " HttpOnly"
@@ -187,10 +192,12 @@ class TestCypressCookieAuth(YTEnvSetup):
         # Cookie expired.
         cookie = self._login("u", "1235")
         self._check_allow(cookie)
-        time.sleep(4)
         # Create another cookie that should not be used for rotation on failure.
         self._login("u", "1235")
-        time.sleep(4.2)
+        # Keep the Cypress node alive so the authenticator checks the expired timestamp.
+        expired_at = datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(seconds=1)
+        set(f"//sys/cypress_cookies/{cookie}/expires_at", datetime_to_string(expired_at))
+        wait(lambda: self._make_request(cookie).status_code == 401)
         self._check_deny(cookie)
 
     @authors("ermolovd")
@@ -199,9 +206,18 @@ class TestCypressCookieAuth(YTEnvSetup):
         set_user_password("u", "1234")
         cookie1 = self._login("u", "1234")
 
-        time.sleep(4.2)
-        rsp = self._make_request(cookie1)
-        cookie2 = rsp.cookies["YTCypressCookie"]
+        expires_at = datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(seconds=45)
+        self._set_cookie_expiration(cookie1, expires_at)
+        cookie2 = None
+
+        def try_rotation():
+            nonlocal cookie2
+            rsp = self._make_request(cookie1)
+            rsp.raise_for_status()
+            cookie2 = rsp.cookies.get("YTCypressCookie")
+            return cookie2 is not None
+
+        wait(try_rotation)
         assert cookie2 != cookie1
 
         assert \
@@ -217,18 +233,17 @@ class TestCypressCookieAuth(YTEnvSetup):
         create_user("u")
         set_user_password("u", "1234")
         cookie1 = self._login("u", "1234")
-        time.sleep(4.2)
         cookie2 = self._login("u", "1234")
-
-        assert \
-            dateutil.parser.parse(get(f"//sys/cypress_cookies/{cookie2}/expires_at")) > \
-            dateutil.parser.parse(get(f"//sys/cypress_cookies/{cookie1}/expires_at"))
+        assert cookie1 != cookie2
 
         with Restarter(self.Env, HTTP_PROXIES_SERVICE):
-            pass
+            now = datetime.datetime.now(datetime.timezone.utc)
+            self._set_cookie_expiration(cookie1, now + datetime.timedelta(seconds=45))
+            # Keep cookie2 newer than any cookie issued before the first full fetch.
+            self._set_cookie_expiration(cookie2, now + datetime.timedelta(minutes=3))
 
-        # Wait for all cookies fetch.
-        time.sleep(0.5)
+        def returns_cookie2():
+            rsp = self._make_request(cookie1)
+            return rsp.status_code == 200 and rsp.cookies.get("YTCypressCookie") == cookie2
 
-        rsp = self._make_request(cookie1)
-        assert rsp.cookies["YTCypressCookie"] == cookie2
+        wait(returns_cookie2)

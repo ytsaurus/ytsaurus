@@ -1,13 +1,9 @@
 #include "transaction.h"
-#include "automaton.h"
-
-#include <yt/yt/ytlib/tablet_client/public.h>
+#include "serialize.h"
 
 #include <yt/yt/client/transaction_client/helpers.h>
 
 #include <yt/yt/client/object_client/helpers.h>
-
-#include <library/cpp/yt/compact_containers/compact_vector.h>
 
 namespace NYT::NChaosNode {
 
@@ -45,14 +41,7 @@ void TTransaction::Load(TLoadContext& context)
     using NYT::Load;
 
     Load(context, Timeout_);
-
-    // COMPAT(ponasenko-rs)
-    auto reign = context.GetVersion();
-    if (reign >= EChaosReign::PersistTransactionSignature ||
-        (reign < EChaosReign::AddLastCoordinatorCommitTimestamp && reign >= EChaosReign::PersistTransactionSignature_25_2))
-    {
-        Load(context, Signature_);
-    }
+    Load(context, Signature_);
 
     SetPersistentState(Load<ETransactionState>(context));
     Load(context, StartTimestamp_);

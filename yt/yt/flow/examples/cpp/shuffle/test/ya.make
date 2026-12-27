@@ -20,6 +20,7 @@ DATA(arcadia/${MODDIR}/../pipeline.yson)
 REQUIREMENTS(
     cpu:4
     ram:32
+    ram_disk:12
 )
 
 TAG(ya:huge_logs)

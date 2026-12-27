@@ -1,4 +1,7 @@
 #include "yql_yt_fmr_initializer.h"
+
+#include <library/cpp/uri/http_url.h>
+
 #include <util/stream/file.h>
 #include <util/string/strip.h>
 

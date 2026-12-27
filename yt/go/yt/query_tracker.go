@@ -31,19 +31,22 @@ type (
 	}
 
 	Query struct {
-		ID              QueryID        `yson:"id"`
-		Engine          *QueryEngine   `yson:"engine"`
-		Query           *string        `yson:"query"`
-		StartTime       *yson.Time     `yson:"start_time"`
-		FinishTime      *yson.Time     `yson:"finish_time"`
-		Settings        any            `yson:"settings"`
-		User            *string        `yson:"user"`
-		State           *QueryState    `yson:"state"`
-		ResultCount     *int64         `yson:"result_count"`
-		Progress        any            `yson:"progress"`
+		ID          QueryID      `yson:"id"`
+		Engine      *QueryEngine `yson:"engine"`
+		Query       *string      `yson:"query"`
+		StartTime   *yson.Time   `yson:"start_time"`
+		FinishTime  *yson.Time   `yson:"finish_time"`
+		Settings    any          `yson:"settings"`
+		User        *string      `yson:"user"`
+		State       *QueryState  `yson:"state"`
+		ResultCount *int64       `yson:"result_count"`
+		Progress    any          `yson:"progress"`
+		// Use Issues field. This one does not contain all warnings.
 		Err             yterrors.Error `yson:"error"`
 		Annotations     any            `yson:"annotations"`
 		OtherAttributes any            `yson:"other_attributes"`
+		// Issues contains all issues reported for the query, including all warnings.
+		Issues yterrors.Error `yson:"issues"`
 	}
 
 	ListQueriesResult struct {

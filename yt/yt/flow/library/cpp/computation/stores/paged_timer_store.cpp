@@ -14,6 +14,7 @@
 #include <yt/yt/flow/library/cpp/common/traverse.h>
 
 #include <yt/yt/flow/library/cpp/misc/counter.h>
+#include <yt/yt/flow/library/cpp/misc/cow_tree.h>
 #include <yt/yt/flow/library/cpp/misc/retryable_transaction.h>
 
 #include <yt/yt/flow/library/cpp/tables/timer_pages.h>
@@ -24,13 +25,15 @@
 #include <yt/yt/core/concurrency/delayed_executor.h>
 #include <yt/yt/core/concurrency/scheduler_api.h>
 
+#include <library/cpp/int128/int128.h>
+
 #include <algorithm>
 #include <limits>
 #include <map>
 #include <queue>
 #include <ranges>
-#include <set>
 #include <tuple>
+#include <utility>
 
 namespace NYT::NFlow {
 
@@ -127,14 +130,17 @@ class TPagedTimerStore
     : public IPagedTimerStore
 {
 public:
-    TPagedTimerStore(TTimerStoreContextPtr context, TDynamicTimerStoreContextPtr dynamicContext)
+    TPagedTimerStore(
+        TTimerStoreContextPtr context,
+        TDynamicTimerStoreContextPtr dynamicContext,
+        TTimerTriggerConditions triggerConditions)
         : Context_(std::move(context))
         , Tables_(Context_->TimerPagesTable)
         , Catalogue_(Context_->PageCatalogue)
         , TimeProvider_(Context_->TimeProvider)
         , ComputationId_(Context_->Partition->ComputationId)
         , PartitionRange_(GetPartitionKeyRange(*Context_->Partition))
-        , TimerStreamGroups_(BuildTimerStreamGroups(BuildTimerTriggerConditions(Context_->TimerSpecs, Context_->StreamsDependency)))
+        , TimerStreamGroups_(BuildTimerStreamGroups(triggerConditions))
         , PageSize_(Context_->TimerPageSize)
         , Logger(Context_->Logger)
         , Metrics_{.Profiler = Context_->Profiler.WithPrefix("/paged_timer_store")}
@@ -143,9 +149,21 @@ public:
         YT_VERIFY(Catalogue_);
         YT_VERIFY(TimeProvider_);
         YT_VERIFY(PageSize_ > 0);
+
         for (const auto& [streamId, spec] : Context_->TimerSpecs) {
-            Streams_[streamId].Spec = spec;
+            auto& stream = Streams_[streamId];
+            stream.Spec = spec;
+            stream.TriggerCondition = std::move(GetOrCrash(triggerConditions, streamId));
+
+            // The in-memory backend also creates a paged store while exporting existing timers.
+            if (Context_->Backend == ETimerStoreBackend::Paged) {
+                auto profiler = Context_->Profiler.WithPrefix("/timer_streams").WithTag("stream_id", streamId.Underlying());
+                stream.RegisteredCountCounter = profiler.Counter("/registered_count");
+                stream.OfferedCountCounter = profiler.Counter("/offered_count");
+                stream.UnregisteredCountCounter = profiler.Counter("/unregistered_count");
+            }
         }
+
         Reconfigure(std::move(dynamicContext));
     }
 
@@ -220,9 +238,8 @@ public:
 
     void UpdateWatermarkState(TWatermarkStatePtr watermarkState) override
     {
-        WatermarkState_ = std::move(watermarkState);
         for (auto& [streamId, stream] : Streams_) {
-            stream.Watermark = ComputeWatermark(streamId, stream);
+            stream.Watermark = ComputeTriggerWatermark(*watermarkState, stream.TriggerCondition);
             TriggerTimers(streamId, &stream);
         }
     }
@@ -284,6 +301,11 @@ public:
             auto& stream = GetStreamOrThrow(timer.StreamId, "register");
             auto inputTimer = New<TInputTimer>(std::move(timer), Context_->KeySchema);
             stream.RegisteredCounter.Inc();
+
+            if (Initialized_) {
+                stream.RegisteredCountCounter.Increment();
+            }
+
             if (!stream.Spec->DeduplicateEqualTimestamps) {
                 candidates.push_back(std::move(inputTimer));
                 continue;
@@ -298,7 +320,7 @@ public:
                 if (DeduplicationReplaces(*timer, found->Timer)) {
                     EvictStoredTimer(*found);
                 } else {
-                    LogDeduplicated(*timer);
+                    OnTimerDeduplicated(*timer);
                     continue;
                 }
             }
@@ -322,6 +344,8 @@ public:
             EraseTimer(location->Family, location->Page, *timer);
             stream.Offered.erase(timer->MessageId);
             stream.ProcessedCounter.Inc();
+            ++stream.PendingUnregisteredCount;
+
             YT_TLOG_DEBUG("MessageLifeCycle.TimerStore: timer was unregistered")
                 .With("MessageId", timer->MessageId)
                 .With("StreamId", timer->StreamId);
@@ -332,7 +356,7 @@ public:
     {
         if (!Pending_.RequiredWrites) {
             i64 requiredWrites = 0;
-            for (const auto& [key, change] : Pending_.Rows) {
+            for (const auto& [key, change] : std::as_const(Pending_.Rows)) {
                 requiredWrites += change.Write.has_value();
             }
             auto allowance = static_cast<long double>(TimerWriteMultiplier_ - 1) * requiredWrites;
@@ -347,11 +371,17 @@ public:
             }
         }
 
+        for (auto& [streamId, stream] : Streams_) {
+            for (auto& [familyId, family] : stream.Families) {
+                TrimFirstPage(&family, stream.Spec->DeduplicateEqualTimestamps);
+            }
+        }
+
         // Erasures go first: a slot fired and re-registered in one iteration is deleted and
         // written within one transaction.
         std::vector<TTimerPageRowKey> erases;
         std::vector<TTimerPageRow> writes;
-        for (const auto& [rowKey, change] : Pending_.Rows) {
+        for (const auto& [rowKey, change] : std::as_const(Pending_.Rows)) {
             if (change.Erase) {
                 erases.push_back(rowKey);
             }
@@ -413,6 +443,9 @@ public:
     void Commit() override
     {
         for (auto& [streamId, stream] : Streams_) {
+            stream.UnregisteredCountCounter.Increment(stream.PendingUnregisteredCount);
+            stream.PendingUnregisteredCount = 0;
+
             for (auto& [familyId, family] : stream.Families) {
                 for (auto& [begin, page] : family.Pages) {
                     page.Created = false;
@@ -424,7 +457,10 @@ public:
                 }
             }
         }
-        Pending_ = {};
+        Pending_.Rows.clear();
+        Pending_.RequiredWrites.reset();
+        Pending_.DeletedPages.clear();
+        Pending_.Journal.clear();
         Deduplicated_.clear();
     }
 
@@ -494,7 +530,16 @@ public:
     }
 
 private:
-    using TTriggeredSet = std::set<TInputTimerConstPtr, TCompareTimersByOrder>;
+    class TTriggeredSet
+        : public TCowSet<TInputTimerConstPtr, TCompareTimersByOrder>
+    {
+    public:
+        TInputTimerConstPtr extract_front()
+        {
+            auto it = begin();
+            return ExtractAt(it);
+        }
+    };
 
     struct TPageState
     {
@@ -547,6 +592,7 @@ private:
     struct TStreamState
     {
         TTimerSpecPtr Spec;
+        TTimerTriggerCondition TriggerCondition;
         std::map<TTimerFamilyId, TFamilyState> Families;
 
         TSystemTimestamp Watermark = ZeroSystemTimestamp;
@@ -559,6 +605,11 @@ private:
         TSimpleEmaCounter RegisteredCounter;
         TSimpleEmaCounter OfferedCounter;
         TSimpleEmaCounter ProcessedCounter;
+
+        NProfiling::TCounter RegisteredCountCounter;
+        NProfiling::TCounter OfferedCountCounter;
+        NProfiling::TCounter UnregisteredCountCounter;
+        i64 PendingUnregisteredCount = 0;
 
         // Validated on lookup and rebuilt on a miss.
         std::map<TSystemTimestamp, TTimerFamilyId> CanonicalIndex;
@@ -595,7 +646,7 @@ private:
 
     struct TPending
     {
-        std::map<TTimerPageRowKey, TRowChange> Rows;
+        TCowMap<TTimerPageRowKey, TRowChange> Rows;
         std::optional<i64> RequiredWrites;
         std::vector<TTimerPageMeta> DeletedPages;
         std::vector<TTimerJournalEntry> Journal;
@@ -631,11 +682,11 @@ private:
     const NLogging::TLogger Logger;
     const TMetrics Metrics_;
 
+    bool Initialized_ = false;
     bool Draining_ = false;
     i64 ResidentLimit_ = 2000;
     double TimerWriteMultiplier_ = 2.0;
 
-    TWatermarkStatePtr WatermarkState_;
     std::map<TStreamId, TStreamState> Streams_;
     TPending Pending_;
     //! Evicted by a deduplication while offered or taken; their unregister is a no-op.
@@ -677,15 +728,17 @@ private:
         if (inserted) {
             candidates->push_back(std::move(timer));
         } else if (beats(*timer, *(*candidates)[it->second])) {
-            LogDeduplicated(*(*candidates)[it->second]);
+            OnTimerDeduplicated(*(*candidates)[it->second]);
             (*candidates)[it->second] = std::move(timer);
         } else {
-            LogDeduplicated(*timer);
+            OnTimerDeduplicated(*timer);
         }
     }
 
-    void LogDeduplicated(const TTimer& timer)
+    void OnTimerDeduplicated(const TTimer& timer)
     {
+        ++GetOrCrash(Streams_, timer.StreamId).PendingUnregisteredCount;
+
         YT_TLOG_DEBUG("MessageLifeCycle.TimerStore: timer was deduplicated")
             .With("MessageId", timer.MessageId)
             .With("StreamId", timer.StreamId);
@@ -733,6 +786,9 @@ private:
         if (Context_->Backend == ETimerStoreBackend::Paged && Context_->TimersTable) {
             ImportTimersIntoPages(Context_, MakeStrong(this));
         }
+
+        Initialized_ = true;
+
         YT_TLOG_DEBUG("Timer store init completed");
     }
 
@@ -816,10 +872,10 @@ private:
             if (inserted) {
                 timers.push_back(std::move(timer));
             } else if (DeduplicationPrefers(timer, timers[it->second])) {
-                LogDeduplicated(timers[it->second]);
+                OnTimerDeduplicated(timers[it->second]);
                 timers[it->second] = std::move(timer);
             } else {
-                LogDeduplicated(timer);
+                OnTimerDeduplicated(timer);
             }
         }
         page->Meta.Flags.DedupSlots = target;
@@ -1094,28 +1150,30 @@ private:
 
     void FetchPages(const std::vector<TStreamId>& streamIds, bool explore)
     {
-        using TTimerOrder = std::tuple<TSystemTimestamp, TMessageId, TStreamId>;
-        std::set<TTimerOrder> nearest;
-        auto include = [&] (TTimerOrder order) {
-            nearest.insert(std::move(order));
-            if (std::ssize(nearest) > ResidentLimit_) {
-                nearest.erase(std::prev(nearest.end()));
+        const i64 residentLimit = ResidentLimit_;
+        using TPageBound = std::pair<TSystemTimestamp, i64>;
+        std::priority_queue<TPageBound> nearest;
+        i128 residentCount = 0;
+        auto includePage = [&] (const TPageState& page) {
+            i64 count = page.Resident->Count;
+            if (count == 0) {
+                return;
+            }
+
+            auto end = page.Meta.End.value_or(InfinitySystemTimestamp);
+            // Erasures may leave a stale maximum, which is still a safe upper bound.
+            if (page.Resident->MaxTimestamp < end) {
+                end = TSystemTimestamp(page.Resident->MaxTimestamp.Underlying() + 1);
+            }
+
+            nearest.emplace(end, count);
+            residentCount += count;
+
+            while (residentCount - nearest.top().second >= residentLimit) {
+                residentCount -= nearest.top().second;
+                nearest.pop();
             }
         };
-        auto includeEntries = [&] (const TStreamId& streamId, TTimerPageData::TEntryRange entries) {
-            for (const auto& entry : entries) {
-                TTimerOrder order{entry.GetTimestamp(), entry.MessageId, streamId};
-                if (std::ssize(nearest) == ResidentLimit_ && order >= *nearest.rbegin()) {
-                    break;
-                }
-                include(std::move(order));
-            }
-        };
-        for (const auto& [key, change] : Pending_.Rows) {
-            if (change.Write && std::ranges::find(streamIds, change.Write->StreamId) != streamIds.end()) {
-                include({change.Write->TriggerTimestamp, change.Write->MessageId, change.Write->StreamId});
-            }
-        }
 
         struct TFamilyCursor
         {
@@ -1129,7 +1187,6 @@ private:
         for (const auto& streamId : streamIds) {
             auto& stream = GetOrCrash(Streams_, streamId);
             for (auto& [familyId, family] : stream.Families) {
-                includeEntries(streamId, family.Data.GetEntries());
                 cursors.push_back({.Family = &family, .NextPageIt = family.Pages.begin()});
             }
         }
@@ -1138,12 +1195,34 @@ private:
         auto enqueue = [&] (int index) {
             auto& cursor = cursors[index];
             while (cursor.NextPageIt != cursor.Family->Pages.end() && cursor.NextPageIt->second.Resident) {
+                includePage(cursor.NextPageIt->second);
                 ++cursor.NextPageIt;
             }
             if (cursor.NextPageIt != cursor.Family->Pages.end()) {
                 pages.emplace(cursor.NextPageIt->first, index);
             }
         };
+
+        auto hasEnoughEarlierTimers = [&] (TSystemTimestamp begin) {
+            i64 count = 0;
+            for (const auto& cursor : cursors) {
+                auto end = begin;
+                if (cursor.NextPageIt != cursor.Family->Pages.end()) {
+                    end = std::min(end, cursor.NextPageIt->first);
+                }
+
+                auto entries = cursor.Family->Data.GetEntries(ZeroSystemTimestamp, end);
+                const auto endIt = entries.end();
+                for (auto entryIt = entries.begin(); entryIt != endIt; ++entryIt) {
+                    if (++count >= residentLimit) {
+                        return true;
+                    }
+                }
+            }
+
+            return false;
+        };
+
         // The second pass revisits pages skipped before their reading became necessary.
         for (int pass = explore ? 0 : 1; pass < 2; ++pass) {
             pages = {};
@@ -1153,23 +1232,25 @@ private:
             while (!pages.empty()) {
                 auto [begin, index] = pages.top();
                 pages.pop();
-                // Equal triggers still need merging by ID.
-                bool beforeKnown = !nearest.empty() && begin <= std::get<0>(*nearest.rbegin());
-                if (!beforeKnown && (pass == 1 || std::ssize(nearest) == ResidentLimit_)) {
+                bool beforeKnown = !nearest.empty() && begin < nearest.top().first;
+                if (!beforeKnown && (pass == 1 || residentCount >= residentLimit)) {
                     break;
                 }
+
+                if (beforeKnown && residentCount >= residentLimit && hasEnoughEarlierTimers(begin)) {
+                    break;
+                }
+
                 auto& cursor = cursors[index];
                 auto& page = cursor.NextPageIt->second;
                 if (!page.IsOwned() && !beforeKnown && cursor.SharedPagesRead >= cursor.Family->SharedPageBatchSize) {
                     continue;
                 }
                 LoadPage(cursor.Family, &page);
-                includeEntries(page.Meta.StreamId, cursor.Family->Data.GetEntries(page.Meta.Begin, page.Meta.End));
                 if (!page.IsOwned()) {
                     ++cursor.SharedPagesRead;
                     cursor.FoundTimers |= page.Resident->Count > 0;
                 }
-                ++cursor.NextPageIt;
                 enqueue(index);
             }
         }
@@ -1189,7 +1270,8 @@ private:
         if (!page->IsOwned()) {
             keyRange = PartitionRange_;
         }
-        auto rows = WaitFor(Tables_->ReadPage(page->Meta, keyRange)).ValueOrThrow();
+        auto rows = WaitFor(Tables_->ReadPage(page->Meta, keyRange).AsUnique())
+            .ValueOrThrow();
         Metrics_.PageReads.Increment();
         ++PageReads_;
         OverlayPendingRows(*page, &rows);
@@ -1248,10 +1330,14 @@ private:
     // Init may load a destination page before its imported rows commit.
     void OverlayPendingRows(const TPageState& page, std::vector<TTimerPageRow>* rows)
     {
+        if (Pending_.Rows.empty()) {
+            return;
+        }
+
         std::vector<TTimerPageRow> overlaid;
         for (const auto& row : *rows) {
-            auto it = Pending_.Rows.find(row.RowKey);
-            if (it == Pending_.Rows.end() || (!it->second.Erase && !it->second.Write)) {
+            auto it = std::as_const(Pending_.Rows).find(row.RowKey);
+            if (it == Pending_.Rows.cend() || (!it->second.Erase && !it->second.Write)) {
                 overlaid.push_back(row);
             }
         }
@@ -1465,7 +1551,7 @@ private:
                 if (DeduplicationReplaces(timer, found->Timer)) {
                     EvictStoredTimer(*found);
                 } else {
-                    LogDeduplicated(timer);
+                    OnTimerDeduplicated(timer);
                     continue;
                 }
             }
@@ -1548,32 +1634,6 @@ private:
         EmplaceOrCrash(family->Pages, cut, std::move(second));
     }
 
-    TSystemTimestamp ComputeWatermark(const TStreamId& streamId, const TStreamState& stream) const
-    {
-        const auto& spec = stream.Spec;
-        if (spec->TimeType == ETimeType::CurrentTime) {
-            // Watched streams and their delays are stream-time coordinates and do not apply to current time.
-            return WatermarkState_->GetCurrentTimestamp();
-        }
-        auto watermark = InfinitySystemTimestamp;
-        if (spec->StreamsWithDelays) {
-            for (const auto& [inputStreamId, delay] : *spec->StreamsWithDelays) {
-                auto streamWatermark = WatermarkState_->GetWatermark(inputStreamId, spec->TimeType);
-                auto delayed = TSystemTimestamp(std::max(streamWatermark.Underlying(), delay.Seconds()) - delay.Seconds());
-                watermark = std::min(watermark, delayed);
-            }
-        } else if (spec->Streams) {
-            for (const auto& inputStreamId : *spec->Streams) {
-                watermark = std::min(watermark, WatermarkState_->GetWatermark(inputStreamId, spec->TimeType));
-            }
-        } else {
-            for (const auto& inputStreamId : GetOrCrash(Context_->StreamsDependency, streamId)) {
-                watermark = std::min(watermark, WatermarkState_->GetWatermark(inputStreamId, spec->TimeType));
-            }
-        }
-        return watermark;
-    }
-
     //! The frontier of a family: its timers below it are all resident. Infinity once every
     //! page is loaded.
     static TSystemTimestamp GetFrontier(const TFamilyState& family)
@@ -1639,13 +1699,18 @@ private:
         }
         for (auto& candidate : firing) {
             auto inputTimer = New<TInputTimer>(std::move(candidate.Timer), Context_->KeySchema);
+            if (!stream->Triggered.Insert(inputTimer)) {
+                continue;
+            }
+
             stream->Offered.insert(inputTimer->MessageId);
             stream->ReadyByteSize += inputTimer->ByteSize;
             stream->OfferedCounter.Inc();
+            stream->OfferedCountCounter.Increment();
+
             YT_TLOG_DEBUG("MessageLifeCycle.TimerStore: timer was triggered")
                 .With("MessageId", inputTimer->MessageId)
                 .With("StreamId", streamId);
-            InsertOrCrash(stream->Triggered, std::move(inputTimer));
         }
     }
 
@@ -1675,7 +1740,7 @@ private:
                 kept.push_back(std::move(candidate));
                 continue;
             }
-            LogDeduplicated(candidate.Timer);
+            OnTimerDeduplicated(candidate.Timer);
             EraseTimer(candidate.Family, candidate.Page, candidate.Timer);
         }
         *firing = std::move(kept);
@@ -1731,9 +1796,10 @@ private:
                 auto rowKey = MakeTimerPageRowKey(familyId, PageKind, *timer, /*dedupSlots*/ true);
                 // A row changed in this iteration is known without a lookup: a pending write is
                 // the slot's timer, a pending erasure means the stored row is gone.
-                if (auto it = Pending_.Rows.find(rowKey); it != Pending_.Rows.end()) {
+                if (auto it = std::as_const(Pending_.Rows).find(rowKey); it != Pending_.Rows.cend()) {
                     if (it->second.Write) {
-                        found(index, rowKey, *it->second.Write);
+                        auto pendingTimer = *it->second.Write;
+                        found(index, rowKey, pendingTimer);
                     }
                     continue;
                 }
@@ -1808,7 +1874,7 @@ private:
             Deduplicated_.insert(timer.MessageId);
         }
         EraseTimer(&family, page, timer);
-        LogDeduplicated(timer);
+        OnTimerDeduplicated(timer);
     }
 
     //! The page of the family whose interval holds the timestamp, if any.
@@ -1854,8 +1920,8 @@ private:
         }
         auto& page = *location.Page;
 
-        // A duplicate in a page that is not resident rewrites its row; the count of the page is
-        // reconciled when the page is loaded.
+        // Rewriting a cold row overcounts it. Only never-shared pages are reconciled on load;
+        // an overcount can retain empty shared pages in the catalogue.
         if (page.Resident) {
             i64 bytes = location.Family->Data.GetByteSize();
             if (!location.Family->Data.Insert(timer)) {
@@ -2227,6 +2293,40 @@ private:
         return true;
     }
 
+    void TrimFirstPage(TFamilyState* family, bool dedupSlots)
+    {
+        auto it = family->Pages.begin();
+        auto& page = it->second;
+        if (!page.IsOwned() || page.Meta.Flags.OnceShared ||
+            page.PendingFlags.DedupSlots || page.Meta.Flags.DedupSlots != dedupSlots)
+        {
+            return;
+        }
+
+        YT_VERIFY(page.Resident);
+
+        if (!page.Resident->Count) {
+            return;
+        }
+
+        auto begin = family->Data.GetEntries(page.Meta.Begin, page.Meta.End).begin()->GetTimestamp();
+        if (begin == page.Meta.Begin) {
+            return;
+        }
+
+        // An inherited family must expose its actual lower bound to the preload planner.
+        if (!page.Created) {
+            Pending_.DeletedPages.push_back(page.Meta);
+        }
+
+        auto node = family->Pages.extract(it);
+        node.key() = begin;
+        node.mapped().Meta.Begin = begin;
+        node.mapped().Created = true;
+
+        YT_VERIFY(family->Pages.insert(std::move(node)).inserted);
+    }
+
     void PruneEmptyPages(TStreamState* stream)
     {
         for (auto familyIt = stream->Families.begin(); familyIt != stream->Families.end();) {
@@ -2243,6 +2343,13 @@ private:
                     }
                     continue;
                 }
+
+                if (it == family.Pages.begin() && !page.Resident &&
+                    !page.PendingFlags.DedupSlots && page.Meta.Flags.DedupSlots == stream->Spec->DeduplicateEqualTimestamps)
+                {
+                    LoadPage(&family, &page);
+                }
+
                 if (page.Meta.Count) {
                     ++it;
                     continue;
@@ -2275,13 +2382,13 @@ private:
                         it = first;
                         continue;
                     }
-                    // Trim mixed-class empty edges; keep interior coverage and pending conversions.
+                    // Keep interior coverage and pending conversions; a resident empty head can be dropped.
                     if (previous != family.Pages.end() && next != family.Pages.end()) {
                         ++it;
                         continue;
                     }
                     auto neighbor = previous == family.Pages.end() ? next : previous;
-                    if (neighbor->second.Class == page.Class) {
+                    if (neighbor->second.Class == page.Class && (previous != family.Pages.end() || !page.Resident)) {
                         ++it;
                         continue;
                     }
@@ -2303,14 +2410,14 @@ private:
         }
     }
 
-    void WriteRow(TTimerPageRowKey rowKey, const TTimer& timer)
+    void WriteRow(const TTimerPageRowKey& rowKey, const TTimer& timer)
     {
-        Pending_.Rows[std::move(rowKey)].Write = timer;
+        Pending_.Rows[rowKey].Write = timer;
     }
 
-    void EraseRow(TTimerPageRowKey rowKey)
+    void EraseRow(const TTimerPageRowKey& rowKey)
     {
-        auto& change = Pending_.Rows[std::move(rowKey)];
+        auto& change = Pending_.Rows[rowKey];
         if (change.Write) {
             // The row was written in this iteration: nothing is stored yet.
             change.Write.reset();
@@ -2393,7 +2500,8 @@ private:
 
 IPagedTimerStorePtr CreatePagedTimerStore(TTimerStoreContextPtr context, TDynamicTimerStoreContextPtr dynamicContext)
 {
-    return New<TPagedTimerStore>(std::move(context), std::move(dynamicContext));
+    auto triggerConditions = BuildTimerTriggerConditions(context->TimerSpecs, context->StreamsDependency);
+    return New<TPagedTimerStore>(std::move(context), std::move(dynamicContext), std::move(triggerConditions));
 }
 
 ////////////////////////////////////////////////////////////////////////////////

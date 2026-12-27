@@ -17,9 +17,12 @@ from ..row import (
     Visit,
     EMPTY_SCHEMA,
 )
-from ..state import ExternalState, ProtoExternalState, State, StateFormat, StatesHolder
+from ..state import ExternalState, ProtoExternalState, State, StateFormat, StateTimestamp, StatesHolder
 from ..stream import RawStream, StreamIdsMapping, StreamSpecs
 from .response import ProcessResponse
+
+# Swift-map hosting parameter permitting multi-parent output groups.
+ALLOW_BATCHING_PARAMETER = "allow_batching_with_relaxed_guarantees"
 
 
 def _patch_binary_values(payload: Payload, fields: dict):
@@ -52,6 +55,9 @@ class ComputationHarness:
     Mirrors Java's ``TestComputationHarness`` but uses Pythonic conventions:
     keyword arguments, context managers, pytest fixtures.
 
+    ``external_state_timestamps`` and ``joined_external_state_timestamps`` bind state names
+    to timestamp columns. For protobuf states, supply the mapped field number as well.
+
     Example::
 
         harness = ComputationHarness(
@@ -70,17 +76,24 @@ class ComputationHarness:
         function=None,
         *,
         streams: Dict[str, TableSchema],
+        input_streams: Optional[List[str]] = None,
         key_schema: Optional[TableSchema] = None,
         internal_states: Optional[Set[str]] = None,
         external_states: Optional[Dict[str, TableSchema]] = None,
         joined_external_states: Optional[Dict[str, TableSchema]] = None,
         proto_external_states: Optional[Dict[str, type]] = None,
         joined_proto_external_states: Optional[Dict[str, type]] = None,
+        external_state_timestamps: Optional[Dict[str, StateTimestamp]] = None,
+        joined_external_state_timestamps: Optional[Dict[str, StateTimestamp]] = None,
         parameters: Optional[Dict[str, Any]] = None,
         resources: Optional[Dict[str, Any]] = None,
         source: bool = False,
+        swift_map: bool = False,
         computation_id: str = "test",
     ):
+        """With ``swift_map=True``, inputs must be messages and timers cannot be set.
+        Each output group needs a parent. Set ``allow_batching_with_relaxed_guarantees`` to allow multiple parents.
+        """
         self._computation_id = computation_id
         self._key_schema = key_schema or EMPTY_SCHEMA
         self._internal_state_names = internal_states or set()
@@ -88,10 +101,19 @@ class ComputationHarness:
         self._joined_external_state_schemas = joined_external_states or {}
         self._proto_external_states = proto_external_states or {}
         self._joined_proto_external_states = joined_proto_external_states or {}
-        for schemas, messages in (
-            (self._external_state_schemas, self._proto_external_states),
-            (self._joined_external_state_schemas, self._joined_proto_external_states),
+        self._external_state_timestamps = external_state_timestamps or {}
+        self._joined_external_state_timestamps = joined_external_state_timestamps or {}
+        for schemas, messages, timestamps in (
+            (self._external_state_schemas, self._proto_external_states, self._external_state_timestamps),
+            (
+                self._joined_external_state_schemas,
+                self._joined_proto_external_states,
+                self._joined_external_state_timestamps,
+            ),
         ):
+            unknown = timestamps.keys() - schemas.keys() - messages.keys()
+            if unknown:
+                raise ValueError(f"Timestamp configured for unknown external states: {sorted(unknown)}")
             if schemas.keys() & messages.keys():
                 raise ValueError("An external state cannot have both row and proto formats")
             for name, proto_class in messages.items():
@@ -102,6 +124,14 @@ class ComputationHarness:
         # under; stubs are fine, nothing here drives the resource lifecycle.
         self._resources = resources or {}
         self._source = source
+        # None omits input_stream_ids, so min_input_watermark uses every watermark supplied.
+        if input_streams is not None:
+            unknown = [stream_id for stream_id in input_streams if stream_id not in streams]
+            if unknown:
+                raise ValueError(f"Input streams {unknown} are not in streams")
+        self._input_streams = input_streams
+        self._swift_map = swift_map
+        self._allow_batching = self._parameters.get(ALLOW_BATCHING_PARAMETER) is True
 
         # Build stream infrastructure.
         self._stream_schemas = streams
@@ -177,6 +207,7 @@ class ComputationHarness:
         *,
         visits=None,
         watermarks=None,
+        system_watermarks=None,
         internal_states=None,
         external_states=None,
         joined_external_states=None,
@@ -187,7 +218,8 @@ class ComputationHarness:
             messages: Input messages (list of ExtendedMessage).
             timers: Input timers (list of Timer).
             visits: Input key visits (list of Visit).
-            watermarks: Per-stream watermarks (dict of stream_id -> int).
+            watermarks: Per-stream event watermarks (dict of stream_id -> int).
+            system_watermarks: Per-stream system watermarks (dict of stream_id -> int).
             internal_states: Pre-populated internal state.
                 ``{state_name: {key_payload: value}}`` where value is
                 State, bytes, dict (YSON-serialized), or protobuf message.
@@ -206,6 +238,7 @@ class ComputationHarness:
             timers=timers or [],
             visits=visits or [],
             watermarks=watermarks or {},
+            system_watermarks=system_watermarks or {},
             internal_states=internal_states or {},
             external_states=external_states or {},
             joined_external_states=joined_external_states or {},
@@ -220,16 +253,25 @@ class ComputationHarness:
         timers: List[Timer],
         visits: List[Any],
         watermarks: Dict[str, int],
+        system_watermarks: Dict[str, int],
         internal_states: Dict[str, Dict[Payload, Any]],
         external_states: Dict[str, Dict[Payload, Any]],
         joined_external_states: Dict[str, Dict[Payload, Any]],
     ):
+        if self._swift_map and (timers or visits):
+            raise ValueError(
+                "swift map hosting delivers only messages to the computation, "
+                f"got {len(timers)} timers and {len(visits)} visits"
+            )
+
         # Build static_spec for Job.
         static_params = dict(self._parameters)
         if self._internal_state_names:
             static_params["internal_states"] = list(self._internal_state_names)
 
         static_spec = {"parameters": static_params}
+        if self._input_streams is not None:
+            static_spec["input_stream_ids"] = list(self._input_streams)
         manager_names = self._external_state_schemas.keys() | self._proto_external_states.keys()
         if manager_names:
             static_spec["external_state_managers"] = {name: {} for name in manager_names}
@@ -255,43 +297,41 @@ class ComputationHarness:
                 holder.load(key_payload.row, state_obj)
             int_holders[state_name] = holder
 
-        # Build external StatesHolders and pre-populate.
         ext_holders: Dict[str, StatesHolder] = {}
-        for state_name, state_schema in self._external_state_schemas.items():
-            holder = StatesHolder(state_name, self._key_schema, state_schema)
-            pre = external_states.get(state_name, {})
-            for key_payload, value in pre.items():
-                state_obj = self._coerce_external_state(value)
-                holder.load(key_payload.row, state_obj)
-            ext_holders[state_name] = holder
-
-        # Build read-only joined external StatesHolders and pre-populate via load().
         joined_holders: Dict[str, StatesHolder] = {}
-        for state_name, state_schema in self._joined_external_state_schemas.items():
-            holder = StatesHolder(state_name, self._key_schema, state_schema)
-            pre = joined_external_states.get(state_name, {})
-            for key_payload, value in pre.items():
-                state_obj = self._coerce_external_state(value)
-                holder.load(key_payload.row, state_obj)
-            joined_holders[state_name] = holder
-
-        for proto_messages, preload, holders in (
-            (self._proto_external_states, external_states, ext_holders),
-            (self._joined_proto_external_states, joined_external_states, joined_holders),
+        for schemas, proto_messages, timestamps, preload, holders in (
+            (
+                self._external_state_schemas,
+                self._proto_external_states,
+                self._external_state_timestamps,
+                external_states,
+                ext_holders,
+            ),
+            (
+                self._joined_external_state_schemas,
+                self._joined_proto_external_states,
+                self._joined_external_state_timestamps,
+                joined_external_states,
+                joined_holders,
+            ),
         ):
+            for name, state_schema in schemas.items():
+                holder = StatesHolder(name, self._key_schema, state_schema, timestamp=timestamps.get(name))
+                for key, value in preload.get(name, {}).items():
+                    holder.load(key.row, self._coerce_external_state(value))
+                holders[name] = holder
+
             for name, proto_class in proto_messages.items():
                 holder = StatesHolder(
                     name,
                     self._key_schema,
                     state_format=StateFormat.PROTO,
                     proto_type=proto_class.DESCRIPTOR.full_name,
+                    timestamp=timestamps.get(name),
                 )
                 for key, value in preload.get(name, {}).items():
                     holder.load(key.row, self._coerce_proto_external_state(value, proto_class))
                 holders[name] = holder
-
-        # Compute min watermark.
-        min_wm = min(watermarks.values()) if watermarks else 0
 
         # The companion hands its clients to every batch; the harness serves
         # the process-wide defaults so computations using ctx.http_client and
@@ -309,7 +349,8 @@ class ComputationHarness:
             external_states=ext_holders,
             joined_external_states=joined_holders,
             watermarks=watermarks,
-            min_watermark=min_wm,
+            system_watermarks=system_watermarks,
+            min_watermark=min(watermarks.values(), default=0),
             job=job,
             resources=dict(self._resources),
             http_client=clients.http,
@@ -320,7 +361,23 @@ class ComputationHarness:
         # Pick up the values changed in place, as the response path does before serializing.
         for holder in response_ctx.internal_states.values():
             holder.collect_modified()
+        if self._swift_map:
+            self._check_swift_map_results(response_ctx.transform_results)
         return response_ctx, joined_holders
+
+    def _check_swift_map_results(self, transform_results):
+        """Mirror the worker-side lineage rules of swift-map hosting."""
+        for result in transform_results:
+            if result.timers:
+                raise ValueError("timers are not supported in a swift map computation")
+            if not result.parent_ids:
+                raise ValueError("swift map hosting requires at least one parent message per output group")
+            if len(result.parent_ids) > 1 and not self._allow_batching:
+                raise ValueError(
+                    f"output group merges {len(result.parent_ids)} parents; a swift map job rejects "
+                    'such output with "Message should have exactly one parent message (not timer)" '
+                    f'unless the computation parameter "{ALLOW_BATCHING_PARAMETER}" is set to true'
+                )
 
     @staticmethod
     def _coerce_internal_state(value) -> State:

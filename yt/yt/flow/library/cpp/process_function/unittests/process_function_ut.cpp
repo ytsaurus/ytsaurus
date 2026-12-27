@@ -1,3 +1,5 @@
+#include <yt/yt/flow/library/cpp/common/unittests/mock/resource.h>
+
 #include <yt/yt/flow/library/cpp/common/process_function.h>
 #include <yt/yt/flow/library/cpp/common/runtime_context.h>
 #include <yt/yt/flow/library/cpp/common/runtime_init_context.h>
@@ -16,7 +18,6 @@
 #include <yt/yt/flow/library/cpp/common/input_context.h>
 #include <yt/yt/flow/library/cpp/common/key.h>
 #include <yt/yt/flow/library/cpp/common/message.h>
-#include <yt/yt/flow/library/cpp/common/payload.h>
 #include <yt/yt/flow/library/cpp/common/spec.h>
 #include <yt/yt/flow/library/cpp/common/yson_message.h>
 
@@ -24,7 +25,7 @@
 
 #include <yt/yt/flow/library/cpp/misc/retryable_client.h>
 #include <yt/yt/flow/library/cpp/misc/retryable_transaction.h>
-#include <yt/yt/flow/library/cpp/misc/status_profiler.h>
+#include <yt/yt/flow/library/cpp/status_profiler/status_profiler.h>
 
 #include <yt/yt/client/cache/cache.h>
 #include <yt/yt/client/table_client/schema.h>
@@ -356,9 +357,7 @@ public:
     {
         auto state = StateClient_.GetState(message->Key);
         i64 count = state->GetColumnValue<std::optional<i64>>("count").value_or(0);
-        TPayloadBuilder builder(state->Schema);
-        builder.Set(count + 1, "count");
-        state->Payload = builder.Finish();
+        state->SetColumnValue("count", count + 1);
     }
 
 private:
@@ -617,6 +616,14 @@ TEST(TProcessFunctionTest, EpochUniqueSeqNoThrowsWhenNotPublished)
     EXPECT_THROW_WITH_SUBSTRING(
         Y_UNUSED(context->GetEpochUniqueSeqNo()),
         "was not published for this epoch");
+}
+
+TEST(TProcessFunctionTest, StandaloneContextsHaveNoComputationTracer)
+{
+    TTestStateEnvironment environment;
+    EXPECT_FALSE(environment.GetInitContext()->GetComputationTracer());
+    EXPECT_FALSE(environment.GetInitContext()->WithPrefix("child")->GetComputationTracer());
+    EXPECT_FALSE(TTestRuntimeContextBuilder().Build()->GetComputationTracer());
 }
 
 TEST(TProcessFunctionTest, HarnessRecordsFailedMessagesPerEpoch)
@@ -918,10 +925,7 @@ TEST(TProcessFunctionTest, ExternalStateJoiner)
 
     // Seed the read-only reference state for the key the function will look up.
     auto key = MakeKey<ui64>(42);
-    auto seed = joiner->GetMutableState(key);
-    TPayloadBuilder builder(seed->Get().Schema);
-    builder.Set(i64(100), "limit");
-    seed->Get().Payload = builder.Finish();
+    joiner->GetMutableState(key)->Get().SetColumnValue("limit", i64{100});
 
     auto function = New<TJoinerReadingFunction>();
     function->Init(stateEnv.GetInitContext());
@@ -1016,9 +1020,7 @@ TEST(TProcessFunctionTest, ExternalJoinerRemainsLoadedDuringSync)
         auto joiner = New<TResettableJoiner>(stateSchema);
         environment.RegisterExternalStateJoiner("/reference", joiner);
         auto key = MakeKey<ui64>(42);
-        TPayloadBuilder builder(stateSchema);
-        builder.Set(i64{100}, "limit");
-        joiner->GetMutableState(key)->Get().Payload = builder.Finish();
+        joiner->GetMutableState(key)->Get().SetColumnValue("limit", i64{100});
 
         int commitCount = 0;
         for (int index = 0; index < storeCount; ++index) {
@@ -1713,7 +1715,7 @@ TEST(TProcessFunctionSpecValidationTest, RejectsUnknownDynamicField)
 
 //! Minimal resource for testing the init-context accessor.
 class TTaggedTestResource
-    : public TResourceLifecycleBase
+    : public TResourceMockBase
 {
 public:
     explicit TTaggedTestResource(int tag)
@@ -1729,9 +1731,6 @@ public:
     {
         return MakeFuture(TError());
     }
-
-    void Reconfigure(const TDynamicResourceContextPtr& /*dynamicContext*/) override
-    { }
 
     TResourceRevisionState GetRevisionState() const override
     {

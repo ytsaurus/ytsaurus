@@ -244,8 +244,7 @@ public:
             return false;
         }
         WriteFuture_ = Writer_->Write(rows);
-        auto result = WriteFuture_.TryGet();
-        return result && result->IsOK();
+        return WriteFuture_.IsSetOK();
     }
 
     TFuture<void> GetReadyEvent() override

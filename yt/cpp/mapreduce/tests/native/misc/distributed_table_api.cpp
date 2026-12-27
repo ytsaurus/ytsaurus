@@ -1,6 +1,10 @@
 #include <yt/cpp/mapreduce/tests/yt_unittest_lib/yt_unittest_lib.h>
 
+#include <yt/cpp/mapreduce/interface/config.h>
+
 #include <library/cpp/testing/gtest/gtest.h>
+
+#include <util/generic/size_literals.h>
 
 using namespace NYT;
 using namespace NYT::NTesting;
@@ -11,8 +15,8 @@ class TTestDistributedWriteTableFixture
     : public TTestFixture
 {
 public:
-    TTestDistributedWriteTableFixture()
-        : TTestFixture()
+    explicit TTestDistributedWriteTableFixture(const TCreateClientOptions& options = {})
+        : TTestFixture(options)
     {
         GetClient()->Create(GetTablePath(), ENodeType::NT_TABLE);
     }
@@ -69,6 +73,57 @@ TEST(DistributedWriteTable, WriteNode)
     auto reader = client->CreateTableReader<TNode>(path);
 
     EXPECT_EQ(reader->GetRow(), row);
+}
+
+TEST(DistributedWriteTable, CustomMaxRowWeight)
+{
+    auto config = MakeIntrusive<TConfig>();
+    config->TableWriter = TNode()("max_row_weight", 32_MB);
+    TTestDistributedWriteTableFixture fixture(TCreateClientOptions().Config(config));
+    auto client = fixture.GetClient();
+    auto path = fixture.GetTablePath();
+
+    auto session = client->StartDistributedWriteTableSession(path, /*cookieCount*/ 1);
+    auto writer = client->CreateTableFragmentWriter<TNode>(session.Cookies_.front());
+
+    TNode row;
+    row["payload"] = TString(17_MB, 'x');
+    writer->AddRow(row);
+    writer->Finish();
+    client->FinishDistributedWriteTableSession(session.Session_, {writer->GetWriteFragmentResult()});
+
+    auto reader = client->CreateTableReader<TNode>(path);
+    ASSERT_TRUE(reader->IsValid());
+    EXPECT_TRUE(reader->GetRow() == row);
+    reader->Next();
+    EXPECT_FALSE(reader->IsValid());
+}
+
+TEST(DistributedWriteTable, WriteCompositeRows)
+{
+    TTestDistributedWriteTableFixture fixture;
+    auto client = fixture.GetClient();
+    auto path = fixture.GetTablePath();
+    auto session = client->StartDistributedWriteTableSession(path, /*cookieCount*/ 1);
+    auto writer = client->CreateTableFragmentWriter<TNode>(session.Cookies_.front());
+
+    TNode row;
+    row["values"] = TNode::CreateList({1.0, 2.0});
+    row["strings"] = TNode::CreateList({"abc", "def"});
+    row["payload"] = TString(40_KB, 'x');
+    for (int index = 0; index < 3; ++index) {
+        writer->AddRow(row);
+    }
+    writer->Finish();
+    client->FinishDistributedWriteTableSession(session.Session_, {writer->GetWriteFragmentResult()});
+
+    auto reader = client->CreateTableReader<TNode>(path);
+    for (int index = 0; index < 3; ++index) {
+        ASSERT_TRUE(reader->IsValid());
+        EXPECT_EQ(reader->GetRow(), row);
+        reader->Next();
+    }
+    EXPECT_FALSE(reader->IsValid());
 }
 
 TEST(DistributedWriteTable, WriteYaMR)

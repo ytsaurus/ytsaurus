@@ -6,6 +6,8 @@ items:
   - name: Authentication internals
     href: internal-authentication.md
     when: audience == "internal"
+  - name: Flow Agent
+    href: flow-agent.md
   - name: Pipeline testing framework
     href: testing-framework.md
   - name: YSON struct documentation generator

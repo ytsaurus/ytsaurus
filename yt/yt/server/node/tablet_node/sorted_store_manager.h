@@ -118,6 +118,8 @@ public:
     bool IsOverflowRotationNeeded() const override;
     TError CheckOverflow() const override;
 
+    std::vector<TUnversionedRow> GetSerializationStateKeysSample() const override;
+
     void AddUnleashedBackingStore(TSortedDynamicStorePtr unleashedBackingStore) override;
     void ReleaseUnleashedBackingStore(TStoreId backingStoreId, NHydra::TRevision expectedMountRevision) override;
 
@@ -237,7 +239,6 @@ private:
         TLockSerializationState* lockSerializationState);
 
     TSerializationStateByLockMap* FindKeySerializationState(TSortedDynamicRow row);
-    TSerializationStateByLockMap& GetKeySerializationState(TSortedDynamicRow row);
     TSerializationStateByLockMap& GetOrCreateKeySerializationState(TSortedDynamicRow row);
 
     bool SortedStoreSerializationStateProbabilisticVerificationNeeded() const;

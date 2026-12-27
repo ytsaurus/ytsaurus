@@ -12,7 +12,7 @@ PEERDIR(
     library/cpp/yt/misc
     library/cpp/yt/threading
     yt/yt/core
-    yt/yt/flow/library/cpp/misc
+    yt/yt/flow/library/cpp/status_profiler
     yt/yt/library/profiling
 )
 

@@ -7,6 +7,7 @@
 
 #include <yt/yt/core/misc/collection_helpers.h>
 
+#include <yt/yt/flow/library/cpp/common/key.h>
 #include <yt/yt/flow/library/cpp/common/message.h>
 
 namespace NYT::NFlow {
@@ -261,6 +262,16 @@ TEST(TMessageTest, InputMessage)
 
     EXPECT_EQ(inputMessage->MessageId, messageId);
     EXPECT_EQ(inputMessage->Key.Underlying(), key.Underlying());
+}
+
+TEST(TMessageTest, ComputeSourceId)
+{
+    const TComputationId computationId("c");
+    const auto sourceId = ComputeSourceId(computationId, MakeKey("k"));
+    EXPECT_TRUE(sourceId.Underlying());
+    EXPECT_EQ(sourceId, ComputeSourceId(computationId, MakeKey("k")));
+    EXPECT_NE(sourceId, ComputeSourceId(computationId, MakeKey("l")));
+    EXPECT_NE(sourceId, ComputeSourceId(TComputationId("d"), MakeKey("k")));
 }
 
 ////////////////////////////////////////////////////////////////////////////////

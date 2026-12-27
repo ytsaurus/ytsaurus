@@ -10,6 +10,7 @@ INCLUDE(${ARCADIA_ROOT}/yt/opensource.inc)
 
 PEERDIR(
     library/cpp/streams/zstd
+    yt/yt/library/log_parser
     yt/yt/tools/logslice/lib
     yt/yt/core
     yt/yt/core/test_framework

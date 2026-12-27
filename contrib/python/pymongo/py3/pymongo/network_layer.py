@@ -19,7 +19,6 @@ from __future__ import annotations
 import asyncio
 import collections
 import errno
-import socket
 import struct
 import sys
 import time
@@ -27,12 +26,9 @@ from asyncio import AbstractEventLoop, BaseTransport, BufferedProtocol, Future, 
 from typing import (
     TYPE_CHECKING,
     Any,
-    Optional,
-    Union,
 )
 
 from pymongo import _csot, ssl_support
-from pymongo._asyncio_task import create_task
 from pymongo.common import MAX_MESSAGE_SIZE
 from pymongo.compression_support import decompress
 from pymongo.errors import ProtocolError, _OperationCancelled
@@ -61,6 +57,9 @@ from pymongo.ssl_support import (
 )
 
 if TYPE_CHECKING:
+    import socket
+    from collections.abc import Callable
+
     from pymongo.asynchronous.pool import AsyncConnection
     from pymongo.synchronous.pool import Connection
 
@@ -71,71 +70,31 @@ _POLL_TIMEOUT = 0.5
 BLOCKING_IO_ERRORS = (BlockingIOError, *BLOCKING_IO_LOOKUP_ERROR, *ssl_support.BLOCKING_IO_ERRORS)
 
 
-# These socket-based I/O methods are for KMS requests and any other network operations that do not use
-# the MongoDB wire protocol
-async def async_socket_sendall(sock: Union[socket.socket, _sslConn], buf: bytes) -> None:
+# These socket-based I/O methods are for KMS requests and any other network operations that do not
+# use the MongoDB wire protocol
+async def async_socket_sendall(sock: socket.socket | _sslConn, buf: bytes) -> None:
     timeout = sock.gettimeout()
-    sock.settimeout(0.0)
     loop = asyncio.get_running_loop()
     try:
         if _HAVE_SSL and isinstance(sock, (SSLSocket, _sslConn)):
-            await asyncio.wait_for(_async_socket_sendall_ssl(sock, buf, loop), timeout=timeout)
+            # Blocking SSL send: non-blocking send raises on a peer reset on Python 3.15.
+            await _async_blocking_socket_call(loop, sock.sendall, buf, timeout)
         else:
-            await asyncio.wait_for(loop.sock_sendall(sock, buf), timeout=timeout)  # type: ignore[arg-type]
-    except asyncio.TimeoutError as exc:
-        # Convert the asyncio.wait_for timeout error to socket.timeout which pool.py understands.
-        raise socket.timeout("timed out") from exc
-    finally:
-        sock.settimeout(timeout)
+            # loop.sock_sendall requires a non-blocking socket.
+            sock.settimeout(0.0)
+            try:
+                await asyncio.wait_for(loop.sock_sendall(sock, buf), timeout=timeout)  # type: ignore[arg-type]
+            finally:
+                sock.settimeout(timeout)
+    except TimeoutError as exc:
+        # asyncio.wait_for raises TimeoutError without a message.
+        raise TimeoutError("timed out") from exc
 
 
 if sys.platform != "win32":
 
-    async def _async_socket_sendall_ssl(
-        sock: Union[socket.socket, _sslConn], buf: bytes, loop: AbstractEventLoop
-    ) -> None:
-        view = memoryview(buf)
-        sent = 0
-
-        def _is_ready(fut: Future[Any]) -> None:
-            if fut.done():
-                return
-            fut.set_result(None)
-
-        while sent < len(buf):
-            try:
-                sent += sock.send(view[sent:])
-            except BLOCKING_IO_ERRORS as exc:
-                fd = sock.fileno()
-                # Check for closed socket.
-                if fd == -1:
-                    raise SSLError("Underlying socket has been closed") from None
-                if isinstance(exc, BLOCKING_IO_READ_ERROR):
-                    fut = loop.create_future()
-                    loop.add_reader(fd, _is_ready, fut)
-                    try:
-                        await fut
-                    finally:
-                        loop.remove_reader(fd)
-                if isinstance(exc, BLOCKING_IO_WRITE_ERROR):
-                    fut = loop.create_future()
-                    loop.add_writer(fd, _is_ready, fut)
-                    try:
-                        await fut
-                    finally:
-                        loop.remove_writer(fd)
-                if _HAVE_PYOPENSSL and isinstance(exc, BLOCKING_IO_LOOKUP_ERROR):
-                    fut = loop.create_future()
-                    loop.add_reader(fd, _is_ready, fut)
-                    try:
-                        loop.add_writer(fd, _is_ready, fut)
-                        await fut
-                    finally:
-                        loop.remove_reader(fd)
-                        loop.remove_writer(fd)
-
     async def _async_socket_receive_ssl(
-        conn: _sslConn, length: int, loop: AbstractEventLoop, once: Optional[bool] = False
+        conn: _sslConn, length: int, loop: AbstractEventLoop, once: bool | None = False
     ) -> memoryview:
         mv = memoryview(bytearray(length))
         total_read = 0
@@ -150,7 +109,8 @@ if sys.platform != "win32":
                 read = conn.recv_into(mv[total_read:])
                 if read == 0:
                     raise OSError("connection closed")
-                # KMS responses update their expected size after the first batch, stop reading after one loop
+                # KMS responses update their expected size after the first batch, stop reading after
+                # one loop
                 if once:
                     return mv[:read]
                 total_read += read
@@ -187,30 +147,8 @@ if sys.platform != "win32":
 else:
     # The default Windows asyncio event loop does not support loop.add_reader/add_writer:
     # https://docs.python.org/3/library/asyncio-platforms.html#asyncio-platform-support
-    # Note: In PYTHON-4493 we plan to replace this code with asyncio streams.
-    async def _async_socket_sendall_ssl(
-        sock: Union[socket.socket, _sslConn], buf: bytes, dummy: AbstractEventLoop
-    ) -> None:
-        view = memoryview(buf)
-        total_length = len(buf)
-        total_sent = 0
-        # Backoff starts at 1ms, doubles on timeout up to 512ms, and halves on success
-        # down to 1ms.
-        backoff = 0.001
-        while total_sent < total_length:
-            try:
-                sent = sock.send(view[total_sent:])
-            except BLOCKING_IO_ERRORS:
-                await asyncio.sleep(backoff)
-                sent = 0
-            if sent > 0:
-                backoff = max(backoff / 2, 0.001)
-            else:
-                backoff = min(backoff * 2, 0.512)
-            total_sent += sent
-
     async def _async_socket_receive_ssl(
-        conn: _sslConn, length: int, dummy: AbstractEventLoop, once: Optional[bool] = False
+        conn: _sslConn, length: int, dummy: AbstractEventLoop, once: bool | None = False
     ) -> memoryview:
         mv = memoryview(bytearray(length))
         total_read = 0
@@ -222,12 +160,19 @@ else:
                 read = conn.recv_into(mv[total_read:])
                 if read == 0:
                     raise OSError("connection closed")
-                # KMS responses update their expected size after the first batch, stop reading after one loop
+                # KMS responses update their expected size after the first batch, stop reading after
+                # one loop
                 if once:
                     return mv[:read]
             except BLOCKING_IO_ERRORS:
                 await asyncio.sleep(backoff)
                 read = 0
+            except (ConnectionResetError, ConnectionAbortedError) as exc:
+                # On Python 3.14.7+ a peer that closes without TLS close_notify
+                # (e.g. the mock KMS servers) raises this instead of returning
+                # 0 or raising SSLError.  Report the graceful close the KMS
+                # path expects (PYTHON-6143).
+                raise OSError("connection closed") from exc
             if read > 0:
                 backoff = max(backoff / 2, 0.001)
             else:
@@ -236,11 +181,46 @@ else:
         return mv
 
 
-def sendall(sock: Union[socket.socket, _sslConn], buf: bytes) -> None:
+async def _async_blocking_socket_call(
+    loop: AbstractEventLoop,
+    func: Callable[..., Any],
+    arg: Any,
+    timeout: float | None,
+) -> Any:
+    """Run a blocking socket operation in a worker thread with a timeout.
+
+    The worker cannot be interrupted, so the future is shielded from cancellation.
+    The call holds a default-executor thread until the socket timeout fires.
+    """
+    inner = loop.run_in_executor(None, func, arg)
+    fut = asyncio.shield(inner)
+    try:
+        return await asyncio.wait_for(fut, timeout=timeout)
+    except (asyncio.CancelledError, TimeoutError):
+        # Wait for the worker, shielded from further cancellations, so the
+        # caller does not close the socket under it.
+        while True:
+            try:
+                await asyncio.shield(inner)
+                break
+            except asyncio.CancelledError:
+                continue
+            except Exception:
+                break
+        raise
+    except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError) as exc:
+        # A send to a connection the peer closed or reset raises raw on
+        # Python 3.15; report it as the graceful close the KMS path expects.
+        raise OSError("connection closed") from exc
+
+
+def sendall(sock: socket.socket | _sslConn, buf: bytes) -> None:
+    """Send all of buf on the socket."""
     sock.sendall(buf)
 
 
 async def _poll_cancellation(conn: AsyncConnection) -> None:
+    """Return once the connection's operation is cancelled."""
     while True:
         if conn.cancel_context.cancelled:
             return
@@ -248,12 +228,9 @@ async def _poll_cancellation(conn: AsyncConnection) -> None:
         await asyncio.sleep(_POLL_TIMEOUT)
 
 
-async def async_receive_data_socket(
-    sock: Union[socket.socket, _sslConn], length: int
-) -> memoryview:
-    sock_timeout = sock.gettimeout()
-    timeout = sock_timeout
-
+async def async_receive_data_socket(sock: socket.socket | _sslConn, length: int) -> memoryview:
+    """Receive exactly length bytes from the socket."""
+    timeout = sock.gettimeout()
     sock.settimeout(0.0)
     loop = asyncio.get_running_loop()
     try:
@@ -267,15 +244,17 @@ async def async_receive_data_socket(
                 _async_socket_receive(sock, length, loop),  # type: ignore[arg-type]
                 timeout=timeout,
             )
-    except asyncio.TimeoutError as err:
-        raise socket.timeout("timed out") from err
+    except TimeoutError as err:
+        # asyncio.wait_for raises TimeoutError without a message.
+        raise TimeoutError("timed out") from err
     finally:
-        sock.settimeout(sock_timeout)
+        sock.settimeout(timeout)
 
 
 async def _async_socket_receive(
     conn: socket.socket, length: int, loop: AbstractEventLoop
 ) -> memoryview:
+    """Receive exactly length bytes from a non-blocking socket."""
     mv = memoryview(bytearray(length))
     bytes_read = 0
     while bytes_read < length:
@@ -286,11 +265,10 @@ async def _async_socket_receive(
     return mv
 
 
-_PYPY = "PyPy" in sys.version
 _WINDOWS = sys.platform == "win32"
 
 
-def wait_for_read(conn: Connection, deadline: Optional[float]) -> None:
+def wait_for_read(conn: Connection, deadline: float | None) -> None:
     """Block until at least one byte is read, or a timeout, or a cancel."""
     sock = conn.conn.sock
     timed_out = False
@@ -320,10 +298,10 @@ def wait_for_read(conn: Connection, deadline: Optional[float]) -> None:
         if readable:
             return
         if timed_out:
-            raise socket.timeout("timed out")
+            raise TimeoutError("timed out")
 
 
-def receive_data(conn: Connection, length: int, deadline: Optional[float]) -> memoryview:
+def receive_data(conn: Connection, length: int, deadline: float | None) -> memoryview:
     buf = bytearray(length)
     mv = memoryview(buf)
     bytes_read = 0
@@ -338,9 +316,8 @@ def receive_data(conn: Connection, length: int, deadline: Optional[float]) -> me
     try:
         while bytes_read < length:
             try:
-                # Use the legacy wait_for_read cancellation approach on PyPy due to PYTHON-5011.
-                # also use it on Windows due to PYTHON-5405
-                if _PYPY or _WINDOWS:
+                # Use the legacy wait_for_read cancellation approach on Windows due to PYTHON-5405.
+                if _WINDOWS:
                     wait_for_read(conn, deadline)
                     if _csot.get_timeout() and deadline is not None:
                         conn.set_conn_timeout(max(deadline - time.monotonic(), 0))
@@ -356,18 +333,12 @@ def receive_data(conn: Connection, length: int, deadline: Optional[float]) -> me
                 if conn.cancel_context.cancelled:
                     raise _OperationCancelled("operation cancelled") from None
                 # We reached the true deadline.
-                raise socket.timeout("timed out") from None
-            except socket.timeout:
+                raise TimeoutError("timed out") from None
+            except TimeoutError:
                 if conn.cancel_context.cancelled:
                     raise _OperationCancelled("operation cancelled") from None
-                if (
-                    _PYPY
-                    or _WINDOWS
-                    or (
-                        not conn.is_sdam
-                        and deadline is not None
-                        and deadline - time.monotonic() < 0
-                    )
+                if _WINDOWS or (
+                    not conn.is_sdam and deadline is not None and deadline - time.monotonic() < 0
                 ):
                     # We reached the true deadline.
                     raise
@@ -442,7 +413,7 @@ class AsyncNetworkingInterface(NetworkingInterfaceBase):
 
 
 class NetworkingInterface(NetworkingInterfaceBase):
-    def __init__(self, conn: Union[socket.socket, _sslConn]):
+    def __init__(self, conn: socket.socket | _sslConn):
         super().__init__(conn)
 
     def gettimeout(self) -> float | None:
@@ -458,11 +429,11 @@ class NetworkingInterface(NetworkingInterfaceBase):
         return self.conn.is_closing()
 
     @property
-    def get_conn(self) -> Union[socket.socket, _sslConn]:
+    def get_conn(self) -> socket.socket | _sslConn:
         return self.conn
 
     @property
-    def sock(self) -> Union[socket.socket, _sslConn]:
+    def sock(self) -> socket.socket | _sslConn:
         return self.conn
 
     def fileno(self) -> int:
@@ -473,7 +444,7 @@ class NetworkingInterface(NetworkingInterfaceBase):
 
 
 class PyMongoProtocol(BufferedProtocol):
-    def __init__(self, timeout: Optional[float] = None):
+    def __init__(self, timeout: float | None = None):
         self.transport: Transport = None  # type: ignore[assignment]
         # Each message is reader in 2-3 parts: header, compression header, and message body
         # The message buffer is allocated after the header is read.
@@ -481,7 +452,7 @@ class PyMongoProtocol(BufferedProtocol):
         self._header_index = 0
         self._compression_header = memoryview(bytearray(9))
         self._compression_index = 0
-        self._message: Optional[memoryview] = None
+        self._message: memoryview | None = None
         self._message_index = 0
         # State. TODO: replace booleans with an enum?
         self._expecting_header = True
@@ -489,12 +460,12 @@ class PyMongoProtocol(BufferedProtocol):
         self._message_size = 0
         self._op_code = 0
         self._connection_lost = False
-        self._read_waiter: Optional[Future[Any]] = None
+        self._read_waiter: Future[Any] | None = None
         self._timeout = timeout
         self._is_compressed = False
-        self._compressor_id: Optional[int] = None
+        self._compressor_id: int | None = None
         self._max_message_size = MAX_MESSAGE_SIZE
-        self._response_to: Optional[int] = None
+        self._response_to: int | None = None
         self._closed = asyncio.get_running_loop().create_future()
         self._pending_messages: collections.deque[Future[Any]] = collections.deque()
         self._done_messages: collections.deque[Future[Any]] = collections.deque()
@@ -508,8 +479,10 @@ class PyMongoProtocol(BufferedProtocol):
         return self._timeout
 
     def connection_made(self, transport: BaseTransport) -> None:
-        """Called exactly once when a connection is made.
-        The transport argument is the transport representing the write side of the connection.
+        """Handle a new connection.
+
+        Called exactly once when a connection is made. The transport argument is
+        the transport representing the write side of the connection.
         """
         self.transport = transport  # type: ignore[assignment]
         self.transport.set_write_buffer_limits(MAX_MESSAGE_SIZE, MAX_MESSAGE_SIZE)
@@ -521,7 +494,7 @@ class PyMongoProtocol(BufferedProtocol):
         self.transport.write(message)
         self.transport.resume_reading()
 
-    async def read(self, request_id: Optional[int], max_message_size: int) -> tuple[bytes, int]:
+    async def read(self, request_id: int | None, max_message_size: int) -> tuple[bytes, int]:
         """Read a single MongoDB Wire Protocol message from this connection."""
         if self.transport:
             try:
@@ -556,10 +529,11 @@ class PyMongoProtocol(BufferedProtocol):
         raise OSError("connection closed")
 
     def get_buffer(self, sizehint: int) -> memoryview:
-        """Called to allocate a new receive buffer.
-        The asyncio loop calls this method expecting to receive a non-empty buffer to fill with data.
-        If any data does not fit into the returned buffer, this method will be called again until
-        either no data remains or an empty buffer is returned.
+        """Allocate a new receive buffer.
+
+        The asyncio loop calls this method expecting to receive a non-empty buffer to fill with
+        data. If any data does not fit into the returned buffer, this method will be called again
+        until either no data remains or an empty buffer is returned.
         """
         # Due to a bug, Python <=3.11 will call get_buffer() even after we raise
         # ProtocolError in buffer_updated() and call connection_lost(). We allocate
@@ -577,7 +551,7 @@ class PyMongoProtocol(BufferedProtocol):
         return self._message[self._message_index :]  # type: ignore[index]
 
     def buffer_updated(self, nbytes: int) -> None:
-        """Called when the buffer was updated with the received data"""
+        """Handle received data once the buffer has been updated."""
         # Wrote 0 bytes into a non-empty buffer, signal connection closed
         if nbytes == 0:
             self.close(OSError("connection closed"))
@@ -612,8 +586,8 @@ class PyMongoProtocol(BufferedProtocol):
                 if uncompressed_size <= 0 or uncompressed_size + 16 > self._max_message_size:
                     self.close(
                         ProtocolError(
-                            f"Uncompressed message size ({uncompressed_size!r}) is invalid or larger "
-                            f"than server max message size "
+                            f"Uncompressed message size ({uncompressed_size!r}) is invalid or "
+                            f"larger than server max message size "
                             f"({self._max_message_size!r})"
                         )
                     )
@@ -655,7 +629,8 @@ class PyMongoProtocol(BufferedProtocol):
         if op_code == 2012:  # OP_COMPRESSED
             if length <= 25:
                 raise ProtocolError(
-                    f"Message length ({length!r}) not longer than standard OP_COMPRESSED message header size (25)"
+                    f"Message length ({length!r}) not longer than standard "
+                    f"OP_COMPRESSED message header size (25)"
                 )
             expecting_compression = True
             length -= 9
@@ -678,7 +653,7 @@ class PyMongoProtocol(BufferedProtocol):
         )
         return op_code, uncompressed_size, compressor_id
 
-    def _resolve_pending_messages(self, exc: Optional[Exception] = None) -> None:
+    def _resolve_pending_messages(self, exc: Exception | None = None) -> None:
         pending = list(self._pending_messages)
         for msg in pending:
             if not msg.done():
@@ -688,12 +663,12 @@ class PyMongoProtocol(BufferedProtocol):
                     msg.set_exception(exc)
             self._done_messages.append(msg)
 
-    def close(self, exc: Optional[Exception] = None) -> None:
+    def close(self, exc: Exception | None = None) -> None:
         self.transport.abort()
         self._resolve_pending_messages(exc)
         self._connection_lost = True
 
-    def connection_lost(self, exc: Optional[Exception] = None) -> None:
+    def connection_lost(self, exc: Exception | None = None) -> None:
         self._resolve_pending_messages(exc)
         if not self._closed.done():
             self._closed.set_result(None)
@@ -705,34 +680,33 @@ class PyMongoProtocol(BufferedProtocol):
 async def async_sendall(conn: PyMongoProtocol, buf: bytes) -> None:
     try:
         await asyncio.wait_for(conn.write(buf), timeout=conn.gettimeout)
-    except asyncio.TimeoutError as exc:
-        # Convert the asyncio.wait_for timeout error to socket.timeout which pool.py understands.
-        raise socket.timeout("timed out") from exc
+    except TimeoutError as exc:
+        # asyncio.wait_for raises TimeoutError without a message.
+        raise TimeoutError("timed out") from exc
 
 
 async def async_receive_message(
     conn: AsyncConnection,
-    request_id: Optional[int],
+    request_id: int | None,
     max_message_size: int = MAX_MESSAGE_SIZE,
 ) -> _OpMsg:
     """Receive a raw BSON message or raise socket.error."""
-    timeout: Optional[Union[float, int]]
+    timeout: float | int | None
     timeout = conn.conn.gettimeout
     if _csot.get_timeout():
         deadline = _csot.get_deadline()
+    elif timeout:
+        deadline = time.monotonic() + timeout
     else:
-        if timeout:
-            deadline = time.monotonic() + timeout
-        else:
-            deadline = None
+        deadline = None
     if deadline:
         # When the timeout has expired perform one final check to
         # see if the socket is readable. This helps avoid spurious
         # timeouts on AWS Lambda and other FaaS environments.
         timeout = max(deadline - time.monotonic(), 0)
 
-    cancellation_task = create_task(_poll_cancellation(conn))
-    read_task = create_task(conn.conn.get_conn.read(request_id, max_message_size))
+    cancellation_task = asyncio.create_task(_poll_cancellation(conn))
+    read_task = asyncio.create_task(conn.conn.get_conn.read(request_id, max_message_size))
     tasks = [read_task, cancellation_task]
     try:
         done, pending = await asyncio.wait(
@@ -743,7 +717,7 @@ async def async_receive_message(
         if pending:
             await asyncio.wait(pending)
         if len(done) == 0:
-            raise socket.timeout("timed out")
+            raise TimeoutError("timed out")
         if read_task in done:
             data, op_code = read_task.result()
             try:
@@ -762,7 +736,7 @@ async def async_receive_message(
 
 
 def receive_message(
-    conn: Connection, request_id: Optional[int], max_message_size: int = MAX_MESSAGE_SIZE
+    conn: Connection, request_id: int | None, max_message_size: int = MAX_MESSAGE_SIZE
 ) -> _OpMsg:
     """Receive a raw BSON message or raise socket.error."""
     if _csot.get_timeout():
@@ -792,7 +766,8 @@ def receive_message(
     if op_code == 2012:
         if length <= 25:
             raise ProtocolError(
-                f"Message length ({length!r}) not longer than standard OP_COMPRESSED message header size (25)"
+                f"Message length ({length!r}) not longer than standard "
+                f"OP_COMPRESSED message header size (25)"
             )
         op_code, uncompressed_size, compressor_id = _UNPACK_COMPRESSION_HEADER(
             receive_data(conn, 9, deadline)

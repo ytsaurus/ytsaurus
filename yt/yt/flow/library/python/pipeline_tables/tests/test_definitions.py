@@ -89,9 +89,9 @@ def test_failed_messages_schema_and_preset():
     schema = PIPELINE_TABLES["failed_messages"]["schema"]
     assert [column["name"] for column in schema if "sort_order" in column] == [
         "computation_id",
+        "message_id",
         "stream_id",
         "key",
-        "message_id",
     ]
     assert all(column["sort_order"] == "ascending" for column in schema[:4])
     column_types = {column["name"]: column["type"] for column in schema}
@@ -107,3 +107,25 @@ def test_failed_messages_schema_and_preset():
     attributes = preset["clusters"]["_all_data_clusters"]["attributes"]
     assert attributes["dynamic"]
     assert "max_data_ttl" not in attributes.get("mount_config", {})
+
+
+def test_repaired_messages_use_the_same_identity_and_stream_spec_reference():
+    failed = PIPELINE_TABLES["failed_messages"]["schema"]
+    repaired = PIPELINE_TABLES["repaired_messages"]["schema"]
+    assert [column["name"] for column in repaired if "sort_order" in column] == [
+        "computation_id",
+        "key",
+        "stream_id",
+        "message_id",
+    ]
+    assert {column["name"]: column for column in repaired[:4]} == {column["name"]: column for column in failed[:4]}
+    assert {column["name"] for column in repaired} == {
+        "computation_id",
+        "stream_id",
+        "key",
+        "message_id",
+        "payload",
+        "stream_spec_id",
+        "event_timestamp",
+    }
+    assert PIPELINE_TABLES_PRESET["repaired_messages"]["$merge_presets"] == ["builtin:pipeline_sorted_table_preset"]

@@ -87,6 +87,29 @@ void ValidateDynamicTableTimestamp(
 
 ////////////////////////////////////////////////////////////////////////////////
 
+struct TInputTableAttributes
+{
+    int ChunkCount = 0;
+    bool Dynamic = false;
+    TTableSchemaPtr Schema;
+};
+
+//! Fetches table attributes for an object resolved by GetUserObjectBasicAttributes.
+TInputTableAttributes FetchInputTableAttributes(
+    const NApi::NNative::IClientPtr& client,
+    const NChunkClient::TUserObject& userObject,
+    const NLogging::TLogger& logger);
+
+std::vector<NChunkClient::NProto::TChunkSpec> FetchInputTableChunkSpecs(
+    const NApi::NNative::IClientPtr& client,
+    const NNodeTrackerClient::TNodeDirectoryPtr& nodeDirectory,
+    const NChunkClient::TUserObject& userObject,
+    const TInputTableAttributes& tableAttributes,
+    const std::vector<NChunkClient::TReadRange>& ranges,
+    const NChunkClient::TFetchChunkSpecConfigPtr& config,
+    const std::vector<i32>& extensionTags,
+    const NLogging::TLogger& logger);
+
 struct TInputTableInfo
 {
     std::vector<NChunkClient::TInputChunkPtr> Chunks;

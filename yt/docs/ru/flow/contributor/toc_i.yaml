@@ -5,6 +5,8 @@ items:
     href: style-guide.md
   - name: Внутренняя аутентификация
     href: internal-authentication.md
+  - name: Flow Agent
+    href: flow-agent.md
   - name: Фреймворк для тестирования пайплайнов
     href: testing-framework.md
   - name: Генератор документации по YSON-структурам

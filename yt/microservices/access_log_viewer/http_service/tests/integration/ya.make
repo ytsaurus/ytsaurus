@@ -11,11 +11,13 @@ SRCDIR(yt/chyt/tests/server)
 
 PY_SRCS(
     base.py
+    helpers.py
 )
 
 NO_CHECK_IMPORTS(base)
 
 TEST_SRCS(
+    test_access_log_export.py
     test_access_log_viewer.py
 )
 
@@ -32,6 +34,7 @@ ENDIF()
 
 PEERDIR(
     library/python/port_manager
+    yt/microservices/bulk_acl_checker/testlib
     yt/python/yt/clickhouse
     yt/python/yt/wrapper/testlib
 )
@@ -40,6 +43,8 @@ DEPENDS(
     yt/chyt/server/bin
     yt/chyt/trampoline
     yt/microservices/access_log_viewer/http_service
+    yt/microservices/bulk_acl_checker/http_service_go
+    yt/microservices/bulk_acl_checker_roren
     yt/yt/server/log_tailer/bin
 )
 
@@ -48,5 +53,7 @@ IF (SANITIZER_TYPE == "thread")
         contrib/libs/llvm20/tools/llvm-symbolizer
     )
 ENDIF()
+
+TIMEOUT(1800)
 
 END()

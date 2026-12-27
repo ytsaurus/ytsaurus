@@ -5,7 +5,6 @@
 
 #include <yt/yt/flow/library/cpp/common/message.h>
 #include <yt/yt/flow/library/cpp/common/output_collector.h>
-#include <yt/yt/flow/library/cpp/common/payload.h>
 
 #include <library/cpp/yt/string/string.h>
 
@@ -71,9 +70,7 @@ void TReferenceLoader::ProcessMessage(
     auto normalizedName = AsciiStringToLower(StripString(TStringBuf(reference->Name)));
 
     auto state = ReferenceStateClient_.GetState(message->Key);
-    TPayloadBuilder builder(state->Schema);
-    builder.Set(normalizedName, "normalized_name");
-    state->Payload = builder.Finish();
+    state->SetColumnValue("normalized_name", normalizedName);
 }
 
 ////////////////////////////////////////////////////////////////////////////////

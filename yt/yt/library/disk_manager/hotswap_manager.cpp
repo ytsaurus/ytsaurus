@@ -14,8 +14,6 @@
 
 #include <library/cpp/yt/system/atomic_object.h>
 
-#include <algorithm>
-
 namespace NYT::NDiskManager {
 
 using namespace NConcurrency;
@@ -47,7 +45,8 @@ public:
         , DiskManagerProxy_(CreateDiskManagerProxy(config->DiskManagerProxy))
         , DiskInfoProvider_(CreateDiskInfoProvider(
             DiskManagerProxy_,
-            config->DiskInfoProvider))
+            config->DiskInfoProvider,
+            config->DiskScope))
         , DiskScope_(config->DiskScope)
     {
         CheckerExecutor_->Start();
@@ -115,16 +114,6 @@ private:
 
         const bool hasDiskScope = static_cast<bool>(DiskScope_);
 
-        auto isDiskInScope = [&] (const TDiskInfo& diskInfo) {
-            if (!hasDiskScope) {
-                return true;
-            }
-
-            return std::ranges::any_of(diskInfo.PartitionFsLabels, [&] (const auto& fsLabel) {
-                return DiskScope_->FsLabels.contains(fsLabel);
-            });
-        };
-
         THashSet<std::string> diskIds;
         THashSet<std::string> aliveDiskIds;
 
@@ -135,7 +124,7 @@ private:
             }
 
             diskIds.insert(diskInfo.DiskId);
-            if (isDiskInScope(diskInfo)) {
+            if (DiskInfoProvider_->IsDiskInScope(diskInfo)) {
                 aliveDiskIds.insert(diskInfo.DiskId);
             }
         }

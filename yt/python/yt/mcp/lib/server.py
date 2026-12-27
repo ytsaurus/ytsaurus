@@ -5,6 +5,7 @@ from yt.mcp.lib.tools.admin import GetProxy
 from yt.mcp.lib.tools.account import CheckPermissions, AccountProperty
 from yt.mcp.lib.tools.common_client import CommonCypress
 from yt.mcp.lib.tools.table import ReadStaticTable
+from yt.mcp.lib.tools.flow import get_flow_tools
 from yt.mcp.lib.tools.cypress import CreateNode, CopyNode, MoveNode, RemoveNode, SetAttribute
 from yt.mcp.lib.tool_runner_mcp import YTToolRunnerMCP
 from yt.mcp.lib.tools.query_tracker import (
@@ -30,6 +31,7 @@ def get_tools_groups():
             RemoveNode(),
             SetAttribute(),
         ],
+        "flow": get_flow_tools(),
         "query_tracker": [
             StartQuery(),
             GetQuery(),

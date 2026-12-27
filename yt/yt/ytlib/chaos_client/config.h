@@ -146,4 +146,35 @@ DEFINE_REFCOUNTED_TYPE(TChaosReplicationCardUpdatesBatcherDynamicConfig)
 
 ////////////////////////////////////////////////////////////////////////////////
 
+struct TChaosLeasePingsBatcherConfig
+    : public NYTree::TYsonStruct
+{
+    TDuration FlushPeriod;
+
+    TChaosLeasePingsBatcherConfigPtr ApplyDynamic(
+        const TChaosLeasePingsBatcherDynamicConfigPtr& dynamicConfig) const;
+
+    REGISTER_YSON_STRUCT(TChaosLeasePingsBatcherConfig);
+
+    static void Register(TRegistrar registrar);
+};
+
+DEFINE_REFCOUNTED_TYPE(TChaosLeasePingsBatcherConfig)
+
+////////////////////////////////////////////////////////////////////////////////
+
+struct TChaosLeasePingsBatcherDynamicConfig
+    : public NYTree::TYsonStruct
+{
+    std::optional<TDuration> FlushPeriod;
+
+    REGISTER_YSON_STRUCT(TChaosLeasePingsBatcherDynamicConfig);
+
+    static void Register(TRegistrar registrar);
+};
+
+DEFINE_REFCOUNTED_TYPE(TChaosLeasePingsBatcherDynamicConfig)
+
+////////////////////////////////////////////////////////////////////////////////
+
 } // namespace NYT::NChaosClient

@@ -125,8 +125,6 @@ private:
     // Job proxy cumulative memory usage in bytes * seconds.
     std::atomic<i64> CumulativeMemoryUsageMBSec_ = 0;
     TInstant LastMemoryMeasureTime_;
-    // If this limit for job proxy memory overcommit is exceeded, the job proxy is terminated.
-    std::optional<i64> JobProxyMemoryOvercommitLimit_;
 
     std::atomic<i64> UserJobCurrentMemoryUsage_ = 0;
 
@@ -171,6 +169,7 @@ private:
     NConcurrency::TPeriodicExecutorPtr HeartbeatExecutor_;
     TFuture<void> LastHeartbeatFuture_ = OKFuture;
     NConcurrency::TPeriodicExecutorPtr MemoryWatchdogExecutor_;
+    TFuture<void> LastResourceUpdateFuture_ = OKFuture;
 
     TAtomicObject<TFuture<void>> AbortFuture_;
 
@@ -249,7 +248,7 @@ private:
 
     IJobPtr CreateBuiltinJob();
 
-    void UpdateResourceUsage();
+    TFuture<void> UpdateResourceUsage();
 
     void OnSpawned();
     void OnArtifactsPrepared();

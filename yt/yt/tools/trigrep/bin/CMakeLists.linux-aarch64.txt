@@ -31,9 +31,10 @@ target_link_libraries(trigrep PUBLIC
   linux-headers-generic::linux-headers-generic
   contrib-libs-cxxsupp
   yutil
-  build-cow-on
+  build-cow-off
   yt-yt-core
   yt-library-program
+  yt-library-log_parser
   tools-trigrep-lib
   library-cpp-getopt
 )

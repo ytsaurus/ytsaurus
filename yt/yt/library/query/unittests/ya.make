@@ -16,6 +16,7 @@ SRCS(
     GLOBAL ql_light_range_inference_ut.cpp
     GLOBAL ql_range_inference_ut.cpp
     GLOBAL ql_range_coordination_ut.cpp
+    GLOBAL ql_union_scan_ut.cpp
     GLOBAL query_evaluator_ut.cpp
 )
 

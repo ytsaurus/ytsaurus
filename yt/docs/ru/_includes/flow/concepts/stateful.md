@@ -24,7 +24,7 @@ Stateful обработка — это обработка событий, вкл
 
 ### External State {#external-state}
 
-Стейт в пользовательской динамической таблице. Таблицы создаются и управляются пользователем{% if audience == "internal" %} (например, через [YtSync]({{yt-sync-docs}}/)){% endif %}. Доступ read-write — тем же клиентом, что и для внутреннего стейта, но бэкендом выступает **state manager** (`TSimpleExternalStateManager`{% if audience == "internal" %}, `NBigRTExtensions::TProfileManager`{% endif %}). Объявляется в спеке компьютейшена в top-level секции `external_state_managers`, реализация резолвится по `external_state_manager_class_name`. Поддерживает кэширование.
+Стейт в пользовательской динамической таблице. Таблицы создаются и управляются пользователем{% if audience == "internal" %} (например, через [YtSync](../../../pando/index.md)){% endif %}. Доступ read-write — тем же клиентом, что и для внутреннего стейта, но бэкендом выступает **state manager** (`TSimpleExternalStateManager`{% if audience == "internal" %}, `NBigRTExtensions::TProfileManager`{% endif %}). Объявляется в спеке компьютейшена в top-level секции `external_state_managers`, реализация резолвится по `external_state_manager_class_name`. Поддерживает кэширование.
 
 ### External State Joiner {#external-state-joiner}
 

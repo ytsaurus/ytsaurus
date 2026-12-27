@@ -59,6 +59,8 @@ struct TReplicaData
     // NB: RTT treats replicas with different ContentType independently.
     // Queue replicas are used in chaos. Sync queue replica count cannot be set to zero.
     NTabletClient::ETableReplicaContentType ContentType;
+    // For diagnostics only; absent initiator information is treated as tracker-originated.
+    bool ModeChangeInitiatedByTracker = true;
 };
 
 void ToProto(
@@ -158,6 +160,7 @@ struct IReplicatedTableTracker
     // For unittesting.
     virtual int GetIterationCount() const = 0;
 
+    // Contains RTT runtime data as well as table, replica and collocation alerts.
     virtual NYTree::IYPathServicePtr GetOrchidService() const = 0;
 };
 

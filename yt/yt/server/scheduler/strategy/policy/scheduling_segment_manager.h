@@ -46,9 +46,12 @@ struct TSetNodeSchedulingSegmentOptions
     std::string NodeAddress;
     ESchedulingSegment OldSegment = ESchedulingSegment::Default;
     ESchedulingSegment NewSegment = ESchedulingSegment::Default;
+    TGuid NodeRegistrationId;
 };
 
 using TSetNodeSchedulingSegmentOptionsList = std::vector<TSetNodeSchedulingSegmentOptions>;
+
+bool TryApplyNodeSchedulingSegmentChange(TNodeState* node, const TSetNodeSchedulingSegmentOptions& options);
 
 ////////////////////////////////////////////////////////////////////////////////
 
@@ -103,7 +106,8 @@ public:
 
     TError InitOrUpdateOperationSchedulingSegment(
         TOperationId operationId,
-        const TOperationStatePtr& operationState) const;
+        const TOperationStatePtr& operationState,
+        int fullHostAllocationGpuDemand) const;
 
     void UpdateConfig(TStrategySchedulingSegmentsConfigPtr config);
 

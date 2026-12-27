@@ -37,6 +37,7 @@ func TestRetriableErrorTree(t *testing.T) {
 		retries bool
 	}{
 		{yterrors.CodeTimeout, true},
+		{yterrors.CodeMemoryPressure, true},
 		{yterrors.CodeAuthorizationError, false},
 	} {
 		cause := yterrors.Err(tc.code)

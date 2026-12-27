@@ -276,6 +276,7 @@ TNodeId CopyNode(
     const NRecords::TNodeIdToPath& sourceNode,
     TAbsolutePathBuf destinationNodePath,
     TNodeId destinationParentId,
+    int childCount,
     TTransactionId cypressTransactionId,
     const TCopyOptions& options,
     const IAttributeDictionary* inheritedAttributes,
@@ -310,6 +311,10 @@ TNodeId CopyNode(
     ToProto(reqCloneNode.mutable_options(), options);
     ToProto(reqCloneNode.mutable_dst_parent_id(), destinationParentId);
     ToProto(reqCloneNode.mutable_transaction_id(), cypressTransactionId);
+
+    if (sourceNodeType == EObjectType::SequoiaMapNode) {
+        reqCloneNode.set_child_count(childCount);
+    }
 
     if (inheritedAttributes) {
         ToProto(reqCloneNode.mutable_inherited_attributes(), *inheritedAttributes);
@@ -428,6 +433,11 @@ void AttachChild(
     const TProgenitorTransactionCache& progenitorTransactionCache,
     const ISequoiaTransactionPtr& sequoiaTransaction)
 {
+    // All child modifications have to be serialized via locking of the row (parent_id, null_tx_id, child_key).
+    sequoiaTransaction->LockRow(NRecords::TChildNodeKey{
+        .ParentId = parentId.ObjectId,
+        .ChildKey = childKey,
+    }, ELockType::Exclusive);
     sequoiaTransaction->WriteRow(NRecords::TChildNode{
         .Key = {
             .ParentId = parentId.ObjectId,
@@ -470,6 +480,12 @@ void DetachChild(
     const TProgenitorTransactionCache& progenitorTransactionCache,
     const ISequoiaTransactionPtr& transaction)
 {
+    // All child modifications have to be serialized via locking of the row (parent_id, null_tx_id, child_key).
+    transaction->LockRow(NRecords::TChildNodeKey{
+        .ParentId = parentId.ObjectId,
+        .ChildKey = childKey,
+    }, ELockType::Exclusive);
+
     auto progenitorTransactionId = GetOrCrash(
         progenitorTransactionCache.Child,
         std::pair(parentId.ObjectId, childKey));

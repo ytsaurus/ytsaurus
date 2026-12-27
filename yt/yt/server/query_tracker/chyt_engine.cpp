@@ -224,6 +224,9 @@ private:
         }
 
         Instances_ = FilterInstancesByIncarnation(Discovery_->List());
+        if (Instances_.empty()) {
+            THROW_ERROR_EXCEPTION("No instances found for clique %Qv", Clique_);
+        }
     }
 
     IDiscoveryPtr CreateDiscovery()
@@ -429,18 +432,20 @@ private:
             return;
         }
 
-        std::vector<TErrorOr<TWireRowset>> wireRowsetOrErrors;
-        wireRowsetOrErrors.reserve(rsp->Attachments().size());
+        std::vector<TQueryResultData> results;
+        results.reserve(rsp->Attachments().size());
         for (int index = 0; index < std::ssize(rsp->Attachments()); ++index) {
             const auto& ref = rsp->Attachments()[index];
             if (!ref.Empty()) {
-                wireRowsetOrErrors.emplace_back(TWireRowset{
-                    .Rowset = ref,
-                    .IsTruncated = index < rsp->is_truncated_size() && rsp->is_truncated(index),
+                results.push_back({
+                    .WireRowset = TWireRowset{
+                        .Rowset = ref,
+                        .IsTruncated = index < rsp->is_truncated_size() && rsp->is_truncated(index),
+                    },
                 });
             }
         }
-        OnQueryCompletedWire(wireRowsetOrErrors);
+        OnQueryCompletedWire(results);
     }
 };
 

@@ -21,6 +21,7 @@ struct TPushBasedShuffleParameters
     TOperationId OperationId;
     int PartitionCount = 0;
     NObjectClient::TTransactionId TransactionId;
+    TNonEmpty<NObjectClient::TCellTagList> CellTags;
 
     NScheduler::TSortOperationSpecBasePtr Spec;
     TPushBasedShuffleOptionsPtr PushBasedShuffleOptions;

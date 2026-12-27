@@ -62,8 +62,22 @@
         "resources" = {
             "CompanionManager" = {
                 "resource_class_name" = "NYT::NFlow::NCompanion::TCompanionManager";
-                "parameters" = {};
+                "parameters" = {
+                    "transport" = "yt_rpc";
+                };
                 "dependencies" = {};
+            };
+            "greeting_value" = {
+                "resource_class_name" = "NYT::NFlow::NCompanion::TCompanionResource";
+                "parameters" = {
+                    "companion_resource_class" = "NYT::NFlow::NCompanionTest::TGreetingValueResource";
+                };
+                "dependencies" = {
+                    "CompanionManager" = {
+                        "worker" = %true;
+                        "controller" = %false;
+                    };
+                };
             };
             "greeting_dependency" = {
                 "resource_class_name" = "NYT::NFlow::NCompanion::TCompanionResource";
@@ -72,6 +86,11 @@
                 };
                 "dependencies" = {
                     "CompanionManager" = {
+                        "worker" = %true;
+                        "controller" = %false;
+                    };
+                    "greeting_value" = {
+                        "alias" = "source";
                         "worker" = %true;
                         "controller" = %false;
                     };
@@ -103,7 +122,7 @@
             "mapper" = {};
         };
         "resources" = {
-            "greeting_dependency" = {
+            "greeting_value" = {
                 "parameters" = {
                     "value" = "dependency-v1";
                 };

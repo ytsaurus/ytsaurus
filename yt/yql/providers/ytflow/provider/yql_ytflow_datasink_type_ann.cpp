@@ -13,20 +13,19 @@
 #include <yt/yql/providers/ytflow/expr_nodes/yql_ytflow_expr_nodes.h>
 #include <yt/yql/providers/ytflow/integration/interface/yql_ytflow_integration.h>
 
+#include <util/generic/hash.h>
 #include <util/generic/hash_set.h>
 #include <util/generic/string.h>
 #include <util/generic/vector.h>
 #include <util/string/cast.h>
 #include <util/string/join.h>
 
+#include <functional>
+
 
 namespace NYql {
 
 using namespace NNodes;
-
-const THashSet<TStringBuf> SPECIAL_GROUPBY_COLUMNS {
-    YTFLOW_INPUT_MESSAGE_ID_FIELD
-};
 
 
 class TYtflowDataSinkTypeAnnotationTransformer: public TVisitorTransformerBase {
@@ -41,6 +40,8 @@ public:
         ADD_HANDLER(TYtflowWriteWrap, HandleWriteWrap);
         ADD_HANDLER(TYtflowPublish, HandlePublish);
         ADD_HANDLER(TYtflowPersistentSink, HandlePersistentSink);
+        ADD_HANDLER(TYtflowResultSink, HandleResultSink);
+        ADD_HANDLER(TYtflowResultRun, HandleResultRun);
         ADD_HANDLER(TYtflowOutput, HandleOutput);
         ADD_HANDLER(TYtflowSourceMap, HandleSourceMapBase);
         ADD_HANDLER(TYtflowTransformSourceMap, HandleSourceMapBase);
@@ -56,6 +57,70 @@ public:
     }
 
 private:
+    bool EnsureNoInputLimit(const TExprNode& input, TExprContext& ctx) {
+        THashMap<const TExprNode*, bool> containsFlowInputByNode;
+        const TExprNode* limit = nullptr;
+
+        std::function<bool(const TExprNode&)> visit = [&](const TExprNode& node) {
+            if (const auto it = containsFlowInputByNode.find(&node); it != containsFlowInputByNode.end()) {
+                return it->second;
+            }
+
+            if (node.IsLambda()) {
+                return false;
+            }
+
+            if (node.Type() == TExprNode::World) {
+                return false;
+            }
+
+            if (TYtflowOpBase::Match(&node)) {
+                return false;
+            }
+
+            if (const auto type = node.GetTypeAnn(); type && type->GetKind() == ETypeAnnotationKind::World) {
+                return false;
+            }
+
+            if (const auto output = TMaybeNode<TYtflowOutput>(&node)) {
+                if (HasSetting(output.Cast().Settings().Ref(), TAKE_SETTING)) {
+                    limit = &node;
+                }
+
+                return true;
+            }
+
+            if (TYtflowReadWrap::Match(&node) || TYtflowPersistentSource::Match(&node)) {
+                return true;
+            }
+
+            bool containsFlowInput = false;
+            if (const auto take = TMaybeNode<TCoTake>(&node)) {
+                containsFlowInput = visit(take.Cast().Input().Ref());
+                if (containsFlowInput) {
+                    limit = &node;
+                }
+            } else {
+                for (const auto& child : node.Children()) {
+                    containsFlowInput |= visit(*child);
+                }
+            }
+
+            containsFlowInputByNode.emplace(&node, containsFlowInput);
+            return containsFlowInput;
+        };
+
+        visit(input);
+        if (limit) {
+            ctx.AddError(TIssue(ctx.GetPosition(limit->Pos()),
+                "LIMIT is supported only for query results in ytflow engine"));
+
+            return false;
+        }
+
+        return true;
+    }
+
     TStatus HandleWriteWrap(const TExprNode::TPtr& input, TExprContext& ctx) {
         if (!EnsureMinMaxArgsCount(*input, 1, 2, ctx)) {
             return TStatus::Error;
@@ -108,6 +173,10 @@ private:
 
         auto sink = TYtflowPersistentSink(input);
         auto output = sink.Output();
+        if (!EnsureNoInputLimit(output.Ref(), ctx)) {
+            return TStatus::Error;
+        }
+
         if (!EnsureListType(output.Ref(), ctx)) {
             return TStatus::Error;
         }
@@ -140,8 +209,117 @@ private:
         return TStatus::Ok;
     }
 
+    TStatus HandleResultSink(const TExprNode::TPtr& input, TExprContext& ctx) {
+        if (!EnsureArgsCount(*input, 3, ctx)) {
+            return TStatus::Error;
+        }
+
+        if (!EnsureAtom(*input->Child(TYtflowResultSink::idx_OutputName), ctx)) {
+            return TStatus::Error;
+        }
+
+        if (!EnsureWorldType(*input->Child(TYtflowResultSink::idx_World), ctx)) {
+            return TStatus::Error;
+        }
+
+        if (!EnsureSpecificCallable(*input->Child(TYtflowResultSink::idx_Output),
+            {TYtflowOutput::CallableName()}, ctx))
+        {
+            return TStatus::Error;
+        }
+
+        if (!EnsureListType(*input->Child(TYtflowResultSink::idx_Output), ctx)) {
+            return TStatus::Error;
+        }
+
+        input->SetTypeAnn(ctx.MakeType<TTupleExprType>(TTypeAnnotationNode::TListType{
+            input->Head().GetTypeAnn(),
+            input->Child(TYtflowResultSink::idx_Output)->GetTypeAnn()
+        }));
+        return TStatus::Ok;
+    }
+
+    TStatus HandleResultRun(const TExprNode::TPtr& input, TExprContext& ctx) {
+        if (!EnsureArgsCount(*input, 3, ctx)) {
+            return TStatus::Error;
+        }
+
+        if (!EnsureWorldType(*input->Child(TYtflowResultRun::idx_World), ctx)) {
+            return TStatus::Error;
+        }
+
+        if (!EnsureValidSettings(*input->Child(TYtflowResultRun::idx_Settings), {}, {}, ctx)) {
+            return TStatus::Error;
+        }
+
+        auto& resultSinks = *input->Child(TYtflowResultRun::idx_ResultSinks);
+        if (!EnsureTuple(resultSinks, ctx)) {
+            return TStatus::Error;
+        }
+
+        THashSet<TString> names;
+        for (const auto& node : resultSinks.Children()) {
+            if (!EnsureSpecificCallable(*node, {TCoRight::CallableName()}, ctx)) {
+                return TStatus::Error;
+            }
+
+            const auto right = TCoRight(node);
+            if (!EnsureSpecificCallable(right.Input().Ref(), {TYtflowResultSink::CallableName()}, ctx)) {
+                return TStatus::Error;
+            }
+
+            const auto resultSink = right.Input().Cast<TYtflowResultSink>();
+            if (!names.insert(TString(resultSink.OutputName().Value())).second) {
+                ctx.AddError(TIssue(ctx.GetPosition(node->Pos()),
+                    TStringBuilder() << "Duplicate result output name: " << resultSink.OutputName().Value()));
+                return TStatus::Error;
+            }
+        }
+
+        input->SetTypeAnn(input->Head().GetTypeAnn());
+        return TStatus::Ok;
+    }
+
     TStatus HandleOutput(const TExprNode::TPtr& input, TExprContext& ctx) {
-        if (!EnsureArgsCount(*input, 2, ctx)) {
+        if (!EnsureArgsCount(*input, 3, ctx)) {
+            return TStatus::Error;
+        }
+
+        THashSet<TStringBuf> seenSettings;
+        const auto validateSetting = [&seenSettings](TStringBuf name, TExprNode& setting, TExprContext& ctx) {
+            if (!seenSettings.insert(name).second) {
+                ctx.AddError(TIssue(
+                    ctx.GetPosition(setting.Pos()),
+                    TStringBuilder() << "Duplicate YtflowOutput setting: " << name));
+
+                return false;
+            }
+
+            if (!EnsureTupleSize(setting, 2, ctx)) {
+                return false;
+            }
+
+            if (!EnsureAtom(*setting.Child(1), ctx)) {
+                return false;
+            }
+
+            ui64 count;
+            if (!TryFromString(setting.Child(1)->Content(), count)) {
+                ctx.AddError(TIssue(
+                    ctx.GetPosition(setting.Pos()),
+                    TStringBuilder() << "YtflowOutput " << name << " must be a Uint64 atom"));
+                return false;
+            }
+
+            return true;
+        };
+
+        if (!EnsureValidSettings(
+            *input->Child(TYtflowOutput::idx_Settings),
+            {TAKE_SETTING},
+            validateSetting,
+            ctx
+        )) {
             return TStatus::Error;
         }
 
@@ -228,6 +406,11 @@ private:
         bool hasSourceIssues = false;
 
         for (const auto& child: sourcesNode->Children()) {
+            if (!EnsureNoInputLimit(*child, ctx)) {
+                hasSourceIssues = true;
+                continue;
+            }
+
             if (!EnsureListOfStructs(child->Pos(), *child->GetTypeAnn(), ctx)) {
                 hasSourceIssues = true;
                 continue;
@@ -285,13 +468,21 @@ private:
             TYtflowTransformMap::Match(input.Get()) || TYtflowSwiftMap::Match(input.Get());
 
         THashSet<TStringBuf> supportedSettings = {
-            INJECT_INPUT_MESSAGE_ID_SETTING,
             HAS_PERSISTENT_SINK_SETTING,
             // For testing purposes only
             SYNTHETIC_SETTING,
         };
+
         if (supportsExtendSetting) {
             supportedSettings.insert(EXTEND_SETTING);
+        }
+
+        if (supportsExtendSetting || TYtflowExtend::Match(input.Get())) {
+            supportedSettings.insert(SHUFFLE_BY_MESSAGE_ID_SETTING);
+        }
+
+        if (TYtflowTransformMap::Match(input.Get())) {
+            supportedSettings.insert(ALLOW_SOURCE_MAP_FUSE_SETTING);
         }
 
         if (!EnsureValidSettings(
@@ -488,8 +679,12 @@ private:
             return TStatus::Error;
         }
 
+        auto hasShuffleByMessageId = HasSetting(
+            *input->Child(TYtflowMapBase::idx_Settings),
+            SHUFFLE_BY_MESSAGE_ID_SETTING);
+
         auto groupByColumns = ParseTupleOfAtoms(*groupByColumnsNode);
-        if (groupByColumns.empty()) {
+        if (groupByColumns.empty() && !hasShuffleByMessageId) {
             ctx.AddError(TIssue(
                 ctx.GetPosition(input->Pos()),
                 TStringBuilder()
@@ -509,9 +704,7 @@ private:
 
         TVector<TString> unknownGroupByColumns;
         for (const auto& column : groupByColumns) {
-            if (!sourceItemType->FindItem(column) &&
-                !SPECIAL_GROUPBY_COLUMNS.contains(column)
-            ) {
+            if (!sourceItemType->FindItem(column)) {
                 unknownGroupByColumns.push_back(column);
             }
         }
@@ -687,15 +880,6 @@ private:
         }
 
         auto keys = ParseTupleOfAtoms(*keysNode);
-
-        if (keys.empty()) {
-            ctx.AddError(TIssue(
-                ctx.GetPosition(input->Pos()),
-                TStringBuilder()
-                    << "Whole stream hopping aggregate is not supported yet"));
-
-            return TStatus::Error;
-        }
 
         TVector<TString> unknownKeys;
         for (const auto& key : keys) {
@@ -946,7 +1130,7 @@ private:
         auto* postprocessedFramesItemType = postprocessedFramesType
             ->Cast<TStreamExprType>()->GetItemType();
 
-        if (!EnsureStructType(input->Pos(), *postprocessedFramesItemType, ctx)) {
+        if (!EnsureYtflowOutputItemType(input->Pos(), *postprocessedFramesItemType, ctx)) {
             return TStatus::Error;
         }
 

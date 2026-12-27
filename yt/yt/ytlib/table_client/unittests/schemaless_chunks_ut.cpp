@@ -29,6 +29,8 @@
 
 #include <yt/yt/core/concurrency/scheduler_api.h>
 
+#include <yt/yt/core/misc/protobuf_helpers.h>
+
 #include <yt/yt/core/ytree/convert.h>
 
 #include <yt/yt/core/yson/string.h>
@@ -43,6 +45,62 @@ using namespace NYson;
 
 using NChunkClient::TChunkReaderStatistics;
 using NChunkClient::NProto::TChunkSpec;
+
+////////////////////////////////////////////////////////////////////////////////
+
+TEST(TVersionedInterruptDescriptorTest, UpdatesBothKeyLimitFormats)
+{
+    auto makeKey = [] (i64 value) {
+        TUnversionedOwningRowBuilder builder;
+        builder.AddValue(MakeUnversionedInt64Value(value));
+        return builder.FinishRow();
+    };
+
+    TChunkSpec chunkSpec;
+    ToProto(chunkSpec.mutable_lower_limit()->mutable_key_bound_prefix(), makeKey(10));
+    ToProto(chunkSpec.mutable_upper_limit()->mutable_key_bound_prefix(), makeKey(40));
+    TDataSliceDescriptor dataSliceDescriptor(std::move(chunkSpec));
+
+    auto firstKey = makeKey(15);
+    auto firstUnreadKey = makeKey(20);
+    auto lastKey = makeKey(30);
+    const std::vector<TUnversionedRow> batch{firstKey, firstUnreadKey, lastKey};
+    auto checkDescriptor = [&] (
+        i64 unreadRowCount,
+        TUnversionedRow expectedPrefix,
+        TUnversionedRow expectedLegacyKey,
+        bool lowerInclusive)
+    {
+        SCOPED_TRACE(unreadRowCount);
+
+        auto descriptor = NDetail::BuildVersionedInterruptDescriptor(
+            dataSliceDescriptor,
+            TRange(batch),
+            unreadRowCount,
+            lastKey,
+            /*hasMore*/ true,
+            /*keyColumnCount*/ 1);
+
+        ASSERT_EQ(descriptor.UnreadDataSliceDescriptors.size(), 1u);
+        ASSERT_EQ(descriptor.ReadDataSliceDescriptors.size(), 1u);
+        const auto& lowerLimit = descriptor.UnreadDataSliceDescriptors.front().GetSingleChunk().lower_limit();
+        const auto& upperLimit = descriptor.ReadDataSliceDescriptors.front().GetSingleChunk().upper_limit();
+
+        ASSERT_TRUE(lowerLimit.has_key_bound_prefix());
+        ASSERT_TRUE(upperLimit.has_key_bound_prefix());
+        ASSERT_TRUE(lowerLimit.has_legacy_key());
+        ASSERT_TRUE(upperLimit.has_legacy_key());
+        EXPECT_EQ(expectedPrefix, NYT::FromProto<TLegacyOwningKey>(lowerLimit.key_bound_prefix()));
+        EXPECT_EQ(expectedPrefix, NYT::FromProto<TLegacyOwningKey>(upperLimit.key_bound_prefix()));
+        EXPECT_EQ(expectedLegacyKey, NYT::FromProto<TLegacyOwningKey>(lowerLimit.legacy_key()));
+        EXPECT_EQ(expectedLegacyKey, NYT::FromProto<TLegacyOwningKey>(upperLimit.legacy_key()));
+        EXPECT_EQ(lowerInclusive, lowerLimit.key_bound_is_inclusive());
+        EXPECT_EQ(!lowerInclusive, upperLimit.key_bound_is_inclusive());
+    };
+
+    checkDescriptor(/*unreadRowCount*/ 2, firstUnreadKey, firstUnreadKey, /*lowerInclusive*/ true);
+    checkDescriptor(/*unreadRowCount*/ 0, lastKey, GetKeySuccessor(lastKey), /*lowerInclusive*/ false);
+}
 
 ////////////////////////////////////////////////////////////////////////////////
 
@@ -749,6 +807,65 @@ TEST_F(TColumnarReadTest, EmptyKeyRange)
 
     EXPECT_FALSE(ReadRowBatch(reader));
     EXPECT_EQ(0, reader->GetDataStatistics().row_count());
+}
+
+TEST(TColumnarChunkMetaConsistencyTest, NameTableColumnMissingFromColumnMeta)
+{
+    auto chunkSchema = ConvertTo<TTableSchemaPtr>(TYsonString(TStringBuf(
+        "<strict=%true>[{name = c1; type = int64}]")));
+
+    auto chunkNameTable = TNameTable::FromSchemaStable(*chunkSchema);
+    chunkNameTable->RegisterName("c2");
+
+    auto memoryWriter = New<TMemoryWriter>();
+
+    auto config = New<TChunkWriterConfig>();
+    config->Postprocess();
+
+    auto options = New<TChunkWriterOptions>();
+    options->OptimizeFor = EOptimizeFor::Scan;
+    options->Postprocess();
+
+    auto chunkWriter = CreateSchemalessChunkWriter(
+        config,
+        options,
+        chunkSchema,
+        chunkNameTable,
+        memoryWriter,
+        /*writeBlocksOptions*/ {},
+        /*dataSink*/ std::nullopt);
+
+    TUnversionedRowsBuilder builder;
+    builder.AddRow(1);
+    Y_UNUSED(chunkWriter->Write(builder.Build()));
+    ASSERT_TRUE(WaitForFast(chunkWriter->Close()).IsOK());
+
+    TChunkSpec chunkSpec;
+    ToProto(chunkSpec.mutable_chunk_id(), NullChunkId);
+
+    // Non-strict reader schema lets the reader map the extra column.
+    auto chunkState = New<TChunkState>(TChunkState{
+        .BlockCache = GetNullBlockCache(),
+        .ChunkSpec = std::move(chunkSpec),
+        .TableSchema = ConvertTo<TTableSchemaPtr>(TYsonString(TStringBuf(
+            "<strict=%false>[{name = c1; type = int64}]"))),
+    });
+
+    EXPECT_THROW_WITH_SUBSTRING(
+        CreateSchemalessRangeChunkReader(
+            CreateColumnEvaluatorCache(New<NQueryClient::TColumnEvaluatorCacheConfig>()),
+            chunkState,
+            New<TColumnarChunkMeta>(*memoryWriter->GetChunkMeta()),
+            TChunkReaderConfig::GetDefault(),
+            TChunkReaderOptions::GetDefault(),
+            CreateMemoryReader(memoryWriter->GetChunkMeta(), memoryWriter->GetBlocks()),
+            New<TNameTable>(),
+            /*chunkReadOptions*/ {},
+            /*sortColumns*/ {},
+            /*omittedInaccessibleColumns*/ {},
+            TColumnFilter(),
+            TReadRange()),
+        "Chunk name table contains columns missing from columnar chunk meta");
 }
 
 ////////////////////////////////////////////////////////////////////////////////

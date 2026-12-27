@@ -4,7 +4,7 @@
 
 #include <yt/yt/flow/library/cpp/common/flow_view.h>
 
-#include <yt/yt/flow/library/cpp/misc/status_profiler.h>
+#include <yt/yt/flow/library/cpp/status_profiler/status_profiler.h>
 
 #include <yt/yt/core/misc/collection_helpers.h>
 
@@ -34,24 +34,6 @@ void TKeyCountPartitioningState::Register(TRegistrar registrar)
 {
     registrar.Parameter("observed_keys", &TThis::ObservedKeys).Default();
     registrar.Parameter("expired_before", &TThis::ExpiredBefore).Default();
-}
-
-i64 CountExecutableKeyCountOwners(const TFlowViewPtr& flowView, const TComputationId& computationId)
-{
-    const auto& layout = flowView->State->ExecutionSpec->Layout;
-    i64 count = 0;
-    for (const auto& [jobId, job] : layout->Jobs) {
-        const auto& partition = GetOrCrash(layout->Partitions, job->PartitionId);
-        if (partition->ComputationId != computationId) {
-            continue;
-        }
-        const auto* feedback = flowView->Feedback->PartitionJobStatuses.FindPtr(job->PartitionId);
-        const auto status = feedback ? (*feedback)->CurrentJobStatus : nullptr;
-        if (!status || status->JobId != jobId || !status->IsFinished) {
-            ++count;
-        }
-    }
-    return count;
 }
 
 void IngestObservedKeys(
@@ -158,8 +140,8 @@ TErrorOr<TKeyCountPartitioning::TResult> TKeyCountPartitioning::Partition(
             }
             const auto& status = flowView->Feedback->GetFreshCurrentJobStatus(job->PartitionId, TInstant::Zero());
             // Keep terminal overflow feedback until its partition can be split.
-            if (status && status->JobId == id && status->IsFinished &&
-                status->Error.FindMatching(EErrorCode::PartitionKeyLimitExceeded))
+            if (status && NYT::FromProto<TJobId>(status->job_id()) == id && status->is_finished() &&
+                NYT::FromProto<TError>(status->error()).FindMatching(EErrorCode::PartitionKeyLimitExceeded))
             {
                 continue;
             }
@@ -175,9 +157,7 @@ TErrorOr<TKeyCountPartitioning::TResult> TKeyCountPartitioning::Partition(
     const i64 neededPartitions = State_->ObservedKeys.empty()
         ? 1
         : 1 + (std::ssize(State_->ObservedKeys) - 1) / maxKeys;
-    if (neededPartitions > maximum ||
-        CountExecutableKeyCountOwners(flowView, computationId) > maximum)
-    {
+    if (neededPartitions > maximum) {
         return block();
     }
 
@@ -200,8 +180,8 @@ TErrorOr<TKeyCountPartitioning::TResult> TKeyCountPartitioning::Partition(
         for (const auto& [id, range] : ranges) {
             const auto& partition = GetOrCrash(layout->Partitions, id);
             const auto& status = flowView->Feedback->GetFreshCurrentJobStatus(id, TInstant::Zero());
-            if (partition->CurrentJobId && status && status->JobId == *partition->CurrentJobId &&
-                status->IsFinished && status->Error.FindMatching(EErrorCode::PartitionKeyLimitExceeded))
+            if (partition->CurrentJobId && status && NYT::FromProto<TJobId>(status->job_id()) == *partition->CurrentJobId &&
+                status->is_finished() && NYT::FromProto<TError>(status->error()).FindMatching(EErrorCode::PartitionKeyLimitExceeded))
             {
                 auto replacement = BuildKeyCountRanges(getSortedKeys(), range, maxKeys);
                 result.Ranges.insert(result.Ranges.end(), replacement.begin(), replacement.end());
@@ -225,7 +205,9 @@ TErrorOr<TKeyCountPartitioning::TResult> TKeyCountPartitioning::Partition(
             smallest = std::min(smallest, count);
             largest = std::max(largest, count);
         }
-        if (largest - smallest > 1 || std::ssize(ranges) > maximum) {
+        const bool canCompactEmptyRanges =
+            !State_->ObservedKeys.empty() && smallest == 0 && std::ssize(ranges) > neededPartitions;
+        if (largest - smallest > 1 || std::ssize(ranges) > maximum || canCompactEmptyRanges) {
             result.Ranges = BuildKeyCountRanges(getSortedKeys(), UniversalKeyRange(), maxKeys);
             result.RetainedPartitions.clear();
             result.Reason = "periodic_rebalance";

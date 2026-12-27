@@ -1,36 +1,68 @@
 #include "global_worker_manager.h"
-#include <yt/yql/providers/dq/testlib/test_coordination_helper.h>
-#include <yt/yql/providers/dq/actors/yt/yt_wrapper.h>
-#include <contrib/ydb/library/yql/providers/dq/worker_manager/local_worker_manager.h>
-#include <contrib/ydb/library/actors/core/hfunc.h>
-#include <contrib/ydb/library/actors/interconnect/interconnect.h>
-#include <contrib/ydb/library/yql/providers/dq/worker_manager/interface/events.h>
-#include <contrib/ydb/library/yql/providers/dq/actors/execution_helpers.h>
 
-#include <yql/essentials/utils/log/proto/logger_config.pb.h>
-#include <yql/essentials/utils/log/log.h>
+#include "literal_requests_hard_reserve.h"
 
-#include <library/cpp/testing/unittest/registar.h>
-#include <contrib/ydb/library/actors/testlib/test_runtime.h>
-#include <library/cpp/yson/node/node_io.h>
-#include <yt/cpp/mapreduce/interface/fluent.h>
-#include <yql/essentials/providers/common/metrics/metrics_registry.h>
-#include <contrib/ydb/library/yql/providers/dq/actors/events/events.h>
-#include <contrib/ydb/library/yql/providers/dq/common/attrs.h>
-#include <contrib/ydb/library/yql/providers/dq/common/yql_dq_common.h>
 #include <yt/yql/providers/dq/actors/dynamic_nameserver.h>
-#include <contrib/ydb/library/yql/providers/dq/actors/resource_allocator.h>
-#include <yql/essentials/minikql/invoke_builtins/mkql_builtins.h>
-#include <yql/essentials/core/dq_integration/transform/yql_dq_task_transform.h>
+
+#include <yt/yql/providers/dq/actors/events/events.h>
+
+#include <yt/yql/providers/dq/actors/yt/yt_wrapper.h>
+
+#include <yt/yql/providers/dq/common/attrs/attrs.h>
+
+#include <yt/yql/providers/dq/task_runner_actor/task_runner_actor.h>
+
+#include <yt/yql/providers/dq/testlib/test_coordination_helper.h>
+
+#include <yt/cpp/mapreduce/interface/fluent.h>
+
+#include <contrib/ydb/library/actors/core/hfunc.h>
+
+#include <contrib/ydb/library/actors/interconnect/interconnect.h>
+
+#include <contrib/ydb/library/actors/testlib/test_runtime.h>
+
 #include <contrib/ydb/library/yql/dq/comp_nodes/yql_common_dq_factory.h>
-#include <yql/essentials/providers/common/comp_nodes/yql_factory.h>
-#include <yql/essentials/minikql/comp_nodes/mkql_factories.h>
+
 #include <contrib/ydb/library/yql/dq/transform/yql_common_dq_transform.h>
+
+#include <contrib/ydb/library/yql/providers/dq/actors/execution_helpers.h>
+#include <contrib/ydb/library/yql/providers/dq/actors/resource_allocator.h>
+
+#include <contrib/ydb/library/yql/providers/dq/common/yql_dq_common.h>
+
 #include <contrib/ydb/library/yql/providers/dq/task_runner/tasks_runner_local.h>
 
-#include <util/generic/map.h>
+#include <contrib/ydb/library/yql/providers/dq/worker_manager/local_worker_manager.h>
+
+#include <contrib/ydb/library/yql/providers/dq/worker_manager/interface/events.h>
+
+#include <library/cpp/testing/unittest/registar.h>
+
+#include <library/cpp/yson/node/node_io.h>
+
+#include <yql/essentials/core/dq_integration/transform/yql_dq_task_transform.h>
+
+#include <yql/essentials/minikql/comp_nodes/mkql_factories.h>
+
+#include <yql/essentials/minikql/invoke_builtins/mkql_builtins.h>
+
+#include <yql/essentials/providers/common/comp_nodes/yql_factory.h>
+
+#include <yql/essentials/providers/common/metrics/metrics_registry.h>
+
+#include <yql/essentials/utils/log/log.h>
+
+#include <yql/essentials/utils/log/proto/logger_config.pb.h>
+
+#include <util/datetime/base.h>
 #include <util/folder/tempdir.h>
+
+#include <util/generic/map.h>
+
 #include <util/stream/file.h>
+
+#include <util/system/tempfile.h>
 
 using namespace NYql;
 using namespace NActors;
@@ -172,6 +204,7 @@ private:
 
 struct TWorkerManagerProbeState: public TThrRefBase {
     ui32 PoisonCount = 0;
+    bool SawAllocateRequest = false;
 };
 
 class TWorkerManagerProbe: public TActor<TWorkerManagerProbe> {
@@ -185,11 +218,17 @@ public:
     STATEFN(Main) {
         switch (ev->GetTypeRewrite()) {
             cFunc(TEvents::TEvPoison::EventType, OnPoison);
+            cFunc(TEvAllocateWorkersRequest::EventType, OnAllocate);
         }
     }
 
     void OnPoison() {
         ++State_->PoisonCount;
+    }
+
+    void OnAllocate()
+    {
+        State_->SawAllocateRequest = true;
     }
 
 private:
@@ -236,15 +275,25 @@ public:
     UNIT_TEST(RejectsNegativeWorkerCapacity)
     UNIT_TEST(RejectsTargetCapacityOverflow)
     UNIT_TEST(ReportsLeaderBeforeReadiness)
+    UNIT_TEST(CalculatesTargetCapacityInSlots)
     UNIT_TEST_SUITE_END();
 
     void SetUp() override {
+        SetUp(true);
+    }
+
+    void SetUp(bool useRealThreads) {
+        Initialize(GetTargetCapacity(), GetSchedulerConfig(), useRealThreads);
+    }
+
+    void Initialize(TMaybe<size_t> targetCapacity, const NProto::TDqConfig::TScheduler& config = {}, bool useRealThreads = true) {
         InitTestLogger();
+        UseDirectGwmActorId_ = !useRealThreads;
 
         // Service node: 0
         // Worker nodes: 1..nodesNumber
         const ui32 nodesNumber = 7;
-        ActorRuntime_.Reset(new NActors::TTestActorRuntimeBase(nodesNumber, true));
+        ActorRuntime_.Reset(new NActors::TTestActorRuntimeBase(nodesNumber, useRealThreads));
 
         // Name server.
         const auto nameserverTable = MakeNameserverTable(*ActorRuntime_);
@@ -259,7 +308,10 @@ public:
             coordinator,
             uploadResourcesOptions,
             CreateMetricsRegistry(Sensors_),
-            GetSchedulerConfig());
+            config,
+            TDuration::MilliSeconds(100),
+            {},
+            {.TargetCapacity = targetCapacity});
         ActorRuntime_->AddLocalService(MakeWorkerManagerActorID(NodeId()),
             TActorSetupCmd{gwmActor, TMailboxType::Simple, 0});
 
@@ -292,6 +344,9 @@ public:
         }
 
         ActorRuntime_->Initialize();
+        if (!useRealThreads) {
+            ActorRuntime_->UpdateCurrentTime(TInstant::Seconds(1));
+        }
 
         for (ui32 i = 1; i < nodesNumber; i++) {
             ActorRuntime_->GetLogSettings(i)->Append(
@@ -325,15 +380,10 @@ public:
         const auto statusSender = ActorRuntime_->AllocateEdgeActor();
         ActorRuntime_->Send(new IEventHandle(MakeWorkerManagerActorID(NodeId()), statusSender, statusEv.Release()));
         auto resp = ActorRuntime_->GrabEdgeEvent<TEvClusterStatusResponse>(statusSender);
-
-        // Fake file for GWM.
-        TFile outFile("/tmp/test", CreateAlways | ARW);
-        outFile.Close();
     }
 
     void TearDown() override {
         ActorRuntime_.Reset();
-        remove("/tmp/test");
     }
 
     void ReportsLeaderBeforeReadiness() {
@@ -457,37 +507,30 @@ public:
     }
 
     void RejectsNegativeWorkerCapacity() {
-        const auto coordinator = MakeIntrusive<TTestCoordinationHelper>(NodeId());
-        const auto sensors = MakeIntrusive<TSensorsGroup>();
         auto option = MakeTargetCapacityOption(1U, -1);
         option.YtBackend.SetClusterName("bad-cluster");
-        const TVector<TResourceManagerOptions> options = {option};
-
         UNIT_ASSERT_EXCEPTION_CONTAINS(
-            CreateGlobalWorkerManager(
-                coordinator,
-                options,
-                CreateMetricsRegistry(sensors),
-                MakeRunningLimiterConfig()),
+            ComputeTargetCapacity({option}),
             yexception,
             "Negative DQ worker capacity -1 configured for cluster bad-cluster");
     }
 
     void RejectsTargetCapacityOverflow() {
-        const auto coordinator = MakeIntrusive<TTestCoordinationHelper>(NodeId());
-        const auto sensors = MakeIntrusive<TSensorsGroup>();
         auto option = MakeTargetCapacityOption(Max<ui32>(), Max<i32>());
         option.YtBackend.SetClusterName("overflow-cluster");
-        const TVector<TResourceManagerOptions> options = {option, option, option};
-
         UNIT_ASSERT_EXCEPTION_CONTAINS(
-            CreateGlobalWorkerManager(
-                coordinator,
-                options,
-                CreateMetricsRegistry(sensors),
-                MakeRunningLimiterConfig()),
+            ComputeTargetCapacity({option, option, option}),
             yexception,
             "DQ target capacity overflow while adding cluster overflow-cluster");
+    }
+
+    void CalculatesTargetCapacityInSlots()
+    {
+        UNIT_ASSERT_VALUES_EQUAL(ComputeTargetCapacity({}), 0);
+        UNIT_ASSERT_VALUES_EQUAL(ComputeTargetCapacity({
+            MakeTargetCapacityOption(4U, 2),
+            MakeTargetCapacityOption(3U, 0),
+        }), 11);
     }
 
     void CheckTasksAllocation(
@@ -505,7 +548,10 @@ public:
 
         auto allocateRequest = MakeAllocationRequest(filesPerTask);
 
-        ActorRuntime_->Send(new IEventHandle(MakeWorkerManagerActorID(NodeId()), allocatorActor, allocateRequest.Release()));
+        ActorRuntime_->Send(new IEventHandle(
+            GetGwmActorId(),
+            allocatorActor,
+            allocateRequest.Release()));
 
         auto resp = ActorRuntime_->GrabEdgeEvent<TEvAllocateWorkersResponse>(execActor);
 
@@ -550,7 +596,7 @@ public:
             for (const auto& f : tf) {
                 Yql::DqsProto::TFile file;
                 file.SetObjectId(f + "_id");
-                file.SetLocalPath("/tmp/test");
+                file.SetLocalPath(ResourceFile_.Name());
                 *taskFiles.AddFile() = file;
                 allFiles.emplace(f);
             }
@@ -560,27 +606,160 @@ public:
         for (const auto& f : allFiles) {
             Yql::DqsProto::TFile file;
             file.SetObjectId(f + "_id");
-            file.SetLocalPath("/tmp/test");
+            file.SetLocalPath(ResourceFile_.Name());
             *allocateRequest->Record.AddFiles() = file;
         }
 
         return allocateRequest;
     }
 
+    void UseManualGwmTicks() const {
+        ActorRuntime_->SetScheduledEventsSelectorFunc(NActors::TTestActorRuntimeBase::DroppingScheduledEventsSelector);
+    }
+
+    TActorId GetGwmActorId() const {
+        if (!UseDirectGwmActorId_) {
+            return MakeWorkerManagerActorID(NodeId());
+        }
+
+        const auto gwmActorId =
+            ActorRuntime_->GetLocalServiceId(MakeWorkerManagerActorID(NodeId()));
+        Y_ABORT_UNLESS(gwmActorId);
+        return gwmActorId;
+    }
+
+    void RunGwmTick() const {
+        ActorRuntime_->Send(new IEventHandle(
+            GetGwmActorId(),
+            TActorId(),
+            new TEvTick()));
+    }
+
+    std::pair<TActorId, TEvAllocateWorkersResponse::TPtr> AllocateWorkers(
+        THolder<TEvAllocateWorkersRequest> request) const
+    {
+        const auto sender = ActorRuntime_->AllocateEdgeActor();
+        ActorRuntime_->Send(new IEventHandle(GetGwmActorId(), sender, request.Release()));
+        RunGwmTick();
+        auto response = ActorRuntime_->GrabEdgeEvent<TEvAllocateWorkersResponse>(sender);
+        UNIT_ASSERT(response->Get()->Record.HasNodes());
+        return {sender, response};
+    }
+
+    TActorId SendAllocationRequest(THolder<TEvAllocateWorkersRequest> request, ui64 timeoutMs) const
+    {
+        const auto sender = ActorRuntime_->AllocateEdgeActor();
+        request->Record.SetAllocationTimeoutMs(timeoutMs);
+        ActorRuntime_->Send(new IEventHandle(GetGwmActorId(), sender, request.Release()));
+        return sender;
+    }
+
+    void CheckNoCapacityShortage(
+        THolder<TEvAllocateWorkersRequest> request,
+        ui64 timeoutMs,
+        TDuration waitTime) const
+    {
+        SendAllocationRequest(std::move(request), timeoutMs);
+        RunGwmTick();
+        ActorRuntime_->AdvanceCurrentTime(waitTime);
+        RunGwmTick();
+        AssertWaitInfo("NotAllocatedUnclassified", 0);
+    }
+
+    void CheckCapacityShortage(THolder<TEvAllocateWorkersRequest> request, ui64 timeoutMs, ui64 elapsedMs) const
+    {
+        UNIT_ASSERT(timeoutMs > 0 && elapsedMs >= timeoutMs);
+        const auto sender = SendAllocationRequest(std::move(request), timeoutMs);
+        RunGwmTick();
+        AssertWaitInfo("NotAllocatedNoFreeCapacity", 0);
+        ActorRuntime_->AdvanceCurrentTime(TDuration::MilliSeconds(timeoutMs - 1));
+        RunGwmTick();
+        AssertWaitInfo("NotAllocatedNoFreeCapacity", timeoutMs - 1);
+        ActorRuntime_->AdvanceCurrentTime(TDuration::MilliSeconds(elapsedMs - timeoutMs + 1));
+        RunGwmTick();
+        AssertAllocationTimeout(sender);
+    }
+
+    THolder<TEvAllocateWorkersRequest> MakeClusterAllocationRequest(
+        const TString& clusterName,
+        const TVector<TString>& files = {}) const
+    {
+        auto request = MakeAllocationRequest({files});
+        if (!clusterName.empty()) {
+            request->Record.MutableWorkerFilterPerTask(0)->SetClusterName(clusterName);
+        }
+        return request;
+    }
+
+    void Free(const TActorId& sender, ui64 resourceId) const
+    {
+        ActorRuntime_->Send(new IEventHandle(
+            GetGwmActorId(), sender, new TEvFreeWorkersNotify(resourceId)));
+    }
+
+    Yql::DqsProto::ClusterStatusResponse GetClusterStatus(TDuration timeout = TDuration::Max()) const
+    {
+        const auto statusSender = ActorRuntime_->AllocateEdgeActor();
+        ActorRuntime_->Send(new IEventHandle(
+            GetGwmActorId(),
+            statusSender,
+            new TEvClusterStatus()));
+        const auto status = ActorRuntime_->GrabEdgeEvent<TEvClusterStatusResponse>(statusSender, timeout);
+        return status->Get()->Record.GetResponse();
+    }
+
+    Yql::DqsProto::ClusterStatusResponse::WaitInfo GetSingleWaitInfo() const {
+        const auto status = GetClusterStatus(TDuration::Seconds(5));
+        UNIT_ASSERT_VALUES_EQUAL(status.WaitListSize(), 1);
+        return status.GetWaitList(0);
+    }
+
+    void AssertWaitInfo(const TString& state, ui64 elapsedMs) const
+    {
+        const auto waitInfo = GetSingleWaitInfo();
+        UNIT_ASSERT_VALUES_EQUAL(waitInfo.GetWaitState(), state);
+        UNIT_ASSERT_VALUES_EQUAL(waitInfo.GetAllocationTimeoutElapsedMs(), elapsedMs);
+    }
+
+    void AssertAllocationTimeout(const TActorId& sender) const {
+        const auto response = ActorRuntime_->GrabEdgeEvent<TEvAllocateWorkersResponse>(
+            sender,
+            TDuration::Seconds(5));
+        UNIT_ASSERT(response->Get()->Record.HasError());
+        UNIT_ASSERT(response->Get()->Record.GetError().GetStatusCode() == NDqProto::StatusIds::LIMIT_EXCEEDED);
+        UNIT_ASSERT(response->Get()->Record.GetError().GetAllocationErrorReason() == NDqProto::ALLOCATION_TIMEOUT);
+    }
+
+    void DropAllocatedWorkers(
+        const TActorId& sender,
+        const TEvAllocateWorkersResponse::TPtr& allocation) const
+    {
+        auto notify = MakeHolder<TEvFreeWorkersNotify>(allocation->Get()->Record.GetNodes().GetResourceId());
+        for (const auto& worker : allocation->Get()->Record.GetNodes().GetWorker()) {
+            notify->Record.AddFailedWorkerGuid(worker.GetGuid());
+        }
+        ActorRuntime_->Send(new IEventHandle(
+            GetGwmActorId(), sender, notify.Release()));
+    }
+
     ui32 NodeId(ui32 id = 0) const {
         return ActorRuntime_->GetNodeId(id);
     }
 
-    void RegisterNodeInGwm(ui32 nodeId, const TVector<TString>& files) const {
+    void RegisterNodeInGwm(
+        ui32 nodeId,
+        const TVector<TString>& files,
+        const TString& clusterName = "plato") const
+    {
         Yql::DqsProto::RegisterNodeRequest req;
         req.SetCapabilities(Yql::DqsProto::RegisterNodeRequest::ECAP_RUNEXE);
         req.SetNodeId(nodeId);
         req.SetPort(1);
         req.SetRole("worker_node");
         req.SetAddress("Address");
-        req.SetRevision(ToString(GetProgramCommitId()));
+        req.SetRevision(GetProgramHash());
         req.SetRunningWorkers(1);
-        req.SetClusterName("plato");
+        req.SetClusterName(clusterName);
         req.MutableKnownNodes()->Add(NodeId());
         req.MutableKnownNodes()->Add(nodeId);
         req.MutableGuid()->SetDw0(1);
@@ -595,7 +774,7 @@ public:
 
         auto ev = MakeHolder<TEvRegisterNode>(req);
         const auto sender = ActorRuntime_->AllocateEdgeActor();
-        ActorRuntime_->Send(new IEventHandle(MakeWorkerManagerActorID(NodeId()), sender, ev.Release()));
+        ActorRuntime_->Send(new IEventHandle(GetGwmActorId(), sender, ev.Release()));
 
         ActorRuntime_->GrabEdgeEvent<TEvRegisterNodeResponse>(sender);
     }
@@ -603,10 +782,17 @@ public:
 protected:
     THolder<NActors::TTestActorRuntimeBase> ActorRuntime_;
     TIntrusivePtr<NKikimr::NMiniKQL::IFunctionRegistry> FunctionRegistry_;
+    bool UseDirectGwmActorId_ = false;
+    TTempFileHandle ResourceFile_;
     TIntrusivePtr<TSensorsGroup> Sensors_;
 
     virtual TVector<TResourceManagerOptions> GetResourceUploaderOptions() const {
         return {};
+    }
+
+    virtual TMaybe<size_t> GetTargetCapacity() const
+    {
+        return Nothing();
     }
 
     virtual NProto::TDqConfig::TScheduler GetSchedulerConfig() const {
@@ -672,6 +858,178 @@ protected:
     }
 };
 
+class TGlobalWorkerManagerGraphLimitTest
+    : public TGlobalWorkerManagerTest
+{
+public:
+    UNIT_TEST_SUITE(TGlobalWorkerManagerGraphLimitTest);
+    UNIT_TEST(RejectsGraphAboveSchedulerMaximum);
+    UNIT_TEST(RejectsGraphWithLooserUserLimit);
+    UNIT_TEST(AllocatesGraphAtLimit);
+    UNIT_TEST(RejectsGraphWhenQueueFull);
+    UNIT_TEST(QueuesGraphAboveCurrentCapacity);
+    UNIT_TEST(RejectsPositiveRequestWithZeroTarget);
+    UNIT_TEST(RejectsPositiveRequestWithZeroWindow);
+    UNIT_TEST(AllocatesWithoutConfiguredTarget);
+    UNIT_TEST(QueuesWithoutConfiguredTarget);
+    UNIT_TEST_SUITE_END();
+
+    void SetUp() override
+    {
+        // Each case initializes GWM with its own target and scheduler configuration.
+    }
+
+    void RejectsGraphAboveSchedulerMaximum()
+    {
+        Initialize(4);
+        CheckSchedulerMaximum();
+    }
+
+    void RejectsGraphWithLooserUserLimit()
+    {
+        NProto::TDqConfig::TScheduler config;
+        config.SetLimitRunningTasksPerUserPercent(100);
+        Initialize(4, config);
+        CheckSchedulerMaximum();
+    }
+
+    void AllocatesGraphAtLimit()
+    {
+        Initialize(4);
+        SetupWorkerNodes({{}, {}, {}, {}, {}, {}});
+        CheckAllocation();
+    }
+
+    void RejectsGraphWhenQueueFull()
+    {
+        NProto::TDqConfig::TScheduler config;
+        config.SetMaxOperations(1);
+        Initialize(4, config);
+        SetupWorkerNodes({{}, {}, {}, {}, {}, {}});
+        const auto sender = ActorRuntime_->AllocateEdgeActor();
+        auto request = MakeHolder<TEvAllocateWorkersRequest>(2U, "QueuedUser");
+        for (int index = 0; index < 2; ++index) {
+            request->Record.AddWorkerFilterPerTask()->AddFile()->SetObjectId("missing-file");
+        }
+        ActorRuntime_->Send(new IEventHandle(
+            MakeWorkerManagerActorID(NodeId()), sender, request.Release()));
+        const auto counters = Sensors_->GetSubgroup("component", "scheduler");
+        ActorRuntime_->WaitFor("queue to fill", [&] {
+            return counters->GetCounter("QueueSizeForLarge")->Val() == 1;
+        }, TDuration::Seconds(5));
+
+        AssertRejected(/*count*/ 4, /*limit*/ 3, /*target*/ 4, "KeepReserveForLiteralRequests");
+        UNIT_ASSERT_VALUES_EQUAL(counters->GetCounter("QueueSizeForLarge")->Val(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(counters->GetCounter("KnownUsers")->Val(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(counters->GetCounter("RunningTotal")->Val(), 0);
+    }
+
+    void QueuesGraphAboveCurrentCapacity()
+    {
+        Initialize(4);
+        CheckQueueing();
+    }
+
+    void RejectsPositiveRequestWithZeroTarget()
+    {
+        Initialize(0);
+        AssertRejected(/*count*/ 1, /*limit*/ 0, /*target*/ 0, "target capacity");
+        SetupWorkerNodes({{}});
+        AssertRejected(/*count*/ 1, /*limit*/ 0, /*target*/ 0, "target capacity");
+    }
+
+    void RejectsPositiveRequestWithZeroWindow()
+    {
+        NProto::TDqConfig::TScheduler config;
+        config.SetLimitTasksPerWindow(true);
+        config.SetLimiterNumerator(0);
+        Initialize(4, config);
+        AssertRejected(/*count*/ 1, /*limit*/ 0, /*target*/ 4, "LimitTasksPerWindow");
+    }
+
+    void AllocatesWithoutConfiguredTarget()
+    {
+        Initialize(Nothing(), MakeRunningLimiterConfig());
+        SetupWorkerNodes({{}, {}, {}, {}});
+        CheckAllocation();
+    }
+
+    void QueuesWithoutConfiguredTarget()
+    {
+        Initialize(Nothing(), MakeRunningLimiterConfig());
+        CheckQueueing();
+    }
+
+private:
+    void CheckSchedulerMaximum()
+    {
+        AssertRejected(/*count*/ 4, /*limit*/ 3, /*target*/ 4, "KeepReserveForLiteralRequests");
+        SetupWorkerNodes({{}, {}, {}, {}, {}, {}});
+        AssertRejected(/*count*/ 4, /*limit*/ 3, /*target*/ 4, "KeepReserveForLiteralRequests");
+        const auto counters = Sensors_->GetSubgroup("component", "scheduler");
+        UNIT_ASSERT_VALUES_EQUAL(counters->GetCounter("QueueSizeForLarge")->Val(), 0);
+        UNIT_ASSERT_VALUES_EQUAL(counters->GetCounter("KnownUsers")->Val(), 0);
+        UNIT_ASSERT_VALUES_EQUAL(counters->GetCounter("RunningTotal")->Val(), 0);
+        UNIT_ASSERT_VALUES_EQUAL(Sensors_->GetSubgroup("counters", "gwm")
+            ->GetSubgroup("component", "requests")->GetCounter("RejectedGraphTaskLimit")->Val(), 2);
+    }
+
+    void CheckAllocation()
+    {
+        const auto executer = ActorRuntime_->AllocateEdgeActor();
+        const auto allocator = RegisterResourceAllocator(3U, executer);
+        auto request = MakeAllocationRequest(TVector<TVector<TString>>(3U));
+        ActorRuntime_->Send(new IEventHandle(
+            MakeWorkerManagerActorID(NodeId()), allocator, request.Release()));
+        const auto response = ActorRuntime_->GrabEdgeEvent<TEvAllocateWorkersResponse>(executer, TDuration::Seconds(5));
+        UNIT_ASSERT(response);
+        UNIT_ASSERT(!response->Get()->Record.HasError());
+        UNIT_ASSERT_VALUES_EQUAL(response->Get()->Record.GetWorkers().WorkerSize(), 3);
+        UNIT_ASSERT_VALUES_EQUAL(Sensors_->GetSubgroup("counters", "gwm")
+            ->GetSubgroup("component", "requests")->GetCounter("RejectedGraphTaskLimit")->Val(), 0);
+    }
+
+    void CheckQueueing()
+    {
+        SetupWorkerNodes({{}});
+        const auto sender = ActorRuntime_->AllocateEdgeActor();
+        ActorRuntime_->Send(new IEventHandle(
+            MakeWorkerManagerActorID(NodeId()), sender,
+            new TEvAllocateWorkersRequest(3U, "QueuedUser")));
+        const auto counters = Sensors_->GetSubgroup("component", "scheduler");
+        ActorRuntime_->WaitFor("graph to queue", [&] {
+            return counters->GetCounter("QueueSizeForLarge")->Val() == 1;
+        }, TDuration::Seconds(5));
+        UNIT_ASSERT_VALUES_EQUAL(Sensors_->GetSubgroup("counters", "gwm")
+            ->GetSubgroup("component", "requests")->GetCounter("RejectedGraphTaskLimit")->Val(), 0);
+    }
+
+    void AssertRejected(ui32 count, size_t limit, size_t target, const char* source)
+    {
+        const auto executer = ActorRuntime_->AllocateEdgeActor();
+        const auto allocator = RegisterResourceAllocator(count, executer);
+        auto request = MakeAllocationRequest(TVector<TVector<TString>>(count), "TraceId", "RejectedUser");
+        request->Record.SetAllocationTimeoutMs(1000);
+        auto* file = request->Record.AddFiles();
+        file->SetLocalPath("/no/such/file");
+        file->SetObjectId("missing-file-id");
+        file->SetObjectType(Yql::DqsProto::TFile::EUDF_FILE);
+        ActorRuntime_->Send(new IEventHandle(
+            MakeWorkerManagerActorID(NodeId()), allocator, request.Release()));
+        const auto response = ActorRuntime_->GrabEdgeEvent<TEvAllocateWorkersResponse>(executer, TDuration::Seconds(5));
+        UNIT_ASSERT(response);
+        UNIT_ASSERT(response->Get()->Record.HasError());
+        const auto& error = response->Get()->Record.GetError();
+        UNIT_ASSERT(error.GetStatusCode() == NYql::NDqProto::StatusIds::LIMIT_EXCEEDED);
+        UNIT_ASSERT(error.GetAllocationErrorReason() == NDqProto::ALLOCATION_ERROR_REASON_UNSPECIFIED);
+        UNIT_ASSERT(!NCommon::IsRetriable(error.GetStatusCode()));
+        UNIT_ASSERT(NCommon::NeedFallback(error.GetStatusCode()));
+        UNIT_ASSERT_STRING_CONTAINS(error.GetMessage(), TStringBuilder() << "graph task limit of " << limit);
+        UNIT_ASSERT_STRING_CONTAINS(error.GetMessage(), TStringBuilder() << "target capacity: " << target);
+        UNIT_ASSERT_STRING_CONTAINS(error.GetMessage(), TStringBuilder() << "; source: " << source << ")");
+    }
+};
+
 class TGlobalWorkerManagerRunningLimiterTest: public TGlobalWorkerManagerTest {
 public:
     UNIT_TEST_SUITE(TGlobalWorkerManagerRunningLimiterTest);
@@ -732,6 +1090,12 @@ public:
             {"file0"},
         });
 
+        // Each test worker sends one heartbeat. Drive allocation explicitly before it expires.
+        const auto processAndGetResponse = [&](const TActorId& executer) {
+            RunGwmTick();
+            return ActorRuntime_->GrabEdgeEvent<TEvAllocateWorkersResponse>(executer);
+        };
+
         const auto firstExecuter = ActorRuntime_->AllocateEdgeActor();
         const auto firstAllocator = RegisterResourceAllocator(3U, firstExecuter);
         auto firstRequest = MakeAllocationRequest(TVector<TVector<TString>>(3U));
@@ -739,7 +1103,7 @@ public:
             MakeWorkerManagerActorID(NodeId()),
             firstAllocator,
             firstRequest.Release()));
-        const auto firstResponse = ActorRuntime_->GrabEdgeEvent<TEvAllocateWorkersResponse>(firstExecuter);
+        const auto firstResponse = processAndGetResponse(firstExecuter);
         UNIT_ASSERT(!firstResponse->Get()->Record.HasError());
 
         const auto secondExecuter = ActorRuntime_->AllocateEdgeActor();
@@ -749,7 +1113,7 @@ public:
             MakeWorkerManagerActorID(NodeId()),
             secondAllocator,
             secondRequest.Release()));
-        const auto secondResponse = ActorRuntime_->GrabEdgeEvent<TEvAllocateWorkersResponse>(secondExecuter);
+        const auto secondResponse = processAndGetResponse(secondExecuter);
         UNIT_ASSERT(!secondResponse->Get()->Record.HasError());
 
         const auto queuedExecuter = ActorRuntime_->AllocateEdgeActor();
@@ -775,14 +1139,14 @@ public:
             MakeWorkerManagerActorID(NodeId()),
             otherAllocator,
             otherRequest.Release()));
-        const auto otherResponse = ActorRuntime_->GrabEdgeEvent<TEvAllocateWorkersResponse>(otherExecuter);
+        const auto otherResponse = processAndGetResponse(otherExecuter);
         UNIT_ASSERT(!otherResponse->Get()->Record.HasError());
 
         ActorRuntime_->Send(new IEventHandle(
             MakeWorkerManagerActorID(NodeId()),
             firstAllocator,
             new TEvFreeWorkersNotify(firstResponse->Get()->Record.GetWorkers().GetResourceId())));
-        const auto queuedResponse = ActorRuntime_->GrabEdgeEvent<TEvAllocateWorkersResponse>(queuedExecuter);
+        const auto queuedResponse = processAndGetResponse(queuedExecuter);
         UNIT_ASSERT(!queuedResponse->Get()->Record.HasError());
     }
 
@@ -791,8 +1155,165 @@ protected:
         return {MakeTargetCapacityOption(10U)};
     }
 
+    TMaybe<size_t> GetTargetCapacity() const override
+    {
+        return ComputeTargetCapacity(GetResourceUploaderOptions());
+    }
+
     NProto::TDqConfig::TScheduler GetSchedulerConfig() const override {
         return MakeRunningLimiterConfig();
+    }
+};
+
+class TGlobalWorkerManagerRunningLimiterAllocationTimeoutTest
+    : public TGlobalWorkerManagerTest
+{
+public:
+    UNIT_TEST_SUITE(TGlobalWorkerManagerRunningLimiterAllocationTimeoutTest);
+    UNIT_TEST(QuotaOnlyWaitDoesNotTimeout);
+    UNIT_TEST(TimeoutPreservesRunningQuota);
+    UNIT_TEST(CapacityRecoveryClearsQuotaWaitTimeout);
+    UNIT_TEST(CancellationPreservesOtherUserQuota);
+    UNIT_TEST_SUITE_END();
+
+    void SetUp() override
+    {
+        TGlobalWorkerManagerTest::SetUp(false);
+        UseManualGwmTicks();
+        SetupWorkerNodes({{}, {}, {}, {}});
+    }
+
+    void QuotaOnlyWaitDoesNotTimeout()
+    {
+        const auto occupied = ActorRuntime_->AllocateEdgeActor();
+        Allocate(occupied, "limited-user", 2);
+        const auto waiting = ActorRuntime_->AllocateEdgeActor();
+        SendRequest(waiting, "limited-user", 1, 1000);
+        RunGwmTick();
+
+        ActorRuntime_->AdvanceCurrentTime(TDuration::MilliSeconds(1500));
+        RunGwmTick();
+        AssertWaitingWithoutCountdown(2);
+    }
+
+    void TimeoutPreservesRunningQuota()
+    {
+        const auto occupied = ActorRuntime_->AllocateEdgeActor();
+        Allocate(occupied, "limited-user", 2);
+        const auto other = ActorRuntime_->AllocateEdgeActor();
+        const auto otherResourceId = Allocate(other, "other-user", 2);
+        const auto waiting = ActorRuntime_->AllocateEdgeActor();
+        SendRequest(waiting, "limited-user", 1, 1000);
+        RunGwmTick();
+        UNIT_ASSERT_VALUES_EQUAL(GetSingleWaitInfo().GetWaitState(), "NotAllocatedNoFreeCapacity");
+
+        ActorRuntime_->AdvanceCurrentTime(TDuration::MilliSeconds(1000));
+        RunGwmTick();
+        AssertAllocationTimeout(waiting);
+        AssertAccounting(4, 0);
+
+        Free(other, otherResourceId);
+        SendRequest(waiting, "limited-user", 1, 1000);
+        RunGwmTick();
+        AssertWaitingWithoutCountdown(2);
+    }
+
+    void CapacityRecoveryClearsQuotaWaitTimeout()
+    {
+        const auto occupied = ActorRuntime_->AllocateEdgeActor();
+        Allocate(occupied, "limited-user", 2);
+        const auto other = ActorRuntime_->AllocateEdgeActor();
+        const auto otherResourceId = Allocate(other, "other-user", 2);
+        const auto waiting = ActorRuntime_->AllocateEdgeActor();
+        SendRequest(waiting, "limited-user", 1, 1000);
+        RunGwmTick();
+        UNIT_ASSERT_VALUES_EQUAL(GetSingleWaitInfo().GetWaitState(), "NotAllocatedNoFreeCapacity");
+
+        ActorRuntime_->AdvanceCurrentTime(TDuration::MilliSeconds(1000));
+        UNIT_ASSERT_VALUES_EQUAL(GetSingleWaitInfo().GetAllocationTimeoutElapsedMs(), 1000);
+        Free(other, otherResourceId);
+        RunGwmTick();
+        AssertWaitingWithoutCountdown(2);
+
+        ActorRuntime_->AdvanceCurrentTime(TDuration::MilliSeconds(1500));
+        RunGwmTick();
+        AssertWaitingWithoutCountdown(2);
+    }
+
+    void CancellationPreservesOtherUserQuota()
+    {
+        const auto canceled = ActorRuntime_->AllocateEdgeActor();
+        Allocate(canceled, "limited-user", 2);
+        const auto other = ActorRuntime_->AllocateEdgeActor();
+        const auto otherResourceId = Allocate(other, "other-user", 2);
+        SendRequest(canceled, "limited-user", 1, 1000);
+        RunGwmTick();
+        UNIT_ASSERT_VALUES_EQUAL(GetSingleWaitInfo().GetWaitState(), "NotAllocatedNoFreeCapacity");
+
+        Free(canceled, 0);
+        ActorRuntime_->AdvanceCurrentTime(TDuration::MilliSeconds(1500));
+        RunGwmTick();
+        AssertAccounting(2, 0);
+
+        const auto waiting = ActorRuntime_->AllocateEdgeActor();
+        SendRequest(waiting, "other-user", 1, 1000);
+        RunGwmTick();
+        AssertWaitingWithoutCountdown(2);
+
+        Free(other, otherResourceId);
+        RunGwmTick();
+        AssertAllocated(waiting, 1);
+        AssertAccounting(1, 0);
+    }
+
+protected:
+    TVector<TResourceManagerOptions> GetResourceUploaderOptions() const override
+    {
+        return {MakeTargetCapacityOption(4U)};
+    }
+
+    NProto::TDqConfig::TScheduler GetSchedulerConfig() const override
+    {
+        return MakeRunningLimiterConfig();
+    }
+
+private:
+    void SendRequest(const TActorId& sender, const TString& user, ui32 count, ui64 timeoutMs) const
+    {
+        auto request = MakeAllocationRequest(TVector<TVector<TString>>(count), user, user);
+        request->Record.SetAllocationTimeoutMs(timeoutMs);
+        ActorRuntime_->Send(new IEventHandle(GetGwmActorId(), sender, request.Release()));
+    }
+
+    ui64 AssertAllocated(const TActorId& sender, ui32 count) const
+    {
+        const auto response = ActorRuntime_->GrabEdgeEvent<TEvAllocateWorkersResponse>(
+            sender, TDuration::Seconds(5));
+        UNIT_ASSERT(!response->Get()->Record.HasError());
+        UNIT_ASSERT(response->Get()->Record.HasNodes());
+        UNIT_ASSERT_VALUES_EQUAL(response->Get()->Record.GetNodes().WorkerSize(), count);
+        return response->Get()->Record.GetNodes().GetResourceId();
+    }
+
+    ui64 Allocate(const TActorId& sender, const TString& user, ui32 count) const
+    {
+        SendRequest(sender, user, count, 0);
+        RunGwmTick();
+        return AssertAllocated(sender, count);
+    }
+
+    void AssertAccounting(i64 running, i64 queued) const
+    {
+        UNIT_ASSERT_VALUES_EQUAL(GetClusterStatus(TDuration::Seconds(5)).WaitListSize(), queued);
+
+        const auto counters = Sensors_->GetSubgroup("component", "scheduler");
+        UNIT_ASSERT_VALUES_EQUAL(counters->GetCounter("RunningTotal")->Val(), running);
+    }
+
+    void AssertWaitingWithoutCountdown(i64 running) const
+    {
+        AssertWaitInfo("NotAllocatedUnclassified", 0);
+        AssertAccounting(running, 1);
     }
 };
 
@@ -863,6 +1384,11 @@ protected:
         };
     }
 
+    TMaybe<size_t> GetTargetCapacity() const override
+    {
+        return ComputeTargetCapacity(GetResourceUploaderOptions());
+    }
+
     NProto::TDqConfig::TScheduler GetSchedulerConfig() const override {
         return MakeRunningLimiterConfig();
     }
@@ -875,7 +1401,7 @@ public:
     UNIT_TEST(EarlyFreeRemovesOnlyMatchingQueuedRequest);
     UNIT_TEST(TwoEarlyFreesRemoveBothQueuedRequests);
     UNIT_TEST(ZeroIdFreeRemovesAllSenderState);
-    UNIT_TEST(UploadFailureRemovesQueuedRequest);
+    UNIT_TEST(UploadFailureKeepsOtherRequestFromSameSender);
     UNIT_TEST_SUITE_END();
 
     void OperationStopBypassesAllocationLimits() {
@@ -1015,13 +1541,12 @@ public:
         const auto secondResponse = ActorRuntime_->GrabEdgeEvent<TEvAllocateWorkersResponse>(sender);
         UNIT_ASSERT(!secondResponse->Get()->Record.HasError());
 
-        auto queuedRequest = MakeHolder<TEvAllocateWorkersRequest>(1U, "QueuedUser");
-        queuedRequest->Record.SetTraceId("QueuedTraceId");
-        queuedRequest->Record.AddWorkerFilterPerTask()->AddFile()->SetObjectId("missing-file");
-        ActorRuntime_->Send(new IEventHandle(
-            MakeWorkerManagerActorID(NodeId()),
-            sender,
-            queuedRequest.Release()));
+        for (const ui64 timeoutMs : {0, 1000}) {
+            auto queuedRequest = MakeHolder<TEvAllocateWorkersRequest>(1U, "QueuedUser");
+            queuedRequest->Record.SetAllocationTimeoutMs(timeoutMs);
+            queuedRequest->Record.AddWorkerFilterPerTask()->AddFile()->SetObjectId("missing-file");
+            ActorRuntime_->Send(new IEventHandle(GetGwmActorId(), sender, queuedRequest.Release()));
+        }
 
         const auto schedulerCounters = Sensors_->GetSubgroup("component", "scheduler");
         const auto runningTotal = schedulerCounters->GetCounter("RunningTotal");
@@ -1029,7 +1554,7 @@ public:
             "sender state to be accounted",
             [&] {
                 return runningTotal->Val() == 2 &&
-                    schedulerCounters->GetCounter("QueueSizeForSmall")->Val() == 1;
+                    schedulerCounters->GetCounter("QueueSizeForSmall")->Val() == 2;
             },
             TDuration::Seconds(5));
 
@@ -1046,19 +1571,17 @@ public:
             TDuration::Seconds(5));
     }
 
-    void UploadFailureRemovesQueuedRequest() {
-        SetupWorkerNodes({
-            {"file0"},
-            {"file0"},
-            {"file0"},
-            {"file0"},
-            {"file0"},
-            {"file0"},
-        });
+    void UploadFailureKeepsOtherRequestFromSameSender() {
+        SetupWorkerNodes({{}, {}, {}, {}, {}, {}});
 
         const auto sender = ActorRuntime_->AllocateEdgeActor();
-        auto failedRequest = MakeHolder<TEvAllocateWorkersRequest>(3U, "Username");
+        auto waitingRequest = MakeClusterAllocationRequest("unavailable-cluster");
+        waitingRequest->Record.SetTraceId("KeepQueued");
+        ActorRuntime_->Send(new IEventHandle(GetGwmActorId(), sender, waitingRequest.Release()));
+
+        auto failedRequest = MakeHolder<TEvAllocateWorkersRequest>(2U, "Username");
         failedRequest->Record.SetTraceId("FailedUpload");
+        failedRequest->Record.SetAllocationTimeoutMs(1000);
         auto* file = failedRequest->Record.AddFiles();
         file->SetLocalPath("/no/such/file");
         file->SetObjectId("missing-file-id");
@@ -1075,23 +1598,28 @@ public:
             failedResponse->Get()->Record.GetError().GetStatusCode() ==
             NYql::NDqProto::StatusIds::EXTERNAL_ERROR);
 
-        const auto schedulerCounters = Sensors_->GetSubgroup("component", "scheduler");
-        UNIT_ASSERT_VALUES_EQUAL(schedulerCounters->GetCounter("QueueSizeForLarge")->Val(), 0);
+        UNIT_ASSERT_VALUES_EQUAL(GetSingleWaitInfo().GetOperationId(), "KeepQueued");
 
-        const auto executer = ActorRuntime_->AllocateEdgeActor();
-        const auto allocator = RegisterResourceAllocator(2U, executer);
         auto allocationRequest = MakeAllocationRequest(TVector<TVector<TString>>(2U));
         ActorRuntime_->Send(new IEventHandle(
             MakeWorkerManagerActorID(NodeId()),
-            allocator,
+            sender,
             allocationRequest.Release()));
-        const auto allocationResponse = ActorRuntime_->GrabEdgeEvent<TEvAllocateWorkersResponse>(executer);
-        UNIT_ASSERT(!allocationResponse->Get()->Record.HasError());
+        const auto allocationResponse = ActorRuntime_->GrabEdgeEvent<TEvAllocateWorkersResponse>(
+            sender, TDuration::Seconds(5));
+        UNIT_ASSERT(allocationResponse);
+        UNIT_ASSERT(allocationResponse->Get()->Record.HasNodes());
+        UNIT_ASSERT_VALUES_EQUAL(allocationResponse->Get()->Record.GetNodes().WorkerSize(), 2);
     }
 
 protected:
     TVector<TResourceManagerOptions> GetResourceUploaderOptions() const override {
         return {MakeTargetCapacityOption(6U)};
+    }
+
+    TMaybe<size_t> GetTargetCapacity() const override
+    {
+        return ComputeTargetCapacity(GetResourceUploaderOptions());
     }
 
     NProto::TDqConfig::TScheduler GetSchedulerConfig() const override {
@@ -1141,6 +1669,236 @@ private:
     }
 };
 
+class TGlobalWorkerManagerAllocationTimeoutTest: public TGlobalWorkerManagerTest {
+public:
+    UNIT_TEST_SUITE(TGlobalWorkerManagerAllocationTimeoutTest);
+    UNIT_TEST(PhysicalSlotShortageTimesOut)
+    UNIT_TEST(MissingFilesDoNotMaskSlotShortage)
+    UNIT_TEST(MissingFilesAloneDoNotTimeout)
+    UNIT_TEST(FreeCapacityResetsTimeoutWithBusyReadyWorker)
+    UNIT_TEST(ClusterFileWaitDoesNotTimeout)
+    UNIT_TEST(ClusterRecoveryRestartsTimeout)
+    UNIT_TEST(ClusterShortageCountsEveryTask)
+    UNIT_TEST(EnoughClusterSlotsKeepFileWaitAlive)
+    UNIT_TEST(AllocationAtDeadlineSucceeds)
+    UNIT_TEST(StoppingWorkersDoNotProvideSlots)
+    UNIT_TEST(NoWorkersPreserveLegacyOverload)
+    UNIT_TEST(UnsetTimeoutWaitsForCapacity)
+    UNIT_TEST_SUITE_END();
+
+    void SetUp() override {
+        TGlobalWorkerManagerTest::SetUp(false);
+        UseManualGwmTicks();
+    }
+
+    void PhysicalSlotShortageTimesOut() {
+        SetupWorkerNodes({{}});
+        AllocateWorkers(MakeAllocationRequest({{}}));
+        CheckCapacityShortage(
+            MakeAllocationRequest({{}}, "allocation-timeout"),
+            /*timeoutMs*/ 1000,
+            /*elapsedMs*/ 1000);
+    }
+
+    void MissingFilesDoNotMaskSlotShortage() {
+        SetupWorkerNodes({{}});
+
+        auto waitingRequest = MakeAllocationRequest(
+            {{"missing-resource"}, {"missing-resource"}},
+            "insufficient-free-slots");
+        CheckCapacityShortage(std::move(waitingRequest), /*timeoutMs*/ 1000, /*elapsedMs*/ 1000);
+    }
+
+    void MissingFilesAloneDoNotTimeout() {
+        SetupWorkerNodes({{}});
+
+        CheckNoCapacityShortage(
+            MakeAllocationRequest({{"missing-resource"}}, "resource-wait"),
+            1000,
+            TDuration::Seconds(2));
+    }
+
+    void FreeCapacityResetsTimeoutWithBusyReadyWorker()
+    {
+        SetupWorkerNodes({{}});
+        AllocateWorkers(MakeAllocationRequest({{}}));
+
+        SendAllocationRequest(MakeAllocationRequest({{"required"}}, "ready-but-occupied"), 1000);
+        RunGwmTick();
+        ActorRuntime_->AdvanceCurrentTime(TDuration::MilliSeconds(1000));
+
+        RegisterNodeInGwm(NodeId(1), {"required"});
+        RegisterNodeInGwm(NodeId(2), {});
+        RunGwmTick();
+        AssertWaitInfo("NotAllocatedUnclassified", 0);
+
+        ActorRuntime_->AdvanceCurrentTime(TDuration::MilliSeconds(1000));
+        RunGwmTick();
+        UNIT_ASSERT_VALUES_EQUAL(GetSingleWaitInfo().GetAllocationTimeoutElapsedMs(), 0);
+    }
+
+    void StoppingWorkersDoNotProvideSlots()
+    {
+        RegisterNodeInGwm(NodeId(1), {});
+        const auto stopSender = ActorRuntime_->AllocateEdgeActor();
+        Yql::DqsProto::JobStopRequest stop;
+        stop.SetClusterName("plato");
+        stop.SetTtlSeconds(30);
+        ActorRuntime_->Send(new IEventHandle(GetGwmActorId(), stopSender, new TEvJobStop(stop)));
+        ActorRuntime_->GrabEdgeEvent<TEvJobStopResponse>(stopSender);
+
+        auto request = MakeAllocationRequest({{"missing"}}, "stopping-capacity");
+        CheckCapacityShortage(std::move(request), /*timeoutMs*/ 1000, /*elapsedMs*/ 1000);
+    }
+
+    void NoWorkersPreserveLegacyOverload() {
+        SetupWorkerNodes({{}});
+
+        const auto [occupiedSender, occupiedResponse] = AllocateWorkers(
+            MakeAllocationRequest({{}}, "capacity-loss-occupied"));
+
+        auto waitingRequest = MakeAllocationRequest({{}}, "capacity-loss-waiting");
+        const auto waitingSender = SendAllocationRequest(std::move(waitingRequest), 10);
+
+        DropAllocatedWorkers(occupiedSender, occupiedResponse);
+
+        auto newRequest = MakeAllocationRequest({{}}, "zero-capacity-new-request");
+        const auto newSender = SendAllocationRequest(std::move(newRequest), 10);
+        const auto newResponse = ActorRuntime_->GrabEdgeEvent<TEvAllocateWorkersResponse>(newSender);
+        UNIT_ASSERT(
+            newResponse->Get()->Record.GetError().GetStatusCode()
+            == NDqProto::StatusIds::OVERLOADED);
+        UNIT_ASSERT(newResponse->Get()->Record.GetError().GetAllocationErrorReason()
+            == NDqProto::ALLOCATION_ERROR_REASON_UNSPECIFIED);
+
+        RunGwmTick();
+        ActorRuntime_->AdvanceCurrentTime(TDuration::MilliSeconds(50));
+        RunGwmTick();
+        const auto response = ActorRuntime_->GrabEdgeEvent<TEvAllocateWorkersResponse>(waitingSender);
+        UNIT_ASSERT(response->Get()->Record.GetError().GetStatusCode() == NDqProto::StatusIds::OVERLOADED);
+        UNIT_ASSERT(response->Get()->Record.GetError().GetAllocationErrorReason() == NDqProto::ALLOCATION_ERROR_REASON_UNSPECIFIED);
+    }
+
+    void UnsetTimeoutWaitsForCapacity()
+    {
+        SetupWorkerNodes({{}});
+        const auto [occupiedSender, occupied] = AllocateWorkers(MakeAllocationRequest({{}}));
+        const auto waitingSender = ActorRuntime_->AllocateEdgeActor();
+        auto request = MakeAllocationRequest({{}}, "unset-timeout");
+        UNIT_ASSERT_VALUES_EQUAL(request->Record.GetAllocationTimeoutMs(), 0);
+        ActorRuntime_->Send(new IEventHandle(GetGwmActorId(), waitingSender, request.Release()));
+        RunGwmTick();
+
+        ActorRuntime_->AdvanceCurrentTime(TDuration::Seconds(2));
+        RunGwmTick();
+        AssertWaitInfo("", 0);
+
+        Free(occupiedSender, occupied->Get()->Record.GetNodes().GetResourceId());
+        RunGwmTick();
+        const auto response = ActorRuntime_->GrabEdgeEvent<TEvAllocateWorkersResponse>(waitingSender);
+        UNIT_ASSERT(response->Get()->Record.HasNodes());
+        UNIT_ASSERT_VALUES_EQUAL(response->Get()->Record.GetNodes().WorkerSize(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(GetClusterStatus().WaitListSize(), 0);
+    }
+
+    void ClusterFileWaitDoesNotTimeout()
+    {
+        RegisterNodeInGwm(NodeId(1), {}, "target-cluster");
+        RegisterNodeInGwm(NodeId(2), {"missing-resource"}, "other-cluster");
+
+        auto request = MakeAllocationRequest({{"missing-resource"}}, "cluster-resource-wait");
+        request->Record.MutableWorkerFilterPerTask(0)->SetClusterName("target-cluster");
+        CheckNoCapacityShortage(std::move(request), 1000, TDuration::Seconds(10));
+    }
+
+    void ClusterRecoveryRestartsTimeout()
+    {
+        RegisterNodeInGwm(NodeId(1), {}, "target-cluster");
+        RegisterNodeInGwm(NodeId(2), {}, "other-cluster");
+        const auto [occupiedSender, occupied] = AllocateWorkers(
+            MakeClusterAllocationRequest("target-cluster"));
+        const auto waitingSender = SendAllocationRequest(
+            MakeClusterAllocationRequest("target-cluster", {"missing-resource"}), 1000);
+        RunGwmTick();
+        AssertWaitInfo("NotAllocatedNoFreeCapacity", 0);
+
+        ActorRuntime_->AdvanceCurrentTime(TDuration::Seconds(1));
+        Free(occupiedSender, occupied->Get()->Record.GetNodes().GetResourceId());
+        RunGwmTick();
+        AssertWaitInfo("NotAllocatedUnclassified", 0);
+        ActorRuntime_->AdvanceCurrentTime(TDuration::Seconds(2));
+        RunGwmTick();
+        AssertWaitInfo("NotAllocatedUnclassified", 0);
+
+        ActorRuntime_->Send(new IEventHandle(
+            GetGwmActorId(), occupiedSender, MakeClusterAllocationRequest("target-cluster").Release()));
+        RunGwmTick();
+        UNIT_ASSERT(ActorRuntime_->GrabEdgeEvent<TEvAllocateWorkersResponse>(occupiedSender)->Get()->Record.HasNodes());
+        AssertWaitInfo("NotAllocatedNoFreeCapacity", 0);
+        ActorRuntime_->AdvanceCurrentTime(TDuration::MilliSeconds(999));
+        RunGwmTick();
+        AssertWaitInfo("NotAllocatedNoFreeCapacity", 999);
+        ActorRuntime_->AdvanceCurrentTime(TDuration::MilliSeconds(1));
+        RunGwmTick();
+        AssertAllocationTimeout(waitingSender);
+    }
+
+    void ClusterShortageCountsEveryTask()
+    {
+        RegisterNodeInGwm(NodeId(1), {}, "target-cluster");
+        RegisterNodeInGwm(NodeId(2), {}, "other-cluster");
+        RegisterNodeInGwm(NodeId(3), {}, "other-cluster");
+        RegisterNodeInGwm(NodeId(4), {}, "other-cluster");
+
+        auto request = MakeAllocationRequest(
+            {{"missing-resource"}, {"missing-resource"}, {"missing-resource"}},
+            "multi-cluster-shortage");
+        request->Record.MutableWorkerFilterPerTask(0)->SetClusterName("target-cluster");
+        request->Record.MutableWorkerFilterPerTask(1)->SetClusterName("target-cluster");
+        request->Record.MutableWorkerFilterPerTask(2)->SetClusterName("other-cluster");
+        CheckCapacityShortage(std::move(request), /*timeoutMs*/ 1000, /*elapsedMs*/ 1000);
+    }
+
+    void EnoughClusterSlotsKeepFileWaitAlive()
+    {
+        RegisterNodeInGwm(NodeId(1), {}, "a");
+        RegisterNodeInGwm(NodeId(2), {}, "b");
+        RegisterNodeInGwm(NodeId(3), {}, "c");
+
+        auto request = MakeAllocationRequest(
+            {{"missing-resource"}, {"missing-resource"}, {"missing-resource"}},
+            "mixed-cluster-resource-wait");
+        request->Record.MutableWorkerFilterPerTask(0)->SetClusterName("a");
+        request->Record.MutableWorkerFilterPerTask(1)->SetClusterName("b");
+        CheckNoCapacityShortage(std::move(request), 1000, TDuration::Seconds(10));
+    }
+
+    void AllocationAtDeadlineSucceeds()
+    {
+        RegisterNodeInGwm(NodeId(1), {}, "target-cluster");
+        RegisterNodeInGwm(NodeId(2), {}, "other-cluster");
+        const auto [occupiedSender, occupied] = AllocateWorkers(
+            MakeClusterAllocationRequest("target-cluster"));
+
+        auto request = MakeAllocationRequest({{}}, "cluster-allocation-at-deadline");
+        request->Record.MutableWorkerFilterPerTask(0)->SetClusterName("target-cluster");
+        const auto sender = SendAllocationRequest(std::move(request), 1000);
+        RunGwmTick();
+        UNIT_ASSERT_VALUES_EQUAL(GetSingleWaitInfo().GetWaitState(), "NotAllocatedNoFreeCapacity");
+
+        ActorRuntime_->AdvanceCurrentTime(TDuration::MilliSeconds(1000));
+        Free(occupiedSender, occupied->Get()->Record.GetNodes().GetResourceId());
+        RunGwmTick();
+
+        const auto response = ActorRuntime_->GrabEdgeEvent<TEvAllocateWorkersResponse>(sender);
+        UNIT_ASSERT(response->Get()->Record.HasNodes());
+        UNIT_ASSERT_VALUES_EQUAL(response->Get()->Record.GetNodes().GetWorker(0).GetNodeId(), NodeId(1));
+        UNIT_ASSERT_VALUES_EQUAL(GetClusterStatus().WaitListSize(), 0);
+    }
+
+private:
+};
+
 class TGlobalWorkerManagerStartFollowerTest: public TTestBase {
 public:
     UNIT_TEST_SUITE(TGlobalWorkerManagerStartFollowerTest);
@@ -1153,9 +1911,8 @@ public:
     UNIT_TEST(TestAllocateWaitsForTick)
     UNIT_TEST(TestFollowerLeaderInfoUpdatedAfterShutdown)
     UNIT_TEST(TestFollowerAllocateUploadErrorDoesNotForward)
-    UNIT_TEST(TestFollowerRevisionMismatchIsUnsupported)
-    UNIT_TEST(TestFollowerForwardedRevisionMismatchWithoutExeFileIsUnsupported)
     UNIT_TEST(TestStopFilterMatchesExistingWorker)
+    UNIT_TEST(HashUpgradeStopsOnlyLegacyWorkers)
     UNIT_TEST(TestNonForcedStopDoesNotPoisonBusyWorker)
     UNIT_TEST(TestNonForcedStopDoesNotPoisonAllocatedWorkerBeforeHeartbeat)
     UNIT_TEST(TestForcedStopPoisonsBusyWorker)
@@ -1308,7 +2065,6 @@ public:
         file->SetObjectId("missing-file-id");
         file->SetName("missing");
         file->SetObjectType(Yql::DqsProto::TFile::EUDF_FILE);
-        // Upload error + revision mismatch: without `return` GWM also sends BAD_REQUEST.
 
         Runtime_->Send(new IEventHandle(GwmActorId_, sender, request.Release()));
         const auto resp = Runtime_->GrabEdgeEvent<TEvAllocateWorkersResponse>(sender);
@@ -1317,38 +2073,12 @@ public:
         UNIT_ASSERT(resp->Get()->Record.GetError().GetStatusCode() == NYql::NDqProto::StatusIds::EXTERNAL_ERROR);
         UNIT_ASSERT(resp->Get()->Record.GetError().GetMessage().Contains("Unknown file"));
 
+        SettleWorkerManagerEvents();
+        UNIT_ASSERT(!WorkerManagerProbe_->SawAllocateRequest);
+
         auto pending = Runtime_->CaptureMailboxEvents(sender.Hint(), sender.NodeId());
         UNIT_ASSERT(!NActors::FindEvent<TEvAllocateWorkersResponse>(pending));
         Runtime_->PushMailboxEventsFront(sender.Hint(), sender.NodeId(), pending);
-    }
-
-    void TestFollowerRevisionMismatchIsUnsupported() {
-        BecomeFollower("localhost", "1", GwmNodeId_ + 1, "leader-revision");
-
-        const auto resp = SendAllocateRequest();
-
-        UNIT_ASSERT(resp->Get()->Record.HasError());
-        UNIT_ASSERT(
-            resp->Get()->Record.GetError().GetStatusCode() ==
-            NYql::NDqProto::StatusIds::UNSUPPORTED);
-        UNIT_ASSERT(resp->Get()->Record.GetError().GetMessage().Contains("Wrong revision"));
-    }
-
-    void TestFollowerForwardedRevisionMismatchWithoutExeFileIsUnsupported() {
-        BecomeFollower("localhost", "1", GwmNodeId_ + 1, "leader-revision");
-
-        const auto sender = Runtime_->AllocateEdgeActor();
-        auto request = MakeHolder<TEvAllocateWorkersRequest>(1, "user");
-        request->Record.SetIsForwarded(true);
-
-        Runtime_->Send(new IEventHandle(GwmActorId_, sender, request.Release()));
-        const auto resp = Runtime_->GrabEdgeEvent<TEvAllocateWorkersResponse>(sender);
-
-        UNIT_ASSERT(resp->Get()->Record.HasError());
-        UNIT_ASSERT(
-            resp->Get()->Record.GetError().GetStatusCode() ==
-            NYql::NDqProto::StatusIds::UNSUPPORTED);
-        UNIT_ASSERT(resp->Get()->Record.GetError().GetMessage().Contains("Wrong revision"));
     }
 
     void TestActiveStopFilterMatchesLateWorker() {
@@ -1368,6 +2098,32 @@ public:
         SendJobStop(TDuration::Seconds(30));
 
         UNIT_ASSERT(GetOnlyWorker().GetStopping());
+    }
+
+    void HashUpgradeStopsOnlyLegacyWorkers()
+    {
+        BecomeLeader();
+        RegisterWorker(WorkerNodeId_, /*runningWorkers*/ 1, "21269087");
+        RegisterWorker(WorkerNodeId_ + 1);
+
+        SendJobStop(/*durationSeconds*/ 30, /*force*/ false, GetProgramHash());
+
+        const auto sender = Runtime_->AllocateEdgeActor();
+        Runtime_->Send(new IEventHandle(GwmActorId_, sender, new TEvClusterStatus()));
+        const auto response = Runtime_->GrabEdgeEvent<TEvClusterStatusResponse>(sender);
+        const auto& status = response->Get()->Record.GetResponse();
+        UNIT_ASSERT_VALUES_EQUAL(2, status.WorkerSize());
+        UNIT_ASSERT_VALUES_EQUAL(GetProgramHash(), status.GetRevision());
+        for (const auto& worker : status.GetWorker()) {
+            if (worker.GetNodeId() == WorkerNodeId_) {
+                UNIT_ASSERT_VALUES_EQUAL("21269087", worker.GetRevision());
+                UNIT_ASSERT(worker.GetStopping());
+            } else {
+                UNIT_ASSERT_VALUES_EQUAL(GetProgramHash(), worker.GetRevision());
+                UNIT_ASSERT(!worker.GetStopping());
+                UNIT_ASSERT_VALUES_EQUAL(1, worker.GetEpoch());
+            }
+        }
     }
 
     void TestNonForcedStopDoesNotPoisonBusyWorker() {
@@ -1469,8 +2225,7 @@ private:
     TString MakeLeaderAttributes(
         ui32 leaderNodeId,
         const TString& host,
-        const TString& port,
-        const TString& revision = {}) const
+        const TString& port) const
     {
         auto attributes =
             NYT::BuildYsonNodeFluently()
@@ -1479,9 +2234,6 @@ private:
                     .Item(NCommonAttrs::HOSTNAME_ATTR).Value(host)
                     .Item(NCommonAttrs::GRPCPORT_ATTR).Value(port)
                 .EndMap();
-        if (!revision.empty()) {
-            attributes[NCommonAttrs::REVISION_ATTR] = revision;
-        }
         return NYT::NodeToYsonString(attributes);
     }
 
@@ -1521,13 +2273,12 @@ private:
     void BecomeFollower(
         const TString& host,
         const TString& port,
-        ui32 leaderNodeId,
-        const TString& revision = {})
+        ui32 leaderNodeId)
     {
         Runtime_->Send(new IEventHandle(
             GwmActorId_,
             TActorId(),
-            new TEvBecomeFollower(MakeLeaderAttributes(leaderNodeId, host, port, revision))));
+            new TEvBecomeFollower(MakeLeaderAttributes(leaderNodeId, host, port))));
         WaitForGwmResponse();
     }
 
@@ -1543,14 +2294,14 @@ private:
         });
     }
 
-    void RegisterWorker(ui32 workerNodeId, int runningWorkers = 1) {
+    void RegisterWorker(ui32 workerNodeId, int runningWorkers = 1, const TString& revision = GetProgramHash()) {
         Yql::DqsProto::RegisterNodeRequest req;
         req.SetCapabilities(Yql::DqsProto::RegisterNodeRequest::ECAP_RUNEXE);
         req.SetNodeId(workerNodeId);
         req.SetPort(1);
         req.SetRole("worker_node");
         req.SetAddress("Address");
-        req.SetRevision(ToString(GetProgramCommitId()));
+        req.SetRevision(revision);
         req.SetRunningWorkers(runningWorkers);
         req.SetClusterName("plato");
         req.MutableKnownNodes()->Add(GwmNodeId_);
@@ -1569,9 +2320,9 @@ private:
         return SendJobStop(static_cast<i64>(duration.Seconds()), force);
     }
 
-    TEvJobStopResponse::TPtr SendJobStop(i64 durationSeconds, bool force = false) {
+    TEvJobStopResponse::TPtr SendJobStop(i64 durationSeconds, bool force = false, const TString& revision = "new-revision") {
         Yql::DqsProto::JobStopRequest request;
-        request.SetRevision("new-revision");
+        request.SetRevision(revision);
         request.SetNegativeRevision(true);
         request.SetClusterName("plato");
         request.SetTtlSeconds(durationSeconds);
@@ -1623,9 +2374,6 @@ private:
     ui32 WorkerNodeId_ = 0;
 };
 
-// Regression test for the GWM forwarding race: a forwarded TEvAllocateWorkersRequest that
-// carries an EEXE_FILE must be forwarded to the (believed) leader even if that GWM's own
-// revision differs from the leader's, instead of being rejected with "Wrong revision".
 class TGlobalWorkerManagerForwardedExeFileTest: public TTestBase {
 public:
     UNIT_TEST_SUITE(TGlobalWorkerManagerForwardedExeFileTest);
@@ -1678,7 +2426,6 @@ public:
         };
         Runtime_->DispatchEvents(options);
 
-        // Point the follower at LeaderNodeId_ with a deliberately mismatched revision.
         auto attributes =
             NYT::BuildYsonNodeFluently()
                 .BeginMap()
@@ -1747,10 +2494,15 @@ public:
         Runtime_->Send(new IEventHandle(GwmActorId_, withExeFileSender, withExeFileRequest.Release()));
         Runtime_->GrabEdgeEvent<TEvAllocateWorkersRequest>(CaptureEdge_);
 
-        const auto withoutExeFileSender = Runtime_->AllocateEdgeActor();
-        auto withoutExeFileRequest = MakeHolder<TEvAllocateWorkersRequest>(1, "user");
-        Runtime_->Send(new IEventHandle(GwmActorId_, withoutExeFileSender, withoutExeFileRequest.Release()));
-        Runtime_->GrabEdgeEvent<TEvAllocateWorkersResponse>(withoutExeFileSender);
+        for (const bool isForwarded : {false, true}) {
+            const auto withoutExeFileSender = Runtime_->AllocateEdgeActor();
+            auto withoutExeFileRequest = MakeHolder<TEvAllocateWorkersRequest>(1, "user");
+            withoutExeFileRequest->Record.SetIsForwarded(isForwarded);
+            Runtime_->Send(new IEventHandle(GwmActorId_, withoutExeFileSender, withoutExeFileRequest.Release()));
+            const auto forwarded = Runtime_->GrabEdgeEvent<TEvAllocateWorkersRequest>(CaptureEdge_);
+            UNIT_ASSERT(forwarded->Get()->Record.GetIsForwarded());
+            UNIT_ASSERT_VALUES_EQUAL(0, forwarded->Get()->Record.FilesSize());
+        }
 
         // Failed uploads must not affect either counter.
         const auto uploadErrorSender = Runtime_->AllocateEdgeActor();
@@ -1764,7 +2516,7 @@ public:
         Runtime_->GrabEdgeEvent<TEvAllocateWorkersResponse>(uploadErrorSender);
 
         UNIT_ASSERT_VALUES_EQUAL(1, withExeFileCounter->Val());
-        UNIT_ASSERT_VALUES_EQUAL(1, withoutExeFileCounter->Val());
+        UNIT_ASSERT_VALUES_EQUAL(2, withoutExeFileCounter->Val());
     }
 
 private:
@@ -1793,8 +2545,15 @@ public:
     void SetUp() override {
         Runtime_.Reset(new NActors::TTestActorRuntimeBase(1, false));
         GwmNodeId_ = Runtime_->GetNodeId(0);
-
         NameserverTable_ = MakeNameserverTable(*Runtime_);
+        InitializeGwm(CreateSchedulerConfig());
+        RegisterWorker(/*withFile*/ false);
+    }
+
+    void InitializeGwm(
+        const NProto::TDqConfig::TScheduler& schedulerConfig,
+        TInstant initialTime = {})
+    {
         Runtime_->AddLocalService(
             GetNameserviceActorId(),
             NActors::TActorSetupCmd(
@@ -1806,11 +2565,14 @@ public:
         Sensors_ = MakeIntrusive<TSensorsGroup>();
 
         Runtime_->Initialize();
+        if (initialTime != TInstant::Zero()) {
+            Runtime_->UpdateCurrentTime(initialTime);
+        }
         GwmActorId_ = Runtime_->Register(CreateGlobalWorkerManager(
             Coordinator_,
             {},
             CreateMetricsRegistry(Sensors_),
-            CreateSchedulerConfig()));
+            schedulerConfig));
         Runtime_->SetScheduledEventsSelectorFunc(NActors::TTestActorRuntimeBase::DroppingScheduledEventsSelector);
 
         NActors::TDispatchOptions bootOpts;
@@ -1818,25 +2580,23 @@ public:
         Runtime_->DispatchEvents(bootOpts);
 
         BecomeLeader();
-        RegisterWorker(/*withFile=*/false);
-
-        TFile outFile("/tmp/test", CreateAlways | ARW);
-        outFile.Close();
     }
 
     void TearDown() override {
         Runtime_.Reset();
-        remove("/tmp/test");
     }
 
     void TestProcessesReadyQueueInOneTick() {
-        const TActorId collector = Runtime_->AllocateEdgeActor();
+        TVector<TActorId> senders;
+        senders.reserve(QueuedRequests);
 
         for (size_t i = 0; i < QueuedRequests; ++i) {
+            const auto sender = Runtime_->AllocateEdgeActor();
             Runtime_->Send(new IEventHandle(
                 GwmActorId_,
-                collector,
+                sender,
                 MakeAllocateRequest(i).Release()));
+            senders.push_back(sender);
         }
 
         UNIT_ASSERT_VALUES_EQUAL(QueuedRequests, GetWaitListSize());
@@ -1845,7 +2605,7 @@ public:
         Runtime_->Send(new IEventHandle(GwmActorId_, TActorId(), new TEvTick()));
 
         for (size_t i = 0; i < QueuedRequests; ++i) {
-            auto resp = Runtime_->GrabEdgeEvent<TEvAllocateWorkersResponse>(collector, TDuration::Seconds(5));
+            auto resp = Runtime_->GrabEdgeEvent<TEvAllocateWorkersResponse>(senders[i], TDuration::Seconds(5));
             UNIT_ASSERT_C(resp, "Expected allocation response " << i);
         }
 
@@ -1853,24 +2613,24 @@ public:
     }
 
     void TestReachesReadyRequestAfterBlockedPrefix() {
-        const TActorId collector = Runtime_->AllocateEdgeActor();
-
         for (size_t i = 0; i < QueuedRequests; ++i) {
+            const auto sender = Runtime_->AllocateEdgeActor();
             Runtime_->Send(new IEventHandle(
                 GwmActorId_,
-                collector,
+                sender,
                 MakeAllocateRequest(i).Release()));
         }
+        const auto readySender = Runtime_->AllocateEdgeActor();
         Runtime_->Send(new IEventHandle(
             GwmActorId_,
-            collector,
+            readySender,
             MakeAllocateRequest(QueuedRequests, "ready_file_id").Release()));
 
         UNIT_ASSERT_VALUES_EQUAL(QueuedRequests + 1, GetWaitListSize());
 
         Runtime_->Send(new IEventHandle(GwmActorId_, TActorId(), new TEvTick()));
 
-        auto resp = Runtime_->GrabEdgeEvent<TEvAllocateWorkersResponse>(collector, TDuration::Seconds(5));
+        auto resp = Runtime_->GrabEdgeEvent<TEvAllocateWorkersResponse>(readySender, TDuration::Seconds(5));
         UNIT_ASSERT_C(resp, "Expected allocation response for ready request");
         UNIT_ASSERT_VALUES_EQUAL(QueuedRequests, GetWaitListSize());
     }
@@ -1887,7 +2647,7 @@ public:
             MakeAllocateRequest(/*index*/ 0).Release()));
         UNIT_ASSERT_VALUES_EQUAL(1u, GetWaitListSize());
 
-        RegisterWorker(/*withFile=*/ false, /*zombie=*/ true);
+        RegisterWorker(/*withFile=*/ false, /*withUnrelatedFile=*/ false, /*withReadyFile=*/ true, /*zombie=*/ true);
         Runtime_->Send(new IEventHandle(GwmActorId_, TActorId(), new TEvTick()));
         const auto waitingResponse = Runtime_->GrabEdgeEvent<TEvAllocateWorkersResponse>(sender);
         UNIT_ASSERT(
@@ -1927,11 +2687,12 @@ public:
             MakeAllocateRequest(/*index*/ 0, "file0_id", /*count*/ 2, "user").Release()));
         UNIT_ASSERT_VALUES_EQUAL(1u, GetWaitListSize());
 
+        const auto perUserSender = Runtime_->AllocateEdgeActor();
         Runtime_->Send(new IEventHandle(
             GwmActorId_,
-            sender,
+            perUserSender,
             MakeAllocateRequest(/*index*/ 1, "file0_id", /*count*/ 2, "user").Release()));
-        auto perUserResponse = Runtime_->GrabEdgeEvent<TEvAllocateWorkersResponse>(sender);
+        auto perUserResponse = Runtime_->GrabEdgeEvent<TEvAllocateWorkersResponse>(perUserSender);
         UNIT_ASSERT(
             perUserResponse->Get()->Record.GetError().GetStatusCode() ==
             NYql::NDqProto::StatusIds::OVERLOADED);
@@ -1939,11 +2700,12 @@ public:
             "Too many dq operations: per-user queue limit reached (waiting: 1, limit: 1)",
             perUserResponse->Get()->Record.GetError().GetMessage());
 
+        const auto globalSender = Runtime_->AllocateEdgeActor();
         Runtime_->Send(new IEventHandle(
             GwmActorId_,
-            sender,
+            globalSender,
             MakeAllocateRequest(/*index*/ 2, "file0_id", /*count*/ 2, "other-user").Release()));
-        auto globalResponse = Runtime_->GrabEdgeEvent<TEvAllocateWorkersResponse>(sender);
+        auto globalResponse = Runtime_->GrabEdgeEvent<TEvAllocateWorkersResponse>(globalSender);
         UNIT_ASSERT(
             globalResponse->Get()->Record.GetError().GetStatusCode() ==
             NYql::NDqProto::StatusIds::OVERLOADED);
@@ -1964,7 +2726,6 @@ protected:
         return {};
     }
 
-private:
     TString MakeLeaderAttributes() const {
         return NYT::NodeToYsonString(
             NYT::BuildYsonNodeFluently()
@@ -1972,7 +2733,7 @@ private:
                     .Item(NCommonAttrs::ACTOR_NODEID_ATTR).Value(GwmNodeId_)
                     .Item(NCommonAttrs::HOSTNAME_ATTR).Value("localhost")
                     .Item(NCommonAttrs::GRPCPORT_ATTR).Value("1")
-                    .Item(NCommonAttrs::REVISION_ATTR).Value(ToString(GetProgramCommitId()))
+                    .Item(NCommonAttrs::REVISION_ATTR).Value(GetProgramHash())
                     .Item(NCommonAttrs::UPLOAD_EXECUTABLE_ATTR).Value("true")
                 .EndMap());
     }
@@ -1988,14 +2749,14 @@ private:
         Runtime_->GrabEdgeEvent<TEvClusterStatusResponse>(statusSender);
     }
 
-    void RegisterWorker(bool withFile = true, bool zombie = false) {
+    void RegisterWorker(bool withFile = true, bool withUnrelatedFile = false, bool withReadyFile = true, bool zombie = false) {
         Yql::DqsProto::RegisterNodeRequest req;
         req.SetCapabilities(Yql::DqsProto::RegisterNodeRequest::ECAP_RUNEXE);
         req.SetNodeId(GwmNodeId_ + 1);
         req.SetPort(1);
         req.SetRole("worker_node");
         req.SetAddress("Address");
-        req.SetRevision(ToString(GetProgramCommitId()));
+        req.SetRevision(GetProgramHash());
         req.SetRunningWorkers(0);
         req.SetCapacity(400);
         req.SetZombie(zombie);
@@ -2006,9 +2767,14 @@ private:
         req.MutableGuid()->SetDw1(1);
         req.MutableGuid()->SetDw2(1);
         req.MutableGuid()->SetDw3(GwmNodeId_ + 1);
-        req.AddFilesOnNode()->SetObjectId("ready_file_id");
+        if (withReadyFile) {
+            req.AddFilesOnNode()->SetObjectId("ready_file_id");
+        }
         if (withFile) {
             req.AddFilesOnNode()->SetObjectId("file0_id");
+        }
+        if (withUnrelatedFile) {
+            req.AddFilesOnNode()->SetObjectId("unrelated_file_id");
         }
 
         const TActorId sender = Runtime_->AllocateEdgeActor();
@@ -2025,10 +2791,13 @@ private:
         auto request = MakeHolder<TEvAllocateWorkersRequest>(count, user);
         request->Record.SetTraceId("trace-" + ToString(index));
         request->Record.SetCreateComputeActor(false);
+        if (objectId.empty()) {
+            return request;
+        }
 
         Yql::DqsProto::TFile file;
         file.SetObjectId(objectId);
-        file.SetLocalPath("/tmp/test");
+        file.SetLocalPath(ResourceFile_.Name());
         *request->Record.AddFiles() = file;
 
         Yql::DqsProto::TWorkerFilter filter;
@@ -2048,13 +2817,160 @@ private:
         return resp->Get()->Record.GetResponse().WaitListSize();
     }
 
-private:
+protected:
     TIntrusivePtr<TTestCoordinationHelper> Coordinator_;
     TIntrusivePtr<TSensorsGroup> Sensors_;
     TIntrusivePtr<NActors::TTableNameserverSetup> NameserverTable_;
     THolder<NActors::TTestActorRuntimeBase> Runtime_;
     TActorId GwmActorId_;
     ui32 GwmNodeId_ = 0;
+    TTempFileHandle ResourceFile_;
+};
+
+class TGlobalWorkerManagerTimeoutProgressTest: public TGlobalWorkerManagerQueueProcessingTest {
+public:
+    UNIT_TEST_SUITE(TGlobalWorkerManagerTimeoutProgressTest);
+    UNIT_TEST(WorkerUpdatesDoNotPostponeTimeout)
+    UNIT_TEST(WorkerUpdatesDoNotTimeoutFileWait)
+    UNIT_TEST(TimeoutUnblocksQueuedRequests)
+    UNIT_TEST_SUITE_END();
+
+    void SetUp() override {
+        Runtime_.Reset(new NActors::TTestActorRuntimeBase(1, false));
+        GwmNodeId_ = Runtime_->GetNodeId(0);
+
+        NameserverTable_ = new NActors::TTableNameserverSetup();
+        for (ui32 index = 0; index < 2; ++index) {
+            NameserverTable_->StaticNodeTable[GwmNodeId_ + index] =
+                std::make_pair(ToString(index), index);
+        }
+        NProto::TDqConfig::TScheduler schedulerConfig;
+        schedulerConfig.SetKeepReserveForLiteralRequests(false);
+        InitializeGwm(schedulerConfig, TInstant::Seconds(1));
+        RegisterWorker(/*withFile*/ false);
+    }
+
+    void TimeoutUnblocksQueuedRequests()
+    {
+        OccupyWorker(/*count*/ 396);
+        const auto smallSenders = SendQueuedRequests(4, 0, /*withFile*/ false);
+        const auto largeSender = Runtime_->AllocateEdgeActor();
+        auto request = MakeAllocateRequest(/*index*/ 4, /*objectId*/ "", /*count*/ 4, "large");
+        request->Record.SetAllocationTimeoutMs(1000);
+        Runtime_->Send(new IEventHandle(GwmActorId_, largeSender, request.Release()));
+        RunGwmTick();
+
+        Runtime_->AdvanceCurrentTime(TDuration::Seconds(1));
+        RunGwmTick();
+        AssertAllocationTimeout(largeSender);
+        RunGwmTick();
+
+        for (const auto& sender : smallSenders) {
+            AssertAllocation(sender);
+        }
+        UNIT_ASSERT_VALUES_EQUAL(GetWaitListSize(), 0);
+        UNIT_ASSERT_VALUES_EQUAL(GetClusterStatus().GetRunningRequests(), 400);
+    }
+
+    void WorkerUpdatesDoNotPostponeTimeout()
+    {
+        OccupyWorker();
+        const auto senders = SendQueuedRequests(
+            3, 500, /*withFile*/ true);
+        for (size_t tick = 0; tick < 8; ++tick) {
+            RegisterWorker(/*withFile*/ tick % 2 == 0, /*withUnrelatedFile*/ tick % 2 != 0);
+            RunGwmTick();
+            Runtime_->AdvanceCurrentTime(TDuration::MilliSeconds(100));
+        }
+        UNIT_ASSERT_VALUES_EQUAL(GetWaitListSize(), 0);
+        for (const auto& sender : senders) {
+            AssertAllocationTimeout(sender);
+        }
+    }
+
+    void WorkerUpdatesDoNotTimeoutFileWait()
+    {
+        constexpr size_t requestCount = 3;
+        SendQueuedRequests(requestCount, 100, /*withFile*/ true);
+        for (size_t tick = 0; tick < 8; ++tick) {
+            RegisterWorker(/*withFile*/ false, /*withUnrelatedFile*/ tick % 2 != 0);
+            RunGwmTick();
+            Runtime_->AdvanceCurrentTime(TDuration::MilliSeconds(100));
+        }
+        const auto status = GetClusterStatus();
+        UNIT_ASSERT_VALUES_EQUAL(status.WaitListSize(), requestCount);
+        for (const auto& waitInfo : status.GetWaitList()) {
+            UNIT_ASSERT_VALUES_EQUAL(waitInfo.GetWaitState(), "NotAllocatedUnclassified");
+            UNIT_ASSERT_VALUES_EQUAL(waitInfo.GetAllocationTimeoutElapsedMs(), 0);
+        }
+    }
+
+private:
+    void RegisterWorker(bool withFile = true, bool withUnrelatedFile = false) {
+        TGlobalWorkerManagerQueueProcessingTest::RegisterWorker(
+            withFile, withUnrelatedFile, /*withReadyFile*/ false);
+    }
+
+    TVector<TActorId> SendQueuedRequests(
+        size_t requestCount,
+        ui64 allocationTimeoutMs,
+        bool withFile)
+    {
+        TVector<TActorId> senders;
+        senders.reserve(requestCount);
+        for (size_t index = 0; index < requestCount; ++index) {
+            const auto sender = Runtime_->AllocateEdgeActor();
+            auto request = MakeAllocateRequest(index, withFile ? "file0_id" : "");
+            request->Record.SetAllocationTimeoutMs(allocationTimeoutMs);
+            Runtime_->Send(new IEventHandle(GwmActorId_, sender, request.Release()));
+            senders.push_back(sender);
+        }
+        return senders;
+    }
+
+    std::pair<TActorId, TEvAllocateWorkersResponse::TPtr> OccupyWorker(ui32 count = 400) {
+        const auto sender = Runtime_->AllocateEdgeActor();
+        auto request = MakeHolder<TEvAllocateWorkersRequest>(count, "occupied");
+        request->Record.SetTraceId("occupied");
+        Runtime_->Send(new IEventHandle(GwmActorId_, sender, request.Release()));
+        RunGwmTick();
+
+        auto response = Runtime_->GrabEdgeEvent<TEvAllocateWorkersResponse>(sender);
+        UNIT_ASSERT(response->Get()->Record.HasNodes());
+        return {sender, response};
+    }
+
+    void RunGwmTick() {
+        Runtime_->Send(new IEventHandle(GwmActorId_, TActorId(), new TEvTick()));
+    }
+
+    Yql::DqsProto::ClusterStatusResponse GetClusterStatus() {
+        const auto sender = Runtime_->AllocateEdgeActor();
+        Runtime_->Send(new IEventHandle(GwmActorId_, sender, new TEvClusterStatus()));
+        const auto response = Runtime_->GrabEdgeEvent<TEvClusterStatusResponse>(
+            sender,
+            TDuration::Seconds(5));
+        UNIT_ASSERT_C(response, "TEvClusterStatusResponse timeout");
+        return response->Get()->Record.GetResponse();
+    }
+
+    void AssertAllocation(const TActorId& sender) {
+        const auto response = Runtime_->GrabEdgeEvent<TEvAllocateWorkersResponse>(
+            sender,
+            TDuration::Seconds(5));
+        UNIT_ASSERT_C(response, "Expected allocation response");
+        UNIT_ASSERT(response->Get()->Record.HasNodes());
+    }
+
+    void AssertAllocationTimeout(const TActorId& sender) {
+        const auto response = Runtime_->GrabEdgeEvent<TEvAllocateWorkersResponse>(
+            sender,
+            TDuration::Seconds(5));
+        UNIT_ASSERT_C(response, "Expected allocation timeout");
+        UNIT_ASSERT(
+            response->Get()->Record.GetError().GetAllocationErrorReason()
+            == NDqProto::ALLOCATION_TIMEOUT);
+    }
 };
 
 class TGlobalWorkerManagerQueueLimitsTest
@@ -2083,7 +2999,8 @@ protected:
 
     void Initialize(
         const NProto::TDqConfig::TScheduler& schedulerConfig,
-        TVector<TResourceManagerOptions> backendOptions = {})
+        TVector<TResourceManagerOptions> backendOptions = {},
+        TGlobalWorkerManagerSchedulingOptions schedulingOptions = {})
     {
         Runtime_.Reset(new NActors::TTestActorRuntimeBase(2, false));
         GwmNodeId_ = Runtime_->GetNodeId(0);
@@ -2108,7 +3025,9 @@ protected:
             backendOptions,
             CreateMetricsRegistry(Sensors_),
             schedulerConfig,
-            TDuration::Seconds(60)));
+            TDuration::Seconds(60),
+            {},
+            std::move(schedulingOptions)));
         Runtime_->SetScheduledEventsSelectorFunc(NActors::TTestActorRuntimeBase::DroppingScheduledEventsSelector);
 
         NActors::TDispatchOptions bootOpts;
@@ -2124,7 +3043,7 @@ protected:
                     .Item(NCommonAttrs::ACTOR_NODEID_ATTR).Value(leaderNodeId)
                     .Item(NCommonAttrs::HOSTNAME_ATTR).Value("localhost")
                     .Item(NCommonAttrs::GRPCPORT_ATTR).Value("1")
-                    .Item(NCommonAttrs::REVISION_ATTR).Value(ToString(GetProgramCommitId()))
+                    .Item(NCommonAttrs::REVISION_ATTR).Value(GetProgramHash())
                     .Item(NCommonAttrs::UPLOAD_EXECUTABLE_ATTR).Value("true")
                 .EndMap());
     }
@@ -2154,7 +3073,7 @@ protected:
         req.SetPort(1);
         req.SetRole("worker_node");
         req.SetAddress("Address");
-        req.SetRevision(ToString(GetProgramCommitId()));
+        req.SetRevision(GetProgramHash());
         req.SetRunningWorkers(runningWorkers);
         req.SetCapacity(capacity);
         req.SetClusterName(clusterName);
@@ -2230,10 +3149,12 @@ class TGlobalWorkerManagerHardReserveTest: public TGlobalWorkerManagerRuntimeFix
 public:
     UNIT_TEST_SUITE(TGlobalWorkerManagerHardReserveTest);
     UNIT_TEST(TestHardReserveLifecycle)
+    UNIT_TEST(TestHardReserveLifecycleWithEmptyUploader)
     UNIT_TEST(TestLeaderTransitionResetsCurrentEpochAccounting)
     UNIT_TEST(TestCapacityShrinkKeepsLargeAccounting)
     UNIT_TEST(TestExplicitZeroDisablesHardReserve)
     UNIT_TEST(TestIndependentClusterReserves)
+    UNIT_TEST(TestGraphLimitUsesConfiguredClusterReserves)
     UNIT_TEST_SUITE_END();
 
     void SetUp() override {
@@ -2241,6 +3162,17 @@ public:
     }
 
     void TestHardReserveLifecycle() {
+        CheckHardReserveLifecycle();
+    }
+
+    void TestHardReserveLifecycleWithEmptyUploader() {
+        Initialize({}, {
+            .LiteralHardReserve = TLiteralRequestsHardReserveSettings({MakeBackend("plato", 20)}),
+        });
+        CheckHardReserveLifecycle();
+    }
+
+    void CheckHardReserveLifecycle() {
         const auto largeSender = Runtime_->AllocateEdgeActor(1);
         auto largeResponse = Allocate(7, largeSender, "large-7");
         const ui64 largeResourceId = largeResponse->Get()->Record.GetNodes().GetResourceId();
@@ -2252,7 +3184,17 @@ public:
         UNIT_ASSERT_VALUES_EQUAL(Metric("LiteralHardReserveProtectedFreeSlots"), 2);
 
         const auto blockedLargeSender = Runtime_->AllocateEdgeActor(1);
-        SendAllocation(2, blockedLargeSender, "blocked-large-2");
+        auto blockedRequest = MakeAllocation(2, "blocked-large-2");
+        blockedRequest->Record.SetAllocationTimeoutMs(1000);
+        Runtime_->Send(new IEventHandle(
+            GwmActorId_, blockedLargeSender, blockedRequest.Release()));
+        UNIT_ASSERT_VALUES_EQUAL(GetWaitListSize(), 1);
+
+        // The reserve alone must not start the physical-shortage timeout.
+        Runtime_->Send(new IEventHandle(GwmActorId_, TActorId(), new TEvTick()));
+        UNIT_ASSERT_VALUES_EQUAL(GetWaitListSize(), 1);
+        Runtime_->AdvanceCurrentTime(TDuration::Seconds(2));
+        Runtime_->Send(new IEventHandle(GwmActorId_, TActorId(), new TEvTick()));
         UNIT_ASSERT_VALUES_EQUAL(GetWaitListSize(), 1);
 
         const auto literalSender = Runtime_->AllocateEdgeActor();
@@ -2423,11 +3365,41 @@ public:
         UNIT_ASSERT_VALUES_EQUAL(ClusterMetric("arnold", "LiteralHardReserveCurrentEpochLargeSlots"), 0);
     }
 
+    void TestGraphLimitUsesConfiguredClusterReserves() {
+        // Ten slots per backend. The first reserves ceil(25% * 10) = 3,
+        // the second reserves four, and the third contributes all ten.
+        TVector<TResourceManagerOptions> backends = {
+            MakeBackend("plato", 25),
+            MakeBackend("arnold", 0, 4),
+            MakeBackend("other", 0),
+        };
+        const auto targetCapacity = ComputeTargetCapacity(backends);
+        Initialize(std::move(backends), {.TargetCapacity = targetCapacity});
+        const auto sender = Runtime_->AllocateEdgeActor();
+        SendAllocation(24, sender, "over-target-reserve");
+        const auto response = Runtime_->GrabEdgeEvent<TEvAllocateWorkersResponse>(sender, TDuration::Seconds(5));
+        UNIT_ASSERT(response);
+        UNIT_ASSERT(response->Get()->Record.GetError().GetStatusCode() == NYql::NDqProto::StatusIds::LIMIT_EXCEEDED);
+        UNIT_ASSERT_STRING_CONTAINS(response->Get()->Record.GetError().GetMessage(), "graph task limit of 23");
+        UNIT_ASSERT_STRING_CONTAINS(response->Get()->Record.GetError().GetMessage(), "source: literal hard reserve");
+        UNIT_ASSERT_VALUES_EQUAL(GetWaitListSize(), 0);
+
+        RegisterWorker(GwmNodeId_ + 3, 3, "arnold", 10);
+        RegisterWorker(GwmNodeId_ + 4, 4, "other", 10);
+        Allocate(23, sender, "at-target-reserve");
+    }
+
 private:
-    void Initialize(TVector<TResourceManagerOptions> backendOptions) {
+    void Initialize(
+        TVector<TResourceManagerOptions> backendOptions,
+        TGlobalWorkerManagerSchedulingOptions schedulingOptions = {})
+    {
         NProto::TDqConfig::TScheduler schedulerConfig;
         schedulerConfig.SetKeepReserveForLiteralRequests(false);
-        TGlobalWorkerManagerRuntimeFixture::Initialize(schedulerConfig, std::move(backendOptions));
+        TGlobalWorkerManagerRuntimeFixture::Initialize(
+            schedulerConfig,
+            std::move(backendOptions),
+            std::move(schedulingOptions));
         WorkerId1_ = RegisterWorker(GwmNodeId_ + 1, 1);
         WorkerId2_ = RegisterWorker(GwmNodeId_ + 2, 2);
     }
@@ -2439,6 +3411,8 @@ private:
     {
         TResourceManagerOptions options;
         options.YtBackend.SetClusterName(clusterName);
+        options.YtBackend.SetMaxJobs(2);
+        options.YtBackend.SetWorkerCapacity(5);
         options.YtBackend.SetDqLiteralReservePercent(percent);
         options.YtBackend.SetDqLiteralReserveMinSlots(minSlots);
         return options;
@@ -2579,8 +3553,6 @@ public:
         auto leaderEv = MakeHolder<TEvBecomeLeader>(1, "1", NYT::NodeToYsonString(attributes));
         const auto dummyActor = ActorRuntime_->AllocateEdgeActor();
         ActorRuntime_->Send(new IEventHandle(MakeWorkerManagerActorID(NodeId()), dummyActor, leaderEv.Release()));
-        TFile outFile("/tmp/test", CreateAlways | ARW);
-        outFile.Close();
     }
 
     void TestPerUserLimitAfterNodeDisconnect() {
@@ -2742,11 +3714,15 @@ Y_UNIT_TEST_SUITE(TGlobalWorkerManagerWarmupUploadTest) {
 
 UNIT_TEST_SUITE_REGISTRATION(TGlobalWorkerManagerTest)
 UNIT_TEST_SUITE_REGISTRATION(TGlobalWorkerManagerWarmupTest)
+UNIT_TEST_SUITE_REGISTRATION(TGlobalWorkerManagerGraphLimitTest)
 UNIT_TEST_SUITE_REGISTRATION(TGlobalWorkerManagerRunningLimiterTest)
+UNIT_TEST_SUITE_REGISTRATION(TGlobalWorkerManagerRunningLimiterAllocationTimeoutTest)
 UNIT_TEST_SUITE_REGISTRATION(TGlobalWorkerManagerRunningLimiterShrinkTest)
 UNIT_TEST_SUITE_REGISTRATION(TGlobalWorkerManagerControlRemovalTest)
+UNIT_TEST_SUITE_REGISTRATION(TGlobalWorkerManagerAllocationTimeoutTest)
 UNIT_TEST_SUITE_REGISTRATION(TGlobalWorkerManagerStartFollowerTest)
 UNIT_TEST_SUITE_REGISTRATION(TGlobalWorkerManagerForwardedExeFileTest)
+UNIT_TEST_SUITE_REGISTRATION(TGlobalWorkerManagerTimeoutProgressTest)
 UNIT_TEST_SUITE_REGISTRATION(TGlobalWorkerManagerQueueProcessingTest)
 UNIT_TEST_SUITE_REGISTRATION(TGlobalWorkerManagerQueueLimitsTest)
 UNIT_TEST_SUITE_REGISTRATION(TGlobalWorkerManagerAllocationValidationTest)

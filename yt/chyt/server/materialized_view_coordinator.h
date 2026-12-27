@@ -27,13 +27,11 @@ public:
 
     void Start();
 
-    void InitializeProgress(
+    void InitializeView(
         const NApi::NNative::IClientPtr& client,
         const NApi::ITransactionPtr& transaction,
         NObjectClient::TObjectId viewId,
-        EMaterializedViewSourceType sourceType,
-        NObjectClient::TObjectId sourceObjectId,
-        bool populate);
+        const TMaterializedViewConfiguration& config);
 
 private:
     class TImpl;

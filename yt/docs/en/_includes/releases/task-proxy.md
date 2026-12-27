@@ -8,6 +8,61 @@ Release notes for this component.
 
 **Releases:**
 
+{% cut "**0.7.1**" %}
+
+**Release date:** 2026-12-04
+
+
+**Release page:** [0.7.1](https://github.com/ytsaurus/ytsaurus-task-proxy/releases/tag/release/0.7.1)
+
+
+**Helm chart:** [0.7.1](https://github.com/orgs/ytsaurus/packages/container/task-proxy-chart/1699057489?tag=0.7.1)
+
+
+#### YTsaurus Task Proxy 0.7.1
+
+This patch release updates the Go toolchain and server dependencies for security fixes.
+
+- Build the server with Go `1.27.4`. The Go module now declares `1.26.0` as its minimum Go version.
+- Update gRPC to `1.83.2` and refresh `golang.org/x` dependencies, Envoy Go control-plane dependencies, and Protobuf.
+
+[Dependency and toolchain updates (#21)](https://github.com/ytsaurus/ytsaurus-task-proxy/pull/21) · [Full changelog](https://github.com/ytsaurus/ytsaurus-task-proxy/compare/release/0.7.0...release/0.7.1)
+
+
+{% endcut %}
+
+
+{% cut "**0.7.0**" %}
+
+**Release date:** 2026-12-04
+
+
+**Release page:** [0.7.0](https://github.com/ytsaurus/ytsaurus-task-proxy/releases/tag/release/0.7.0)
+
+
+**Helm chart:** [0.7.0](https://github.com/orgs/ytsaurus/packages/container/task-proxy-chart/1697605742?tag=0.7.0)
+
+
+#### YTsaurus Task Proxy 0.7.0
+
+#### What's changed
+
+- Configure the deadline for the entire Envoy authorization check with `timeouts.authCheckTimeout` (default `800ms`). Configure the timeout for each light YTsaurus SDK call, including retries, with `timeouts.ytLightRequestTimeout` (default `10s`). The defaults also apply when upgrading with `helm upgrade --reuse-values`.
+- Per-user authorization request metrics are off by default. Enable them with `monitoring.userRequestMetricsEnabled`. The `yt_task_proxy_user_requests_total` counter tracks requests with a verified YTsaurus login and breaks them down by cache status and authorization result, including denied requests. Idle series expire after 24 hours by default. Set `monitoring.userRequestMaxUsers` to bound the number of tracked logins per replica. Requests from additional logins are counted in `yt_task_proxy_user_requests_overflow_total` while the cap is reached.
+
+#### Upgrade notes
+
+- When `monitoring.enabled` is set, the chart's ServiceMonitor or VMServiceScrape now scrapes the internal `<release>-metrics` ClusterIP Service. Use the Prometheus `job` label to select the Helm release name. Update custom scrape targets and queries that match the old `service` label.
+- Before enabling per-user metrics, restrict direct access to Pod port `9102` to trusted scrapers and restrict access to the monitoring backend. The endpoint exposes YTsaurus logins and accepts unauthenticated requests on that port.
+
+[Full changelog](https://github.com/ytsaurus/ytsaurus-task-proxy/compare/release/0.6.0...release/0.7.0)
+
+[Authorization timeouts (#17)](https://github.com/ytsaurus/ytsaurus-task-proxy/pull/17) · [Per-user metrics (#20)](https://github.com/ytsaurus/ytsaurus-task-proxy/pull/20)
+
+
+{% endcut %}
+
+
 {% cut "**0.6.0**" %}
 
 **Release date:** 2026-10-13

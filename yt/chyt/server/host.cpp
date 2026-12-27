@@ -1,5 +1,6 @@
 #include "host.h"
 
+#include "broker_topic.h"
 #include "chunk_spec_cache.h"
 #include "clickhouse_invoker.h"
 #include "clickhouse_service_proxy.h"
@@ -69,13 +70,14 @@
 #include <Common/StringUtils.h>
 #include <Common/ThreadStatus.h>
 
-#include <Interpreters/ProcessList.h>
 #include <Interpreters/ExternalDictionariesLoader.h>
+#include <Interpreters/ProcessList.h>
 
 #include <IO/HTTPCommon.h>
 
 #include <util/system/env.h>
 
+#include <algorithm>
 #include <atomic>
 #include <memory>
 #include <vector>
@@ -154,6 +156,7 @@ public:
         , SystemLogTableExporterActionQueue_(New<TActionQueue>("SystemLogTableExporter"))
         , EffectiveConfig_(Config_)
         , InstanceCookie_(std::stoi(GetEnv("YT_JOB_COOKIE", /*default =*/ "0")))
+        , BrokerMetadataFetcher_(New<TBrokerMetadataFetcher>(WorkerInvoker_, Config_->BrokerReader->MetadataRequestTimeout))
     {
         TableAttributesToFetch_ = TableAttributesToFetch;
         auto schemaAttribute = Config_->EnableSchemaIdFetching
@@ -300,6 +303,9 @@ public:
 
         auto config = CloneYsonStruct(Config_);
         config->QuerySettings = dynamicConfig->QuerySettings;
+        if (dynamicConfig->ExportedErrorCodes) {
+            config->ExportedErrorCodes = *dynamicConfig->ExportedErrorCodes;
+        }
         EffectiveConfig_.Store(std::move(config));
     }
 
@@ -356,6 +362,17 @@ public:
     {
         GossipExecutor_->ScheduleOutOfBand();
         return Discovery_->Leave();
+    }
+
+    TFuture<void> StopElectionManager(TDuration timeout)
+    {
+        if (!ElectionManager_) {
+            return OKFuture;
+        }
+
+        return ElectionManager_->Stop()
+            .ToUncancelable()
+            .WithTimeout(std::min(Config_->ElectionManager->TransactionPingPeriod, timeout));
     }
 
     void ValidateCliquePermission(const std::string& user, EPermission permission) const
@@ -712,7 +729,7 @@ public:
         if (DB::CurrentThread::isInitialized()) {
             auto& status = DB::CurrentThread::get();
             const auto& context = status.getQueryContext();
-            if (context) {
+            if (context && context->getHostContext()) {
                 const auto* queryContext = GetQueryContext(context);
                 WriteToStderr("*** Current user: ");
                 WriteToStderr(queryContext->User);
@@ -949,6 +966,11 @@ public:
         return CypressObjectRepository_;
     }
 
+    const TBrokerMetadataFetcherPtr& GetBrokerMetadataFetcher() const
+    {
+        return BrokerMetadataFetcher_;
+    }
+
     TMaterializedViewCoordinatorPtr GetMaterializedViewCoordinator() const
     {
         THROW_ERROR_EXCEPTION_IF(
@@ -1074,6 +1096,8 @@ private:
     THashMap<std::string, int> UnknownInstancePingCounter_;
 
     IMultiReaderMemoryManagerPtr ParallelReaderMemoryManager_;
+
+    const TBrokerMetadataFetcherPtr BrokerMetadataFetcher_;
 
     TCypressObjectRepositoryPtr CypressObjectRepository_;
     TMaterializedViewCoordinatorPtr MaterializedViewCoordinator_;
@@ -1337,8 +1361,6 @@ private:
             GetRootClient(),
             SystemLogTableExporterActionQueue_->GetInvoker());
         RegisterDataTypeBoolean();
-        RegisterDataTypeTimestamp();
-        RegisterTzDataTypes();
     }
 };
 
@@ -1375,6 +1397,11 @@ void THost::HandleIncomingGossip(const TString& instanceId, EInstanceState state
 TFuture<void> THost::StopDiscovery()
 {
     return Impl_->StopDiscovery();
+}
+
+TFuture<void> THost::StopElectionManager(TDuration timeout)
+{
+    return Impl_->StopElectionManager(timeout);
 }
 
 void THost::ValidateCliquePermission(const std::string& user, EPermission permission) const
@@ -1636,6 +1663,11 @@ void THost::ReloadDictionaryGlobally(const std::string& configPath) const
 TCypressObjectRepositoryPtr THost::GetCypressObjectRepository() const
 {
     return Impl_->GetCypressObjectRepository();
+}
+
+const TBrokerMetadataFetcherPtr& THost::GetBrokerMetadataFetcher() const
+{
+    return Impl_->GetBrokerMetadataFetcher();
 }
 
 TMaterializedViewCoordinatorPtr THost::GetMaterializedViewCoordinator() const

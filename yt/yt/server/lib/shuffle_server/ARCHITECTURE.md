@@ -161,6 +161,10 @@ session creates a journal chunk containing compressed Layer 2 records. A
 partition may acquire several chunks after session replacement, but a chunk
 never mixes partitions.
 
+`StartShuffle` picks random master cells with the chunk host role, at most
+`push/master_cell_count` (4 by default) of them, and every session creates its
+chunk on a random one of these cells.
+
 The controller derives journal quorums from the handle's replication factor
 with `ComputeDefaultJournalQuorums`: write quorum is a majority and read quorum
 is `replication_factor - write_quorum + 1`, so the two intersect. For example,

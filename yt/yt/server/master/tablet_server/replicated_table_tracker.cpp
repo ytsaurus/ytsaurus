@@ -412,6 +412,7 @@ private:
                 auto req = TTableReplicaYPathProxy::Alter(FromObjectId(Id_));
                 GenerateMutationId(req);
                 req->set_mode(ToProto(mode));
+                req->Header().set_user(ReplicatedTableTrackerUserName);
 
                 const auto& objectManager = bootstrap->GetObjectManager();
                 auto rootService = objectManager->GetRootService();
@@ -1500,6 +1501,7 @@ public:
                 auto req = TTableReplicaYPathProxy::Alter(FromObjectId(command.ReplicaId));
                 GenerateMutationId(req);
                 req->set_mode(ToProto(command.TargetMode));
+                req->Header().set_user(ReplicatedTableTrackerUserName);
 
                 const auto& objectManager = bootstrap->GetObjectManager();
                 auto rootService = objectManager->GetRootService();

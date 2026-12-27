@@ -116,6 +116,32 @@ TEST(TBatchRequestTest, Get)
     EXPECT_TRUE(fooAccountRes.GetValue().GetAttributes().HasKey("account"));
 }
 
+TEST(TBatchRequestTest, GetMapWithValueKey)
+{
+    SKIP_IF_RPC();
+
+    TTestFixture fixture;
+    auto client = fixture.GetClient();
+    auto path = fixture.GetWorkingDir() + "/map";
+    auto node = TNode()("value", "1-2-3-4");
+    client->Set(path, node);
+
+    TConfigSaverGuard guard;
+    for (const auto* version : {"v3", "v4"}) {
+        SCOPED_TRACE(version);
+        TConfig::Get()->ApiVersion = version;
+        EXPECT_EQ(client->Get(path), node);
+        EXPECT_EQ(client->Get(path + "/value"), node["value"]);
+
+        auto batch = client->CreateBatchRequest();
+        auto mapResult = batch->Get(path);
+        auto valueResult = batch->Get(path + "/value");
+        batch->ExecuteBatch();
+        EXPECT_EQ(mapResult.GetValue(), node);
+        EXPECT_EQ(valueResult.GetValue(), node["value"]);
+    }
+}
+
 TEST(TBatchRequestTest, Set)
 {
     TTestFixture fixture;
@@ -361,22 +387,29 @@ TEST(TBatchRequestTest, WaitableLock)
     auto res4 = batchRequest->WithTransaction(tx).Lock(workingDir + "/four", LM_EXCLUSIVE, TLockOptions().Waitable(true));
     batchRequest->ExecuteBatch();
 
-    EXPECT_TRUE(!res1.GetValue()->GetAcquiredFuture().Wait(TDuration::MilliSeconds(500)));
-    EXPECT_TRUE(!res2.GetValue()->GetAcquiredFuture().Wait(TDuration::MilliSeconds(500)));
-    EXPECT_TRUE(!res3.GetValue()->GetAcquiredFuture().Wait(TDuration::MilliSeconds(500)));
-    EXPECT_TRUE(!res4.GetValue()->GetAcquiredFuture().Wait(TDuration::MilliSeconds(500)));
+    auto expectPending = [&] (const ILockPtr& lock) {
+        const auto& acquired = lock->GetAcquiredFuture();
+        const auto state = client->Get("#" + GetGuidAsString(lock->GetId()) + "/@state");
+        EXPECT_EQ(state.AsString(), "pending");
+        EXPECT_FALSE(acquired.IsReady());
+    };
+
+    expectPending(res1.GetValue());
+    expectPending(res2.GetValue());
+    expectPending(res3.GetValue());
+    expectPending(res4.GetValue());
 
     otherTx1->Abort();
 
-    EXPECT_NO_THROW(res1.GetValue()->GetAcquiredFuture().GetValue(TDuration::MilliSeconds(500)));
-    EXPECT_TRUE(!res2.GetValue()->GetAcquiredFuture().Wait(TDuration::MilliSeconds(500)));
-    EXPECT_NO_THROW(res3.GetValue()->GetAcquiredFuture().GetValue(TDuration::MilliSeconds(500)));
-    EXPECT_TRUE(!res4.GetValue()->GetAcquiredFuture().Wait(TDuration::MilliSeconds(500)));
+    ASSERT_NO_THROW(res1.GetValue()->Wait(TDuration::Seconds(30)));
+    ASSERT_NO_THROW(res3.GetValue()->Wait(TDuration::Seconds(30)));
+    expectPending(res2.GetValue());
+    expectPending(res4.GetValue());
 
     otherTx2->Abort();
 
-    EXPECT_NO_THROW(res2.GetValue()->GetAcquiredFuture().GetValue(TDuration::MilliSeconds(500)));
-    EXPECT_NO_THROW(res4.GetValue()->GetAcquiredFuture().GetValue(TDuration::MilliSeconds(500)));
+    ASSERT_NO_THROW(res2.GetValue()->Wait(TDuration::Seconds(30)));
+    ASSERT_NO_THROW(res4.GetValue()->Wait(TDuration::Seconds(30)));
 }
 
 TEST(TBatchRequestTest, Create)

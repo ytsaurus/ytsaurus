@@ -130,14 +130,12 @@ private:
 
 bool StartsWithAmpersand(TYPathBuf pathSuffix)
 {
-    TTokenizer tokenizer(pathSuffix);
-    tokenizer.Advance();
-    return tokenizer.GetType() == ETokenType::Ampersand;
+    return TTokenizerWithoutDecoding(pathSuffix).Advance() == ETokenType::Ampersand;
 }
 
 bool ShouldFollowLink(TYPathBuf unresolvedSuffix, bool pathIsAdditional, TStringBuf method)
 {
-    TTokenizer tokenizer(unresolvedSuffix);
+    TTokenizerWithoutDecoding tokenizer(unresolvedSuffix);
     tokenizer.Advance();
 
     if (tokenizer.GetType() == ETokenType::Ampersand) {
@@ -180,11 +178,6 @@ bool ShouldFollowLink(TYPathBuf unresolvedSuffix, bool pathIsAdditional, TString
 
 ////////////////////////////////////////////////////////////////////////////////
 
-struct TForwardToMaster
-{
-    TYPath Path;
-};
-
 struct TResolveHere
 {
         TSequoiaResolveResult Result;
@@ -197,7 +190,7 @@ struct TResolveThere
 };
 
 using TResolveIterationResult = std::variant<
-    TForwardToMaster,
+    TCypressResolveResult,
     TResolveHere,
     TResolveThere,
     TUnreachableSequoiaResolveResult>;
@@ -220,7 +213,7 @@ TResolveIterationResult ResolveByPath(
 
     if (index == std::ssize(nodeIds)) {
         // We haven't found neither link nor scion.
-        return TForwardToMaster{std::move(path)};
+        return TCypressResolveResult{std::move(path)};
     }
 
     TNodeId resolvedId = NullObjectId;
@@ -243,7 +236,7 @@ TResolveIterationResult ResolveByPath(
         if ((nodeType == EObjectType::Scion && StartsWithAmpersand(suffix)) ||
             (nodeType == EObjectType::Link && !ShouldFollowLink(suffix, pathIsAdditional, method)))
         {
-            return TForwardToMaster{std::move(path)};
+            return TCypressResolveResult{std::move(path)};
         }
 
         resolvedParentId = resolvedId;
@@ -288,7 +281,7 @@ TResolveIterationResult ResolveByObjectId(
 
     if (!ShouldBeResolvedInSequoia(rootDesignator)) {
         if (!ShouldFetchPathFromMaster(rootDesignator)) {
-            return TForwardToMaster{std::move(path)};
+            return TCypressResolveResult{std::move(path)};
         }
 
         const auto& pathAttribute = NServer::EInternedAttributeKey::Path.Unintern();
@@ -303,7 +296,7 @@ TResolveIterationResult ResolveByObjectId(
         if (CheckStartsWithObjectIdOrThrow(rewrittenPath)) [[unlikely]] {
             YT_TLOG_ALERT("Failed to rewrite root object path")
                 .With("ObjectId", rootDesignator);
-            return TForwardToMaster{std::move(path)};
+            return TCypressResolveResult{std::move(path)};
         }
 
         rewrittenPath += pathSuffix;
@@ -336,6 +329,7 @@ TResolveIterationResult ResolveByObjectId(
         }
 
         if (resolvedNode->IsSnapshot) {
+            // Collecting ancestry for proper access validation.
             auto resolvedPath = ResolveByPath(
                 session,
                 method,
@@ -370,7 +364,10 @@ TResolveIterationResult ResolveByObjectId(
     }
 
     if (method == "Exists" || method == "Get") {
-        return TForwardToMaster{std::move(path)};
+        return TCypressResolveResult{
+            .Path = std::move(path),
+            .LookupSequoiaObjectById = IsSequoiaId(rootDesignator),
+        };
     }
 
     // NB: link creation is a bit asynchronous. Link is created at master first
@@ -378,7 +375,7 @@ TResolveIterationResult ResolveByObjectId(
     // want to treat such replication lag as node not existing.
     // TODO(aleksandra-zh): drop when Kulenov's clock will be implemented.
     if (TypeFromId(rootDesignator) == EObjectType::Link) {
-        return TForwardToMaster{std::move(path)};
+        return TCypressResolveResult{std::move(path)};
     }
 
     // NB: since ACL is non-versioned attribute there is no necessarity in
@@ -421,9 +418,7 @@ TMaybeUnreachableResolveResult DoResolvePath(
     TStringBuf method,
     std::vector<TSequoiaResolveIterationResult>* history)
 {
-    auto tokenizer = TTokenizer(path);
-    tokenizer.Advance();
-    auto firstTokenType = tokenizer.GetType();
+    auto firstTokenType = TTokenizerWithoutDecoding(path).Advance();
 
     if (service == TMasterYPathProxy::GetDescriptor().ServiceName) {
         return TMasterResolveResult{};
@@ -446,10 +441,8 @@ TMaybeUnreachableResolveResult DoResolvePath(
         auto iterationResult = RunResolveIteration(session, method, std::move(path), pathIsAdditional);
         static_assert(std::variant_size<decltype(iterationResult)>() == 4);
 
-        if (auto* forwardToMaster = std::get_if<TForwardToMaster>(&iterationResult)) {
-            return TCypressResolveResult{
-                .Path = std::move(forwardToMaster->Path),
-            };
+        if (auto* cypressResolveResult = std::get_if<TCypressResolveResult>(&iterationResult)) {
+            return std::move(*cypressResolveResult);
         } else if (auto* resolvedHere = std::get_if<TResolveHere>(&iterationResult)) {
             return std::move(resolvedHere->Result);
         } else if (auto* unreachableResolveResult = std::get_if<TUnreachableSequoiaResolveResult>(&iterationResult)) {

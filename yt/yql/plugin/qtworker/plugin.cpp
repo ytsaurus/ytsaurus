@@ -140,8 +140,9 @@ struct TActiveQuery
 NYson::TYsonString SerializeProtoToYson(const google::protobuf::Message& message)
 {
     TStringStream ysonStream;
-    NYson::TYsonWriter ysonWriter(&ysonStream, NYson::EYsonFormat::Binary);
+    NYson::TBufferedYsonWriter ysonWriter(&ysonStream, NYson::EYsonFormat::Binary);
     NYson::WriteProtobufMessage(&ysonWriter, message);
+    ysonWriter.Flush();
     ysonStream.Finish();
     return NYson::TYsonString(ysonStream.Str());
 }
@@ -224,12 +225,13 @@ public:
 
     TClustersResult GetUsedClusters(
         TQueryId queryId,
+        TUserContext userContext,
         TString queryText,
         TYsonString settings,
         std::vector<TQueryFile> files) override
     {
         YT_VERIFY(YqlPluginForGetUsedClusters_);
-        return YqlPluginForGetUsedClusters_->GetUsedClusters(queryId, queryText, settings, files);
+        return YqlPluginForGetUsedClusters_->GetUsedClusters(queryId, std::move(userContext), queryText, settings, files);
     }
 
     TClustersResult GetClustersInfo(TQueryId queryId) override
@@ -263,7 +265,7 @@ public:
 
     TQueryResult Run(
         TQueryId queryId,
-        TString user,
+        TUserContext userContext,
         TString queryIdentityToken,
         TYsonString credentials,
         TString queryText,
@@ -274,7 +276,7 @@ public:
     {
         try {
             auto action = ExecuteModeToProto(executeMode);
-            auto data = BuildTaskData(queryId, user, queryIdentityToken, queryText, settings, credentials, files, queryType);
+            auto data = BuildTaskData(queryId, userContext, queryIdentityToken, queryText, settings, credentials, files, queryType);
             auto callback = RunTaskToCompletion(queryId, action, std::move(data), /*persist*/ true);
 
             auto snapshot = callback->GetSnapshot();
@@ -365,7 +367,7 @@ public:
             TStringInput input(protoConfig);
             ParseFromTextFormat(input, protoGatewaysConfig, EParseFromTextFormatOption::AllowUnknownField);
 
-            if (YqlPluginForGetUsedClusters_ && flavor == "default") {
+            if (YqlPluginForGetUsedClusters_ && flavor == DefaultFlavor) {
                 auto defaultConfig = CloneYsonStruct(config);
                 defaultConfig->GatewaysConfig = SerializeProtoToYson(protoGatewaysConfig);
                 YqlPluginForGetUsedClusters_->OnDynamicConfigChanged(std::move(defaultConfig));
@@ -426,13 +428,13 @@ public:
 
     TGetDeclaredParametersInfoResult GetDeclaredParametersInfo(
         TQueryId queryId,
-        TString user,
+        TUserContext userContext,
         TString queryIdentityToken,
         TString queryText,
         TYsonString settings,
         TYsonString credentials) override
     {
-        auto data = BuildTaskData(queryId, user, queryIdentityToken, queryText, settings, credentials, /*files*/ {});
+        auto data = BuildTaskData(queryId, userContext, queryIdentityToken, queryText, settings, credentials, /*files*/ {});
         auto callback = RunTaskToCompletion(
             queryId,
             NYql::NProto::ETaskAction::EXTRACT_PARAMS_META,
@@ -531,8 +533,11 @@ private:
             snapshot != GatewaysConfigSnapshotByFlavor_.end())
         {
             return snapshot->second;
+        } else if (flavor == DefaultFlavor) {
+            return StaticGatewaysSnapshot_;
         }
-        return StaticGatewaysSnapshot_;
+
+        ythrow yexception() << "No gateways config is present for flavor '" << flavor << "'";
     }
 
     TConstActiveQueryConfigPtr GetQueryConfig(TQueryId queryId)
@@ -545,7 +550,7 @@ private:
 
     NYql::NProto::TTaskData BuildTaskData(
         TQueryId queryId,
-        const TString& user,
+        const TUserContext& userContext,
         const TString& queryIdentityToken,
         const TString& queryText,
         const TYsonString& settings,
@@ -560,7 +565,7 @@ private:
 
         return builder->Build(TTaskDataBuildContext{
             .QueryId = queryId,
-            .User = user,
+            .UserContext = userContext,
             .QueryText = queryText,
             .Settings = settings,
             .Credentials = credentials,

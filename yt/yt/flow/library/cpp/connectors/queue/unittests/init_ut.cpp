@@ -5,7 +5,7 @@
 
 #include <yt/yt/flow/library/cpp/common/stream_spec_storage.h>
 #include <yt/yt/flow/library/cpp/common/unittests/mock/state.h>
-#include <yt/yt/flow/library/cpp/misc/status_profiler.h>
+#include <yt/yt/flow/library/cpp/status_profiler/status_profiler.h>
 
 #include <yt/yt/client/cache/cache.h>
 #include <yt/yt/client/table_client/schema.h>
@@ -632,7 +632,7 @@ TEST(TAsyncQueueSinkTest, AtMostOnceDropsEpochWhenQueueLimitIsZero)
         sink->Reconfigure(dynamicContext);
 
         auto dropped = test.Distribute(sink, "m1");
-        EXPECT_TRUE(dropped.IsSet() && dropped.GetOrCrash().IsOK());
+        EXPECT_TRUE(dropped.IsSetOK());
         sink->Sync(nullptr);
         test.StateManager->Sync();
         sink->Commit();
@@ -643,7 +643,7 @@ TEST(TAsyncQueueSinkTest, AtMostOnceDropsEpochWhenQueueLimitIsZero)
         sink->Reconfigure(dynamicContext);
 
         auto control = test.Distribute(sink, "m2");
-        EXPECT_TRUE(control.IsSet() && control.GetOrCrash().IsOK());
+        EXPECT_TRUE(control.IsSetOK());
         sink->Sync(nullptr);
         test.StateManager->Sync();
         sink->Commit();
@@ -879,11 +879,11 @@ TEST(TAsyncQueueSinkTest, RestoresProducerAndFiltersReplayAfterExternalCommit)
         .Times(2)
         .WillRepeatedly(Return(MakeFuture(TTransactionCommitResult{})));
 
-    THashMap<std::string, TYsonString> checkpoint;
+    THashMap<TStateName, TYsonString> checkpoint;
     for (int attempt = 0; attempt < 2; ++attempt) {
         if (attempt == 1) {
             test.StateManager = New<TStateManagerMock>();
-            test.StateManager->SetStorage(THashMap<std::string, TYsonString>(checkpoint));
+            test.StateManager->SetStorage(THashMap<TStateName, TYsonString>(checkpoint));
         }
         auto sink = New<TAsyncQueueSink>(test.Context, dynamicContext);
         sink->Init(test.StateManager->CreateContext());

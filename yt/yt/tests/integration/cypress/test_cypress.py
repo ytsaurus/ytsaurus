@@ -75,25 +75,20 @@ class TestCypressConfig(YTEnvSetup):
 
     @authors("h0pless")
     def test_strong_ordering_tags_config(self):
-        initial_config = get("//sys/@config/sequoia_manager")
-
         # Expected initial configuration.
         assert not get("//sys/@config/sequoia_manager/use_coarse_grained_ordering_tags")
         assert get("//sys/@config/sequoia_manager/use_fine_grained_ordering_tags")
 
-        try:
-            # Both true.
-            set("//sys/@config/sequoia_manager/use_coarse_grained_ordering_tags", True)
-            # Inverted.
-            set("//sys/@config/sequoia_manager/use_fine_grained_ordering_tags", False)
-            # Both false.
-            with raises_yt_error("Cannot disable both coarse and fine grained strong ordering tags"):
-                set("//sys/@config/sequoia_manager/use_coarse_grained_ordering_tags", False)
+        # Both true.
+        set("//sys/@config/sequoia_manager/use_coarse_grained_ordering_tags", True)
+        # Inverted.
+        set("//sys/@config/sequoia_manager/use_fine_grained_ordering_tags", False)
+        # Both false.
+        with raises_yt_error("Cannot disable both coarse and fine grained strong ordering tags"):
+            set("//sys/@config/sequoia_manager/use_coarse_grained_ordering_tags", False)
 
-            # Default is "true" and it's not serialized.
-            assert not exists("//sys/@config/sequoia_manager/use_coarse_grained_ordering_tags")
-        finally:
-            set("//sys/@config/sequoia_manager", initial_config)
+        # Default is "true" and it's not serialized.
+        assert not exists("//sys/@config/sequoia_manager/use_coarse_grained_ordering_tags")
 
 
 ##################################################################
@@ -716,12 +711,8 @@ class TestCypress(YTEnvSetup):
 
     @authors("babenko", "ignat")
     def test_copy_unexisting_path(self):
-        if self.ENABLE_TMP_ROOTSTOCK:
-            error_message = "Scion cannot be cloned"
-        else:
-            error_message = "Node //tmp has no child with key \"x\""
-        with raises_yt_error(error_message):
-            copy("//tmp/x", "//tmp/y")
+        with raises_yt_error("Node .* has no child with key .*"):
+            copy("//non_existing_path", "//tmp/copy_path")
 
     @authors("babenko", "ignat")
     def test_copy_cannot_have_children(self):
@@ -1089,6 +1080,35 @@ class TestCypress(YTEnvSetup):
             in str(err) or \
             f"Cannot take lock for child \"t2\" of node //tmp since this child is locked by concurrent transaction {tx2}" \
             in str(err)
+
+    @authors("h0pless")
+    def test_copy_table_snapshot(self):
+        src_path = "//tmp/original"
+        original_node_id = create("table", src_path, attributes={"is_original": True})
+
+        tx = start_transaction()
+        lock(src_path, tx=tx, mode="snapshot")
+
+        create("table", src_path, force=True, attributes={"is_original": False})
+
+        copy(f"#{original_node_id}", "//tmp/snapshot_table_copy", tx=tx)
+        assert get("//tmp/snapshot_table_copy/@is_original", tx=tx)
+
+    @authors("h0pless")
+    @pytest.mark.parametrize("replace_trunk", [True, False])
+    def test_copy_link_snapshot(self, replace_trunk):
+        create("map_node", "//tmp/map_node/child", recursive=True)
+        link_id = link("//tmp/map_node", "//tmp/link")
+        tx = start_transaction()
+        lock("//tmp/link&", tx=tx, mode="snapshot")
+
+        if replace_trunk:
+            remove("//tmp/link")
+            link("//tmp/map_node/child", "//tmp/link")
+
+        copy(f"#{link_id}&", "//tmp/link_copy", tx=tx)
+        assert get("//tmp/link_copy&/@type", tx=tx) == "link"
+        assert get("//tmp/link_copy&/@target_path", tx=tx) == "//tmp/map_node"
 
     @authors("ignat")
     def test_embedded_attributes(self):
@@ -1505,6 +1525,28 @@ class TestCypress(YTEnvSetup):
         assert not get("//tmp/l2&/@broken")
         remove("//tmp/l1")
         assert get("//tmp/l2&/@broken")
+
+    @authors("h0pless")
+    def test_link_broken_under_tx(self):
+        create("table", "//tmp/table")
+        link("//tmp/table", "//tmp/link")
+        tx = start_transaction()
+        remove("//tmp/table", tx=tx)
+        assert not get("//tmp/link&/@broken")
+        assert get("//tmp/link&/@broken", tx=tx)
+
+    @authors("h0pless")
+    def test_link_broken_under_tx_snapshot(self):
+        table_id = create("table", "//tmp/table")
+        link("//tmp/table", "//tmp/path_link")
+        link(f"#{table_id}", "//tmp/id_link")
+
+        tx = start_transaction()
+        lock("//tmp/table", mode="snapshot", tx=tx)
+        remove("//tmp/table")
+
+        assert get("//tmp/path_link&/@broken", tx=tx)
+        assert not get("//tmp/id_link&/@broken", tx=tx)
 
     @authors("babenko", "danilalexeev")
     def test_link_as_copy_target_fail(self):
@@ -2263,9 +2305,6 @@ class TestCypress(YTEnvSetup):
         set("//sys/@config/cypress_manager/expiration_attempt_persist_period", 1000)
         set("//sys/@config/cypress_manager/enable_authorized_expiration", True)
 
-        time_delta = 6 if expire_on_timeout_first else 1
-        timeout = 1000 if expire_on_timeout_first else 3000
-
         create_user("u1")
         create_user("u2")
         create_user("u3")
@@ -2276,37 +2315,42 @@ class TestCypress(YTEnvSetup):
             authenticated_user="u1"
         )
 
-        set("//tmp/t/@expiration_timeout", timeout, authenticated_user="u2")
-        set("//tmp/t/@expiration_time", str(get_current_time() + timedelta(seconds=time_delta)), authenticated_user="u3")
+        expiration_delay = timedelta(days=1)
+        set("//tmp/t/@expiration_timeout", int(expiration_delay.total_seconds() * 1000), authenticated_user="u2")
+        set("//tmp/t/@expiration_time", str(get_current_time() + expiration_delay), authenticated_user="u3")
 
-        set("//tmp/t/@acl", [make_ace("deny", ["u2", "u3"], "remove")])
+        def trigger_expiration(kind):
+            set("//tmp/t/@acl", [])
+            tx = start_transaction()
+            if kind == "time":
+                set("//tmp/t/@expiration_time", str(get_current_time() - timedelta(seconds=1)), tx=tx, authenticated_user="u3")
+            else:
+                set("//tmp/t/@expiration_timeout", 1, tx=tx, authenticated_user="u2")
+            set("//tmp/t/@acl", [make_ace("deny", ["u2", "u3"], "remove")])
+            commit_transaction(tx)
 
-        time.sleep(5)
+        def get_expiration_attributes():
+            return get("//tmp/t/@", attributes=[
+                f"expiration_{kind}{suffix}"
+                for kind in ("time", "timeout")
+                for suffix in ("", "_user", "_last_reset_time")
+            ], suppress_expiration_timeout_renewal=True)
 
-        if expire_on_timeout_first:
-            assert not exists("//tmp/t/@expiration_timeout_user")
-            assert not exists("//tmp/t/@expiration_timeout")
-            assert exists("//tmp/t/@expiration_timeout_last_reset_time")
-            assert exists("//tmp/t/@expiration_time_user")
-            assert exists("//tmp/t/@expiration_time")
-            assert not exists("//tmp/t/@expiration_time_last_reset_time")
-        else:
-            assert not exists("//tmp/t/@expiration_time_user")
-            assert not exists("//tmp/t/@expiration_time")
-            assert exists("//tmp/t/@expiration_time_last_reset_time")
-            assert exists("//tmp/t/@expiration_timeout_user")
-            assert exists("//tmp/t/@expiration_timeout")
-            assert not exists("//tmp/t/@expiration_timeout_last_reset_time")
+        first, second = ("timeout", "time") if expire_on_timeout_first else ("time", "timeout")
+        trigger_expiration(first)
+        expected_attributes = {
+            f"expiration_{first}_last_reset_time",
+            f"expiration_{second}",
+            f"expiration_{second}_user",
+        }
+        wait(lambda: get_expiration_attributes().keys() == expected_attributes)
 
-        time.sleep(13)
-
-        assert exists("//tmp/t")
-        assert not exists("//tmp/t/@expiration_timeout_user")
-        assert not exists("//tmp/t/@expiration_timeout")
-        assert not exists("//tmp/t/@expiration_time_user")
-        assert not exists("//tmp/t/@expiration_time")
-        assert exists("//tmp/t/@expiration_time_last_reset_time")
-        assert exists("//tmp/t/@expiration_timeout_last_reset_time")
+        trigger_expiration(second)
+        wait(lambda: get_expiration_attributes().keys() == {
+            "expiration_time_last_reset_time",
+            "expiration_timeout_last_reset_time",
+        })
+        assert exists("//tmp/t", suppress_expiration_timeout_renewal=True)
 
     @authors("koloshmet")
     def test_drop_expiration_remove_user(self):
@@ -2542,8 +2586,7 @@ class TestCypress(YTEnvSetup):
 
         def wait_for_counter_to_change():
             wait(lambda: gauge.get() > 0, ignore_exceptions=True)
-        checker = self.spawn_additional_thread(name="wait for profiling counter to change",
-                                               target=wait_for_counter_to_change)
+        checker = self.submit_additional_task(wait_for_counter_to_change)
 
         # Both tables should exceed it's expiration time by now, and only 1 table processed at a time,
         # the other one should be lagging behind.
@@ -2551,7 +2594,7 @@ class TestCypress(YTEnvSetup):
         assert exists("//tmp/table")
         assert exists("//tmp/other_table")
 
-        checker.join()
+        checker.result()
 
     @authors("babenko")
     def test_copy_preserve_expiration_time(self):
@@ -3269,6 +3312,58 @@ class TestCypress(YTEnvSetup):
         remove("//tmp/d1")
         gc_collect()
         assert not exists("//tmp/d1")
+
+    @authors("evanevannnn")
+    @pytest.mark.parametrize("path_suffix", ["", "/key"])
+    def test_document_fragment_size_limit(self, path_suffix):
+        config_path = "//sys/@config/cypress_manager"
+        create("document", "//tmp/doc")
+        set("//tmp/doc", {})
+        path = "//tmp/doc" + path_suffix
+        value = "x" * 128
+        limit = len(yson.dumps(value, yson_format="binary"))
+        assert len(yson.dumps(value + "x", yson_format="binary")) == limit + 1
+
+        set(config_path + "/max_document_fragment_size", limit)
+        set(path, value)
+        assert get(path) == value
+        document = get("//tmp/doc")
+
+        with raises_yt_error(code=yt_error_codes.MaxDocumentFragmentSizeViolation):
+            set(path, value + "x")
+
+        assert get("//tmp/doc") == document
+
+        set("//tmp/doc", {})
+        set("//tmp/doc/first", value)
+        set("//tmp/doc/second", value)
+
+        document = {"first": value, "second": value}
+        assert get("//tmp/doc") == document
+        assert len(yson.dumps(document, yson_format="binary")) > limit
+
+    @authors("evanevannnn")
+    @pytest.mark.parametrize("path_suffix", ["", "/key"])
+    def test_document_fragment_size_limit_disabled(self, path_suffix):
+        config_path = "//sys/@config/cypress_manager"
+        initial_limit = get(config_path + "/max_document_fragment_size", default=None)
+        assert initial_limit is None or isinstance(initial_limit, yson.YsonEntity)
+        create("document", "//tmp/doc")
+        set("//tmp/doc", {})
+        path = "//tmp/doc" + path_suffix
+        value = "x" * 2048
+        limit = len(yson.dumps(value, yson_format="binary")) - 1
+
+        set(path, value)
+        assert get(path) == value
+
+        set(config_path + "/max_document_fragment_size", limit)
+        with raises_yt_error(code=yt_error_codes.MaxDocumentFragmentSizeViolation):
+            set(path, value + "x")
+
+        remove(config_path + "/max_document_fragment_size")
+        set(path, value + "x")
+        assert get(path) == value + "x"
 
     @authors("kvk1920", "shakurov")
     def test_setting_document_node_increases_revision_yt_7829(self):
@@ -4968,6 +5063,25 @@ class TestCypress(YTEnvSetup):
             "revision": get("//tmp/m/@revision"),
         }])
 
+    @authors("h0pless")
+    @pytest.mark.parametrize("detach_child", [True, False])
+    def test_remove_snapshot_by_id(self, detach_child):
+        table_id = create("table", "//tmp/table")
+        tx = start_transaction()
+        lock("//tmp/table", mode="snapshot", tx=tx)
+        if detach_child:
+            remove("//tmp/table")
+
+        if self.ENABLE_TMP_ROOTSTOCK:
+            expected_error = "Cannot remove snapshot-locked node .*"
+        elif detach_child:
+            expected_error = "Node is not a child"
+        else:
+            expected_error = "Cannot take .* lock for node .* since .* lock is already taken by same transaction .*"
+        assert exists(f"#{table_id}", tx=tx)
+        with raises_yt_error(expected_error):
+            remove(f"#{table_id}", tx=tx)
+
 
 ##################################################################
 
@@ -5864,6 +5978,35 @@ class TestCypressSequoia(TestCypressMulticell):
         "12": {"roles": ["sequoia_node_host"]},
         "13": {"roles": ["chunk_host"]},
     }
+
+    @authors("h0pless")
+    def test_copy_table_snapshot_permissions(self):
+        create_user("snapshot_lover")
+        create("map_node", "//tmp/map_node", attributes={
+            "inherit_acl": False,
+            "acl": [make_ace("allow", "snapshot_lover", ["read", "write", "modify_children"])],
+        })
+        src_path = "//tmp/map_node/original"
+        original_node_id = create("table", src_path)
+
+        tx = start_transaction(authenticated_user="snapshot_lover")
+        lock(src_path, tx=tx, mode="snapshot", authenticated_user="snapshot_lover")
+        # Should not throw.
+        copy(
+            f"#{original_node_id}",
+            "//tmp/map_node/before_replacement",
+            tx=tx,
+            authenticated_user="snapshot_lover",
+        )
+
+        create("table", src_path, force=True)
+        # Should not throw.
+        copy(
+            f"#{original_node_id}",
+            "//tmp/map_node/after_replacement",
+            tx=tx,
+            authenticated_user="snapshot_lover",
+        )
 
     @authors("theevilbird")
     def test_unstaged_nodes_nested_tx(self):

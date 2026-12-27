@@ -1,6 +1,8 @@
 RECURSE(
     add_message_distribute_flag
     arrival_order_table_sink
+    async_processor
+    async_processor/pipeline
     at_most_once_sink
     companion
     computation_cycles_and_buffers
@@ -10,6 +12,7 @@ RECURSE(
     dyntable_conflicts
     dyntable_leases
     epoch_seqno_sync
+    extension_registry
     external_joiner
     failed_messages
     flow_execute
@@ -47,6 +50,9 @@ RECURSE(
     stream_lags
     swift_map_batching
     swift_map_batching/pipeline
+    swift_stable_batch_source
+    swift_stable_batch_source/pipeline
+    swift_timer_replay
     table_injector
     test_distributed_throttler
     test_distributed_throttler/pipeline
@@ -55,6 +61,8 @@ RECURSE(
     test_telemetry/common
     transform_ordered_source
     transform_ordered_source/pipeline
+    vanilla_launcher
+    vanilla_launcher/launcher
     word_count_sync
     working_pipeline_telemetry
     working_pipeline_telemetry/pipeline
@@ -75,6 +83,11 @@ IF (NOT OPENSOURCE)
         read_chaos_tables
         sorted_dynamic_table
         write_chaos_sorted_table
+    )
+
+    # Uses yt_sync nodes — out of yt_sync_mini's scope.
+    RECURSE(
+        flow_agent_standalone
     )
 
     RECURSE(

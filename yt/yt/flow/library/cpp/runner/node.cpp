@@ -2,6 +2,7 @@
 
 #include "admin_http_handlers.h"
 #include "admin_service.h"
+#include "companion_profiling_proxy.h"
 #include "config.h"
 #include "debug_build_warning.h"
 #include "endpoint_provider.h"
@@ -12,10 +13,13 @@
 #include "private.h"
 #include "queue_log_writer.h"
 #include "root_clients_cache.h"
+#include "vanilla_launcher.h"
 
 #include <yt/yt/flow/library/cpp/companion/client/companion_proxy.h>
 #include <yt/yt/flow/library/cpp/companion/client/companion_singleton_state.h>
 #include <yt/yt/flow/library/cpp/companion/client/config.h>
+
+#include <yt/yt/flow/library/cpp/companion/manager/companion_manager.h>
 
 #include <yt/yt/flow/library/cpp/controller/config.h>
 #include <yt/yt/flow/library/cpp/controller/controller.h>
@@ -26,6 +30,8 @@
 #include <yt/yt/flow/library/cpp/controller/worker_tracker.h>
 #include <yt/yt/flow/library/cpp/controller/worker_tracker_service.h>
 #include <yt/yt/flow/library/cpp/controller/yt_connector.h>
+
+#include <yt/yt/flow/library/cpp/distributed_throttler/factory.h>
 
 #include <yt/yt/flow/library/cpp/worker/buffer_state_manager.h>
 #include <yt/yt/flow/library/cpp/worker/config.h>
@@ -50,7 +56,7 @@
 #include <yt/yt/flow/library/cpp/misc/backtrace_ypath_service.h>
 #include <yt/yt/flow/library/cpp/misc/crash_recorder.h>
 #include <yt/yt/flow/library/cpp/misc/node_info.h>
-#include <yt/yt/flow/library/cpp/misc/status_profiler.h>
+#include <yt/yt/flow/library/cpp/status_profiler/status_profiler.h>
 
 #include <yt/yt/flow/library/cpp/native_client/public.h>
 
@@ -73,6 +79,9 @@
 #include <yt/yt/library/program/program_setsid_mixin.h>
 
 #include <yt/yt/library/tracing/jaeger/config.h>
+
+#include <yt/yt/library/tvm/service/tvm_manager.h>
+#include <yt/yt/library/tvm/service/tvm_service.h>
 
 #include <yt/yt/core/bus/server.h>
 
@@ -288,29 +297,7 @@ private:
             config = PatchNode(config, ConvertToNode(NYson::TYsonString(TStringBuf(overridesEnvValue))));
         }
         Config_ = ConvertTo<TFlowNodeConfigPtr>(config);
-        // YT ports override fixed ports on shared-network hosts: 0/1 serve the node and 2/3
-        // serve companion RPC/monitoring. Missing port 3 disables only companion metrics.
-        if (const char* port0Env = std::getenv("YT_PORT_0")) {
-            int rpcPort = FromString<int>(port0Env);
-            Config_->RpcPort = rpcPort;
-            Config_->BusServer->Port = rpcPort;
-        }
-        if (const char* port1Env = std::getenv("YT_PORT_1")) {
-            Config_->MonitoringPort = FromString<int>(port1Env);
-        }
-        if (const char* port2Env = std::getenv("YT_PORT_2")) {
-            // Companion is optional in YSON, so create it on demand.
-            if (!Config_->Companion) {
-                Config_->Companion = New<NCompanion::TCompanionConfig>();
-            }
-            Config_->Companion->Port = FromString<int>(port2Env);
-        }
-        if (const char* port3Env = std::getenv("YT_PORT_3")) {
-            if (!Config_->Companion) {
-                Config_->Companion = New<NCompanion::TCompanionConfig>();
-            }
-            Config_->Companion->MonitoringPort = FromString<int>(port3Env);
-        }
+        NDetail::ApplyVanillaPortsFromEnvironment(Config_.Get());
         ConfigNode_ = ConvertToNode(Config_);
 
         SetupCrashRecording(Format("port%v", Config_->RpcPort));
@@ -367,6 +354,7 @@ private:
     void DoRunNodeInFiber()
     {
         Prepare();
+        PrepareCompanion();
 
         if (Any(Mode_ & EFlowRunMode::Worker)) {
             PrepareWorker();
@@ -448,15 +436,15 @@ private:
             "/backtraces",
             CreateVirtualNode(CreateBacktraceYPathService()));
 
-        if (Config_->Companion) {
+        if (Config_->Companion || Any(Mode_ & EFlowRunMode::Worker)) {
             ForceYPath(OrchidRoot_, "/companion/jfr");
             SetNodeByYPath(
                 OrchidRoot_,
                 "/companion/jfr",
                 CreateVirtualNode(
                     IYPathService::FromProducer(
-                        BIND([port = Config_->Companion->Port] (IYsonConsumer* consumer) {
-                            auto proxy = NCompanion::CreateCompanionProxy(Format("localhost:%v", port));
+                        BIND([port = Config_->Companion ? Config_->Companion->Port : 0] (IYsonConsumer* consumer) {
+                            auto proxy = NCompanion::TCompanionManager::CreateLoadedCompanionProxy(port);
                             auto req = proxy.GetJfr();
                             auto rsp = WaitFor(req->Invoke()).ValueOrThrow();
 
@@ -486,6 +474,14 @@ private:
             "flow_node");
 
         RegisterAdminHttpHandlers(HttpServer_);
+
+        if (Any(Mode_ & EFlowRunMode::Worker) && Config_->Companion && Config_->Companion->MonitoringPort != 0) {
+            RegisterCompanionProfilingProxy(
+                HttpServer_,
+                Config_->HttpClientConfig,
+                HttpPoller_,
+                Config_->Companion->MonitoringPort);
+        }
 
         auto clientsCacheConfig = CloneYsonStruct(Config_->ClientsCache);
         if (!clientsCacheConfig->DefaultConnection->ProxyRole.has_value()) {
@@ -587,22 +583,26 @@ private:
 
         InputManager_ = NWorker::CreateInputManager();
 
-        PrepareCompanion();
-
         MessageDistributor_ = NWorker::CreateMessageDistributor(
             JobDirectory_,
             PipelineAuthenticator_->CreateSelfCredentialsInjectingChannelFactory(ChannelFactory_),
-            streamSpecStorage);
+            streamSpecStorage,
+            WorkerStatusProfiler_->WithPrefix("/message_distributor"));
 
         auto workerGroups = GetWorkerGroups();
         auto workerCapabilities = GetWorkerCapabilities();
 
+        MessageServiceThreadPool_ = NConcurrency::CreateThreadPool(Config_->Worker->MessageServiceThreads, "MsgService");
+
         auto jobTrackerContext = New<NWorker::TJobTrackerContext>();
+        jobTrackerContext->StateCacheConfig = Config_->Worker->StateCache;
         jobTrackerContext->WorkerNodeInfo = NodeInfo_;
+        jobTrackerContext->Capabilities = workerCapabilities;
         jobTrackerContext->ClientsCache = CommonYTConnector_->GetClientsCache();
         jobTrackerContext->PipelinePath = Config_->Path;
         jobTrackerContext->PipelinePath.SetCluster(Config_->ClusterUrl);
         jobTrackerContext->ControlInvoker = ControlQueue_->GetInvoker(NController::EControlQueue::Default);
+        jobTrackerContext->InputBufferPoolInvoker = MessageServiceThreadPool_->GetInvoker();
         jobTrackerContext->MessageDistributor = MessageDistributor_;
         jobTrackerContext->InputManager = InputManager_;
         jobTrackerContext->PipelineAuthenticator = PipelineAuthenticator_;
@@ -617,13 +617,12 @@ private:
             jobTrackerContext->WorkerGroups.push_back(TWorkerGroupId(group));
         }
         jobTrackerContext->FileStorage = FileStorage_;
-        // ControllerConnector_ is created just below; at call time it is always
-        // initialized (jobs start running only after worker setup is complete).
-        jobTrackerContext->DistributedThrottlerChannel = [this] () -> NRpc::IChannelPtr {
-            return ControllerConnector_ ? ControllerConnector_->GetControllerChannel() : nullptr;
-        };
-        JobTracker_ = NWorker::CreateJobTracker(jobTrackerContext);
-
+        auto messageService = NWorker::CreateMessageService(
+            InputManager_,
+            JobDirectory_,
+            PipelineAuthenticator_->CreateSelfRpcAuthenticator(),
+            streamSpecStorage,
+            MessageServiceThreadPool_->GetInvoker());
         ControllerConnector_ = NWorker::CreateControllerConnector(
             NodeInfo_,
             workerGroups,
@@ -632,13 +631,19 @@ private:
             ControlQueue_->GetInvoker(NController::EControlQueue::Default),
             PipelineAuthenticator_->CreateSelfCredentialsInjectingChannelFactory(ChannelFactory_),
             MessageDistributor_,
+            messageService,
             JobDirectory_,
-            JobTracker_,
             streamSpecStorage,
             Config_->IgnoreSingletonsDynamicConfig,
             WorkerStatusProfiler_,
             Config_->Worker->InitialControllerConnector);
-        ControllerConnector_->Initialize();
+        jobTrackerContext->ControllerChannel = ControllerConnector_->GetControllerChannel();
+        jobTrackerContext->ThrottlerFactory = NDistributedThrottler::CreateWorkerThrottlerFactory(
+            New<TDynamicPipelineSpec>()->Throttlers,
+            jobTrackerContext->ControllerChannel,
+            NWorker::WorkerProfiler().WithPrefix("/distributed_throttler").WithMemOnly());
+        JobTracker_ = NWorker::CreateJobTracker(jobTrackerContext);
+        ControllerConnector_->Initialize(JobTracker_);
 
         SetNodeByYPath(
             OrchidRoot_,
@@ -650,13 +655,7 @@ private:
             "/job_tracker",
             CreateVirtualNode(JobTracker_->CreateOrchidService()->Via(ControlQueue_->GetInvoker(NController::EControlQueue::StaticOrchid))));
 
-        MessageServiceThreadPool_ = NConcurrency::CreateThreadPool(Config_->Worker->MessageServiceThreads, "MsgService");
-
-        RpcServer_->RegisterService(NWorker::CreateMessageService(
-            InputManager_,
-            PipelineAuthenticator_->CreateSelfRpcAuthenticator(),
-            streamSpecStorage,
-            MessageServiceThreadPool_->GetInvoker()));
+        RpcServer_->RegisterService(messageService);
     }
 
     void PrepareController()
@@ -727,17 +726,17 @@ private:
     }
 
     //! Publishes companion parameters into the companion singleton state.
-    //! Must be called before CreateJobTracker().
+    //! Must be called before either role can load companion resources.
     void PrepareCompanion()
     {
-        if (Config_->Companion) {
-            NCompanion::SetCompanionExecutionConfig(
-                NCompanion::BuildCompanionExecutionConfig(
-                    Config_->Companion,
-                    Config_->ClusterUrl,
-                    Config_->Path,
-                    Config_->SolomonExporter));
-        }
+        auto config = Config_->Companion ? Config_->Companion : New<NCompanion::TCompanionConfig>();
+        auto executionConfig = NCompanion::BuildCompanionExecutionConfig(
+            config,
+            Config_->ClusterUrl,
+            Config_->Path,
+            Config_->SolomonExporter);
+        executionConfig->NodeInfo = NodeInfo_;
+        NCompanion::SetCompanionExecutionConfig(executionConfig);
     }
 
     EFlowRunMode ParseMode()
@@ -855,7 +854,13 @@ private:
 
     TJaegerTracerConfigPtr GetTracerConfig(TFlowNodeConfigPtr config, IPipelineAuthenticatorPtr authenticator, ICommonYTConnectorPtr ytConnector)
     {
-        if (!authenticator->GetTvmService()) {
+        auto globalTvmService = NAuth::TTvmManager::Get()->TryGetTvmService();
+        NAuth::ITvmServicePtr tvmService = globalTvmService;
+        if (!tvmService) {
+            tvmService = authenticator->GetTvmService();
+        }
+
+        if (!tvmService) {
             YT_TLOG_INFO("Tracing can not be automatically configured, because TVM is not configured");
             return nullptr; // If tvm is not configured, tracer can not be initialized.
         }
@@ -866,7 +871,10 @@ private:
 
         YT_VERIFY(!tracerConfig->TvmService, "Must be nullptr. It is checked in TFlowNodeConfig postprocessor");
 
-        tracerConfig->TvmService = CloneYsonStruct(config->Tvm);
+        if (!globalTvmService) {
+            tracerConfig->TvmService = CloneYsonStruct(tvmService->GetConfig());
+        }
+
         if (!tracerConfig->ServiceName.has_value() && !pipelineYTAttributes.MonitoringCluster.empty()) {
             tracerConfig->ServiceName = pipelineYTAttributes.MonitoringCluster;
         }

@@ -94,16 +94,16 @@ TKeyStates::TTagMetrics& TKeyStates::GetOrCreateTagMetrics(const std::string& ta
     auto& metrics = it->second;
     if (inserted) {
         auto profiler = Context_->Profiler.WithTag("tag", tag);
-        metrics.LookupRows = profiler.Counter("/lookup_rows");
-        metrics.LookupBytes = profiler.Counter("/lookup_bytes");
-        metrics.SelectRows = profiler.Counter("/select_rows");
-        metrics.SelectBytes = profiler.Counter("/select_bytes");
-        metrics.WriteRows = profiler.Counter("/write_rows");
-        metrics.WriteBytes = profiler.Counter("/write_bytes");
-        metrics.UpdateRows = profiler.Counter("/update_rows");
-        metrics.EraseRows = profiler.Counter("/erase_rows");
-        metrics.LookupTime = profiler.Timer("/lookup_time");
-        metrics.SelectTime = profiler.Timer("/select_time");
+        metrics.LookupRows = profiler.WithMemOnly().Counter("/lookup_rows");
+        metrics.LookupBytes = profiler.WithMemOnly().Counter("/lookup_bytes");
+        metrics.SelectRows = profiler.WithMemOnly().Counter("/select_rows");
+        metrics.SelectBytes = profiler.WithMemOnly().Counter("/select_bytes");
+        metrics.WriteRows = profiler.WithMemOnly().Counter("/write_rows");
+        metrics.WriteBytes = profiler.WithMemOnly().Counter("/write_bytes");
+        metrics.UpdateRows = profiler.WithMemOnly().Counter("/update_rows");
+        metrics.EraseRows = profiler.WithMemOnly().Counter("/erase_rows");
+        metrics.LookupTime = profiler.WithMemOnly().Timer("/lookup_time");
+        metrics.SelectTime = profiler.WithMemOnly().Timer("/select_time");
     }
     return metrics;
 }
@@ -158,7 +158,7 @@ TFuture<THashMap<TKeyStates::TTableKey, NYsonSerializer::TStatePtr>> TKeyStates:
                 if (row) {
                     const auto computationId = FromUnversionedValue<TComputationId>(row[computationIdField]);
                     const auto key = ConvertTo<TKey>(FromUnversionedValue<TYsonString>(row[keyField]));
-                    const auto name = FromUnversionedValue<std::string>(row[nameField]);
+                    const auto name = FromUnversionedValue<TStateName>(row[nameField]);
                     states[TTableKey{computationId, key, name}]->Init(row, mapping);
                     auto weight = GetDataWeight(row);
                     sizes.push_back(weight);
@@ -206,7 +206,7 @@ void TKeyStates::Write(
         const auto keyYsonString = ConvertToYsonString(tableKey.Key.Underlying());
         builder.AddValue(MakeUnversionedStringValue(computationId, computationIdField));
         builder.AddValue(MakeUnversionedAnyValue(keyYsonString.AsStringBuf(), keyField));
-        builder.AddValue(MakeUnversionedStringValue(tableKey.Name, nameField));
+        builder.AddValue(MakeUnversionedStringValue(tableKey.Name.Underlying(), nameField));
         if (const auto* update = std::get_if<NYsonSerializer::TUpdateMutation>(&mutation)) {
             for (const auto& value : *update) {
                 builder.AddValue(value);
@@ -274,7 +274,7 @@ TFuture<TKeyStates::TListResult> TKeyStates::List(TTableKeyFilter filter, i64 li
                 offsetExclusive->Name));
         }
 
-        auto query = Format("computation_id, key, name from [%v] %v limit %v",
+        auto query = Format("computation_id, key, name from [%v] %v order by computation_id, key, name limit %v",
             TablePath_,
             conditions.empty() ? "" : std::string("where ") + JoinSeq(" and ", conditions),
             limit);
@@ -298,7 +298,7 @@ TFuture<TKeyStates::TListResult> TKeyStates::List(TTableKeyFilter filter, i64 li
                 if (row) {
                     const auto computationId = FromUnversionedValue<TComputationId>(row[computationIdField]);
                     const auto key = ConvertTo<TKey>(FromUnversionedValue<TYsonString>(row[keyField]));
-                    const auto name = FromUnversionedValue<std::string>(row[nameField]);
+                    const auto name = FromUnversionedValue<TStateName>(row[nameField]);
                     auto tableKey = TTableKey{computationId, key, name};
                     result.Keys.push_back(tableKey);
                     auto weight = GetDataWeight(row);

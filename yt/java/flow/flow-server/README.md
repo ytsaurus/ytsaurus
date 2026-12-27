@@ -22,13 +22,14 @@ thread. Work dispatched to other threads is not included.
 | `ResourceInstance` | The Java object, static parameters, dependency lease and reference count. |
 | `ResourceLease` | The instances acquired by a batch or dependent resource; close is idempotent. |
 
-The worker's init command is convergent. Repeated init is a no-op, newer incarnations fence older
-commands before loading, and failed loads can be retried. Losing a physical instance does not erase
-the static-spec history of its incarnation. A changed dependency reference rebuilds a dependent even
-when its own configuration generation is unchanged. Unload retains an incarnation tombstone.
+The worker's init command is convergent. Newer incarnations fence older commands before loading,
+and failed loads can be retried. Losing a physical instance does not erase the static-spec history
+of its incarnation. A repeated init rebuilds a dependent if a dependency reference changed or if
+recovery replaced the instance behind the same reference. Unload retains an incarnation tombstone.
 
-Jobs store exact references, not resolved objects. All references are validated at acquisition,
-including transitive references without aliases; only aliased references are exposed to computations.
+Jobs store exact references, not resolved objects. Acquisition checks the full graph, including
+transitive references without aliases. If a resource still holds a replaced dependency, the batch
+is rejected for reinitialization. Only aliased references are exposed to computations.
 Dependency contexts additionally use the resource id as the fallback name for an unaliased dependency.
 
 ### Synchronization and cleanup

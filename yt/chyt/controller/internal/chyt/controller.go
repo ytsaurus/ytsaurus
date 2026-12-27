@@ -56,6 +56,8 @@ type Config struct {
 	SpecletConfigExclusionTree                map[string]any                      `yson:"speclet_config_exclusion_tree"`
 	DefaultOpletHealth                        *strawberry.OpletHealth             `yson:"default_oplet_health"`
 	EnableDiscoveryHealthCheck                *bool                               `yson:"enable_discovery_health_check"`
+	DefaultCHYTVersion                        *string                             `yson:"default_chyt_version"`
+	DefaultRestartOnVersionDrift              bool                                `yson:"default_restart_on_version_drift"`
 	DefaultClusterConnectionDynamicConfigMode *ClusterConnectionDynamicConfigMode `yson:"default_cluster_connection_dynamic_config_mode"`
 }
 
@@ -65,6 +67,7 @@ type controllerSnapshot struct {
 }
 
 const (
+	DefaultCHYTVersion                                       = "ytserver-clickhouse"
 	DefaultEnableYandexSpecificLinks                         = false
 	DefaultExportSystemLogTables                             = false
 	DefaultEnableGeodata                                     = false
@@ -78,6 +81,13 @@ func (c *Config) LogRotationModeOrDefault() LogRotationModeType {
 		return *c.LogRotationMode
 	}
 	return DefaultLogRotationMode
+}
+
+func (c *Config) CHYTVersionOrDefault() string {
+	if c.DefaultCHYTVersion != nil {
+		return *c.DefaultCHYTVersion
+	}
+	return DefaultCHYTVersion
 }
 
 func (c *Config) DefaultClusterConnectionDynamicConfigModeOrDefault() ClusterConnectionDynamicConfigMode {
@@ -461,8 +471,12 @@ func (c *Controller) ParseSpeclet(specletYson yson.RawValue) (any, error) {
 }
 
 func (c *Controller) needsRestart(ctx context.Context, oplet *strawberry.Oplet) (bool, error) {
+	if !oplet.Active() {
+		return false, nil
+	}
+
 	speclet := oplet.ControllerSpeclet().(Speclet)
-	if !speclet.RestartOnVersionDriftOrDefault() {
+	if !speclet.RestartOnVersionDriftOrDefault(c.config.DefaultRestartOnVersionDrift) {
 		return false, nil
 	}
 
@@ -470,7 +484,7 @@ func (c *Controller) needsRestart(ctx context.Context, oplet *strawberry.Oplet) 
 		return false, nil
 	}
 
-	info, err := c.getChytBinaryInfo(ctx, CHYTBinaryDirectory.Child(speclet.CHYTVersionOrDefault()))
+	info, err := c.getChytBinaryInfo(ctx, CHYTBinaryDirectory.Child(speclet.CHYTVersionOrDefault(c.config.CHYTVersionOrDefault())))
 	if err != nil {
 		return false, err
 	}
@@ -650,13 +664,14 @@ func (c *Controller) DescribeOptions(parsedSpeclet any) []strawberry.OptionGroup
 					Name:         "chyt_version",
 					Type:         strawberry.TypeString,
 					CurrentValue: speclet.CHYTVersion,
+					DefaultValue: c.config.CHYTVersionOrDefault(),
 				},
 				{
 					Title:        "Restart on version drift",
 					Name:         "restart_on_version_drift",
 					Type:         strawberry.TypeBool,
 					CurrentValue: speclet.RestartOnVersionDrift,
-					DefaultValue: speclet.RestartOnVersionDriftOrDefault(),
+					DefaultValue: c.config.DefaultRestartOnVersionDrift,
 				},
 				{
 					Title:        "Enable geodata",

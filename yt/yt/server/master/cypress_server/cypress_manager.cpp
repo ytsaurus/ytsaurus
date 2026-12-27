@@ -121,6 +121,8 @@
 
 #include <yt/yt/client/chunk_client/data_statistics.h>
 
+#include <yt/yt/core/actions/callback.h>
+
 #include <yt/yt/core/misc/sync_expiring_cache.h>
 
 #include <yt/yt/core/ytree/ephemeral_node_factory.h>
@@ -506,6 +508,10 @@ public:
             externalCellTag = NotReplicatedCellTagSentinel;
         }
 
+        if (isExternalizable && IsSequoiaId(hintId) && !external) {
+            THROW_ERROR_EXCEPTION("Sequoia chunk owners cannot be non-external");
+        }
+
         if (externalCellTag == multicellManager->GetPrimaryCellTag()) {
             THROW_ERROR_EXCEPTION("Cannot place externalizable nodes at primary cell");
         }
@@ -664,6 +670,8 @@ public:
             });
         }
 
+        NodeCloned_.Fire(sourceNode, clonedNode);
+
         return clonedNode;
     }
 
@@ -780,6 +788,8 @@ public:
                 /*skipIsAlreadyIndexCheck*/ true);
         }
     }
+
+    DEFINE_SIGNAL_OVERRIDE(void(TCypressNode*, TCypressNode*), NodeCloned);
 
 private:
     NCellMaster::TBootstrap* const Bootstrap_;
@@ -1214,7 +1224,7 @@ private:
                 auto result = std::accumulate(resourceUsage.begin(), resourceUsage.end(), LocalCellResourceUsage_);
 
                 TStringStream output;
-                TYsonWriter writer(&output, EYsonFormat::Binary);
+                TBufferedYsonWriter writer(&output, EYsonFormat::Binary);
                 SerializeRichClusterResources(result, &writer, Bootstrap_);
                 writer.Flush();
                 Promise_.Set(TYsonString(output.Str()));
@@ -1959,7 +1969,7 @@ public:
                 THROW_ERROR std::move(error).Error;
             });
 
-        if (IsLockRedundant(trunkNode, transaction, request)) {
+        if ((!transaction || !recursive) && IsLockRedundant(trunkNode, transaction, request)) {
             return GetVersionedNode(trunkNode, transaction);
         }
 
@@ -3677,23 +3687,14 @@ private:
 
     void ComputeNodeRefCountersFromTableNodes(THashMap<TCypressNode*, int>& nodeToRefCounter) const
     {
-        auto tryAddRefForHunkStorageNode = [&] (THunkStorageNode* hunkStorageNode) {
-            if (hunkStorageNode) {
-                ++nodeToRefCounter[hunkStorageNode->GetTrunkNode()];
-            }
-        };
-
         for (auto [nodeId, node] : NodeMap_) {
-            if (node->GetType() == EObjectType::Table) {
-                auto* tableNode = node->As<TTableNode>();
-
-                tryAddRefForHunkStorageNode(tableNode->GetHunkStorage());
+            if (!IsTableType(node->GetType())) {
+                continue;
             }
 
-            if (node->GetType() == EObjectType::ReplicatedTable) {
-                auto* replicatedTableNode = node->As<TReplicatedTableNode>();
-
-                tryAddRefForHunkStorageNode(replicatedTableNode->GetHunkStorage());
+            auto* tableNode = node->As<TTableNode>();
+            if (auto* hunkStorageNode = tableNode->GetHunkStorage()) {
+                ++nodeToRefCounter[hunkStorageNode->GetTrunkNode()];
             }
         }
     }
@@ -5195,7 +5196,8 @@ private:
             if (node->GetType() != EObjectType::Link ||
                 !IsObjectAlive(node->GetTrunkNode()) ||
                 !node->GetReachable() ||
-                node->GetLockMode() == ELockMode::Snapshot)
+                node->GetLockMode() == ELockMode::Snapshot ||
+                !ShouldMirrorCypressLink(Bootstrap_, node->As<TLinkNode>()))
             {
                 continue;
             }

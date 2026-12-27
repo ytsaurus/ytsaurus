@@ -40,7 +40,7 @@ PEERDIR(
     # TODO(levysotsky): Remove together with renaming code in job proxy.
     yt/yt/server/lib/controller_agent
     yt/yt/server/lib/exec_node
-    yt/yt/server/lib/rpc_proxy
+    yt/yt/server/lib/api_service
     yt/yt/server/lib/shell
     yt/yt/server/lib/shuffle_server
     yt/yt/server/lib/user_job

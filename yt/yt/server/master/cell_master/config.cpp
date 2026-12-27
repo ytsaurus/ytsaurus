@@ -64,6 +64,8 @@
 
 #include <yt/yt/core/misc/fs.h>
 
+#include <yt/yt/core/net/config.h>
+
 #include <yt/yt/core/ytree/fluent.h>
 
 #include <yt/yt/core/bus/tcp/config.h>
@@ -81,7 +83,7 @@ void TMasterHydraManagerConfig::Register(TRegistrar registrar)
         .DefaultNew();
     registrar.Parameter("snapshot_background_thread_count", &TThis::SnapshotBackgroundThreadCount)
         .GreaterThanOrEqual(0)
-        .Default(0);
+        .Default(8);
 }
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -363,6 +365,11 @@ void TweakConfigForDryRun(TCellMasterProgramConfigPtr config, bool skipTvmServic
     config->DryRun->EnableDryRun = true;
     config->DryRun->EnableHostNameValidation = false;
 
+    auto addressResolverConfig = config->GetSingletonConfig<NNet::TAddressResolverConfig>();
+    if (!addressResolverConfig->LocalHostNameOverride) {
+        addressResolverConfig->LocalHostNameOverride = config->ExpectedLocalHostName;
+    }
+
     auto loggingConfig = config->GetSingletonConfig<NLogging::TLogManagerConfig>();
     loggingConfig->ShutdownGraceTimeout = TDuration::Seconds(10);
 
@@ -400,7 +407,7 @@ void TDynamicCellMasterConfig::Register(TRegistrar registrar)
         .Default();
 
     registrar.Parameter("expected_mutation_commit_duration", &TThis::ExpectedMutationCommitDuration)
-        .Default(TDuration::Zero());
+        .Default(TDuration::Seconds(10));
 
     // COMPAT(koloshmet)
     registrar.Parameter("create_virtual_chunks_sample_maps", &TThis::CreateVirtualChunksSampleMaps)
@@ -425,7 +432,7 @@ void TDynamicClusterConfig::Register(TRegistrar registrar)
     registrar.Parameter("enable_safe_mode", &TThis::EnableSafeMode)
         .Default(false);
     registrar.Parameter("enable_descending_sort_order", &TThis::EnableDescendingSortOrder)
-        .Default(false);
+        .Default(true);
     registrar.Parameter("enable_descending_sort_order_dynamic", &TThis::EnableDescendingSortOrderDynamic)
         .Default(false);
     registrar.Parameter("enable_aggregate_state_type", &TThis::EnableAggregateStateType)
@@ -509,6 +516,8 @@ void TDynamicClusterConfig::Register(TRegistrar registrar)
     registrar.Parameter("queue_agent_server", &TThis::QueueAgentServer)
         .DefaultNew();
     registrar.Parameter("hydra_manager", &TThis::HydraManager)
+        .DefaultNew();
+    registrar.Parameter("solomon_exporter", &TThis::SolomonExporter)
         .DefaultNew();
 
     registrar.Postprocessor([] (TThis* config) {

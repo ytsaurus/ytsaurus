@@ -12,7 +12,7 @@
 #include <Columns/ColumnsDateTime.h>
 #include <Access/ContextAccess.h>
 #include <Storages/System/StorageSystemKafkaConsumers.h>
-#error #include <Storages/Kafka/StorageKafka.h>
+#include <Storages/Kafka/StorageKafka.h>
 #include <base/Decimal_fwd.h>
 
 

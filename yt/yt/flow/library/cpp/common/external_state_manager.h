@@ -6,9 +6,11 @@
 #include "spec_validation.h"
 #include "state.h"
 #include "state_provider.h"
+#include "timestamp_filter.h"
 
 #include <yt/yt/flow/library/cpp/misc/public.h>
 #include <yt/yt/flow/library/cpp/misc/reconfigurable.h>
+#include <yt/yt/flow/library/cpp/status_profiler/public.h>
 
 #include <yt/yt/client/api/public.h>
 #include <yt/yt/client/cache/public.h>
@@ -28,6 +30,19 @@
 #include <typeinfo>
 
 namespace NYT::NFlow {
+
+////////////////////////////////////////////////////////////////////////////////
+
+TFuture<TListStateKeysResult> SelectStateKeys(
+    const NTableClient::TTableSchemaPtr& keySchema,
+    const NApi::IClientBasePtr& client,
+    const NYPath::TYPath& path,
+    const std::optional<TKey>& lowerKey,
+    const std::optional<TKey>& upperKey,
+    const std::optional<TKey>& offsetExclusive,
+    i64 limit,
+    const std::optional<TTimestampFilter>& timeFilter,
+    const NTableClient::TTableSchemaPtr& tableSchema);
 
 ////////////////////////////////////////////////////////////////////////////////
 
@@ -106,26 +121,27 @@ public:
     //! |stateName| is the name the state is declared under in the spec.
     //! Null (the default) means the manager cannot serve companion
     //! computations; using it on one is a spec-validation error.
-    virtual ICompanionStateAdapterPtr CreateCompanionAdapter(std::string stateName);
+    virtual ICompanionStateAdapterPtr CreateCompanionAdapter(TStateName stateName);
 
     struct TFilter
     {
         std::optional<TKey> LowerKey;
         std::optional<TKey> UpperKey;
+        std::optional<TSystemTimestamp> TimestampUpperBound;
     };
 
-    struct TListResult
-    {
-        std::vector<TKey> Keys;
-        std::optional<TKey> OffsetExclusive;
-    };
+    using TListResult = TListStateKeysResult;
 
     //! Validates that List() can serve a key-visitor sweep with this
     //! manager's configuration; called once when a key visitor that would
-    //! sweep this manager is constructed. Throwing here fails the job at
-    //! initialization instead of stalling the sweep cursor behind
-    //! retryable List() errors.
+    //! sweep this manager is constructed, and before a controller range
+    //! read or delete. Throwing here fails the job at initialization instead
+    //! of stalling the sweep cursor behind retryable List() errors.
     virtual void ValidateListable() const
+    { }
+
+    //! Checks timestamp filtering before the key visitor starts its first sweep.
+    virtual void ValidateTimestampFilter() const
     { }
 
     virtual TFuture<TListResult> List(TFilter filter, i64 limit, std::optional<TKey> offsetExclusive = std::nullopt);
@@ -231,19 +247,16 @@ public:
     //! |stateName| is the name the state is declared under in the spec.
     //! Null (the default) means the joiner cannot serve companion
     //! computations; using it on one is a spec-validation error.
-    virtual ICompanionStateAdapterPtr CreateCompanionAdapter(std::string stateName);
+    virtual ICompanionStateAdapterPtr CreateCompanionAdapter(TStateName stateName);
 
     struct TFilter
     {
         std::optional<TKey> LowerKey;
         std::optional<TKey> UpperKey;
+        std::optional<TSystemTimestamp> TimestampUpperBound;
     };
 
-    struct TListResult
-    {
-        std::vector<TKey> Keys;
-        std::optional<TKey> OffsetExclusive;
-    };
+    using TListResult = TListStateKeysResult;
 
     //! Validates that List() can serve a key-visitor sweep with this
     //! joiner's configuration; the visitor-side contract matches
@@ -251,11 +264,13 @@ public:
     virtual void ValidateListable() const
     { }
 
+    //! Checks timestamp filtering before the key visitor starts its first sweep.
+    virtual void ValidateTimestampFilter() const
+    { }
+
     virtual TFuture<TListResult> List(TFilter filter, i64 limit, std::optional<TKey> offsetExclusive = std::nullopt);
 
-    //! Called by a key visitor that sweeps the joiner as a weak source, once per read: the rows
-    //! the joiner listed over |range| whose keys are not in |visitKeys| get no visit, so a joiner
-    //! that keeps listed rows until a visit consumes them must drop those. Default: no-op.
+    //! Drops cached rows in |range| for which the key visitor will not produce a visit.
     virtual void RetainListed(const TKeyRange& range, const std::set<TKey>& visitKeys);
 };
 

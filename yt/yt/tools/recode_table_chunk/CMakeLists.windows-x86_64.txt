@@ -18,7 +18,7 @@ add_executable(recode-table-chunk)
 target_link_libraries(recode-table-chunk PUBLIC
   contrib-libs-cxxsupp
   yutil
-  build-cow-on
+  build-cow-off
   library-cpp-cpuid_check
   yt-yt-core
   yt-yt-ytlib

@@ -111,4 +111,27 @@ void TChaosReplicationCardUpdatesBatcherDynamicConfig::Register(TRegistrar regis
 
 ////////////////////////////////////////////////////////////////////////////////
 
+void TChaosLeasePingsBatcherConfig::Register(TRegistrar registrar)
+{
+    registrar.Parameter("flush_period", &TThis::FlushPeriod)
+        .Default(TDuration::Seconds(1));
+}
+
+TChaosLeasePingsBatcherConfigPtr TChaosLeasePingsBatcherConfig::ApplyDynamic(
+    const TChaosLeasePingsBatcherDynamicConfigPtr& dynamicConfig) const
+{
+    auto config = CloneYsonStruct(MakeStrong(this));
+    UpdateYsonStructField(config->FlushPeriod, dynamicConfig->FlushPeriod);
+    config->Postprocess();
+    return config;
+}
+
+void TChaosLeasePingsBatcherDynamicConfig::Register(TRegistrar registrar)
+{
+    registrar.Parameter("flush_period", &TThis::FlushPeriod)
+        .Optional();
+}
+
+////////////////////////////////////////////////////////////////////////////////
+
 } // namespace NYT::NChaosClient

@@ -22,8 +22,8 @@
 
 #include <yt/yt/server/lib/misc/address_helpers.h>
 
-#include <yt/yt/server/lib/rpc_proxy/api_service.h>
-#include <yt/yt/server/lib/rpc_proxy/proxy_coordinator.h>
+#include <yt/yt/server/lib/api_service/api_service.h>
+#include <yt/yt/server/lib/api_service/proxy_coordinator.h>
 
 #include <yt/yt/ytlib/api/native/client.h>
 #include <yt/yt/ytlib/api/native/config.h>
@@ -38,6 +38,7 @@
 
 #include <yt/yt/ytlib/distributed_throttler/distributed_throttler.h>
 
+#include <yt/yt/ytlib/sequoia_client/client_cache.h>
 #include <yt/yt/ytlib/sequoia_client/connection.h>
 #include <yt/yt/ytlib/sequoia_client/public.h>
 #include <yt/yt/ytlib/sequoia_client/sequoia_reign.h>
@@ -51,6 +52,7 @@
 
 #include <yt/yt/library/monitoring/http_integration.h>
 
+#include <yt/yt/library/profiling/solomon/exporter.h>
 #include <yt/yt/library/profiling/solomon/public.h>
 
 #include <yt/yt/library/program/build_attributes.h>
@@ -80,6 +82,7 @@
 #include <yt/yt/core/ytree/virtual.h>
 
 #include <yt/yt/core/misc/configurable_singleton_def.h>
+#include <yt/yt/core/misc/cache_config.h>
 
 namespace NYT::NCypressProxy {
 
@@ -87,13 +90,14 @@ using namespace NAdmin;
 using namespace NConcurrency;
 using namespace NCoreDump;
 using namespace NDistributedThrottler;
+using namespace NFusion;
 using namespace NMonitoring;
 using namespace NNet;
 using namespace NOrchid;
+using namespace NProfiling;
 using namespace NSequoiaClient;
-using namespace NYTree;
-using namespace NFusion;
 using namespace NServer;
+using namespace NYTree;
 
 ////////////////////////////////////////////////////////////////////////////////
 
@@ -173,9 +177,9 @@ public:
         return NativeConnection_->IsSequoiaConfigured();
     }
 
-    const ISequoiaConnectionPtr& GetSequoiaConnection() const override
+    ISequoiaClientCachePtr GetSequoiaClientCache() const override
     {
-        return NativeConnection_->GetSequoiaConnection();
+        return SequoiaClientCache_.Acquire();
     }
 
     NApi::IClientPtr GetRootClient() const override
@@ -239,10 +243,13 @@ private:
     NApi::NNative::IClientPtr NativeRootClient_;
     NRpc::IAuthenticatorPtr NativeAuthenticator_;
 
+    TAtomicIntrusivePtr<ISequoiaClientCache> SequoiaClientCache_;
+
     ISequoiaResponseKeeperPtr ResponseKeeper_;
 
     NBus::IBusServerPtr BusServer_;
     NRpc::IServerPtr RpcServer_;
+    NRpc::IChannelPtr LocalRpcChannel_;
     NHttp::IServerPtr HttpServer_;
     NHttp::IServerPtr HttpsServer_;
 
@@ -260,6 +267,16 @@ private:
 
     IMasterConnectorPtr MasterConnector_;
 
+    void OnSequoiaConnectionReconfigured(const NApi::NNative::TSequoiaConnectionConfigPtr& config)
+    {
+        // NB: Sequoia config is optional: it may remain null in connection config but
+        // dummy Sequoia connection is still created.
+        auto cache = CreateSequoiaClientCache(
+            config ? config->ClientCache : New<TSlruCacheConfig>(),
+            NativeConnection_->GetSequoiaConnection());
+        SequoiaClientCache_.Store(std::move(cache));
+    }
+
     void DoRun()
     {
         DoInitialize();
@@ -275,6 +292,7 @@ private:
         BusServer_ = NBus::NTcp::CreateBusServer(Config_->BusServer);
         RpcServer_ = NRpc::NBus::CreateBusServer(BusServer_);
         RpcServer_->Configure(Config_->RpcServer);
+        LocalRpcChannel_ = NRpc::CreateLocalChannel(RpcServer_);
         HttpServer_ = NHttp::CreateServer(Config_->CreateMonitoringHttpServerConfig());
         if (auto httpsConfig = Config_->CreateMonitoringHttpsServerConfig()) {
             HttpsServer_ = NHttps::CreateServer(httpsConfig, /*pollerThreadCount*/ 1);
@@ -285,6 +303,11 @@ private:
         NativeConnection_ = NApi::NNative::CreateConnection(
             Config_->ClusterConnection,
             connectionOptions);
+
+        NativeConnection_->GetSequoiaConnection()->SubscribeOnReconfigured(BIND_NO_PROPAGATE(
+            &TBootstrap::OnSequoiaConnectionReconfigured,
+            MakeWeak(this)));
+        OnSequoiaConnectionReconfigured(NativeConnection_->GetConfig()->SequoiaConnection);
 
         NativeRootClient_ = NativeConnection_->CreateNativeClient(NApi::NNative::TClientOptions::Root());
         NativeAuthenticator_ = NApi::NNative::CreateNativeAuthenticator(NativeConnection_);
@@ -347,7 +370,7 @@ private:
                 BIND_NO_PROPAGATE([this, weakThis = MakeWeak(this)] (NYson::IYsonConsumer* consumer) {
                     if (auto strongThis = weakThis.Lock()) {
                         BuildYsonFluently(consumer)
-                            .Value(GetSequoiaConnection()->GetLastReconfigurationTime());
+                            .Value(NativeConnection_->GetSequoiaConnection()->GetLastReconfigurationTime());
                     } else {
                         consumer->OnEntity();
                     }
@@ -367,12 +390,12 @@ private:
         BanService_ = CreateBanService(this);
         RpcServer_->RegisterService(ObjectService_->GetService());
         RpcServer_->RegisterService(CreateCypressTransactionService(this));
-        RpcServer_->RegisterService(CreateInternalApiService(this));
+        RpcServer_->RegisterService(CreateInternalApiService(this, LocalRpcChannel_));
         RpcServer_->RegisterService(BanService_->GetService());
         ApiService_ = CreateEmbeddedApiService(
             this,
             std::move(apiServiceProxyCoordinator),
-            NRpc::CreateLocalChannel(RpcServer_));
+            LocalRpcChannel_);
         RpcServer_->RegisterService(ApiService_);
         SetNodeByYPath(
             OrchidRoot_,
@@ -414,6 +437,7 @@ private:
         ResponseKeeper_->Reconfigure(newConfig->ResponseKeeper);
         BanService_->Reconfigure(newConfig->BanService);
         ApiService_->OnDynamicConfigChanged(newConfig->ApiService);
+        ServiceLocator_->GetServiceOrThrow<TSolomonExporterPtr>()->Reconfigure(newConfig->SolomonExporter);
     }
 };
 

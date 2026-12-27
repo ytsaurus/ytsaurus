@@ -18,7 +18,7 @@ add_executable(zstdtail)
 target_link_libraries(zstdtail PUBLIC
   contrib-libs-cxxsupp
   yutil
-  build-cow-on
+  build-cow-off
   library-cpp-cpuid_check
   yt-yt-core
   yt-library-program

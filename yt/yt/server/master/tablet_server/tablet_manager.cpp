@@ -718,7 +718,9 @@ public:
 
         if (mode) {
             replica->SetMode(*mode);
-            FireUponTableReplicaUpdate(replica);
+            FireUponTableReplicaUpdate(
+                replica,
+                NRpc::GetCurrentAuthenticationIdentity().User == NSecurityClient::ReplicatedTableTrackerUserName);
         }
 
         if (atomicity) {
@@ -731,7 +733,9 @@ public:
 
         if (enableReplicatedTableTracker) {
             replica->SetEnableReplicatedTableTracker(*enableReplicatedTableTracker);
-            FireUponTableReplicaUpdate(replica);
+            FireUponTableReplicaUpdate(
+                replica,
+                /*initiatedByTracker*/ false);
         }
 
         if (enabled) {
@@ -2755,7 +2759,7 @@ public:
         for (auto* cellBase : cellManager->Cells(ECellarType::Tablet)) {
             YT_VERIFY(cellBase->GetType() == EObjectType::TabletCell);
             auto* cell = cellBase->As<TTabletCell>();
-            cell->GossipStatistics().Local() = NTabletServer::TTabletCellStatistics();
+            cell->GossipStatistics().Local() = TTabletCellStatistics();
             for (auto tablet : cell->Tablets()) {
                 if (tablet->Servant().GetCell() == cell) {
                     cell->GossipStatistics().Local() += tablet->GetTabletStatistics();
@@ -2872,7 +2876,9 @@ public:
         }
     }
 
-    void FireUponTableReplicaUpdate(TTableReplica* replica) override
+    void FireUponTableReplicaUpdate(
+        TTableReplica* replica,
+        bool initiatedByTracker) override
     {
         ReplicaCreated_.Fire(TReplicaData{
             .TableId = replica->GetTable()->GetId(),
@@ -2883,6 +2889,7 @@ public:
             .TablePath = replica->GetReplicaPath(),
             .TrackingEnabled = replica->GetEnableReplicatedTableTracker(),
             .ContentType = ETableReplicaContentType::Data,
+            .ModeChangeInitiatedByTracker = initiatedByTracker,
         });
     }
 
@@ -4507,6 +4514,7 @@ private:
         DefaultTabletCellBundle_ = nullptr;
         NonAvenueTabletCount_ = 0;
         MigrateLegacyBaseIOConfigs_ = false;
+        RecomputeAllTabletCellStatistics_ = false;
     }
 
     void SetZeroState() override
@@ -5715,7 +5723,9 @@ private:
                 YT_ABORT();
         }
 
-        FireUponTableReplicaUpdate(replica);
+        FireUponTableReplicaUpdate(
+            replica,
+            /*initiatedByTracker*/ false);
     }
 
     void DiscardDynamicStores(TTablet* tablet)

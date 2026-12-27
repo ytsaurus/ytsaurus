@@ -18,7 +18,7 @@ add_executable(yt-yt-tools-import_table-unittests)
 target_link_libraries(yt-yt-tools-import_table-unittests PUBLIC
   contrib-libs-cxxsupp
   yutil
-  build-cow-on
+  build-cow-off
   library-cpp-cpuid_check
   yt-core-test_framework
   yt-yt-core

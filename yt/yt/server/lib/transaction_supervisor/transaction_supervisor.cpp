@@ -1,4 +1,5 @@
 #include "transaction_supervisor.h"
+
 #include "abort.h"
 #include "commit.h"
 #include "config.h"
@@ -16,10 +17,9 @@
 #include <yt/yt/server/lib/hydra/hydra_manager.h>
 #include <yt/yt/server/lib/hydra/hydra_service.h>
 #include <yt/yt/server/lib/hydra/mutation.h>
+#include <yt/yt/server/lib/hydra/snapshot_load_context.h>
 
 #include <yt/yt/server/lib/security_server/resource_limits_manager.h>
-
-#include <yt/yt/server/lib/hydra/snapshot_load_context.h>
 
 #include <yt/yt/ytlib/object_client/proto/object_ypath.pb.h>
 
@@ -58,6 +58,8 @@
 
 #include <library/cpp/iterator/zip.h>
 
+#include <utility>
+
 namespace NYT::NTransactionSupervisor {
 
 using namespace NApi;
@@ -85,6 +87,10 @@ static const auto ParticipantTtl = TDuration::Minutes(5);
 ////////////////////////////////////////////////////////////////////////////////
 
 DECLARE_REFCOUNTED_CLASS(TTransactionSupervisor)
+
+using TDiscardTransactionsContextPtr = TIntrusivePtr<NRpc::TTypedServiceContext<
+    NProto::NTransactionSupervisor::TReqDiscardTransactions,
+    NProto::NTransactionSupervisor::TRspDiscardTransactions>>;
 
 class TTransactionSupervisor
     : public TCompositeAutomatonPart
@@ -140,15 +146,23 @@ public:
         TCompositeAutomatonPart::RegisterMethod(
             BIND_NO_PROPAGATE(&TTransactionSupervisor::HydraCoordinatorFinishDistributedTransaction, Unretained(this)));
         TCompositeAutomatonPart::RegisterMethod(
-            BIND_NO_PROPAGATE(&TTransactionSupervisor::HydraCoordinatorClearTransactions, Unretained(this)));
-        TCompositeAutomatonPart::RegisterMethod(
+            BIND_NO_PROPAGATE(&TTransactionSupervisor::HydraCoordinatorDiscardTransactions, Unretained(this)));
+        RegisterParticipantMethod<
+            NProto::NTransactionParticipant::TReqPrepareTransaction,
+            NProto::NTransactionParticipant::TRspPrepareTransaction>(
             BIND_NO_PROPAGATE(&TTransactionSupervisor::HydraParticipantPrepareTransaction, Unretained(this)));
-        TCompositeAutomatonPart::RegisterMethod(
+        RegisterParticipantMethod<
+            NProto::NTransactionParticipant::TReqRecordCommitTimestamp,
+            NProto::NTransactionParticipant::TRspRecordCommitTimestamp>(
             BIND_NO_PROPAGATE(&TTransactionSupervisor::HydraParticipantRecordCommitTimestamp, Unretained(this)),
             /*aliases*/ {"NYT.NTransactionSupervisor.NProto.TReqParticipantMakeTransactionReadyToCommit"});
-        TCompositeAutomatonPart::RegisterMethod(
+        RegisterParticipantMethod<
+            NProto::NTransactionParticipant::TReqCommitTransaction,
+            NProto::NTransactionParticipant::TRspCommitTransaction>(
             BIND_NO_PROPAGATE(&TTransactionSupervisor::HydraParticipantCommitTransaction, Unretained(this)));
-        TCompositeAutomatonPart::RegisterMethod(
+        RegisterParticipantMethod<
+            NProto::NTransactionParticipant::TReqAbortTransaction,
+            NProto::NTransactionParticipant::TRspAbortTransaction>(
             BIND_NO_PROPAGATE(&TTransactionSupervisor::HydraParticipantAbortTransaction, Unretained(this)));
 
         RegisterLoader(
@@ -208,6 +222,41 @@ public:
                 force));
     }
 
+    TFuture<void> ArmCoordinatorCommitBarrier() override
+    {
+        YT_ASSERT_THREAD_AFFINITY(AutomatonThread);
+
+        if (CommitBarrierDrain_) {
+            THROW_ERROR_EXCEPTION("Commit barrier is already armed");
+        }
+
+        CommitBarrierDrain_ = NewPromise<void>();
+        YT_TLOG_INFO("Coordinator commit barrier armed")
+            .With("InFlightCommitCount", CommitBarrierInFlightIds_.size());
+
+        if (CommitBarrierInFlightIds_.empty()) {
+            CommitBarrierDrain_.Set();
+        }
+        return CommitBarrierDrain_.ToFuture();
+    }
+
+    void ReleaseCoordinatorCommitBarrier() override
+    {
+        YT_ASSERT_THREAD_AFFINITY(AutomatonThread);
+
+        if (!CommitBarrierDrain_) {
+            YT_TLOG_INFO("Commit barrier is already released");
+            return;
+        }
+
+        CommitBarrierDrain_.TrySet(TError("Commit barrier has been released"));
+        CommitBarrierDrain_.Reset();
+
+        for (auto transactionId : std::exchange(CommitBarrierDeferredIds_, {})) {
+            CommitDistributedTransaction(TransientCommitMap_.Get(transactionId));
+        }
+    }
+
     void SetDecommission(bool decommission) override
     {
         YT_VERIFY(HasHydraContext());
@@ -237,6 +286,11 @@ public:
 
     void OnProfiling(TSensorBuffer* buffer) override
     {
+        YT_ASSERT_THREAD_AFFINITY(AutomatonThread);
+
+        buffer->AddGauge("/transaction_supervisor/commit_barrier/in_flight_commit_count", CommitBarrierInFlightIds_.size());
+        buffer->AddGauge("/transaction_supervisor/commit_barrier/deferred_commit_count", CommitBarrierDeferredIds_.size());
+
         StrongOrderingManager_.OnProfiling(buffer);
     }
 
@@ -275,6 +329,12 @@ private:
 
     TEntityMap<TCommit> TransientCommitMap_;
     TEntityMap<TCommit> PersistentCommitMap_;
+
+    // Track admitted IDs until phase one fails or the persistent commit is removed.
+    THashSet<TTransactionId> CommitBarrierInFlightIds_;
+
+    TPromise<void> CommitBarrierDrain_;
+    THashSet<TTransactionId> CommitBarrierDeferredIds_;
 
     THashMap<TTransactionId, TAbort> TransientAbortMap_;
 
@@ -363,7 +423,7 @@ private:
             return underlying->GetTimestampProvider();
         }
 
-        TFuture<void> PrepareTransaction(TCommit* commit)
+        TFuture<TCausalTime> PrepareTransaction(TCommit* commit)
         {
             // TODO(atalmenev): use binary search instead of linear scan for large participant sets.
             auto expectedPrepareSignature = FinalTransactionSignature;
@@ -390,7 +450,8 @@ private:
                     identity = commit->AuthenticationIdentity(),
                     strongOrderingTags = commit->GetStrongOrderingTagsForCell(CellId_),
                     expectedPrepareSignature,
-                    targetCommitApprovalCount = GetOrDefault(commit->TargetCommitApprovalCounts(), CellId_, 0)
+                    targetCommitApprovalCount = GetOrDefault(commit->TargetCommitApprovalCounts(), CellId_, 0),
+                    causalTime = commit->GetCausalTime()
                 ]
                 (const ITransactionParticipantPtr& participant) {
                     auto prepareTimestamp = GeneratePrepareTimestamp(
@@ -406,36 +467,12 @@ private:
                         cellIdsToSyncWith,
                         identity,
                         expectedPrepareSignature,
-                        targetCommitApprovalCount);
+                        targetCommitApprovalCount,
+                        causalTime);
                 });
         }
 
-        TFuture<void> RecordCommitTimestamp(TCommit* commit)
-        {
-            return EnqueueRequest(
-                true,
-                false,
-                commit,
-                [
-                    this,
-                    this_ = MakeStrong(this),
-                    transactionId = commit->GetTransactionId(),
-                    inheritCommitTimestamp = commit->GetInheritCommitTimestamp(),
-                    commitTimestamps = commit->CommitTimestamps(),
-                    identity = commit->AuthenticationIdentity()
-                ]
-                (const ITransactionParticipantPtr& participant) {
-                    auto cellTag = CellTagFromId(participant->GetCellId());
-                    auto commitTimestamp = commitTimestamps.GetTimestamp(cellTag);
-                    return participant->RecordCommitTimestamp(
-                        transactionId,
-                        commitTimestamp,
-                        GetTimestampClusterTag(participant, inheritCommitTimestamp),
-                        identity);
-                });
-        }
-
-        TFuture<void> CommitTransaction(TCommit* commit)
+        TFuture<TCausalTime> RecordCommitTimestamp(TCommit* commit)
         {
             return EnqueueRequest(
                 true,
@@ -448,7 +485,35 @@ private:
                     inheritCommitTimestamp = commit->GetInheritCommitTimestamp(),
                     commitTimestamps = commit->CommitTimestamps(),
                     identity = commit->AuthenticationIdentity(),
-                    stronglyOrdered = commit->IsStronglyOrderedForCell(CellId_)
+                    causalTime = commit->GetCausalTime()
+                ]
+                (const ITransactionParticipantPtr& participant) {
+                    auto cellTag = CellTagFromId(participant->GetCellId());
+                    auto commitTimestamp = commitTimestamps.GetTimestamp(cellTag);
+                    return participant->RecordCommitTimestamp(
+                        transactionId,
+                        commitTimestamp,
+                        GetTimestampClusterTag(participant, inheritCommitTimestamp),
+                        identity,
+                        causalTime);
+                });
+        }
+
+        TFuture<TCausalTime> CommitTransaction(TCommit* commit)
+        {
+            return EnqueueRequest(
+                true,
+                false,
+                commit,
+                [
+                    this,
+                    this_ = MakeStrong(this),
+                    transactionId = commit->GetTransactionId(),
+                    inheritCommitTimestamp = commit->GetInheritCommitTimestamp(),
+                    commitTimestamps = commit->CommitTimestamps(),
+                    identity = commit->AuthenticationIdentity(),
+                    stronglyOrdered = commit->IsStronglyOrderedForCell(CellId_),
+                    causalTime = commit->GetCausalTime()
                 ]
                 (const ITransactionParticipantPtr& participant) {
                     auto cellTag = CellTagFromId(participant->GetCellId());
@@ -459,11 +524,12 @@ private:
                         commitTimestamp,
                         GetTimestampClusterTag(participant, inheritCommitTimestamp),
                         stronglyOrdered,
-                        identity);
+                        identity,
+                        causalTime);
                 });
         }
 
-        TFuture<void> AbortTransaction(TCommit* commit)
+        TFuture<TCausalTime> AbortTransaction(TCommit* commit)
         {
             return EnqueueRequest(
                 true,
@@ -472,13 +538,15 @@ private:
                 [
                     transactionId = commit->GetTransactionId(),
                     identity = commit->AuthenticationIdentity(),
-                    stronglyOrdered = commit->IsStronglyOrderedForCell(CellId_)
+                    stronglyOrdered = commit->IsStronglyOrderedForCell(CellId_),
+                    causalTime = commit->GetCausalTime()
                 ]
                 (const ITransactionParticipantPtr& participant) {
                     return participant->AbortTransaction(
                         transactionId,
                         stronglyOrdered,
-                        identity);
+                        identity,
+                        causalTime);
                 });
         }
 
@@ -569,7 +637,7 @@ private:
         }
 
         template <class F>
-        TFuture<void> EnqueueRequest(
+        TFuture<TCausalTime> EnqueueRequest(
             bool succeedOnUnregistered,
             bool mustSendImmediately,
             TCommit* commit,
@@ -588,20 +656,20 @@ private:
         }
 
         template <class F>
-        TFuture<void> DoEnqueueRequest(
+        TFuture<TCausalTime> DoEnqueueRequest(
             bool succeedOnUnregistered,
             bool mustSendImmediately,
             NRpc::TAuthenticationIdentity identity,
             F func)
         {
-            auto promise = NewPromise<void>();
+            auto promise = NewPromise<TCausalTime>();
 
             auto guard = Guard(SpinLock_);
 
             auto underlying = GetUnderlying();
 
             if (!underlying) {
-                return MakeFuture<void>(MakeUnavailableError());
+                return MakeFuture<TCausalTime>(MakeUnavailableError());
             }
 
             // Fast path.
@@ -622,7 +690,7 @@ private:
                     case ETransactionParticipantState::Unregistered:
                         if (succeedOnUnregistered) {
                             YT_TLOG_DEBUG("Participant unregistered; assuming success");
-                            promise.Set(TError());
+                            promise.Set(TCausalTime(0));
                         } else {
                             promise.Set(MakeUnregisteredError());
                         }
@@ -643,7 +711,7 @@ private:
             } else {
                 if (mustSendImmediately) {
                     guard.Release();
-                    return MakeFuture<void>(MakeDownError());
+                    return MakeFuture<TCausalTime>(MakeDownError());
                 }
                 PendingSenders_.push_back(BIND(std::move(sender)));
             }
@@ -822,7 +890,7 @@ private:
                 .SetInvoker(GetSyncInvoker()));
             TServiceBase::RegisterMethod(RPC_SERVICE_METHOD_DESC(GetDownedParticipants)
                 .SetHeavy(true));
-            TServiceBase::RegisterMethod(RPC_SERVICE_METHOD_DESC(ClearTransactions)
+            TServiceBase::RegisterMethod(RPC_SERVICE_METHOD_DESC(DiscardTransactions)
                 .SetHeavy(true));
         }
 
@@ -939,7 +1007,7 @@ private:
             }
 
             TFuture<TSharedRefArray> asyncResponseMessage;
-            if (readyEvent.IsSet() && readyEvent.GetOrCrash().IsOK()) {
+            if (readyEvent.IsSetOK()) {
                 // Most likely path.
                 asyncResponseMessage = owner->CoordinatorCommitTransaction(
                     transactionId,
@@ -1085,27 +1153,23 @@ private:
             context->Reply();
         }
 
-        //! Dangerous mutation. Do not use unless you 100% know what you are doing.
-        //! This method is created to clear stuck transactions, that are never ever going to finish.
+        //! Dangerous method. Do not use unless you 100% know what you are doing.
+        //! This method is created to discard stuck transactions, that are never ever going to finish.
         //! Prerequisite to using this method is finding such stuck transactions.
-        DECLARE_RPC_SERVICE_METHOD(NProto::NTransactionSupervisor, ClearTransactions)
+        DECLARE_RPC_SERVICE_METHOD(NProto::NTransactionSupervisor, DiscardTransactions)
         {
             ValidatePeer(EPeerKind::Leader);
 
-            auto transactionIds = FromProto<std::vector<TTransactionId>>(request->transaction_ids());
-
             context->AnnotateRequest()
-                .With("TransactionCount", transactionIds.size())
+                .With("TransactionCount", request->transaction_ids_size())
                 .With("DiscardLazyTransactions", request->discard_lazy_transactions());
 
             auto owner = GetOwnerOrThrow();
-
-            NTransactionSupervisor::NProto::TReqCoordinatorClearTransactions hydraRequest;
-            ToProto(hydraRequest.mutable_transaction_ids(), transactionIds);
-            hydraRequest.set_discard_lazy_transactions(request->discard_lazy_transactions());
-
-            auto mutation = CreateMutation(owner->HydraManager_, hydraRequest);
-            mutation->SetMutationId(context->GetMutationId(), context->IsRetry());
+            auto mutation = CreateMutation(
+                owner->HydraManager_,
+                context,
+                &TTransactionSupervisor::HydraCoordinatorDiscardTransactions,
+                owner.Get());
             mutation->SetCurrentTraceContext();
             YT_UNUSED_FUTURE(mutation->CommitAndReply(context));
         }
@@ -1182,12 +1246,13 @@ private:
 
             auto mutation = CreateMutation(owner->HydraManager_, hydraRequest);
             mutation->SetCurrentTraceContext();
+            mutation->SetCausalDependency(TCausalTime(request->causal_time()));
 
             auto callback = [mutation = std::move(mutation), context] {
                 YT_UNUSED_FUTURE(mutation->CommitAndReply(context));
             };
 
-            if (readyEvent.IsSet() && readyEvent.GetOrCrash().IsOK()) {
+            if (readyEvent.IsSetOK()) {
                 callback();
             } else {
                 readyEvent.Subscribe(BIND([callback = BIND(std::move(callback)), context, invoker = owner->EpochAutomatonInvoker_] (const TError& error) {
@@ -1233,6 +1298,7 @@ private:
             auto owner = GetOwnerOrThrow();
             auto mutation = CreateMutation(owner->HydraManager_, hydraRequest);
             mutation->SetCurrentTraceContext();
+            mutation->SetCausalDependency(TCausalTime(request->causal_time()));
             YT_UNUSED_FUTURE(mutation->CommitAndReply(context));
         }
 
@@ -1271,6 +1337,7 @@ private:
 
             auto mutation = CreateMutation(owner->HydraManager_, hydraRequest);
             mutation->SetCurrentTraceContext();
+            mutation->SetCausalDependency(TCausalTime(request->causal_time()));
             YT_UNUSED_FUTURE(mutation->CommitAndReply(context));
         }
 
@@ -1295,6 +1362,7 @@ private:
             auto owner = GetOwnerOrThrow();
             auto mutation = CreateMutation(owner->HydraManager_, hydraRequest);
             mutation->SetCurrentTraceContext();
+            mutation->SetCausalDependency(TCausalTime(request->causal_time()));
             YT_UNUSED_FUTURE(mutation->CommitAndReply(context));
         }
     };
@@ -1479,6 +1547,17 @@ private:
             // NB: Even Response Keeper cannot protect us from this.
             return commit->GetAsyncResponseMessage();
         }
+        // TODO(danilalexeev): Remove this guard after YT-30900.
+        if (CommitBarrierInFlightIds_.contains(transactionId)) {
+            // If we get here, an abort has removed the transient commit while phase one
+            // is still pending. Recreating it would allow the pending mutation to pick
+            // up the new commit by transaction ID, bypassing admission control.
+            auto error = TError(
+                NTransactionClient::EErrorCode::InvalidTransactionState,
+                "Transaction %v was aborted",
+                transactionId);
+            return MakeFuture(CreateErrorResponseMessage(error));
+        }
 
         bool distributed = force2PC || !participantCellIds.empty();
         commit = CreateTransientCommit(
@@ -1554,6 +1633,31 @@ private:
     {
         YT_VERIFY(!commit->GetPersistent());
 
+        auto transactionId = commit->GetTransactionId();
+        bool participatesInBarrier = TransactionManager_->ParticipatesInCoordinatorCommitBarrier(
+            transactionId,
+            commit->StrongOrderingTags());
+        if (participatesInBarrier && CommitBarrierDrain_) {
+            EmplaceOrCrash(CommitBarrierDeferredIds_, transactionId);
+            return;
+        }
+
+        try {
+            SubmitPhaseOneMutation(commit, participatesInBarrier);
+        } catch (const std::exception& ex) {
+            if (!participatesInBarrier) {
+                throw;
+            }
+
+            // Report the error through the commit future so reopening can resume the remaining commits.
+            SetCommitFailed(commit, ex);
+            RemoveTransientCommit(commit);
+            UntrackBarrierCommit(transactionId);
+        }
+    }
+
+    void SubmitPhaseOneMutation(TCommit* commit, bool participatesInBarrier)
+    {
         // NB: of course, it would be great to wait every 2PC. But there are 3
         // reasons to not do it:
         // 1) only active Sequoia transactions leads to stuck requests in
@@ -1609,19 +1713,32 @@ private:
         auto mutation = CreateMutation(HydraManager_, request);
         mutation->SetCurrentTraceContext();
 
+        auto transactionId = commit->GetTransactionId();
+        if (participatesInBarrier) {
+            EmplaceOrCrash(CommitBarrierInFlightIds_, transactionId);
+        }
+
         mutation
             ->CommitAndLog(Logger)
             .Subscribe(BIND([
                 this,
                 this_ = MakeStrong(this),
-                transactionId = commit->GetTransactionId()
+                transactionId,
+                participatesInBarrier,
+                originalResponse = commit->GetAsyncResponseMessage()
             ] (const TErrorOr<TMutationResponse>& errorOrResponse) {
                 if (errorOrResponse.GetCode() != NHydra::EErrorCode::ReadOnly) {
                     return;
                 }
 
+                if (participatesInBarrier) {
+                    UntrackBarrierCommit(transactionId);
+                }
+
+                // An abort may have removed the original commit. A retry with the same
+                // transaction ID has its own response future and must not be failed here.
                 auto* commit = FindTransientCommit(transactionId);
-                if (!commit) {
+                if (!commit || commit->GetAsyncResponseMessage() != originalResponse) {
                     return;
                 }
 
@@ -1687,6 +1804,9 @@ private:
         request.set_force(force);
 
         auto mutation = CreateMutation(HydraManager_, request);
+        if (auto* commit = FindCommit(transactionId)) {
+            mutation->SetCausalDependency(commit->GetCausalDependency());
+        }
         mutation->SetCurrentTraceContext();
         YT_UNUSED_FUTURE(mutation->CommitAndLog(Logger));
 
@@ -1729,6 +1849,25 @@ private:
                 ? MakeFuture<void>(FromProto<TError>(header.error()))
                 : OKFuture;
         }));
+    }
+
+    template <class TRpcRequest, class TRpcResponse, class TRequest>
+    void RegisterParticipantMethod(
+        TCallback<void(TRequest*)> handler,
+        const std::vector<std::string>& aliases = {})
+    {
+        using TContext = NRpc::TTypedServiceContext<TRpcRequest, TRpcResponse>;
+        TCompositeAutomatonPart::RegisterMethod(
+            BIND_NO_PROPAGATE([handler = std::move(handler)] (
+                const TIntrusivePtr<TContext>& /*context*/,
+                TRequest* request,
+                TRpcResponse* response)
+            {
+                handler(request);
+                response->set_causal_time(
+                    GetCurrentMutationContext()->GetCausalTime().Underlying());
+            }),
+            aliases);
     }
 
     // Hydra handlers.
@@ -1856,27 +1995,27 @@ private:
         auto identity = NRpc::ParseAuthenticationIdentityFromProto(*request);
         NRpc::TCurrentAuthenticationIdentityGuard identityGuard(&identity);
 
-        if (!strongOrderingTags.empty()) {
-            // It's possible to make strong ordering manager work with transactions with lazy coordinator commit mode.
-            // But for now it seems like a waste of time.
-            YT_TLOG_ALERT_AND_THROW_IF(
-                coordinatorCommitMode == ETransactionCoordinatorCommitMode::Lazy,
-                "Strong ordering is not supported for transactions with coordinator in lazy commit mode")
-                .With("TransactionId", transactionId)
-                .With("CoordinatorPrepareMode", coordinatorPrepareMode)
-                .With("CoordinatorCommitMode", coordinatorCommitMode);
-
-            YT_TLOG_ALERT_AND_THROW_UNLESS(
-                StrongOrderingManager_.IsUniqueClockSource(prepareTimestampClusterTag),
-                "Clocks for strongly ordered transactions are not unique")
-                .With("TransactionId", transactionId)
-                .With("PrepareTimestampClusterTag", prepareTimestampClusterTag)
-                .With("ExpectedClusterTag", StrongOrderingManager_.GetClockSourceClusterTag());
-        }
-
-        // Ensure commit existence (possibly moving it from transient to persistent).
         TCommit* commit;
         try {
+            if (!strongOrderingTags.empty()) {
+                // It's possible to make strong ordering manager work with transactions with lazy coordinator commit mode.
+                // But for now it seems like a waste of time.
+                YT_TLOG_ALERT_AND_THROW_IF(
+                    coordinatorCommitMode == ETransactionCoordinatorCommitMode::Lazy,
+                    "Strong ordering is not supported for transactions with coordinator in lazy commit mode")
+                    .With("TransactionId", transactionId)
+                    .With("CoordinatorPrepareMode", coordinatorPrepareMode)
+                    .With("CoordinatorCommitMode", coordinatorCommitMode);
+
+                YT_TLOG_ALERT_AND_THROW_UNLESS(
+                    StrongOrderingManager_.IsUniqueClockSource(prepareTimestampClusterTag),
+                    "Clocks for strongly ordered transactions are not unique")
+                    .With("TransactionId", transactionId)
+                    .With("PrepareTimestampClusterTag", prepareTimestampClusterTag)
+                    .With("ExpectedClusterTag", StrongOrderingManager_.GetClockSourceClusterTag());
+            }
+
+            // Ensure commit existence (possibly moving it from transient to persistent).
             commit = GetOrCreatePersistentCommitOrThrow(
                 transactionId,
                 mutationId,
@@ -1899,6 +2038,7 @@ private:
                 SetCommitFailed(existingCommit, ex);
                 RemoveTransientCommit(existingCommit);
             }
+            UntrackBarrierCommit(transactionId);
 
             THROW_ERROR WrapHydraError(ex);
         }
@@ -1976,6 +2116,8 @@ private:
             return;
         }
 
+        // Strong ordering may send participant requests before changing the persistent state.
+        commit->SetCausalTime(GetCurrentCommitCausalTime());
         auto stronglyOrderedForCoordinator = commit->IsStronglyOrderedForCell(SelfCellId_);
 
         // For strongly ordered transactions prepare will be performed when we are
@@ -2138,6 +2280,7 @@ private:
             bool stronglyOrdered = commit->IsStronglyOrderedForCell(SelfCellId_);
 
             if (commit->GetPersistent()) {
+                commit->SetCausalTime(GetCurrentCommitCausalTime());
                 ChangeCommitTransientState(commit, ECommitState::Abort);
                 ChangeCommitPersistentState(commit, ECommitState::Abort);
             } else {
@@ -2182,32 +2325,40 @@ private:
             .With("TransactionId", transactionId);
     }
 
-    void HydraCoordinatorClearTransactions(NTransactionSupervisor::NProto::TReqCoordinatorClearTransactions* request)
+    void HydraCoordinatorDiscardTransactions(
+        const TDiscardTransactionsContextPtr& /*context*/,
+        NProto::NTransactionSupervisor::TReqDiscardTransactions* request,
+        NProto::NTransactionSupervisor::TRspDiscardTransactions* response)
     {
         YT_ASSERT_THREAD_AFFINITY(AutomatonThread);
 
         auto transactionIds = FromProto<std::vector<TTransactionId>>(request->transaction_ids());
+        int discardedCount = 0;
+        int missingCount = 0;
 
-        for (const auto& transactionId : transactionIds) {
+        for (auto transactionId : transactionIds) {
             auto* commit = FindPersistentCommit(transactionId);
             if (!commit) {
-                YT_TLOG_DEBUG("Requested to clear a non-existing transaction commit; ignored")
+                YT_TLOG_DEBUG("Requested to discard a non-existing transaction commit; ignored")
                     .With("TransactionId", transactionId);
+                ++missingCount;
+                continue;
+            }
+
+            auto state = commit->GetPersistentState();
+            if (state != ECommitState::Commit && state != ECommitState::Abort) {
+                YT_TLOG_WARNING("Will not discard transaction; persistent state is not terminal")
+                    .With("TransactionId", transactionId)
+                    .With("State", state);
+                ToProto(response->add_skipped_transaction_ids(), transactionId);
                 continue;
             }
 
             if (commit->GetCoordinatorCommitMode() == ETransactionCoordinatorCommitMode::Lazy) {
                 if (!request->discard_lazy_transactions()) {
-                    YT_TLOG_WARNING("Lazy transaction clear skipped; explicit opt-in required")
+                    YT_TLOG_WARNING("Will not discard lazy transaction; explicit opt-in required")
                         .With("TransactionId", transactionId);
-                    continue;
-                }
-
-                auto state = commit->GetPersistentState();
-                if (state != ECommitState::Commit && state != ECommitState::Abort) {
-                    YT_TLOG_WARNING("Lazy transaction clear skipped; transaction is not finished")
-                        .With("TransactionId", transactionId)
-                        .With("State", state);
+                    ToProto(response->add_skipped_transaction_ids(), transactionId);
                     continue;
                 }
 
@@ -2225,6 +2376,7 @@ private:
                             YT_TLOG_WARNING("Lazy coordinator transaction could not be discarded")
                                 .With("TransactionId", transactionId)
                                 .With(ex);
+                            ToProto(response->add_skipped_transaction_ids(), transactionId);
                             continue;
                         }
                     }
@@ -2236,7 +2388,17 @@ private:
             }
 
             RemovePersistentCommit(commit);
+            YT_TLOG_INFO("Coordinator transaction discarded manually")
+                .With("TransactionId", transactionId)
+                .With("State", state);
+            ++discardedCount;
         }
+
+        YT_TLOG_INFO("Coordinator transactions manually discarded")
+            .With("RequestedCount", transactionIds.size())
+            .With("DiscardedCount", discardedCount)
+            .With("SkippedCount", response->skipped_transaction_ids_size())
+            .With("MissingCount", missingCount);
     }
 
     // Possible persistent transaction states:
@@ -2638,16 +2800,32 @@ private:
     }
 
 
+    void UntrackBarrierCommit(TTransactionId transactionId)
+    {
+        if (CommitBarrierInFlightIds_.erase(transactionId) &&
+            CommitBarrierDrain_ &&
+            CommitBarrierInFlightIds_.empty())
+        {
+            CommitBarrierDrain_.TrySet();
+        }
+    }
+
     void RemoveTransientCommit(TCommit* commit)
     {
         YT_VERIFY(!commit->GetPersistent());
-        TransientCommitMap_.Remove(commit->GetTransactionId());
+        auto transactionId = commit->GetTransactionId();
+        CommitBarrierDeferredIds_.erase(transactionId);
+        // TODO(danilalexeev): Call UntrackBarrierCommit here after YT-30900.
+        TransientCommitMap_.Remove(transactionId);
     }
 
     void RemovePersistentCommit(TCommit* commit)
     {
         YT_VERIFY(commit->GetPersistent());
-        PersistentCommitMap_.Remove(commit->GetTransactionId());
+        auto transactionId = commit->GetTransactionId();
+        PersistentCommitMap_.Remove(transactionId);
+        // Removing the persistent record ends this 2PC attempt.
+        UntrackBarrierCommit(transactionId);
     }
 
 
@@ -2676,11 +2854,10 @@ private:
 
     void SetCommitResponse(TCommit* commit, TSharedRefArray responseMessage, bool remember = true)
     {
-        if (commit->GetPersistent()) {
-            if (auto mutationId = commit->GetMutationId()) {
-                if (auto setResponseKeeperPromise = ResponseKeeper_->EndRequest(mutationId, responseMessage, remember)) {
-                    setResponseKeeperPromise();
-                }
+        if (auto mutationId = commit->GetMutationId()) {
+            bool canRemember = commit->GetPersistent() || !ResponseKeeper_->IsPersistent();
+            if (auto setResponseKeeperPromise = ResponseKeeper_->EndRequest(mutationId, responseMessage, remember && canRemember)) {
+                setResponseKeeperPromise();
             }
         }
 
@@ -3004,6 +3181,7 @@ private:
             ToProto(request.mutable_commit_timestamps(), commitTimestamps);
 
             auto mutation = CreateMutation(HydraManager_, request);
+            mutation->SetCausalDependency(commit->GetCausalDependency());
             mutation->SetCurrentTraceContext();
             YT_UNUSED_FUTURE(mutation->CommitAndLog(Logger));
         } else {
@@ -3096,6 +3274,7 @@ private:
                 ToProto(request.mutable_error(), error);
 
                 auto mutation = CreateMutation(HydraManager_, request);
+                mutation->SetCausalDependency(commit->GetCausalDependency());
                 mutation->SetCurrentTraceContext();
                 YT_UNUSED_FUTURE(mutation->CommitAndLog(Logger));
                 break;
@@ -3106,6 +3285,7 @@ private:
                 ToProto(request.mutable_transaction_id(), commit->GetTransactionId());
 
                 auto mutation = CreateMutation(HydraManager_, request);
+                mutation->SetCausalDependency(commit->GetCausalDependency());
                 mutation->SetCurrentTraceContext();
                 YT_UNUSED_FUTURE(mutation->CommitAndLog(Logger));
                 break;
@@ -3116,8 +3296,25 @@ private:
         }
     }
 
+    static TCausalTime GetCurrentCommitCausalTime()
+    {
+        auto* mutationContext = GetCurrentMutationContext();
+
+        // COMPAT(danilalexeev): Match the zero timestamps loaded from legacy snapshots.
+        constexpr TReign TabletReignFixCommitCausalTimeRecovery = 101610;
+        constexpr TReign ChaosReignFixCommitCausalTimeRecovery = 300510;
+        auto reign = mutationContext->Request().Reign;
+        if ((IsTabletReign(reign) && reign < TabletReignFixCommitCausalTimeRecovery) ||
+            (IsChaosReign(reign) && reign < ChaosReignFixCommitCausalTimeRecovery))
+        {
+            return TCausalTime(0);
+        }
+        return mutationContext->GetCausalTime();
+    }
+
     void ChangeCommitPersistentState(TCommit* commit, ECommitState state)
     {
+        commit->SetCausalTime(GetCurrentCommitCausalTime());
         YT_TLOG_DEBUG("Commit persistent state changed")
             .With("TransactionId", commit->GetTransactionId())
             .WithFormat("State", "%v -> %v", commit->GetPersistentState(), state);
@@ -3147,7 +3344,7 @@ private:
 
         auto participant = GetParticipant(cellId);
 
-        TFuture<void> response;
+        TFuture<TCausalTime> response;
         switch (state) {
             case ECommitState::Prepare:
                 response = participant->PrepareTransaction(commit);
@@ -3204,8 +3401,9 @@ private:
         TTransactionId transactionId,
         ECommitState state,
         const TWrappedParticipantPtr& participant,
-        const TError& error)
+        const TErrorOr<TCausalTime>& response)
     {
+        const TError& error = response;
         if (IsParticipantUp(error)) {
             participant->SetUp();
         } else {
@@ -3229,6 +3427,10 @@ private:
                 .With("ExpectedState", state)
                 .With("ActualState", commit->GetTransientState());
             return;
+        }
+
+        if (response.IsOK()) {
+            commit->SetCausalDependency(std::max(commit->GetCausalDependency(), response.Value()));
         }
 
         if (IsParticipantResponseSuccessful(commit, participant, error)) {
@@ -3318,7 +3520,14 @@ private:
 
     int GetCurrentSnapshotVersion() override
     {
-        return GetCurrentReign();
+        auto reign = GetCurrentReign();
+        // This migration only changes tablet and chaos cells. Keep master snapshots readable by older masters.
+        if (TypeFromId(SelfCellId_) == EObjectType::MasterCell &&
+            reign == static_cast<int>(ETransactionSupervisorReign::FixCommitCausalTimeRecovery))
+        {
+            return static_cast<int>(ETransactionSupervisorReign::CausalTimestamps);
+        }
+        return reign;
     }
 
 
@@ -3334,6 +3543,10 @@ private:
 
         YT_VERIFY(TransientCommitMap_.GetSize() == 0);
         for (auto [transactionId, commit] : PersistentCommitMap_) {
+            if (TransactionManager_->ParticipatesInCoordinatorCommitBarrier(transactionId, commit->StrongOrderingTags())) {
+                EmplaceOrCrash(CommitBarrierInFlightIds_, transactionId);
+            }
+            commit->SetCausalDependency(TCausalTime(0));
             ChangeCommitTransientState(commit, commit->GetPersistentState());
         }
     }
@@ -3348,6 +3561,13 @@ private:
         ParticipantCleanupExecutor_.Reset();
 
         auto error = TError(NRpc::EErrorCode::Unavailable, "Hydra peer has stopped");
+
+        CommitBarrierInFlightIds_.clear();
+        CommitBarrierDeferredIds_.clear();
+        if (CommitBarrierDrain_) {
+            CommitBarrierDrain_.TrySet(error);
+            CommitBarrierDrain_.Reset();
+        }
 
         for (auto [transactionId, commit] : TransientCommitMap_) {
             SetCommitFailed(commit, error);
@@ -3374,6 +3594,9 @@ private:
         PersistentCommitMap_.Clear();
         TransientCommitMap_.Clear();
         TransientAbortMap_.clear();
+        CommitBarrierInFlightIds_.clear();
+        CommitBarrierDeferredIds_.clear();
+        CommitBarrierDrain_.Reset();
         StrongOrderingManager_.Clear();
     }
 
@@ -3399,10 +3622,19 @@ private:
     void LoadValues(TLoadContext& context)
     {
         PersistentCommitMap_.LoadValues(context);
+
+        // COMPAT(danilalexeev): Reign 23 persisted causal times before cell mutations had a matching reign.
+        auto reign = static_cast<ETransactionSupervisorReign>(context.GetVersion());
+        if (reign == ETransactionSupervisorReign::CausalTimestamps && TypeFromId(SelfCellId_) != EObjectType::MasterCell) {
+            for (auto [transactionId, commit] : PersistentCommitMap_) {
+                commit->SetCausalTime(TCausalTime(0));
+            }
+        }
+
         Load(context, Decommissioned_);
 
         // COMPAT(h0pless): Remove after 26.2.
-        if (static_cast<ETransactionSupervisorReign>(context.GetVersion()) < ETransactionSupervisorReign::StrongOrderingTags) {
+        if (reign < ETransactionSupervisorReign::StrongOrderingTags) {
             i64 nextStronglyOrderedTransactionSequenceNumber;
             std::map<TTimestamp, int> preparedTransactionsTimestamps;
             std::set<i64> uncommittedTransactionSequenceNumbers;

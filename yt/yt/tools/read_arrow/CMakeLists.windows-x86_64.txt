@@ -18,7 +18,7 @@ add_executable(read_arrow)
 target_link_libraries(read_arrow PUBLIC
   contrib-libs-cxxsupp
   yutil
-  build-cow-on
+  build-cow-off
   library-cpp-cpuid_check
   yt-yt-client
   yt-library-program

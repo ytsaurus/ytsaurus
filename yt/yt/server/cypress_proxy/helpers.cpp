@@ -408,9 +408,8 @@ TError CheckPrerequisiteTransactions(
 
 std::pair<TRootDesignator, TYPathBuf> GetRootDesignator(TYPathBuf path)
 {
-    NYPath::TTokenizer tokenizer(path);
-    tokenizer.Advance();
-    switch (tokenizer.GetType()) {
+    TTokenizerWithoutDecoding tokenizer(path);
+    switch (tokenizer.Advance()) {
         case NYPath::ETokenType::Slash:
             return {TSlashRootDesignatorTag{}, TYPathBuf(tokenizer.GetSuffix())};
         case NYPath::ETokenType::Literal: {
@@ -771,7 +770,7 @@ TParsedUnresolvedSuffix ParseUnresolvedSuffix(
 
 bool IsEmptyUnresolvedSuffix(NYPath::TYPathBuf unresolvedSuffix)
 {
-    TTokenizer tokenizer(unresolvedSuffix);
+    TTokenizerWithoutDecoding tokenizer(unresolvedSuffix);
     tokenizer.Advance();
     tokenizer.Skip(ETokenType::Ampersand);
     return tokenizer.GetType() == ETokenType::EndOfStream;

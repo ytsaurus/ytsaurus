@@ -1,6 +1,24 @@
 #include "resource_controller.h"
 
+#include <yt/yt/core/actions/future.h>
+
 namespace NYT::NFlow {
+
+////////////////////////////////////////////////////////////////////////////////
+
+void IResourceController::Stop(const TError& error)
+{
+    GetCancelableContext()->Cancel(error);
+}
+
+std::optional<TError> IResourceController::GetStatus() const
+{
+    const auto& context = GetCancelableContext();
+    if (context->IsCanceled()) {
+        return context->GetCancelationError();
+    }
+    return std::nullopt;
+}
 
 ////////////////////////////////////////////////////////////////////////////////
 
@@ -11,6 +29,11 @@ TNullResourceController::TNullResourceController(
 
 void TNullResourceController::Init(IInitContextPtr /*initContext*/)
 { }
+
+TFuture<void> TNullResourceController::GetPreparingFuture()
+{
+    return OKFuture;
+}
 
 TResourceRevisionPtr TNullResourceController::BuildTargetRevision()
 {
@@ -36,6 +59,18 @@ IResourceController::TParametersPtr TNullResourceController::GetParametersBase()
 IResourceController::TDynamicParametersPtr TNullResourceController::GetDynamicParametersBase() const
 {
     return nullptr;
+}
+
+////////////////////////////////////////////////////////////////////////////////
+
+const TCancelableContextPtr& TNullResourceController::GetCancelableContext() const
+{
+    return CancelableContext_;
+}
+
+void TNullResourceController::OnReconfigureFail(const TError& error)
+{
+    Stop(error);
 }
 
 ////////////////////////////////////////////////////////////////////////////////

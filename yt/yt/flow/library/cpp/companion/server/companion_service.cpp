@@ -1,5 +1,6 @@
 #include "companion_service.h"
 
+#include "batch_callbacks.h"
 #include "job.h"
 #include "job_registry.h"
 #include "profiling.h"
@@ -9,6 +10,7 @@
 
 #include <yt/yt/flow/library/cpp/misc/cpu_accounting.h>
 
+#include <yt/yt/flow/library/cpp/companion/client/batch_codec.h>
 #include <yt/yt/flow/library/cpp/companion/client/companion_proxy.h>
 
 #include <yt/yt/flow/library/cpp/companion/proto/companion_service.pb.h>
@@ -72,12 +74,16 @@ public:
         , Pipeline_(std::move(pipeline))
         , CompanionInfoPayload_(Pipeline_.BuildCompanionInfoPayload())
         , JobRegistry_(New<TJobRegistry>(GetDefaultInvoker()))
+        , Profiler_(New<TCompanionProfiler>(JobRegistry_, registry))
         , ResourceStore_(New<TResourceStore>(
             Pipeline_.GetResourceClassNames(),
-            GetDefaultInvoker()))
-        , Profiler_(New<TCompanionProfiler>(JobRegistry_, registry))
+            GetDefaultInvoker(),
+            Profiler_->GetResourceProfiler()))
     {
         RegisterMethod(RPC_SERVICE_METHOD_DESC(ProcessBatch));
+        RegisterMethod(RPC_SERVICE_METHOD_DESC(ProcessBatchWithCallbacks)
+                .SetStreamingEnabled(true)
+                .SetCancelable(true));
         RegisterMethod(RPC_SERVICE_METHOD_DESC(CompanionInfo));
         RegisterMethod(RPC_SERVICE_METHOD_DESC(PutJob));
         RegisterMethod(RPC_SERVICE_METHOD_DESC(RemoveJob));
@@ -91,8 +97,8 @@ private:
     const TPipeline Pipeline_;
     const NYson::TYsonString CompanionInfoPayload_;
     const TJobRegistryPtr JobRegistry_;
-    const TResourceStorePtr ResourceStore_;
     const TCompanionProfilerPtr Profiler_;
+    const TResourceStorePtr ResourceStore_;
 
     void ValidateComputationHosted(const TComputationId& computationId)
     {
@@ -119,16 +125,38 @@ private:
     }
 
     DECLARE_RPC_SERVICE_METHOD(NProto::NCompanion, ProcessBatch);
+    DECLARE_RPC_SERVICE_METHOD_VIA_MESSAGES(
+        NProto::NCompanion::TReqProcessBatch,
+        NProto::NCompanion::TRspProcessBatch,
+        ProcessBatchWithCallbacks);
     DECLARE_RPC_SERVICE_METHOD(NProto::NCompanion, CompanionInfo);
     DECLARE_RPC_SERVICE_METHOD(NProto::NCompanion, PutJob);
     DECLARE_RPC_SERVICE_METHOD(NProto::NCompanion, RemoveJob);
     DECLARE_RPC_SERVICE_METHOD(NProto::NCompanion, ListJobs);
     DECLARE_RPC_SERVICE_METHOD(NProto::NCompanion, ResourceExecute);
     DECLARE_RPC_SERVICE_METHOD(NProto::NCompanion, GetJfr);
+
+    void DoProcessBatch(const TCtxProcessBatchPtr& context, bool withCallbacks);
 };
 
 DEFINE_RPC_SERVICE_METHOD(TCompanionService, ProcessBatch)
 {
+    DoProcessBatch(context, /*withCallbacks*/ false);
+}
+
+DEFINE_RPC_SERVICE_METHOD(TCompanionService, ProcessBatchWithCallbacks)
+{
+    DoProcessBatch(context, /*withCallbacks*/ true);
+}
+
+void TCompanionService::DoProcessBatch(const TCtxProcessBatchPtr& context, bool withCallbacks)
+{
+    auto* request = &context->Request();
+    auto* response = &context->Response();
+    auto requestMessage = context->GetRequestMessage();
+    const auto requestBodySize = NRpc::GetMessageBodySize(requestMessage);
+    NCompanion::ValidateCompanionBatchRpcSize(requestBodySize, request->Attachments(), Context_->MaxBatchRpcSize);
+
     auto jobId = FromProto<TJobId>(request->job_id());
     auto computationId = TComputationId(request->computation_id());
     context->AnnotateRequest()
@@ -166,7 +194,7 @@ DEFINE_RPC_SERVICE_METHOD(TCompanionService, ProcessBatch)
     }
 
     counters->RequestCount.Increment();
-    counters->RequestSize.Record(NRpc::GetMessageBodySize(context->GetRequestMessage()));
+    counters->RequestSize.Record(requestBodySize + NRpc::GetTotalMessageAttachmentSize(requestMessage));
     counters->RequestMessageCount.Record(request->messages_size());
     counters->RequestTimerCount.Record(request->timers_size());
     counters->RequestVisitCount.Record(request->visits_size());
@@ -179,6 +207,8 @@ DEFINE_RPC_SERVICE_METHOD(TCompanionService, ProcessBatch)
     });
 
     if (request->has_job_info()) {
+        // Recovery can recreate a resource object under the same wire reference.
+        // Replace the job so Init acquires the current resource instances.
         counters->JobRecreationCount.Increment();
         JobRegistry_->PutJob(CreateJob(jobId, computationId, request->job_info(), counters));
         execution = JobRegistry_->AcquireJob(jobId);
@@ -208,39 +238,57 @@ DEFINE_RPC_SERVICE_METHOD(TCompanionService, ProcessBatch)
     // instance, survives job replacement by a retry carrying job info.
     // NB: User-code and decode failures escape as RPC errors (parity with
     // the Java and Python companions): the worker absorbs them with retries
-    // and sees the error text; only RS_JOB_NOT_FOUND stays in-band.
+    // and sees the error text. Missing jobs and unavailable resources are reported in-band.
     // The CPU time is measured inside the serialized callback, so an
     // overlapping retry cannot skew it and the value is complete before
     // the batch future is set.
     auto outcome = NConcurrency::WaitFor(
         BIND([
             job = execution->Job,
-            resourceStore = ResourceStore_,
+            dynamicSpec = execution->DynamicSpec,
             jobId,
             Logger = Logger,
+            context,
+            invoker = Context_->Invoker,
+            withCallbacks,
             request,
-            data = response->mutable_data()
+            response
         ] () -> TBatchOutcome {
             // Validate exact references after this batch reaches the head of the
             // per-job queue. A lifecycle command may advance a resource while
             // the batch waits behind an earlier invocation.
-            std::vector<TResourceId> uninitializedResourceIds;
-            for (const auto& reference : resourceStore->FindUninitialized(
-                job->GetCompanionResources()))
-            {
-                uninitializedResourceIds.push_back(reference.ResourceId);
-            }
-            if (!uninitializedResourceIds.empty()) {
-                YT_TLOG_DEBUG("Companion resources are not initialized, rejecting batch")
+            auto unavailableResourceIds = job->FindUnavailableResources();
+            if (!unavailableResourceIds.empty()) {
+                YT_TLOG_DEBUG("Companion resource bindings are unavailable, rejecting batch")
                     .With("JobId", jobId)
-                    .With("ResourceIds", uninitializedResourceIds);
+                    .With("ResourceIds", unavailableResourceIds);
                 return {.Status = NProto::NCompanion::RS_RESOURCE_NOT_INITIALIZED};
             }
 
+            TBatchCallbacksPtr callbacks;
+            if (withCallbacks) {
+                callbacks = New<TBatchCallbacks>(context, invoker);
+                context->SubscribeCanceled(BIND_NO_PROPAGATE(&TBatchCallbacks::Abort, MakeWeak(callbacks)).Via(invoker));
+            }
+            auto abort = Finally([&] {
+                if (callbacks) {
+                    callbacks->Abort(TError(NYT::EErrorCode::Canceled, "Batch processing stopped"));
+                }
+            });
             bool processed = false;
             auto cpuTime = RunWithCpuAccounting([&] {
-                processed = job->ProcessBatch(*request, data);
+                processed = job->ProcessBatch(
+                    *request,
+                    dynamicSpec,
+                    response->mutable_data(),
+                    request->Attachments(),
+                    &response->Attachments(),
+                    callbacks);
             });
+            if (callbacks) {
+                callbacks->Finish();
+                abort.Release();
+            }
             if (!processed) {
                 // A lifecycle command advanced a resource between the check
                 // above and the job's own acquisition.
@@ -257,6 +305,10 @@ DEFINE_RPC_SERVICE_METHOD(TCompanionService, ProcessBatch)
     if (outcome.Status == NProto::NCompanion::RS_OK) {
         response->mutable_metrics()->set_cpu_time_ns(outcome.CpuTimeNs);
         counters->RequestCpuTime.Add(TDuration::MicroSeconds(outcome.CpuTimeNs / 1000));
+        NCompanion::ValidateCompanionBatchRpcSize(
+            response->ByteSizeLong(),
+            response->Attachments(),
+            Context_->MaxBatchRpcSize);
         job->ProfileResponseStates(response->data());
     }
 
@@ -291,11 +343,9 @@ DEFINE_RPC_SERVICE_METHOD(TCompanionService, PutJob)
     *response->mutable_job_id() = request->job_id();
 
     InitializeResponseMetrics(response->mutable_metrics());
-    JobRegistry_->PutJob(CreateJob(
-        jobId,
-        computationId,
-        request->job_info(),
-        Profiler_->GetComputationCounters(computationId)));
+    JobRegistry_->PutJob(
+        CreateJob(jobId, computationId, request->job_info(), Profiler_->GetComputationCounters(computationId)),
+        /*allowReconfigure*/ true);
     response->set_status(NProto::NCompanion::RS_OK);
 
     context->Reply();

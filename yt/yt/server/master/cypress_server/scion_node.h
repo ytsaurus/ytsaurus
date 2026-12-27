@@ -23,8 +23,9 @@ public:
 public:
     explicit TScionNode(TVersionedNodeId nodeId);
 
-    void Save(NCellMaster::TSaveContext& context) const override;
-    void Load(NCellMaster::TLoadContext& context) override;
+private:
+    PHOENIX_DECLARE_POLYMORPHIC_TYPE(TScionNode, 0xee803894);
+    PHOENIX_DECLARE_YSON_DUMPABLE_POLYMORPHIC_MIXIN(TScionNode);
 };
 
 DEFINE_MASTER_OBJECT_TYPE(TScionNode)

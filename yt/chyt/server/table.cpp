@@ -157,6 +157,19 @@ bool TTable::IsOrderedDynamic() const
     return Dynamic && !Schema->IsSorted();
 }
 
+TError TTable::CheckDynamicStoreRead() const
+{
+    if (!Dynamic || EnableDynamicStoreRead) {
+        return {};
+    }
+
+    return TError(
+        "Dynamic store read for table %v is disabled. "
+        "Set the \"enable_dynamic_store_read\" attribute to true and remount the table. "
+        "To read only flushed data, set chyt.dynamic_table.enable_dynamic_store_read = 0",
+        Path.GetPath());
+}
+
 void FormatValue(TStringBuilderBase* builder, const TTablePtr& table, TStringBuf spec)
 {
     FormatValue(builder, table->Path, spec);
@@ -267,21 +280,16 @@ std::vector<TTablePtr> FetchTables(
             continue;
         }
 
-        if (attributes->Get<bool>("dynamic", false) &&
-            enableDynamicStoreRead && !attributes->Get<bool>("enable_dynamic_store_read", false))
-        {
-            unsuitableErrors.push_back(TError(
-                "Dynamic store read for table %Qv is disabled; in order to read dynamic stores, "
-                "set attribute \"enable_dynamic_store_read\" to true and remount table; "
-                "if you indeed want to read only static part of dynamic table, "
-                "pass setting chyt.dynamic_table.enable_dynamic_store_read = 0",
-                path.GetPath()));
-            YT_TLOG_DEBUG("Skip table because it has disabled dynamic store read when required")
-                .With("Path", path);
-            continue;
+        auto table = New<TTable>(path, attributes);
+        if (enableDynamicStoreRead) {
+            if (auto error = table->CheckDynamicStoreRead(); !error.IsOK()) {
+                unsuitableErrors.push_back(std::move(error));
+                YT_TLOG_DEBUG("Skip table because it has disabled dynamic store read when required")
+                    .With("Path", path);
+                continue;
+            }
         }
 
-        auto& table = tables.emplace_back(New<TTable>(path, attributes));
         if (table->Dynamic) {
             ++dynamicTableCount;
         }
@@ -289,6 +297,7 @@ std::vector<TTablePtr> FetchTables(
         if (auto it = queryContext->SnapshotLocks.find(path.GetPath()); it != queryContext->SnapshotLocks.end()) {
             table->ExternalTransactionId = it->second.ExternalTransactionId;
         }
+        tables.push_back(std::move(table));
     }
 
     if (ignoreFetchErrors) {

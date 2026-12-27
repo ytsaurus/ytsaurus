@@ -3,15 +3,20 @@ LIBRARY()
 INCLUDE(${ARCADIA_ROOT}/yt/yt/flow/flow.make.inc)
 
 SRCS(
+    availability_group.cpp
     column_evaluator_cache.cpp
     authenticator.cpp
     buffer_warmup.cpp
     partition_buffer_state.cpp
     checksum.cpp
     companion_state_adapter.cpp
+    controller/channel_provider.cpp
+    controller/worker_tracker_service_proxy.cpp
+    controller_lifecycle.cpp
     computation_controller.cpp
     computation.cpp
     computation_statistics.cpp
+    computation_tracer.cpp
     stream_statistics.cpp
     describe_traits.cpp
     distributing_tracker.cpp
@@ -22,19 +27,26 @@ SRCS(
     flow_core_build_info.cpp
     flow_core_version.cpp
     flow_view.cpp
+    progress.cpp
     inflight_tracker.cpp
     input_context.cpp
+    internal_urls.cpp
     job_directory.cpp
+    job_status.cpp
     key.cpp
+    key_column_names.cpp
     lag.cpp
     message_batch.cpp
     message_batcher.cpp
+    message_meta_columns.cpp
     message_migration.cpp
     message.cpp
+    message_trace_context.cpp
     output_collector.cpp
     payload_converter.cpp
     payload_validation.cpp
     payload.cpp
+    pipeline_ui_link.cpp
     process_function.cpp
     process_function_graph.cpp
     public.cpp
@@ -42,7 +54,7 @@ SRCS(
     resource.cpp
     resource_controller.cpp
     resource_manager.cpp
-    resource_status.cpp
+    resource_queue_statistics.cpp
     rpc_clients_cache.cpp
     runtime_init_context.cpp
     schema.cpp
@@ -52,12 +64,16 @@ SRCS(
     source_controller.cpp
     source.cpp
     spec.cpp
+    spec_validation.cpp
     state_cache.cpp
     state.cpp
     state_provider.cpp
+    stream_buffer_duration.cpp
+    stream_inflight.cpp
     stream_inflight_limits.cpp
     stream_spec_storage_state.cpp
     stream_spec_storage.cpp
+    timestamp_filter.cpp
     timestamp_statistics.cpp
     timer.cpp
     timer_page.cpp
@@ -72,6 +88,7 @@ SRCS(
 
 PEERDIR(
     yt/yt/flow/library/cpp/source_read_delay
+    yt/yt/flow/library/cpp/buffers
     yt/yt/flow/library/cpp/client
     yt/yt/flow/library/cpp/pipeline_tables
     yt/yt/flow/library/cpp/serializer
@@ -80,6 +97,7 @@ PEERDIR(
     yt/yt/flow/library/cpp/common/worker/proto
     yt/yt/flow/library/cpp/misc
     yt/yt/core
+    yt/yt/core/http
     yt/yt/library/signature/common
     yt/yt/library/signature/validation
     yt/yt_proto/yt/flow/controller/proto
@@ -89,14 +107,18 @@ PEERDIR(
     yt/yt/library/formats
     yt/yt/library/heavy_schema_validation
     yt/yt/flow/library/cpp/file_storage
+    yt/yt/flow/library/cpp/status_profiler
+    yt/yt/library/query/base
     yt/yt/library/query/engine_api
     yt/yt/library/tvm/service
     library/cpp/yt/memory
     library/cpp/yt/misc
+    library/cpp/yt/string
     library/cpp/iterator
     library/cpp/containers/absl
     library/cpp/containers/insert_only_concurrent_cache
     library/cpp/string_utils/levenshtein_diff
+    library/cpp/string_utils/quote
 )
 
 IF (OPENSOURCE)

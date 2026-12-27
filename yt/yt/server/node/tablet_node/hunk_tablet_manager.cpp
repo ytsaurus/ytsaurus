@@ -216,6 +216,14 @@ private:
 
         TTabletAutomatonPart::OnLeaderActive();
 
+        // NB: Postpone hunk chunk removal for better resilience.
+        auto now = TInstant::Now();
+        for (auto [tabletId, tablet] : TabletMap_) {
+            for (const auto& store : tablet->PassiveStores()) {
+                store->SetLastWriteTime(now);
+            }
+        }
+
         HunkTabletScanner_ = CreateHunkTabletScanner(Bootstrap_, Slot_);
         ScannerExecutor_ = New<TPeriodicExecutor>(
             EpochAutomatonInvoker_,
@@ -400,6 +408,16 @@ private:
             if (!store->GetMarkedSealable()) {
                 THROW_ERROR_EXCEPTION(
                     "Cannot remove store %v of tablet %v that was not marked as sealable",
+                    storeId,
+                    tabletId);
+            }
+
+            // COMPAT(akozhikhov).
+            if (GetCurrentMutationEffectiveReign() >= ETabletReign::DoNotRemoveHunkChunkLockedByTablets &&
+                store->GetLockingTabletCount() > 0)
+            {
+                THROW_ERROR_EXCEPTION(
+                    "Cannot remove store %v of tablet %v since it is locked by tablets",
                     storeId,
                     tabletId);
             }
@@ -668,10 +686,9 @@ private:
                     .With("TransactionId", transaction->GetId())
                     .With("TabletId", tabletId)
                     .With("StoreId", store->GetId());
-                return;
+            } else {
+                store->Unlock(lockerTabletId);
             }
-
-            store->Unlock(lockerTabletId);
         }
 
         store->Unlock(transaction->GetId(), EObjectLockMode::Shared);

@@ -694,7 +694,7 @@ private:
             context->Reply();
         } else {
             auto throttler = GetUserBackendOutThrottler();
-            context->ReplyFrom(future.AsUnique().Apply(BIND(
+            auto replyFuture = future.AsUnique().Apply(BIND(
                 [
                     =,
                     context = context,
@@ -703,7 +703,15 @@ private:
                     YT_VERIFY(std::ssize(results) == tabletCount);
                     response->Attachments() = std::move(results);
                     throttler->Acquire(GetAttachmentBytes(response));
-                })));
+                }));
+
+            // NB: Dispatch cancelation (e.g. due to RPC timeout) from DelayedExecutor to the lookup invoker.
+            context->ReplyFrom(
+                replyFuture,
+                BIND([replyFuture] (const TError& error) {
+                    replyFuture.Cancel(error);
+                })
+                    .Via(GetCurrentInvoker()));
         }
     }
 

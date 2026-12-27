@@ -140,7 +140,7 @@ public:
     {
         TCurrentTraceContextGuard guard(TraceContext_);
 
-        if (!ReadyEvent_.IsSet() || !ReadyEvent_.GetOrCrash().IsOK()) {
+        if (!ReadyEvent_.IsSetOK()) {
             return true;
         }
 
@@ -386,7 +386,7 @@ public:
 
     bool ReadBlock(TBlock* block) override
     {
-        if (!MultiReaderManager_->GetReadyEvent().IsSet() || !MultiReaderManager_->GetReadyEvent().GetOrCrash().IsOK()) {
+        if (!MultiReaderManager_->GetReadyEvent().IsSetOK()) {
             return true;
         }
 

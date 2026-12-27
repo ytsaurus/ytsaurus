@@ -2,8 +2,11 @@ package bus
 
 import (
 	"context"
+	"encoding/binary"
+	"io"
 	"net"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -15,6 +18,7 @@ import (
 	"go.ytsaurus.tech/yt/go/compression"
 	"go.ytsaurus.tech/yt/go/guid"
 	"go.ytsaurus.tech/yt/go/proto/core/misc"
+	"go.ytsaurus.tech/yt/go/proto/core/rpc"
 	testservice "go.ytsaurus.tech/yt/go/proto/core/rpc/unittests"
 	"go.ytsaurus.tech/yt/go/yterrors"
 )
@@ -447,6 +451,176 @@ func TestTestService(t *testing.T) {
 		require.NoError(t, err)
 		require.Equal(t, *req.Message, *rsp.Message)
 	})
+
+	t.Run("ResponseStream", func(t *testing.T) {
+		const blockCount = 1000
+
+		newStream := func(method string) *ResponseStream {
+			return NewResponseStream(context.Background(), func(ctx context.Context, opt SendOption) error {
+				req := &testservice.TReqStreamingStatistics{BlockCount: ptr.Int32(blockCount)}
+				return c.send(ctx, method, req, &testservice.TRspStreamingStatistics{}, opt)
+			})
+		}
+
+		t.Run("ReadAll", func(t *testing.T) {
+			stream := newStream("StreamingStatistics")
+			defer stream.Close()
+
+			for range blockCount {
+				block, err := stream.Next()
+				require.NoError(t, err)
+				require.Equal(t, "abacaba", string(block))
+			}
+
+			_, err := stream.Next()
+			require.Equal(t, io.EOF, err)
+		})
+
+		t.Run("Compression", func(t *testing.T) {
+			for _, codec := range []compression.CodecID{
+				compression.CodecIDSnappy,
+				compression.CodecIDZstd3,
+				compression.CodecIDBrotli6,
+			} {
+				t.Run(codec.String(), func(t *testing.T) {
+					stream := NewResponseStream(context.Background(), func(ctx context.Context, opt SendOption) error {
+						req := &testservice.TReqServerNotWriting{Sleep: ptr.Bool(false)}
+						return c.send(ctx, "ServerNotWriting", req, &testservice.TRspServerNotWriting{}, opt, WithResponseCodec(codec))
+					})
+					defer stream.Close()
+
+					block, err := stream.Next()
+					require.NoError(t, err)
+					require.Equal(t, "abacaba", string(block))
+
+					_, err = stream.Next()
+					require.Equal(t, io.EOF, err)
+				})
+			}
+		})
+
+		t.Run("Close", func(t *testing.T) {
+			stream := newStream("StreamingStatistics")
+
+			_, err := stream.Next()
+			require.NoError(t, err)
+
+			stream.Close()
+
+			_, err = stream.Next()
+			require.True(t, yterrors.ContainsErrorCode(err, yterrors.CodeCanceled), err)
+		})
+
+		t.Run("NoMethod", func(t *testing.T) {
+			stream := newStream("NonExistingMethod")
+			defer stream.Close()
+
+			_, err := stream.Next()
+			require.True(t, yterrors.ContainsErrorCode(err, yterrors.CodeNoSuchMethod), err)
+		})
+
+		t.Run("OutOfOrderPayloads", func(t *testing.T) {
+			stream := NewResponseStream(context.Background(), func(ctx context.Context, _ SendOption) error {
+				<-ctx.Done()
+				return ctx.Err()
+			})
+			defer stream.Close()
+
+			stream.push(1, [][]byte{[]byte("b")})
+			require.Empty(t, stream.queue)
+
+			stream.push(0, [][]byte{[]byte("a")})
+			require.Equal(t, [][]byte{[]byte("a"), []byte("b")}, stream.queue)
+		})
+
+		t.Run("DefaultTimeout", func(t *testing.T) {
+			requestTimeout := func(ctx context.Context) *int64 {
+				req := &clientReq{reqHeader: &rpc.TRequestHeader{}}
+				NewResponseStream(ctx, func(_ context.Context, opt SendOption) error {
+					opt.before(req)
+					return nil
+				}).Close()
+				return req.reqHeader.Timeout
+			}
+
+			defaultTimeout := ptr.Int64(durationToMicroseconds(defaultTotalStreamingTimeout))
+			require.Equal(t, defaultTimeout, requestTimeout(context.Background()))
+
+			ctx, cancel := context.WithTimeout(context.Background(), time.Hour)
+			defer cancel()
+			require.Nil(t, requestTimeout(ctx))
+		})
+	})
+}
+
+func TestClient_acknowledgement(t *testing.T) {
+	defer goleak.VerifyNone(t)
+
+	lsn, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	defer func() { _ = lsn.Close() }()
+
+	c := NewClient(context.Background(), lsn.Addr().String())
+	defer func() {
+		c.Close()
+		<-c.Done()
+	}()
+
+	conn, err := lsn.Accept()
+	require.NoError(t, err)
+
+	server := NewBus(conn, Options{})
+	defer server.Close()
+	require.NoError(t, server.establishEncryption(true))
+
+	packetID := guid.New()
+	msg := [][]byte{binary.LittleEndian.AppendUint32(nil, uint32(msgStreamFeedback))}
+	require.NoError(t, server.Send(packetID, msg, &busSendOptions{DeliveryTrackingLevel: DeliveryTrackingLevelFull}))
+
+	ack, err := server.Receive()
+	require.NoError(t, err)
+	require.Equal(t, packetAck, ack.fixHeader.typ)
+	require.Equal(t, packetID, ack.fixHeader.packetID)
+}
+
+func TestClient_expiredRequests(t *testing.T) {
+	defer goleak.VerifyNone(t)
+
+	lsn, err := net.Listen("tcp", "localhost:0")
+	require.NoError(t, err)
+
+	c := NewClient(context.Background(), lsn.Addr().String())
+	defer func() {
+		c.Close()
+		<-c.Done()
+	}()
+
+	// The RPC client retries a call with the same request id.
+	requestID := guid.New()
+	req := &testservice.TReqSomeCall{A: ptr.Int32(42)}
+
+	var expiredRsp testservice.TRspSomeCall
+	for _, timeout := range []SendOption{WithAckTimeout(0), WithRequestTimeout(0)} {
+		err := c.Send(context.Background(), "TestService", "SomeCall", req, &expiredRsp, WithRequestID(requestID), timeout)
+		require.True(t, yterrors.ContainsErrorCode(err, yterrors.CodeTimeout), err)
+	}
+
+	var calls atomic.Int32
+	server := NewServer()
+	server.RegisterMethod("TestService", "SomeCall", func(context.Context, *Request) (*Response, error) {
+		calls.Add(1)
+		return protoResponse(&testservice.TRspSomeCall{B: ptr.Int32(142)})
+	})
+	_, stop := serveTestListener(t, server, lsn)
+
+	var rsp testservice.TRspSomeCall
+	err = c.Send(context.Background(), "TestService", "SomeCall", req, &rsp, WithRequestID(requestID))
+	stop()
+
+	require.NoError(t, err)
+	require.Equal(t, int32(142), rsp.GetB())
+	require.Equal(t, int32(1), calls.Load())
+	require.Nil(t, expiredRsp.B)
 }
 
 func TestTestServiceWithTLS(t *testing.T) {
@@ -468,6 +642,30 @@ func TestTestServiceWithTLS(t *testing.T) {
 		require.NoError(t, err)
 		require.Equal(t, int32(142), *rsp.B)
 	})
+}
+
+func TestClient_CppWithoutChecksums(t *testing.T) {
+	for _, network := range []string{"tcp", "unix"} {
+		t.Run(network, func(t *testing.T) {
+			var config BusServerConfig
+			if network == "tcp" {
+				config.GenerateChecksums = ptr.Bool(false)
+			}
+			addr, stop := StartTestServiceWithConfig(t, network, config)
+			defer stop()
+			c := NewTestServiceClient(addr, WithNetwork(network))
+			defer func() {
+				c.Close()
+				<-c.conn.Done()
+			}()
+
+			var attachments [][]byte
+			_, err := c.RegularAttachments(t.Context(), &testservice.TReqRegularAttachments{},
+				WithAttachmentStrings("one", "two"), WithResponseAttachments(&attachments))
+			require.NoError(t, err)
+			require.Equal(t, [][]byte{[]byte("one_"), []byte("two_")}, attachments)
+		})
+	}
 }
 
 func TestClient_WithNetwork(t *testing.T) {

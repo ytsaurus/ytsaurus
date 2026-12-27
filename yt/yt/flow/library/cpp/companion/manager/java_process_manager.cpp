@@ -3,7 +3,7 @@
 
 #include <yt/yt/flow/library/cpp/companion/client/config.h>
 
-#include <yt/yt/flow/library/cpp/misc/status_profiler.h>
+#include <yt/yt/flow/library/cpp/status_profiler/status_profiler.h>
 
 #include <yt/yt/core/misc/fs.h>
 #include <yt/yt/library/process/process.h>
@@ -26,7 +26,8 @@ TJavaProcessManager::TJavaProcessManager(
     const std::string& jdkBinPath,
     const std::string& classpath,
     const std::string& mainClass,
-    const THashMap<std::string, std::string>& environment)
+    const THashMap<std::string, std::string>& environment,
+    TCompanionExecutionConfigPtr companionConfig)
     : TProcessManagerBase(
         invoker,
         companionClient,
@@ -37,7 +38,8 @@ TJavaProcessManager::TJavaProcessManager(
         metricsCollectionInterval,
         logger,
         profiler,
-        statusProfiler)
+        statusProfiler,
+        std::move(companionConfig))
     , JdkBinPath_(jdkBinPath)
     , Classpath_(classpath)
     , MainClass_(mainClass)

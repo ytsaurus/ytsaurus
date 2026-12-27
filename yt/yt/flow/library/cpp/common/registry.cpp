@@ -39,6 +39,15 @@ using namespace NYTree;
 
 ////////////////////////////////////////////////////////////////////////////////
 
+namespace {
+
+// The companion receives the original resource parameters and interprets them at initialization.
+constexpr TStringBuf CompanionResourceClassName = "NYT::NFlow::NCompanion::TCompanionResource";
+
+} // namespace
+
+////////////////////////////////////////////////////////////////////////////////
+
 TRegistry::TRegistry()
     : Logger(TLogger("FlowRegistry"))
 { }
@@ -358,7 +367,9 @@ TPayloadMigrationFunction TRegistry::GetPayloadMigrationFunction(TStringBuf name
     return it->second;
 }
 
-void TRegistry::ValidateComputationSpec(const TComputationSpecPtr& spec) const
+void TRegistry::ValidateComputationSpec(
+    const TComputationSpecPtr& spec,
+    const TSpecValidationContext& context) const
 {
     THROW_ERROR_EXCEPTION_IF(spec->ProcessFunctionGraph,
         "Computation with \"process_function_graph\" must be resolved first; the pipeline runner resolves it, "
@@ -369,43 +380,55 @@ void TRegistry::ValidateComputationSpec(const TComputationSpecPtr& spec) const
             THROW_ERROR_EXCEPTION("No computation class %Qv is registered", typeName);
         }
     }
-    GetComputationDescriptor(spec->ComputationClassName).ValidateSpec(*spec);
+    GetComputationDescriptor(spec->ComputationClassName).ValidateSpec(*spec, context);
     for (const auto& [sourceId, sourceSpec] : spec->SourceStreams) {
-        ValidateSourceSpec(sourceSpec);
+        ValidateSourceSpec(sourceSpec, context);
     }
     for (const auto& [sinkId, sinkSpec] : spec->Sinks) {
-        ValidateSinkSpec(sinkSpec);
+        ValidateSinkSpec(sinkSpec, context);
     }
     for (const auto& [name, externalStateSpec] : spec->ExternalStateManagers) {
-        ValidateExternalStateManagerSpec(externalStateSpec);
+        ValidateExternalStateManagerSpec(externalStateSpec, context);
         THROW_ERROR_EXCEPTION_IF(spec->ExternalStateJoiners.contains(name),
             "External state name %Qv is bound to both a manager and a joiner; names must be unique across these namespaces",
             name);
     }
     for (const auto& [_, externalStateSpec] : spec->ExternalStateJoiners) {
-        ValidateExternalStateJoinerSpec(externalStateSpec);
+        ValidateExternalStateJoinerSpec(externalStateSpec, context);
     }
 }
 
-void TRegistry::ValidateSourceSpec(const TSourceSpecPtr& spec) const
+void TRegistry::ValidateSourceSpec(
+    const TSourceSpecPtr& spec,
+    const TSpecValidationContext& context) const
 {
     const auto& typeName = spec->SourceClassName;
     if (!TypeNameToSourceDescriptor_.contains(typeName)) {
         THROW_ERROR_EXCEPTION("No source class %Qv is registered", typeName);
     }
-    GetSourceDescriptor(typeName).ValidateSpec(*spec);
+    GetSourceDescriptor(typeName).ValidateSpec(*spec, context);
 }
 
-void TRegistry::ValidateSinkSpec(const TSinkSpecPtr& spec) const
+bool TRegistry::IsSourceReplayStable(TStringBuf typeName) const
+{
+    auto it = TypeNameToSourceDescriptor_.find(typeName);
+    return it != TypeNameToSourceDescriptor_.end() && it->second.ReplayStable;
+}
+
+void TRegistry::ValidateSinkSpec(
+    const TSinkSpecPtr& spec,
+    const TSpecValidationContext& context) const
 {
     const auto& typeName = spec->SinkClassName;
     if (!TypeNameToSinkDescriptor_.contains(typeName)) {
         THROW_ERROR_EXCEPTION("No sink class %Qv is registered", typeName);
     }
-    GetSinkDescriptor(typeName).ValidateSpec(*spec);
+    GetSinkDescriptor(typeName).ValidateSpec(*spec, context);
 }
 
-void TRegistry::ValidateResourceSpec(const TResourceSpecPtr& spec) const
+void TRegistry::ValidateResourceSpec(
+    const TResourceSpecPtr& spec,
+    const TSpecValidationContext& context) const
 {
     const auto& typeName = spec->ResourceClassName;
     if (!TypeNameToResourceDescriptor_.contains(typeName)) {
@@ -416,16 +439,22 @@ void TRegistry::ValidateResourceSpec(const TResourceSpecPtr& spec) const
         spec->FileProviders.empty() || descriptor.SupportsFileProviderDiscovery,
         "Resource %Qv declares file providers, but its controller does not support file provider discovery; derive the controller from TResourceControllerBase",
         typeName);
-    descriptor.ValidateSpec(*spec);
+    descriptor.ValidateSpec(*spec, context);
+    if (typeName != CompanionResourceClassName) {
+        auto parameters = descriptor.ParametersFactory();
+        parameters->Load(spec->Parameters);
+    }
     for (const auto& [_, fileProviderSpec] : spec->FileProviders) {
-        ValidateFileProviderSpec(fileProviderSpec);
+        ValidateFileProviderSpec(fileProviderSpec, context);
     }
 }
 
-void TRegistry::ValidateFileProviderSpec(const TFileProviderSpecPtr& spec) const
+void TRegistry::ValidateFileProviderSpec(
+    const TFileProviderSpecPtr& spec,
+    const TSpecValidationContext& context) const
 {
     const auto& descriptor = GetFileProviderDescriptor(spec->FileProviderClassName);
-    descriptor.ValidateSpec(*spec);
+    descriptor.ValidateSpec(*spec, context);
 
     auto parameters = descriptor.ParametersFactory();
     parameters->Load(spec->Parameters);
@@ -439,13 +468,15 @@ void TRegistry::ValidateStreamSpec(const TStreamSpecPtr& spec) const
     }
 }
 
-void TRegistry::ValidateExternalStateManagerSpec(const TExternalStateManagerSpecPtr& spec) const
+void TRegistry::ValidateExternalStateManagerSpec(
+    const TExternalStateManagerSpecPtr& spec,
+    const TSpecValidationContext& context) const
 {
     if (!TypeNameToExternalStateManagerDescriptor_.contains(spec->ExternalStateManagerClassName)) {
         THROW_ERROR_EXCEPTION("No external state manager class %Qv is registered",
             spec->ExternalStateManagerClassName);
     }
-    GetExternalStateManagerDescriptor(spec->ExternalStateManagerClassName).ValidateSpec(*spec);
+    GetExternalStateManagerDescriptor(spec->ExternalStateManagerClassName).ValidateSpec(*spec, context);
 }
 
 bool TRegistry::IsExternalStateJoinerVisitorDriven(const std::string& typeName) const
@@ -454,13 +485,15 @@ bool TRegistry::IsExternalStateJoinerVisitorDriven(const std::string& typeName) 
     return it != TypeNameToExternalStateJoinerDescriptor_.end() && it->second.VisitorDriven;
 }
 
-void TRegistry::ValidateExternalStateJoinerSpec(const TExternalStateJoinerSpecPtr& spec) const
+void TRegistry::ValidateExternalStateJoinerSpec(
+    const TExternalStateJoinerSpecPtr& spec,
+    const TSpecValidationContext& context) const
 {
     if (!TypeNameToExternalStateJoinerDescriptor_.contains(spec->ExternalStateJoinerClassName)) {
         THROW_ERROR_EXCEPTION("No external state joiner class %Qv is registered",
             spec->ExternalStateJoinerClassName);
     }
-    GetExternalStateJoinerDescriptor(spec->ExternalStateJoinerClassName).ValidateSpec(*spec);
+    GetExternalStateJoinerDescriptor(spec->ExternalStateJoinerClassName).ValidateSpec(*spec, context);
 }
 
 void TRegistry::ValidateYsonMessageType(TStringBuf name, const TYsonMessagePtr& ysonMessage) const
@@ -661,7 +694,8 @@ NYTree::TYsonStructPtr TRegistry::ParseDynamicProcessFunctionParameters(
 
 std::vector<TError> TRegistry::ValidatePipelineSpecParseability(
     const NYTree::IMapNodePtr& specNode,
-    TParsedPipelineParameters* parsedParameters) const
+    TParsedPipelineParameters* parsedParameters,
+    const TSpecValidationContext& context) const
 {
     std::vector<TError> errors;
 
@@ -676,10 +710,15 @@ std::vector<TError> TRegistry::ValidatePipelineSpecParseability(
         return errors;
     }
     auto unrecognized = ConvertTo<IMapNodePtr>(pipelineSpec->GetRecursiveUnrecognized());
+    // Older controllers persisted these top-level fields even when validation was disabled.
+    // TODO(timoninmaxim): Remove this filter in February 2027.
+    for (const auto* key : {"binary_version", "validate_binary_version", "binary_checksum", "validate_binary_checksum"}) {
+        unrecognized->RemoveChild(key);
+    }
 
     for (const auto& [computationName, computationSpec] : pipelineSpec->Computations) {
         try {
-            ValidateComputationSpec(computationSpec);
+            ValidateComputationSpec(computationSpec, context);
             ValidateParameters(
                 "static_pipeline_spec",
                 Format("/computations/%v/parameters", computationName),
@@ -777,8 +816,23 @@ std::vector<TError> TRegistry::ValidatePipelineSpecParseability(
 
     for (const auto& [resourceId, resourceSpec] : pipelineSpec->Resources) {
         try {
-            for (const auto& [name, fileProviderSpec] : resourceSpec->FileProviders) {
-                ValidateFileProviderSpec(fileProviderSpec);
+            const auto& descriptor = GetResourceDescriptor(resourceSpec->ResourceClassName);
+            if (resourceSpec->ResourceClassName != CompanionResourceClassName) {
+                ValidateParameters(
+                    "static_pipeline_spec",
+                    Format("/resources/%v/parameters", resourceId),
+                    descriptor.ParametersFactory,
+                    resourceSpec->Parameters,
+                    &errors,
+                    unrecognized);
+            }
+        } catch (const std::exception& exception) {
+            errors.push_back(TError(exception));
+        }
+
+        for (const auto& [name, fileProviderSpec] : resourceSpec->FileProviders) {
+            try {
+                ValidateFileProviderSpec(fileProviderSpec, context);
                 ValidateParameters(
                     "static_pipeline_spec",
                     Format("/resources/%v/file_providers/%v/parameters", resourceId, name),
@@ -786,9 +840,9 @@ std::vector<TError> TRegistry::ValidatePipelineSpecParseability(
                     fileProviderSpec->Parameters,
                     &errors,
                     unrecognized);
+            } catch (const std::exception& exception) {
+                errors.push_back(TError(exception));
             }
-        } catch (const std::exception& exception) {
-            errors.push_back(TError(exception));
         }
     }
 
@@ -1036,6 +1090,23 @@ const auto& GetDescriptor(TStringBuf mapType, auto& descriptorMap, TStringBuf ty
 } // namespace
 
 ////////////////////////////////////////////////////////////////////////////////
+
+EInputAcknowledgementPolicy TRegistry::GetInputAcknowledgementPolicy(TStringBuf typeName) const
+{
+    return GetComputationDescriptor(typeName).InputAcknowledgementPolicy;
+}
+
+bool TRegistry::EmitsOriginOrderedOutput(TStringBuf typeName) const
+{
+    auto it = TypeNameToComputationDescriptor_.find(typeName);
+    return it != TypeNameToComputationDescriptor_.end() && it->second.EmitsOriginOrderedOutput;
+}
+
+bool TRegistry::SupportsFrontierDeduplication(TStringBuf typeName) const
+{
+    auto it = TypeNameToComputationDescriptor_.find(typeName);
+    return it != TypeNameToComputationDescriptor_.end() && it->second.SupportsFrontierDeduplication;
+}
 
 const TRegistry::TComputationDescriptor& TRegistry::GetComputationDescriptor(TStringBuf typeName) const
 {

@@ -14,6 +14,9 @@ namespace NYT::NFlow::NTesting {
 
 ////////////////////////////////////////////////////////////////////////////////
 
+//! Returns the builder-configured output timestamp, independently of its current Process scope.
+std::optional<TSystemTimestamp> GetConfiguredTestOutputSystemTimestamp(const IRuntimeContextPtr& context);
+
 //! Builds an IRuntimeContext with defaults for unit tests; every setter is optional (zero
 //! watermarks, one output stream per registered stream, DefaultTestKeySchema()).
 class TTestRuntimeContextBuilder
@@ -41,6 +44,8 @@ public:
     TTestRuntimeContextBuilder& SetWatermark(const TStreamId& streamId, TSystemTimestamp value);
     //! Sets the timestamp returned by IRuntimeContext::GetCurrentTimestamp().
     TTestRuntimeContextBuilder& SetCurrentTimestamp(TSystemTimestamp value);
+    //! Sets the system timestamp assigned to outputs of the tested Process call.
+    TTestRuntimeContextBuilder& SetOutputSystemTimestamp(TSystemTimestamp value);
     //! Sets the sequence number returned by IRuntimeContext::GetEpochUniqueSeqNo(). Left unset the
     //! accessor throws, matching a computation kind that publishes none.
     TTestRuntimeContextBuilder& SetEpochUniqueSeqNo(TUniqueSeqNo value);
@@ -67,6 +72,7 @@ private:
     THashMap<TStreamId, TStreamSpecPtr> Streams_;
     THashMap<TStreamId, TSystemTimestamp> Watermarks_;
     TSystemTimestamp CurrentTimestamp_;
+    std::optional<TSystemTimestamp> OutputSystemTimestamp_;
     std::optional<TUniqueSeqNo> EpochUniqueSeqNo_;
     NTableClient::TTableSchemaPtr KeySchema_;
     TComputationSpecPtr Spec_;

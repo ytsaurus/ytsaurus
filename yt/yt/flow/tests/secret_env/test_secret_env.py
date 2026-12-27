@@ -30,11 +30,20 @@ class TestSecretEnv(FlowTestBase):
 
         # The random source is finite, so the pipeline completes only if YT_MY_SECRET reached the
         # job: TSecretChecker asserts it in DoProcessMessage and the job fails otherwise.
+        expected_cpu_env = {
+            "EXPECTED_YTFLOW_CPU_LIMIT": yatest.common.get_param("YTFLOW_CPU_LIMIT", "12000"),
+            "EXPECTED_YTFLOW_CPU_TO_VCPU_FACTOR": yatest.common.get_param("YTFLOW_CPU_TO_VCPU_FACTOR", "2"),
+        }
         with self.start_flow_process_federation(
             pipeline_binary_args={"--config": pipeline_config_path},
             use_vanilla_jobs=True,
-            additional_env={"YT_MY_SECRET": "5"},
-            vanilla_secret_env=["YT_MY_SECRET"],
+            additional_env={
+                "YT_MY_SECRET": "5",
+                "YTFLOW_CPU_LIMIT": "12000",
+                "YTFLOW_CPU_TO_VCPU_FACTOR": "2",
+                **expected_cpu_env,
+            },
+            vanilla_secret_env=["YT_MY_SECRET"] + [name for name, value in expected_cpu_env.items() if value],
         ):
             self.wait_pipeline_state("completed", timeout=180)
             logging.info("pipeline completed: secret was visible in the vanilla job")

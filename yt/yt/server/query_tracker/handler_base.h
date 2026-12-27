@@ -30,6 +30,13 @@ struct TRowset
     NYson::TYsonString FullResult;
 };
 
+struct TQueryResultData
+{
+    TErrorOr<TWireRowset> WireRowset;
+    NYson::TYsonString RawResult;
+    bool IsRawTruncated = false;
+};
+
 ////////////////////////////////////////////////////////////////////////////////
 
 class TQueryHandlerBase
@@ -68,6 +75,7 @@ protected:
 
     YT_DECLARE_SPIN_LOCK(TSpinLock, ProgressSpinLock_);
     NYson::TYsonString Progress_ = NYson::TYsonString(TString("{}"));
+    std::optional<TError> Issues_;
     int ProgressVersion_ = 0;
     int LastSavedProgressVersion_ = 0;
 
@@ -79,19 +87,26 @@ protected:
     void StartProgressWriter();
     TFuture<void> StopProgressWriter();
 
-    void OnProgress(NYson::TYsonString progress);
+    void OnProgress(NYson::TYsonString progress, std::optional<TError> issues = std::nullopt);
 
     void OnQueryStarted();
     void OnQueryStarted(std::optional<std::string> assignedEngine);
     void OnQueryThrottled();
-    void OnQueryFailed(const TError& error);
+    void OnQueryFailed(const TError& error, std::optional<TError> issues = std::nullopt);
     void OnQueryCompleted(const std::vector<TErrorOr<TRowset>>& rowsetOrErrors);
-    void OnQueryCompletedWire(const std::vector<TErrorOr<TWireRowset>>& wireRowsetOrErrors);
+    void OnQueryCompletedWire(
+        const std::vector<TQueryResultData>& results,
+        std::optional<TError> issues = std::nullopt);
 
     void WriteProgress();
     virtual bool TryWriteProgress();
     bool OnProgressWriteFailed(const std::exception& ex);
-    bool TryWriteQueryState(EQueryState state, EQueryState previousState, const TError& error, const std::vector<TErrorOr<TWireRowset>>& wireRowsetOrErrors);
+    bool TryWriteQueryState(
+        EQueryState state,
+        EQueryState previousState,
+        const TError& error,
+        const std::vector<TQueryResultData>& results,
+        std::optional<TError> issues);
 
     NYson::TYsonString SetYsonAttribute(const NYson::TYsonString& to, const std::string& key, const NYson::TYsonString& value);
 };

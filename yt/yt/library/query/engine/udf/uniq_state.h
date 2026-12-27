@@ -22,17 +22,17 @@ public:
     static constexpr ui32 SentinelHash = 0;
     static constexpr i8 DefaultBufferSizePower = 4;
     static constexpr i8 MaxBufferSizePower = 17;
-    static constexpr ui32 MaxSize = 1 << (MaxBufferSizePower - 1);
+    static constexpr int MaxSize = 1 << (MaxBufferSizePower - 1);
 
-    ui32 Size = 0;
+    int Size = 0;
     i8 SamplingDegree = 0;
     i8 BufferSizePower = DefaultBufferSizePower;
     bool HasSentinel = false;
     ui32 Buffer[];
 
-    inline ui32 GetBufferSize() const
+    inline int GetBufferSize() const
     {
-        return 1u << BufferSizePower;
+        return 1 << BufferSizePower;
     }
 
     inline ui32 GetMask() const
@@ -40,7 +40,7 @@ public:
         return (static_cast<ui32>(1) << BufferSizePower) - 1;
     }
 
-    inline ui32 Place(ui32 hash) const
+    inline int Place(ui32 hash) const
     {
         return (hash >> (32 - TUniqState::MaxBufferSizePower)) & GetMask();
     }
@@ -52,7 +52,7 @@ public:
 
     void Rehash()
     {
-        for (ui32 index = 0; index < GetBufferSize(); ++index) {
+        for (int index = 0; index < GetBufferSize(); ++index) {
             if (Buffer[index] != SentinelHash) {
                 if (!IsGood(Buffer[index])) {
                     Buffer[index] = SentinelHash;
@@ -65,7 +65,7 @@ public:
             }
         }
 
-        for (ui32 index = 0; index < GetBufferSize() && Buffer[index] != SentinelHash; ++index) {
+        for (int index = 0; index < GetBufferSize() && Buffer[index] != SentinelHash; ++index) {
             if (index != Place(Buffer[index])) {
                 auto x = Buffer[index];
                 Buffer[index] = SentinelHash;
@@ -165,8 +165,8 @@ public:
 private:
     void ResizeImpl()
     {
-        auto oldBufferSize = (1u << (BufferSizePower - 1));
-        for (ui32 index = 0; index < oldBufferSize || Buffer[index] != SentinelHash; ++index) {
+        int oldBufferSize = 1 << (BufferSizePower - 1);
+        for (int index = 0; index < oldBufferSize || Buffer[index] != SentinelHash; ++index) {
             auto hash = Buffer[index];
             if (hash == SentinelHash) {
                 continue;

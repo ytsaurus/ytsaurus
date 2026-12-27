@@ -27,6 +27,10 @@ type Options struct {
 	// Streams contains the computation streams.
 	Streams map[string]flow.Schema
 
+	// InputStreams lists the input streams of the static spec, which MinWatermark takes the
+	// minimum over. Nil leaves them out of the spec, and MinWatermark takes every watermark set.
+	InputStreams []string
+
 	// KeySchema describes grouping keys.
 	KeySchema flow.Schema
 
@@ -36,13 +40,36 @@ type Options struct {
 	// ExternalStates contains owned external state schemas.
 	ExternalStates map[string]flow.Schema
 
+	// JoinedExternalStates maps joined state names to their row schemas.
 	JoinedExternalStates map[string]flow.Schema
+
+	// ExternalStateTimestamps configures timestamp columns for owned states by name.
+	ExternalStateTimestamps map[string]flow.StateTimestamp
+
+	// JoinedExternalStateTimestamps configures timestamp columns for joined states by name.
+	JoinedExternalStateTimestamps map[string]flow.StateTimestamp
+
+	// JoinerKeySchemas declares the join_on/key_schema_override of joined external states
+	// that have one. A joined state left out is addressed by the computation's own key.
+	JoinerKeySchemas map[string]flow.Schema
 
 	// Parameters is the parameters map of the static spec, serialized as YSON.
 	Parameters map[string]any
 
+	// DynamicParameters supplies the dynamic spec parameters exposed by Runtime.DynamicParameters.
 	DynamicParameters map[string]any
+
+	// Resources contains companion-hosted resources by the alias the
+	// computation reads them under via Runtime.GetResource.
+	Resources map[string]flow.Resource
+
+	// SwiftMap accepts only message inputs and forbids setting timers. Each output group needs
+	// a parent. Set allow_batching_with_relaxed_guarantees to allow multiple parents.
+	SwiftMap bool
 }
+
+// allowBatchingParameter is the swift-map hosting parameter permitting multi-parent output groups.
+const allowBatchingParameter = "allow_batching_with_relaxed_guarantees"
 
 // Harness runs one computation and preserves state between batches.
 type Harness struct {
@@ -50,16 +77,23 @@ type Harness struct {
 	computation *flow.Computation
 	job         *flow.Job
 
-	keySchema flow.Schema
-	streams   map[string]flow.Schema
-	external  map[string]flow.Schema
-	joined    map[string]flow.Schema
+	keySchema          flow.Schema
+	streams            map[string]flow.Schema
+	external           map[string]flow.Schema
+	joined             map[string]flow.Schema
+	externalTimestamps map[string]flow.StateTimestamp
+	joinedTimestamps   map[string]flow.StateTimestamp
+	resources          map[string]flow.Resource
 
-	watermarks map[string]uint64
+	swiftMap      bool
+	allowBatching bool
 
-	internalStates map[string]*stateStore[flow.InternalState]
-	externalStates map[string]*stateStore[flow.ExternalState]
-	joinedStates   map[string]*stateStore[flow.ExternalState]
+	watermarks       map[string]uint64
+	systemWatermarks map[string]uint64
+
+	internalStates stateStore[flow.InternalState]
+	externalStates stateStore[flow.ExternalState]
+	joinedStates   stateStore[joinedStateEntry]
 }
 
 // New returns a harness driving computation under the given configuration.
@@ -72,16 +106,22 @@ func New(tb testing.TB, computation *flow.Computation, opts Options) *Harness {
 	}
 
 	h := &Harness{
-		tb:             tb,
-		computation:    computation,
-		keySchema:      opts.KeySchema,
-		streams:        maps.Clone(opts.Streams),
-		external:       maps.Clone(opts.ExternalStates),
-		joined:         maps.Clone(opts.JoinedExternalStates),
-		watermarks:     map[string]uint64{},
-		internalStates: map[string]*stateStore[flow.InternalState]{},
-		externalStates: map[string]*stateStore[flow.ExternalState]{},
-		joinedStates:   map[string]*stateStore[flow.ExternalState]{},
+		tb:                 tb,
+		computation:        computation,
+		keySchema:          opts.KeySchema,
+		streams:            maps.Clone(opts.Streams),
+		external:           maps.Clone(opts.ExternalStates),
+		joined:             maps.Clone(opts.JoinedExternalStates),
+		externalTimestamps: maps.Clone(opts.ExternalStateTimestamps),
+		joinedTimestamps:   maps.Clone(opts.JoinedExternalStateTimestamps),
+		resources:          maps.Clone(opts.Resources),
+		watermarks:         map[string]uint64{},
+		systemWatermarks:   map[string]uint64{},
+		internalStates:     stateStore[flow.InternalState]{},
+		externalStates:     stateStore[flow.ExternalState]{},
+		joinedStates:       stateStore[joinedStateEntry]{},
+		swiftMap:           opts.SwiftMap,
+		allowBatching:      opts.Parameters[allowBatchingParameter] == true,
 	}
 
 	job, err := buildJob(computation.ID(), opts)
@@ -110,12 +150,26 @@ func buildJob(computationID string, opts Options) (*flow.Job, error) {
 		parameters["internal_states"] = opts.InternalStates
 	}
 
-	staticSpec, err := yson.Marshal(map[string]any{
+	joiners, err := joinerSpecs(opts.JoinedExternalStates, opts.JoinerKeySchemas)
+	if err != nil {
+		return nil, err
+	}
+
+	spec := map[string]any{
 		"parameters":              parameters,
 		"group_by_schema":         opts.KeySchema.Table(),
 		"external_state_managers": stateSpecs(opts.ExternalStates),
-		"external_state_joiners":  stateSpecs(opts.JoinedExternalStates),
-	})
+		"external_state_joiners":  joiners,
+	}
+	if opts.InputStreams != nil {
+		for _, streamID := range opts.InputStreams {
+			if _, ok := opts.Streams[streamID]; !ok {
+				return nil, xerrors.Errorf("input stream %q is not in Streams", streamID)
+			}
+		}
+		spec["input_stream_ids"] = opts.InputStreams
+	}
+	staticSpec, err := yson.Marshal(spec)
 	if err != nil {
 		return nil, xerrors.Errorf("rendering the static spec: %w", err)
 	}
@@ -140,10 +194,41 @@ func stateSpecs(states map[string]flow.Schema) map[string]any {
 	return specs
 }
 
+func joinerSpecs(states map[string]flow.Schema, keySchemas map[string]flow.Schema) (map[string]any, error) {
+	specs := stateSpecs(states)
+	for _, name := range slices.Sorted(maps.Keys(keySchemas)) {
+		if _, ok := states[name]; !ok {
+			return nil, xerrors.Errorf("key schema override of an undeclared joined external state %q", name)
+		}
+		table := keySchemas[name].Table()
+		// An override every column of which is computed would address every key alike.
+		if !slices.ContainsFunc(table.Columns, func(column schema.Column) bool { return column.Expression == "" }) {
+			return nil, xerrors.Errorf(
+				"key schema override of the joined external state %q has no column an expression does not compute", name)
+		}
+		specs[name] = map[string]any{"join_on": map[string]any{"key_schema_override": table}}
+	}
+	return specs, nil
+}
+
 // Key builds a key of the configured key schema.
 func (h *Harness) Key(fields Row) flow.Payload {
 	h.tb.Helper()
 	return h.payload(h.keySchema, fields, "key")
+}
+
+// JoinerKey builds a key of the key schema override a joined external state declares, the
+// layout the worker keys such a state by. A column an expression computes may be left out:
+// it takes no part in addressing the state.
+func (h *Harness) JoinerKey(name string, fields Row) flow.Payload {
+	h.tb.Helper()
+
+	keySchema, ok := h.job.JoinerKeySchema(name)
+	if !ok {
+		h.tb.Fatalf("flowtest: joined external state %q declares no key schema override", name)
+		return flow.Payload{}
+	}
+	return h.payload(keySchema.Wire(), fields, fmt.Sprintf("key of joined external state %q", name))
 }
 
 // Message builds an unkeyed message.
@@ -156,9 +241,8 @@ func (h *Harness) Message(streamID string, fields Row) flow.ExtendedMessage {
 func (h *Harness) KeyedMessage(streamID string, key flow.Payload, fields Row) flow.ExtendedMessage {
 	h.tb.Helper()
 
-	stream, ok := h.streams[streamID]
+	stream, ok := h.requireStream(streamID)
 	if !ok {
-		h.tb.Fatalf("flowtest: unknown stream %q, declared: %v", streamID, slices.Sorted(maps.Keys(h.streams)))
 		return flow.ExtendedMessage{}
 	}
 	specID, _ := h.job.StreamSpecs().SpecID(streamID)
@@ -192,15 +276,34 @@ func (h *Harness) Visit(key flow.Payload) flow.Visit {
 	return flow.NewVisit(flow.Meta{ID: guid.New().String()}, key)
 }
 
-// SetWatermark records a stream watermark for subsequent runs.
+// SetWatermark records a stream event watermark for subsequent runs.
 func (h *Harness) SetWatermark(streamID string, watermark uint64) {
 	h.tb.Helper()
 
-	if _, ok := h.streams[streamID]; !ok {
-		h.tb.Fatalf("flowtest: unknown stream %q, declared: %v", streamID, slices.Sorted(maps.Keys(h.streams)))
+	if _, ok := h.requireStream(streamID); !ok {
 		return
 	}
 	h.watermarks[streamID] = watermark
+}
+
+// SetSystemWatermark records a stream system watermark for subsequent runs.
+func (h *Harness) SetSystemWatermark(streamID string, watermark uint64) {
+	h.tb.Helper()
+
+	if _, ok := h.requireStream(streamID); !ok {
+		return
+	}
+	h.systemWatermarks[streamID] = watermark
+}
+
+func (h *Harness) requireStream(streamID string) (flow.Schema, bool) {
+	h.tb.Helper()
+
+	stream, ok := h.streams[streamID]
+	if !ok {
+		h.tb.Fatalf("flowtest: unknown stream %q, declared: %v", streamID, slices.Sorted(maps.Keys(h.streams)))
+	}
+	return stream, ok
 }
 
 // PutInternalState stores the bytes an internal state holds for a key before the run.
@@ -211,7 +314,7 @@ func (h *Harness) PutInternalState(name string, key flow.Payload, data []byte) {
 		h.tb.Fatalf("flowtest: %v", err)
 		return
 	}
-	storeFor(h.internalStates, name).put(h.stateKey(key), key, flow.InternalState{Data: data})
+	h.internalStates.put(name, h.stateKey(key), flow.InternalState{Data: data})
 }
 
 // PutInternalStateYSON stores an internal state as YSON.
@@ -248,7 +351,7 @@ func (h *Harness) PutExternalState(name string, key flow.Payload, fields Row) {
 		return
 	}
 	value := flow.ExternalState{Value: h.payload(stateSchema, fields, fmt.Sprintf("external state %q", name))}
-	storeFor(h.externalStates, name).put(h.stateKey(key), key, value)
+	h.externalStates.put(name, h.stateKey(key), value)
 }
 
 // PutJoinedExternalState stores the row a joined external state holds for a key.
@@ -262,7 +365,7 @@ func (h *Harness) PutJoinedExternalState(name string, key flow.Payload, fields R
 		return
 	}
 	value := flow.ExternalState{Value: h.payload(stateSchema, fields, fmt.Sprintf("joined external state %q", name))}
-	storeFor(h.joinedStates, name).put(h.stateKey(key), key, value)
+	h.joinedStates.put(name, h.joinerStateKey(name, key), joinedStateEntry{key: key, value: value})
 }
 
 // Process runs one batch and fails the test on error.
@@ -291,9 +394,17 @@ func (h *Harness) ProcessError(inputs ...flow.Input) error {
 func (h *Harness) process(inputs []flow.Input) (*Response, error) {
 	batch := h.batch(inputs)
 
+	if err := h.checkSwiftMapBatch(batch); err != nil {
+		return nil, err
+	}
+
 	runtime := flow.NewRequestRuntime(h.job)
+	runtime.SetResources(h.resources)
 	for _, streamID := range slices.Sorted(maps.Keys(h.watermarks)) {
 		runtime.SetWatermark(streamID, h.watermarks[streamID])
+	}
+	for _, streamID := range slices.Sorted(maps.Keys(h.systemWatermarks)) {
+		runtime.SetSystemWatermark(streamID, h.systemWatermarks[streamID])
 	}
 	if err := h.loadStates(runtime, batch); err != nil {
 		return nil, err
@@ -301,6 +412,10 @@ func (h *Harness) process(inputs []flow.Input) (*Response, error) {
 
 	results, err := h.computation.Process(context.Background(), runtime, batch)
 	if err != nil {
+		return nil, err
+	}
+
+	if err := h.checkSwiftMapResults(results); err != nil {
 		return nil, err
 	}
 
@@ -313,6 +428,41 @@ func (h *Harness) process(inputs []flow.Input) (*Response, error) {
 	h.applyStates(runtime)
 
 	return &Response{tb: h.tb, results: results, runtime: runtime}, nil
+}
+
+// checkSwiftMapBatch mirrors swift-map hosting, which forwards only messages to the computation.
+func (h *Harness) checkSwiftMapBatch(batch flow.Batch) error {
+	if !h.swiftMap {
+		return nil
+	}
+	if len(batch.Timers) > 0 || len(batch.Visits) > 0 {
+		return xerrors.Errorf("swift map hosting delivers only messages to the computation, got %d timers and %d visits",
+			len(batch.Timers), len(batch.Visits))
+	}
+	return nil
+}
+
+// checkSwiftMapResults mirrors the worker-side lineage rules of swift-map hosting.
+func (h *Harness) checkSwiftMapResults(results []flow.OutputGroup) error {
+	if !h.swiftMap {
+		return nil
+	}
+	for _, group := range results {
+		if len(group.Timers) > 0 {
+			return xerrors.New("timers are not supported in a swift map computation")
+		}
+		if len(group.ParentIDs) == 0 {
+			return xerrors.New("swift map hosting requires at least one parent message per output group")
+		}
+		if len(group.ParentIDs) > 1 && !h.allowBatching {
+			return xerrors.Errorf(
+				"output group merges %d parents; a swift map job rejects such output with %q unless the computation parameter %q is set to true",
+				len(group.ParentIDs),
+				"Message should have exactly one parent message (not timer)",
+				allowBatchingParameter)
+		}
+	}
+	return nil
 }
 
 func (h *Harness) batch(inputs []flow.Input) flow.Batch {
@@ -334,12 +484,23 @@ func (h *Harness) batch(inputs []flow.Input) flow.Batch {
 }
 
 func (h *Harness) loadStates(runtime *flow.RequestRuntime, batch flow.Batch) error {
-	keys := h.batchKeys(batch)
+	keys := h.batchKeys(batch, nil)
+
+	for _, name := range slices.Sorted(maps.Keys(h.externalTimestamps)) {
+		if err := runtime.LoadExternalStateTimestamp(name, h.external[name], h.externalTimestamps[name]); err != nil {
+			return err
+		}
+	}
+	for _, name := range slices.Sorted(maps.Keys(h.joinedTimestamps)) {
+		if err := runtime.LoadJoinedExternalStateTimestamp(name, h.joined[name], h.joinedTimestamps[name]); err != nil {
+			return err
+		}
+	}
 
 	for _, name := range slices.Sorted(maps.Keys(h.internalStates)) {
 		stored := h.internalStates[name]
 		for _, key := range keys {
-			value, ok := stored.get(h.stateKey(key))
+			value, ok := stored[h.stateKey(key)]
 			if !ok {
 				continue
 			}
@@ -349,13 +510,15 @@ func (h *Harness) loadStates(runtime *flow.RequestRuntime, batch flow.Batch) err
 		}
 	}
 
+	// The worker delivers every batch key of an external state, seeded or not;
+	// a key with no stored row travels as a row with every value null.
 	for _, name := range slices.Sorted(maps.Keys(h.external)) {
 		stateSchema := h.external[name]
-		stored := storeFor(h.externalStates, name)
+		stored := h.externalStates[name]
 		for _, key := range keys {
-			value, ok := stored.get(h.stateKey(key))
+			value, ok := stored[h.stateKey(key)]
 			if !ok {
-				value = flow.ExternalState{Value: flow.NewPayload(nil, stateSchema)}
+				value = flow.ExternalState{Value: h.nullRow(stateSchema, name)}
 			}
 			if err := runtime.LoadExternalState(name, stateSchema, key, value); err != nil {
 				return err
@@ -365,22 +528,68 @@ func (h *Harness) loadStates(runtime *flow.RequestRuntime, batch flow.Batch) err
 
 	for _, name := range slices.Sorted(maps.Keys(h.joined)) {
 		stateSchema := h.joined[name]
-		stored, ok := h.joinedStates[name]
-		if !ok {
-			continue
+		stored := h.joinedStates[name]
+		lookupKeys := keys
+		if override, ok := h.job.JoinerKeySchema(name); ok {
+			lookupKeys = h.batchKeys(batch, &override)
 		}
-		for _, key := range keys {
-			value, ok := stored.get(h.stateKey(key))
+		for _, lookup := range lookupKeys {
+			entry, ok := stored[h.stateKey(lookup)]
 			if !ok {
-				continue
+				entry.key = lookup
+				entry.value = flow.ExternalState{Value: h.nullRow(stateSchema, name)}
 			}
-			if err := runtime.LoadJoinedExternalState(name, stateSchema, key, value); err != nil {
+			// The worker delivers every state key laid out on the group-by schema, whatever
+			// layout it holds the state by; only the arity tells an override key apart.
+			key := flow.NewPayload(entry.key.Row(), h.keySchema)
+			if err := runtime.LoadJoinedExternalState(name, stateSchema, key, entry.value); err != nil {
 				return err
 			}
 		}
 	}
 
 	return nil
+}
+
+// batchKeys returns distinct state keys in first-seen order.
+func (h *Harness) batchKeys(batch flow.Batch, override *flow.JoinerKeySchema) []flow.Payload {
+	h.tb.Helper()
+
+	var keys []flow.Payload
+	seen := map[string]bool{}
+	add := func(key flow.Payload, projection *flow.JoinerKeySchema) {
+		if projection != nil {
+			projected, err := projection.Project(key)
+			if err != nil {
+				// The lookup itself reports the projection error to the computation.
+				return
+			}
+			key = projected
+		}
+
+		encoded := h.stateKey(key)
+		if seen[encoded] {
+			return
+		}
+		seen[encoded] = true
+		keys = append(keys, key)
+	}
+
+	for _, msg := range batch.Messages {
+		if override == nil {
+			add(msg.Key, nil)
+		} else {
+			add(msg.Payload, override)
+		}
+	}
+	for _, timer := range batch.Timers {
+		add(timer.Key, override)
+	}
+	// A visit already carries the bucket key, even under an override.
+	for _, visit := range batch.Visits {
+		add(visit.Key, nil)
+	}
+	return keys
 }
 
 func (h *Harness) applyStates(runtime *flow.RequestRuntime) {
@@ -395,44 +604,19 @@ func (h *Harness) applyStates(runtime *flow.RequestRuntime) {
 
 func applyModified[T flow.StateValue[T]](
 	h *Harness,
-	stores map[string]*stateStore[T],
+	store stateStore[T],
 	holder *flow.StatesHolder[T],
 	reset func(T) bool,
 ) {
-	stored := storeFor(stores, holder.Name())
+	name := holder.Name()
 	for key, value := range holder.Modified() {
 		encoded := h.stateKey(key)
 		if reset(value) {
-			stored.delete(encoded)
+			delete(store[name], encoded)
 			continue
 		}
-		stored.put(encoded, key, value)
+		store.put(name, encoded, value)
 	}
-}
-
-func (h *Harness) batchKeys(batch flow.Batch) []flow.Payload {
-	var keys []flow.Payload
-	seen := map[string]bool{}
-
-	add := func(key flow.Payload) {
-		encoded := h.stateKey(key)
-		if seen[encoded] {
-			return
-		}
-		seen[encoded] = true
-		keys = append(keys, key)
-	}
-
-	for _, msg := range batch.Messages {
-		add(msg.Key)
-	}
-	for _, timer := range batch.Timers {
-		add(timer.Key)
-	}
-	for _, visit := range batch.Visits {
-		add(visit.Key)
-	}
-	return keys
 }
 
 func (h *Harness) payload(s flow.Schema, fields Row, what string) flow.Payload {
@@ -451,6 +635,50 @@ func (h *Harness) payload(s flow.Schema, fields Row, what string) flow.Payload {
 	return p
 }
 
+func (h *Harness) nullRow(s flow.Schema, state string) flow.Payload {
+	h.tb.Helper()
+	return h.payload(s, Row{}, fmt.Sprintf("state %q", state))
+}
+
+// sameColumns reports whether two schemas name the same columns in the same order.
+func sameColumns(a, b flow.Schema) bool {
+	if a.Len() != b.Len() {
+		return false
+	}
+	for i := range a.Len() {
+		left, _ := a.ColumnName(i)
+		right, _ := b.ColumnName(i)
+		if left != right {
+			return false
+		}
+	}
+	return true
+}
+
+// joinerStateKey indexes a joined state by the key a lookup resolves to: the input's own key,
+// or, under a key schema override, that override without the columns an expression computes.
+func (h *Harness) joinerStateKey(name string, key flow.Payload) string {
+	h.tb.Helper()
+
+	keySchema, ok := h.job.JoinerKeySchema(name)
+	if !ok {
+		return h.stateKey(key)
+	}
+	// Unlike the SDK, which sees only the wire row, the harness knows the schema the caller
+	// built the key on, so it can reject a key of the right arity but the wrong layout.
+	if !sameColumns(key.Schema(), keySchema.Wire()) {
+		h.tb.Fatalf("flowtest: joined external state %q is keyed by its key schema override, "+
+			"build the key with JoinerKey", name)
+		return ""
+	}
+	stripped, err := keySchema.Project(key)
+	if err != nil {
+		h.tb.Fatalf("flowtest: joined external state %q: %v", name, err)
+		return ""
+	}
+	return h.stateKey(stripped)
+}
+
 func (h *Harness) stateKey(key flow.Payload) string {
 	encoded, err := wire.MarshalRowProto(key.Row())
 	if err != nil {
@@ -460,56 +688,20 @@ func (h *Harness) stateKey(key flow.Payload) string {
 	return string(encoded)
 }
 
-func storeFor[T any](stores map[string]*stateStore[T], name string) *stateStore[T] {
-	store, ok := stores[name]
-	if !ok {
-		store = &stateStore[T]{index: map[string]int{}}
-		stores[name] = store
+// stateStore indexes values by state name and encoded lookup key.
+type stateStore[T any] map[string]map[string]T
+
+func (s stateStore[T]) put(name, key string, value T) {
+	if s[name] == nil {
+		s[name] = make(map[string]T)
 	}
-	return store
+	s[name][key] = value
 }
 
-type stateStore[T any] struct {
-	index   map[string]int
-	entries []stateEntry[T]
-}
-
-type stateEntry[T any] struct {
-	encoded string
-	key     flow.Payload
-	value   T
-}
-
-func (s *stateStore[T]) get(encoded string) (T, bool) {
-	var zero T
-	i, ok := s.index[encoded]
-	if !ok {
-		return zero, false
-	}
-	return s.entries[i].value, true
-}
-
-func (s *stateStore[T]) put(encoded string, key flow.Payload, value T) {
-	entry := stateEntry[T]{encoded: encoded, key: key, value: value}
-	if i, ok := s.index[encoded]; ok {
-		s.entries[i] = entry
-		return
-	}
-	s.index[encoded] = len(s.entries)
-	s.entries = append(s.entries, entry)
-}
-
-func (s *stateStore[T]) delete(encoded string) {
-	i, ok := s.index[encoded]
-	if !ok {
-		return
-	}
-	s.entries = slices.Delete(s.entries, i, i+1)
-
-	s.index = make(map[string]int, len(s.entries))
-	for i := range s.entries {
-		s.index[s.entries[i].encoded] = i
-	}
+// A joined row needs its full wire key, including computed columns omitted from the lookup key.
+type joinedStateEntry struct {
+	key   flow.Payload
+	value flow.ExternalState
 }
 
 // Schema builds a table schema from name:type columns.
@@ -529,6 +721,52 @@ func Schema(columns ...string) flow.Schema {
 	}
 
 	return flow.NewSchema(table)
+}
+
+// JoinerKeySchema builds the key schema override of a joined external state from columns
+// spelled "name type [required] [expression <expr>]", e.g. "hash uint64 expression farm_hash(word)".
+func JoinerKeySchema(columns ...string) flow.Schema {
+	table := schema.Schema{Columns: make([]schema.Column, 0, len(columns))}
+
+	for _, column := range columns {
+		parsed, err := parseKeyColumn(column)
+		if err != nil {
+			panic(fmt.Sprintf("flowtest: column %q: %v", column, err))
+		}
+		table.Columns = append(table.Columns, parsed)
+	}
+
+	return flow.NewSchema(table)
+}
+
+func parseKeyColumn(column string) (schema.Column, error) {
+	fields := strings.Fields(column)
+	if len(fields) < 2 {
+		return schema.Column{}, xerrors.New(`want "name type [required] [expression <expr>]"`)
+	}
+	columnType, err := parseType(fields[1])
+	if err != nil {
+		return schema.Column{}, err
+	}
+
+	parsed := schema.Column{Name: fields[0], Type: columnType}
+	rest := fields[2:]
+	for len(rest) > 0 {
+		switch rest[0] {
+		case "required":
+			parsed.Required = true
+			rest = rest[1:]
+		case "expression":
+			if len(rest) == 1 {
+				return schema.Column{}, xerrors.New(`"expression" is not followed by an expression`)
+			}
+			parsed.Expression = strings.Join(rest[1:], " ")
+			rest = nil
+		default:
+			return schema.Column{}, xerrors.Errorf("unknown modifier %q", rest[0])
+		}
+	}
+	return parsed, nil
 }
 
 // SchemaOf infers a table schema from a struct.

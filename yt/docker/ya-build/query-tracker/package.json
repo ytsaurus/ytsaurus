@@ -28,6 +28,42 @@
         {
             "source": {
                 "type": "RELATIVE",
+                "path": "build_yql/yt/yql/tools/qtworker/qtworker",
+            },
+            "destination": {
+                "path": "/",
+            },
+        },
+        {
+            "source": {
+                "type": "RELATIVE",
+                "path": "build_yql/yql/essentials/tools/udf_resolver/udf_resolver",
+            },
+            "destination": {
+                "path": "/",
+            },
+        },
+        {
+            "source": {
+                "type": "RELATIVE",
+                "path": "build_yql/yql/essentials/tools/udf_dep_stub/libyql_udf_dep_stub.so",
+            },
+            "destination": {
+                "path": "/",
+            },
+        },
+        {
+            "source": {
+                "type": "RELATIVE",
+                "path": "build_yql/yt/yql/tools/udf_admin/udf_admin",
+            },
+            "destination": {
+                "path": "/",
+            },
+        },
+        {
+            "source": {
+                "type": "RELATIVE",
                 "path": "build_yql/yt/yql/tools/mrjob/mrjob",
             },
             "destination": {
@@ -59,6 +95,42 @@
             },
             "destination": {
                 "path": "/credits/mrjob.CREDITS",
+            },
+        },
+        {
+            "source": {
+                "type": "ARCADIA",
+                "path": "yt/docker/ytsaurus/credits/query-tracker/qtworker.CREDITS",
+            },
+            "destination": {
+                "path": "/credits/qtworker.CREDITS",
+            },
+        },
+        {
+            "source": {
+                "type": "ARCADIA",
+                "path": "yt/docker/ytsaurus/credits/query-tracker/udf_resolver.CREDITS",
+            },
+            "destination": {
+                "path": "/credits/udf_resolver.CREDITS",
+            },
+        },
+        {
+            "source": {
+                "type": "ARCADIA",
+                "path": "yt/docker/ytsaurus/credits/query-tracker/libyql_udf_dep_stub.so.CREDITS",
+            },
+            "destination": {
+                "path": "/credits/libyql_udf_dep_stub.so.CREDITS",
+            },
+        },
+        {
+            "source": {
+                "type": "ARCADIA",
+                "path": "yt/docker/ytsaurus/credits/query-tracker/udf_admin.CREDITS",
+            },
+            "destination": {
+                "path": "/credits/udf_admin.CREDITS",
             },
         },
         {

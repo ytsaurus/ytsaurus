@@ -24,6 +24,7 @@ namespace NYT::NYqlAgent {
 using namespace NSecurityClient;
 using namespace NAuth;
 using namespace NYqlClient;
+using namespace NYqlPlugin;
 using namespace NYTree;
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -137,7 +138,7 @@ void TYqlAgentServerConfig::Register(TRegistrar registrar)
     registrar.Parameter("proto_dynamic_configs_path", &TThis::ProtoDynamicConfigsPath)
         .Default();
     registrar.Parameter("supported_flavors", &TThis::SupportedFlavors)
-        .Default({"default"});
+        .Default({TString(DefaultFlavor)});
 
     registrar.Postprocessor([] (TThis* config) {
         if (auto& dynamicConfigPath = config->DynamicConfigPath; dynamicConfigPath.empty()) {

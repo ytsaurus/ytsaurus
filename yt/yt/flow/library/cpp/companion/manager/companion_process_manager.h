@@ -3,6 +3,8 @@
 #include "process_manager_base.h"
 #include "public.h"
 
+#include <yt/yt/flow/library/cpp/status_profiler/public.h>
+
 #include <yt/yt/core/misc/config.h>
 
 namespace NYT::NFlow::NCompanion {
@@ -30,7 +32,9 @@ public:
         const NLogging::TLogger logger,
         const NProfiling::TProfiler profiler,
         const IStatusProfilerPtr& statusProfiler,
-        const TCompanionEntrypointPtr& entrypoint);
+        const TCompanionEntrypointPtr& entrypoint,
+        TCompanionExecutionConfigPtr companionConfig,
+        std::shared_ptr<TTempDir> socketDirectory = {});
 
 protected:
     //! Validates that the entrypoint is configured (executable non-empty and exists on disk).

@@ -7,6 +7,8 @@
 
 #include <yt/yt/core/compression/public.h>
 
+#include <yt/yt/core/misc/memory_usage_tracker.h>
+
 #include <yt/yt/core/concurrency/async_semaphore.h>
 #include <yt/yt/core/concurrency/nonblocking_queue.h>
 
@@ -97,6 +99,7 @@ private:
         EBlockType blockType,
         int blockIndex,
         std::optional<int> groupIndex,
+        const TMemoryUsageTrackerGuard& memoryGuardHolder,
         NConcurrency::TAsyncSemaphoreGuard&& guard);
 
     void ProcessCompressedBlock(i64 delta);

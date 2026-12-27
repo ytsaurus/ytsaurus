@@ -49,6 +49,22 @@ TEST(TFlowExecuteTest, DynamicSpecPatchRequiresCasAndNonemptyComment)
     EXPECT_THROW(ConvertTo<TResetPipelineDynamicSpecArg>(TYsonStringBuf("{}")), TErrorException);
 }
 
+TEST(TFlowExecuteTest, SetPipelineSpecsAllowFlags)
+{
+    auto deprecated = ConvertTo<TSetPipelineSpecsArg>(TYsonStringBuf("{allow_spec_update_on_pause=%true;validate_strict=%true;}"));
+    EXPECT_TRUE(deprecated.AllowSpecUpdateWithoutStop);
+    EXPECT_TRUE(deprecated.ValidateStrict);
+
+    auto force = ConvertTo<TSetPipelineSpecsArg>(TYsonStringBuf("{force=%true;validate_strict=%true;}"));
+    EXPECT_TRUE(force.AllowSpecUpdateWithoutStop);
+    EXPECT_FALSE(force.ValidateStrict);
+
+    // An older controller rejects the new option, so a request that does not set it must not send it.
+    TSetPipelineSpecsArg runnerArgument;
+    runnerArgument.Force = true;
+    EXPECT_FALSE(ConvertToNode(runnerArgument)->AsMap()->FindChild("allow_spec_update_without_stop"));
+}
+
 TEST(TFlowExecuteTest, CompressedFlowViewRoundTrip)
 {
     auto keeper = New<TFlowViewKeeper>();

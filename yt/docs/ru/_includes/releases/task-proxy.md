@@ -8,6 +8,119 @@
 
 **Релизы:**
 
+{% cut "**0.7.1**" %}
+
+**Дата релиза:** 2026-12-04
+
+
+**Страница релиза:** [0.7.1](https://github.com/ytsaurus/ytsaurus-task-proxy/releases/tag/release/0.7.1)
+
+
+**Helm-чарт:** [0.7.1](https://github.com/orgs/ytsaurus/packages/container/task-proxy-chart/1699057489?tag=0.7.1)
+
+
+#### YTsaurus Task-прокси 0.7.1
+
+В этом релизе обновлены инструменты Go и зависимости сервера для устранения уязвимостей.
+
+- Сервер собирается с помощью Go `1.27.4`. В модуле Go минимальной версией Go теперь указана `1.26.0`.
+- gRPC обновлён до версии `1.83.2`. Также обновлены зависимости `golang.org/x`, зависимости управляющего компонента Envoy на Go и Protobuf.
+
+[Обновление зависимостей и инструментов (#21)](https://github.com/ytsaurus/ytsaurus-task-proxy/pull/21) · [Полный список изменений](https://github.com/ytsaurus/ytsaurus-task-proxy/compare/release/0.7.0...release/0.7.1)
+
+
+{% endcut %}
+
+
+{% cut "**0.7.0**" %}
+
+**Дата релиза:** 2026-12-04
+
+
+**Страница релиза:** [0.7.0](https://github.com/ytsaurus/ytsaurus-task-proxy/releases/tag/release/0.7.0)
+
+
+**Helm-чарт:** [0.7.0](https://github.com/orgs/ytsaurus/packages/container/task-proxy-chart/1697605742?tag=0.7.0)
+
+
+#### YTsaurus Task-прокси 0.7.0
+
+#### Что изменилось
+
+- Задайте предельное время всей проверки авторизации Envoy с помощью `timeouts.authCheckTimeout` (по умолчанию `800ms`). Для каждого лёгкого вызова SDK YTsaurus, включая повторные попытки, задайте таймаут с помощью `timeouts.ytLightRequestTimeout` (по умолчанию `10s`). Значения по умолчанию применяются и при обновлении с помощью `helm upgrade --reuse-values`.
+- Метрики запросов на авторизацию по пользователям по умолчанию отключены. Чтобы включить их, используйте `monitoring.userRequestMetricsEnabled`. Счётчик `yt_task_proxy_user_requests_total` учитывает запросы с подтверждённым логином YTsaurus и группирует их по статусу кеша и результату авторизации, включая отказы. По умолчанию неактивные временные ряды удаляются через 24 часа. Чтобы ограничить число отслеживаемых логинов на реплику, задайте `monitoring.userRequestMaxUsers`. Пока лимит исчерпан, запросы с других логинов учитываются в счётчике `yt_task_proxy_user_requests_overflow_total`.
+
+#### Рекомендации по обновлению
+
+- Если задан параметр `monitoring.enabled`, ServiceMonitor или VMServiceScrape из чарта теперь собирает метрики с внутреннего сервиса `<release>-metrics` типа ClusterIP. Для выбора имени Helm-релиза используйте метку Prometheus `job`. Обновите собственные цели сбора метрик и запросы, которые используют прежнюю метку `service`.
+- Перед включением метрик по пользователям разрешите прямой доступ к порту `9102` пода только доверенным сборщикам метрик и ограничьте доступ к системе мониторинга. На этом порту сервис выдаёт логины YTsaurus и принимает запросы без аутентификации.
+
+[Полный список изменений](https://github.com/ytsaurus/ytsaurus-task-proxy/compare/release/0.6.0...release/0.7.0)
+
+[Таймауты авторизации (#17)](https://github.com/ytsaurus/ytsaurus-task-proxy/pull/17) · [Метрики по пользователям (#20)](https://github.com/ytsaurus/ytsaurus-task-proxy/pull/20)
+
+
+{% endcut %}
+
+
+{% cut "**0.6.0**" %}
+
+**Дата релиза:** 2026-10-13
+
+
+**Страница релиза:** [0.6.0](https://github.com/ytsaurus/ytsaurus-task-proxy/releases/tag/release/0.6.0)
+
+
+**Helm-чарт:** [0.6.0](https://github.com/orgs/ytsaurus/packages/container/task-proxy-chart/1421845780?tag=0.6.0)
+
+
+#### YTsaurus Task-прокси 0.6.0
+
+В этом релизе повышена устойчивость обнаружения сервисов при временных сбоях API YTsaurus.
+
+#### Что изменилось
+
+- При временном сбое запросов к YTsaurus сохраняются последние успешно обнаруженные маршруты операции.
+- Частичные результаты обнаружения не передаются в Envoy, данные авторизации или таблицу YTsaurus `services`.
+- Если обнаружение для одной операции завершается сбоем, обновление исправных операций продолжается.
+- Кешированные маршруты корректно удаляются, если операция исчезает, отключается, становится недействительной или не имеет активных сервисов.
+- Улучшена пагинация выполняющихся операций: используется маркер YTsaurus `Incomplete`, а также проверяется продвижение курсора.
+- Отменённый проход обнаружения не заменяет последнее полное состояние.
+
+#### Примечания по обновлению
+
+Релиз обратно совместим и не требует изменений конфигурации или миграций.
+
+**Полный список изменений:** [`release/0.5.0...release/0.6.0`](https://github.com/ytsaurus/ytsaurus-task-proxy/compare/release%2F0.5.0...release%2F0.6.0)
+
+**Связанное изменение:** [#15](https://github.com/ytsaurus/ytsaurus-task-proxy/pull/15)
+
+{% endcut %}
+
+
+{% cut "**0.5.0**" %}
+
+**Дата релиза:** 2026-09-23
+
+
+**Страница релиза:** [0.5.0](https://github.com/ytsaurus/ytsaurus-task-proxy/releases/tag/release/0.5.0)
+
+
+**Helm-чарт:** [0.5.0](https://github.com/orgs/ytsaurus/packages/container/task-proxy-chart/1286202965?tag=0.5.0)
+
+
+#### Что изменилось
+* Добавлен явный протокол WebSocket для сервисов задач участником @wo1f в https://github.com/ytsaurus/ytsaurus-task-proxy/pull/14
+
+#### Новые участники
+* Первый вклад @wo1f внесён в https://github.com/ytsaurus/ytsaurus-task-proxy/pull/14
+
+**Полный список изменений**: https://github.com/ytsaurus/ytsaurus-task-proxy/compare/release/0.4.1...release/0.5.0
+
+{% endcut %}
+
+
+
 {% cut "**0.4.1**" %}
 
 **Дата релиза:** 2026-08-10

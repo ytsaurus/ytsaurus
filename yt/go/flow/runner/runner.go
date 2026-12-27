@@ -2,9 +2,11 @@
 package runner
 
 import (
+	"fmt"
 	"log"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"syscall"
 
@@ -45,10 +47,11 @@ var (
 type Args struct {
 	ConfigPath string
 	// FlowBin is empty when --flow-bin is not given; Launch then resolves it by ResolveFlowBin.
-	FlowBin string
+	FlowBin    string
+	DumpConfig bool
 }
 
-// ParseArgs reads launcher flags from argv.
+// ParseArgs reads launcher flags from argv. With --dump-config, flow_server prints the prepared static spec and exits.
 func ParseArgs(argv []string) (Args, error) {
 	var args Args
 
@@ -62,6 +65,12 @@ func ParseArgs(argv []string) (Args, error) {
 
 		var target *string
 		switch name {
+		case "--dump-config":
+			if hasValue {
+				return Args{}, xerrors.Errorf("flow/runner: %s does not take a value", name)
+			}
+			args.DumpConfig = true
+			continue
 		case "--config", "-config":
 			target = &args.ConfigPath
 		case "--flow-bin", "-flow-bin":
@@ -88,7 +97,7 @@ func ParseArgs(argv []string) (Args, error) {
 
 // ResolveFlowBin returns the absolute path of flow_server: flowBin if not empty, else
 // $YT_FLOW_BIN.
-func ResolveFlowBin(flowBin string) (string, error) {
+func ResolveFlowBin(flowBin string) (absPath string, err error) {
 	if flowBin == "" {
 		flowBin = os.Getenv(FlowBinEnvVar)
 	}
@@ -96,11 +105,11 @@ func ResolveFlowBin(flowBin string) (string, error) {
 		return "", xerrors.Errorf("flow/runner: %w", ErrMissingFlowBin)
 	}
 
-	abs, err := filepath.Abs(flowBin)
+	absPath, err = filepath.Abs(flowBin)
 	if err != nil {
 		return "", xerrors.Errorf("flow/runner: resolve %q: %w", flowBin, err)
 	}
-	return abs, nil
+	return absPath, nil
 }
 
 // Launch enriches the config and replaces the process with flow_server.
@@ -131,7 +140,11 @@ func Launch(args Args, streamSchemas map[string]schema.Schema) error {
 		return err
 	}
 
-	if err := syscall.Exec(flowBin, []string{flowBin, "--config", extendedPath}, os.Environ()); err != nil {
+	argv := []string{flowBin, "--config", extendedPath}
+	if args.DumpConfig {
+		argv = append(argv, "--dump-config")
+	}
+	if err := syscall.Exec(flowBin, argv, os.Environ()); err != nil {
 		return xerrors.Errorf("flow/runner: exec %s: %w", flowBin, err)
 	}
 	return nil
@@ -140,7 +153,11 @@ func Launch(args Args, streamSchemas map[string]schema.Schema) error {
 // Enrich configures vanilla workers to run companionPath. A companion resource that declares its
 // entrypoint keeps it, and when every one does, companionPath is not shipped: the job environment,
 // e.g. the docker image, provides the companion.
-func Enrich(pipelineConfig []byte, companionPath string, streamSchemas map[string]schema.Schema) ([]byte, error) {
+func Enrich(
+	pipelineConfig []byte,
+	companionPath string,
+	streamSchemas map[string]schema.Schema,
+) (extendedConfig []byte, err error) {
 	var config any
 	if err := yson.Unmarshal(pipelineConfig, &config); err != nil {
 		return nil, xerrors.Errorf("flow/runner: parse pipeline config: %w", err)
@@ -156,39 +173,33 @@ func Enrich(pipelineConfig []byte, companionPath string, streamSchemas map[strin
 		return nil, err
 	}
 	if vanilla, ok := asMap(root["vanilla"]); ok && enabled(vanilla) {
+		worker := ensureMap(vanilla, "worker")
 		// One shipment serves every resource without an entrypoint; a resource that declares one
 		// keeps it, so a mixed spec still ships.
 		if patchCompanionResources(spec) {
-			addLocalFile(vanilla, CompanionFileName, companionPath)
+			localFiles := ensureMap(worker, "local_files")
+			localFiles[CompanionFileName] = companionPath
 		} else {
 			log.Print("flow/runner: every companion resource declares its entrypoint: shipping no companion binary, the job environment provides it")
 		}
-		// The worker talks to the companion over a port either way.
-		ensureCompanionPortCount(vanilla)
+		// Keep the companion port available for TCP with either entrypoint.
+		ensureCompanionPortCount(worker)
 	}
 
-	extended, err := yson.MarshalFormat(config, yson.FormatPretty)
+	extendedConfig, err = yson.MarshalFormat(config, yson.FormatPretty)
 	if err != nil {
 		return nil, xerrors.Errorf("flow/runner: serialize pipeline config: %w", err)
 	}
-	return extended, nil
+	return extendedConfig, nil
 }
 
 func patchStreamSchemas(spec map[string]any, schemas map[string]schema.Schema) error {
 	if spec == nil || len(schemas) == 0 {
 		return nil
 	}
-	streams, ok := asMap(spec["streams"])
-	if !ok {
-		streams = map[string]any{}
-		spec["streams"] = streams
-	}
+	streams := ensureMap(spec, "streams")
 	for id, table := range schemas {
-		definition, ok := asMap(streams[id])
-		if !ok {
-			definition = map[string]any{}
-			streams[id] = definition
-		}
+		definition := ensureMap(streams, id)
 		if configured, ok := definition["schema"]; ok {
 			raw, err := yson.Marshal(configured)
 			if err != nil {
@@ -199,13 +210,64 @@ func patchStreamSchemas(spec map[string]any, schemas map[string]schema.Schema) e
 				return xerrors.Errorf("flow/runner: stream %q schema: %w", id, err)
 			}
 			if !existing.Equal(table) {
-				return xerrors.Errorf("flow/runner: stream %q: %w", id, ErrStreamSchemaConflict)
+				return xerrors.Errorf("flow/runner: stream %q: %w: %s",
+					id, ErrStreamSchemaConflict, describeStreamSchemaConflict(existing, table))
 			}
 			continue
 		}
 		definition["schema"] = table
 	}
 	return nil
+}
+
+// describeStreamSchemaConflict pinpoints the first difference between the schema
+// written in the pipeline config and the one registered by the Go program.
+func describeStreamSchemaConflict(configured, registered schema.Schema) string {
+	configuredTypes := columnTypesByName(configured)
+	registeredTypes := columnTypesByName(registered)
+
+	for _, column := range registered.Columns {
+		configuredType, ok := configuredTypes[column.Name]
+		if !ok {
+			return fmt.Sprintf("column %q is registered by the Go program but missing from the pipeline config", column.Name)
+		}
+		registeredType := registeredTypes[column.Name]
+		if !reflect.DeepEqual(configuredType, registeredType) {
+			return fmt.Sprintf("column %q is %s in the pipeline config but %s in the schema registered by the Go program",
+				column.Name, formatColumnType(configuredType), formatColumnType(registeredType))
+		}
+	}
+	for _, column := range configured.Columns {
+		if _, ok := registeredTypes[column.Name]; !ok {
+			return fmt.Sprintf("column %q is declared in the pipeline config but not registered by the Go program", column.Name)
+		}
+	}
+	return "schemas differ in column order or attributes"
+}
+
+func columnTypesByName(s schema.Schema) map[string]schema.ComplexType {
+	types := make(map[string]schema.ComplexType, len(s.Columns))
+	for _, column := range s.Columns {
+		if _, ok := types[column.Name]; !ok {
+			types[column.Name] = column.NormalizeType().ComplexType
+		}
+	}
+	return types
+}
+
+func formatColumnType(t schema.ComplexType) string {
+	switch t := t.(type) {
+	case schema.Optional:
+		return "optional<" + formatColumnType(t.Item) + ">"
+	case schema.Type:
+		return t.String()
+	default:
+		raw, err := yson.Marshal(t)
+		if err != nil {
+			return fmt.Sprintf("%v", t)
+		}
+		return string(raw)
+	}
 }
 
 // patchCompanionResources points every companion resource without a declared entrypoint at the
@@ -226,11 +288,7 @@ func patchCompanionResources(spec map[string]any) bool {
 			continue
 		}
 
-		parameters, ok := asMap(resource["parameters"])
-		if !ok {
-			parameters = map[string]any{}
-			resource["parameters"] = parameters
-		}
+		parameters := ensureMap(resource, "parameters")
 		parameters["run_process"] = true
 		if executable := declaredExecutable(parameters); executable != "" {
 			log.Printf("flow/runner: companion resource %s: entrypoint %s from the job environment, as declared", id, executable)
@@ -258,28 +316,7 @@ func declaredExecutable(parameters map[string]any) string {
 	return executable
 }
 
-func addLocalFile(vanilla map[string]any, name, path string) {
-	worker, ok := asMap(vanilla["worker"])
-	if !ok {
-		worker = map[string]any{}
-		vanilla["worker"] = worker
-	}
-
-	localFiles, ok := asMap(worker["local_files"])
-	if !ok {
-		localFiles = map[string]any{}
-		worker["local_files"] = localFiles
-	}
-	localFiles[name] = path
-}
-
-func ensureCompanionPortCount(vanilla map[string]any) {
-	worker, ok := asMap(vanilla["worker"])
-	if !ok {
-		worker = map[string]any{}
-		vanilla["worker"] = worker
-	}
-
+func ensureCompanionPortCount(worker map[string]any) {
 	switch portCount := yson.ValueOf(worker["port_count"]).(type) {
 	case int64:
 		if portCount >= companionWorkerPortCount {
@@ -306,14 +343,23 @@ func asMap(node any) (map[string]any, bool) {
 	return m, ok
 }
 
+func ensureMap(parent map[string]any, key string) map[string]any {
+	child, ok := asMap(parent[key])
+	if !ok {
+		child = map[string]any{}
+		parent[key] = child
+	}
+	return child
+}
+
 // The config must outlive exec, so it stays in an owner-only temporary directory.
-func writeExtendedConfig(extended []byte) (string, error) {
+func writeExtendedConfig(extended []byte) (path string, err error) {
 	dir, err := os.MkdirTemp("", "flow_runner_")
 	if err != nil {
 		return "", xerrors.Errorf("flow/runner: create temporary directory: %w", err)
 	}
 
-	path := filepath.Join(dir, "extended-pipeline.yson")
+	path = filepath.Join(dir, "extended-pipeline.yson")
 	if err := os.WriteFile(path, extended, 0o600); err != nil {
 		return "", xerrors.Errorf("flow/runner: write extended pipeline config: %w", err)
 	}

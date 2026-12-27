@@ -26,11 +26,15 @@
 
 #include <yt/yt/core/misc/random.h>
 
+#include <yt/yt/core/rpc/channel_detail.h>
 #include <yt/yt/core/rpc/service_detail.h>
 
 #include <yt/yt/client/api/config.h>
 
+#include <library/cpp/yt/system/proc.h>
+
 #include <atomic>
+#include <cerrno>
 #include <limits>
 
 namespace NYT::NChunkClient {
@@ -79,6 +83,59 @@ std::vector<TBlock> CreateBlocks(int count, TRandomGenerator* generator)
 
     return blocks;
 }
+
+TError MakeTransportTimeoutError()
+{
+    return TError(NRpc::EErrorCode::TransportError, "Socket read error")
+        .With(TError::FromSystem(ETIMEDOUT));
+}
+
+class TTransportTimeoutChannel
+    : public TChannelWrapper
+{
+public:
+    TTransportTimeoutChannel(IChannelPtr underlyingChannel, std::string method)
+        : TChannelWrapper(std::move(underlyingChannel))
+        , Method_(std::move(method))
+    { }
+
+    IClientRequestControlPtr Send(
+        IClientRequestPtr request,
+        IClientResponseHandlerPtr responseHandler,
+        const TSendOptions& options) override
+    {
+        if (request->GetMethod() == Method_ && !Failed_.exchange(true)) {
+            responseHandler->HandleError(MakeTransportTimeoutError());
+            return nullptr;
+        }
+
+        return TChannelWrapper::Send(std::move(request), std::move(responseHandler), options);
+    }
+
+private:
+    const std::string Method_;
+
+    std::atomic<bool> Failed_ = false;
+};
+
+class TTransportTimeoutChannelFactory
+    : public IChannelFactory
+{
+public:
+    TTransportTimeoutChannelFactory(IChannelFactoryPtr underlyingFactory, std::string method)
+        : UnderlyingFactory_(std::move(underlyingFactory))
+        , Method_(std::move(method))
+    { }
+
+    IChannelPtr CreateChannel(const std::string& address) override
+    {
+        return New<TTransportTimeoutChannel>(UnderlyingFactory_->CreateChannel(address), Method_);
+    }
+
+private:
+    const IChannelFactoryPtr UnderlyingFactory_;
+    const std::string Method_;
+};
 
 std::vector<TChecksum> ChecksumsFromHashMap(const THashMap<int, TBlock>& blocks)
 {
@@ -191,6 +248,7 @@ public:
         YT_VERIFY(SessionId_.has_value());
         YT_VERIFY(*SessionId_ == FromProto<TSessionId>(request->session_id()));
         FinishHasIoConsumed_.store(request->has_io_consumed());
+        FinishIoConsumerId_.Store(request->has_io_consumer_id() ? FromProto<TGuid>(request->io_consumer_id()) : TGuid());
         if (request->has_io_fair_share_weight()) {
             LastFinishIoFairShareWeight_.store(request->io_fair_share_weight());
         } else {
@@ -256,6 +314,7 @@ public:
         bool flushBlocks = request->flush_blocks();
         i64 cumulativeBlockSize = request->cumulative_block_size();
 
+        PutIoConsumerId_.Store(request->has_io_consumer_id() ? FromProto<TGuid>(request->io_consumer_id()) : TGuid());
         if (request->has_io_fair_share_weight()) {
             LastIoFairShareWeight_.store(request->io_fair_share_weight());
         } else {
@@ -346,6 +405,9 @@ public:
         req->set_cumulative_block_size(cumulativeBlockSize);
         if (request->has_io_fair_share_weight()) {
             req->set_io_fair_share_weight(request->io_fair_share_weight());
+        }
+        if (request->has_io_consumer_id()) {
+            *req->mutable_io_consumer_id() = request->io_consumer_id();
         }
 
         std::vector<TBlock> blocks;
@@ -500,6 +562,16 @@ public:
         return FinishHasIoConsumed_.load();
     }
 
+    TGuid GetFinishIoConsumerId() const
+    {
+        return FinishIoConsumerId_.Load();
+    }
+
+    TGuid GetPutIoConsumerId() const
+    {
+        return PutIoConsumerId_.Load();
+    }
+
     double GetLastFinishIoFairShareWeight() const
     {
         return LastFinishIoFairShareWeight_.load();
@@ -542,6 +614,8 @@ private:
     std::atomic<i64> ReportedWriterBytes_ = 0;
     std::atomic<double> LastIoFairShareWeight_ = -1;
     std::atomic<bool> FinishHasIoConsumed_ = false;
+    TAtomicObject<TGuid> FinishIoConsumerId_;
+    TAtomicObject<TGuid> PutIoConsumerId_;
     std::atomic<double> LastFinishIoFairShareWeight_ = -1;
     std::atomic<bool> ProbeHasIOConsumed_ = false;
     std::atomic<double> LastProbeIOFairShareWeight_ = -1.0;
@@ -590,6 +664,8 @@ struct TWriterTestCase
     bool IOFairShareEnabled = true;
     std::optional<i64> GroupSize;
     i64 FirstFlushTotal = 0;
+    bool RetryOnTransportTimeout = false;
+    std::optional<std::string> TransportTimeoutMethod;
 };
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -669,8 +745,15 @@ public:
             service->SetChannelFactory(channelFactory.Get());
         }
 
+        IChannelFactoryPtr clientChannelFactory = std::move(channelFactory);
+        if (testCase.TransportTimeoutMethod) {
+            clientChannelFactory = New<TTransportTimeoutChannelFactory>(
+                std::move(clientChannelFactory),
+                *testCase.TransportTimeoutMethod);
+        }
+
         Connection = CreateConnection(
-            std::move(channelFactory),
+            std::move(clientChannelFactory),
             {"default"},
             NodeDirectory,
             /*nodeStatusDirectory*/ nullptr,
@@ -701,6 +784,7 @@ public:
         config->GroupSize = testCase.GroupSize.value_or(config->GroupSize);
         config->NodeChannel = New<TRetryingChannelConfig>();
         config->NodeChannel->RetryAttempts = 5;
+        config->RetryOnTransportTimeout = testCase.RetryOnTransportTimeout;
 
         TChunkReplicaWithMediumList replicasPerMedium;
         for (int node = 0; node < nodeCount; ++node) {
@@ -1015,7 +1099,8 @@ TEST_P(TJobIoMeterWriterTest, AccountsWrittenBytes)
         service->SetIOFairShareEnabled(GetParam().IOFairShareEnabled);
     }
 
-    auto jobIoMeter = New<TJobIoMeter>(TDuration::Hours(1), /*enabled*/ true);
+    auto consumerId = TGuid::Create();
+    auto jobIoMeter = New<TJobIoMeter>(TDuration::Hours(1), /*enabled*/ true, consumerId);
 
     IChunkWriter::TWriteBlocksOptions writeOptions;
     writeOptions.ClientOptions.JobIoMeter = jobIoMeter;
@@ -1054,6 +1139,8 @@ TEST_P(TJobIoMeterWriterTest, AccountsWrittenBytes)
 
     for (const auto& service : Services) {
         EXPECT_TRUE(service->GetFinishHasIoConsumed());
+        EXPECT_EQ(service->GetFinishIoConsumerId(), consumerId);
+        EXPECT_EQ(service->GetPutIoConsumerId(), consumerId);
         if (GetParam().UseProbePutBlocks) {
             EXPECT_TRUE(service->GetProbeHasIOConsumed());
         }
@@ -1133,6 +1220,7 @@ TEST_P(TJobIoMeterFlushOrderTest, AccountsDelayedFirstFlushOnce)
 
     WaitFor(Writer->Open().WithTimeout(timeout))
         .ThrowOnError();
+
     // Hold the first flush until the client has accounted the second and sent another PutBlocks.
     writeBlock(0);
     writeBlock(1);
@@ -1173,6 +1261,89 @@ INSTANTIATE_TEST_SUITE_P(
             .BlockCount = 5,
             .GroupSize = 1,
             .FirstFlushTotal = 50,
+        }));
+
+////////////////////////////////////////////////////////////////////////////////
+
+class TTransportTimeoutWriterTest
+    : public TReplicationWriterTest
+{
+protected:
+    TError WriteChunk()
+    {
+        IChunkWriter::TWriteBlocksOptions writeOptions;
+        TWorkloadDescriptor workloadDescriptor;
+        auto timeout = TDuration::Seconds(120);
+
+        if (auto error = WaitFor(Writer->Open().WithTimeout(timeout)); !error.IsOK()) {
+            return error;
+        }
+
+        EXPECT_TRUE(Writer->WriteBlocks(writeOptions, workloadDescriptor, GeneratedBlocks));
+        if (auto error = WaitFor(Writer->GetReadyEvent().WithTimeout(timeout)); !error.IsOK()) {
+            return error;
+        }
+
+        auto deferredMeta = New<TDeferredChunkMeta>();
+        deferredMeta->set_type(0);
+        deferredMeta->set_format(0);
+        deferredMeta->mutable_extensions();
+        return WaitFor(Writer->Close(writeOptions, workloadDescriptor, deferredMeta).WithTimeout(timeout));
+    }
+};
+
+class TPutBlocksTransportTimeoutWriterTest
+    : public TTransportTimeoutWriterTest
+{ };
+
+TEST_P(TPutBlocksTransportTimeoutWriterTest, RetriesOnlyIfEnabled)
+{
+    auto error = WriteChunk();
+    if (GetParam().RetryOnTransportTimeout) {
+        EXPECT_TRUE(error.IsOK()) << ToString(error);
+    } else {
+        EXPECT_TRUE(error.FindMatching(ELinuxErrorCode::TIMEDOUT)) << ToString(error);
+    }
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    TPutBlocksTransportTimeoutWriterTest,
+    TPutBlocksTransportTimeoutWriterTest,
+    ::testing::Values(
+        TWriterTestCase{
+            .ReplicationFactor = 1,
+            .NodeCount = 1,
+            .BlockCount = 4,
+            .RetryOnTransportTimeout = true,
+            .TransportTimeoutMethod = "PutBlocks",
+        },
+        TWriterTestCase{
+            .ReplicationFactor = 1,
+            .NodeCount = 1,
+            .BlockCount = 4,
+            .TransportTimeoutMethod = "PutBlocks",
+        }));
+
+class TFinishChunkTransportTimeoutWriterTest
+    : public TTransportTimeoutWriterTest
+{ };
+
+TEST_P(TFinishChunkTransportTimeoutWriterTest, IsNotRetried)
+{
+    auto error = WriteChunk();
+    EXPECT_TRUE(error.FindMatching(ELinuxErrorCode::TIMEDOUT)) << ToString(error);
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    TFinishChunkTransportTimeoutWriterTest,
+    TFinishChunkTransportTimeoutWriterTest,
+    ::testing::Values(
+        TWriterTestCase{
+            .ReplicationFactor = 1,
+            .NodeCount = 1,
+            .BlockCount = 4,
+            .RetryOnTransportTimeout = true,
+            .TransportTimeoutMethod = "FinishChunk",
         }));
 
 ////////////////////////////////////////////////////////////////////////////////

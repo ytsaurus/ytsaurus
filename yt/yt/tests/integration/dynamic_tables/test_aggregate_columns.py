@@ -1,9 +1,10 @@
 from .test_sorted_dynamic_tables import TestSortedDynamicTablesBase
+from yt_dynamic_tables_base import map_in_parallel
 
 from yt_commands import (
     authors,
     create, create_dynamic_table, alter_table, read_table,
-    start_transaction, commit_transaction,
+    start_transaction, commit_transaction, abort_transaction, lock,
     lookup_rows, select_rows, insert_rows, delete_rows,
     sync_create_cells, sync_mount_table, sync_flush_table, sync_compact_table, sync_unmount_table, raises_yt_error)
 
@@ -46,18 +47,27 @@ class TestAggregateColumns(TestSortedDynamicTablesBase):
         sync_mount_table("//tmp/t")
 
         def verify_row(key, expected):
-            actual = lookup_rows("//tmp/t", [{"key": key}])
-            assert_items_equal(actual, expected)
-            actual = select_rows("key, time, value from [//tmp/t]")
-            assert_items_equal(actual, expected)
+            rowsets = map_in_parallel(lambda read: read(), [
+                lambda: lookup_rows("//tmp/t", [{"key": key}]),
+                lambda: select_rows("key, time, value from [//tmp/t]"),
+            ])
+            for rows in rowsets:
+                assert_items_equal(rows, expected)
 
         def test_row(row, expected, **kwargs):
             insert_rows("//tmp/t", [row], **kwargs)
             verify_row(row["key"], [expected])
 
         def verify_after_flush(row):
+            # Keep flushed chunks alive across concurrent background compaction.
+            tx = start_transaction()
+            try:
+                lock("//tmp/t", mode="snapshot", tx=tx)
+                assert_items_equal(read_table("//tmp/t", tx=tx), [row])
+            finally:
+                abort_transaction(tx)
+
             verify_row(row["key"], [row])
-            assert_items_equal(read_table("//tmp/t"), [row])
 
         test_row(
             {"key": 1, "time": 1, "value": 10},
@@ -76,8 +86,8 @@ class TestAggregateColumns(TestSortedDynamicTablesBase):
         )
 
         sync_flush_table("//tmp/t")
-
         verify_after_flush({"key": 1, "time": 3, "value": 30})
+
         test_row(
             {"key": 1, "time": 4, "value": 10},
             {"key": 1, "time": 4, "value": 40},
@@ -95,8 +105,8 @@ class TestAggregateColumns(TestSortedDynamicTablesBase):
         )
 
         sync_flush_table("//tmp/t")
-
         verify_after_flush({"key": 1, "time": 6, "value": 60})
+
         test_row(
             {"key": 1, "time": 7, "value": 10},
             {"key": 1, "time": 7, "value": 70},
@@ -132,8 +142,8 @@ class TestAggregateColumns(TestSortedDynamicTablesBase):
         )
 
         sync_flush_table("//tmp/t")
-
         verify_after_flush({"key": 1, "time": 12, "value": 30})
+
         test_row(
             {"key": 1, "time": 13, "value": 10},
             {"key": 1, "time": 13, "value": 40},
@@ -151,8 +161,8 @@ class TestAggregateColumns(TestSortedDynamicTablesBase):
         )
 
         sync_flush_table("//tmp/t")
-
         verify_after_flush({"key": 1, "time": 15, "value": 60})
+
         delete_rows("//tmp/t", [{"key": 1}])
         verify_row(1, [])
         test_row(
@@ -173,8 +183,8 @@ class TestAggregateColumns(TestSortedDynamicTablesBase):
 
         sync_flush_table("//tmp/t")
         sync_compact_table("//tmp/t")
-
         verify_after_flush({"key": 1, "time": 18, "value": 30})
+
         test_row({"key": 1, "time": 19, "value": 10}, {"key": 1, "time": 19, "value": 10})
         test_row(
             {"key": 1, "time": 20, "value": 10},
@@ -185,7 +195,6 @@ class TestAggregateColumns(TestSortedDynamicTablesBase):
 
         sync_flush_table("//tmp/t")
         sync_compact_table("//tmp/t")
-
         verify_after_flush({"key": 1, "time": 21, "value": 10})
 
     @authors("savrus")
@@ -359,7 +368,6 @@ class TestAggregateColumns(TestSortedDynamicTablesBase):
     @authors("savrus")
     @pytest.mark.parametrize("aggregate", ["avg", "cardinality"])
     def test_invalid_aggregate(self, aggregate):
-        sync_create_cells(1)
         with raises_yt_error("New table schema is not valid"):
             self._create_table_with_aggregate_column("//tmp/t", aggregate=aggregate)
 
@@ -676,5 +684,6 @@ class TestAggregateColumnsMulticell(TestAggregateColumns):
 
 class TestAggregateColumnsRpcProxy(TestAggregateColumns):
     ENABLE_MULTIDAEMON = True
+    NUM_TEST_PARTITIONS = 2
     DRIVER_BACKEND = "rpc"
     ENABLE_RPC_PROXY = True

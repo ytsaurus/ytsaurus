@@ -104,7 +104,6 @@ TEST(TErasureChunkFragmentReadControllerTest, StressTest)
         }
 
         TReplicasWithRevision replicas;
-        replicas.Revision = NHydra::NullRevision;
         for (int index = 0; index < codecParams.TotalPartCount; ++index) {
             replicas.Replicas.push_back(TChunkReplicaInfo{
                 .ReplicaIndex = index,

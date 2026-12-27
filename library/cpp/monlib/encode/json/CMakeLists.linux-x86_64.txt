@@ -30,6 +30,7 @@ target_link_libraries(monlib-encode-json PUBLIC
 
 target_sources(monlib-encode-json PRIVATE
   ${PROJECT_SOURCE_DIR}/library/cpp/monlib/encode/json/json_decoder.cpp
+  ${PROJECT_SOURCE_DIR}/library/cpp/monlib/encode/json/json_decoder_helpers.cpp
   ${PROJECT_SOURCE_DIR}/library/cpp/monlib/encode/json/json_encoder.cpp
 )
 

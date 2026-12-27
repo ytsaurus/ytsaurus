@@ -172,6 +172,13 @@ struct TQueueExporterDynamicConfig
     //! Maximum number of hunk chunks in a batch to fetch their attributes from master.
     int MaxHunkChunkCountPerFetch;
 
+    //! COMPAT(apachee): Clusters whose queues are exported by the cypress proxy of the queue's cluster
+    //! via its internal API service rather than within the queue agent itself.
+    THashSet<std::string> ExportViaCypressProxyClusters;
+
+    //! Timeout of export requests to the cypress proxy.
+    TDuration CypressProxyExportTimeout;
+
     NConcurrency::TPeriodicExecutorOptions GetPeriodicExecutorOptions() const;
 
     bool operator==(const TQueueExporterDynamicConfig&) const = default;
@@ -357,6 +364,8 @@ struct TQueueAgentComponentDynamicConfig
     TMultiConsumerNamesGarbageCollectorDynamicConfigPtr MultiConsumerNamesGarbageCollector;
 
     NQueueClient::TQueueAgentDynamicStateDynamicConfigPtr DynamicState;
+
+    NProfiling::TSolomonExporterDynamicConfigPtr SolomonExporter;
 
     REGISTER_YSON_STRUCT(TQueueAgentComponentDynamicConfig);
 

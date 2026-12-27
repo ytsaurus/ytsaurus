@@ -13,6 +13,8 @@
 namespace NYT::NFlow {
 namespace {
 
+using NYT::ToProto;
+
 ////////////////////////////////////////////////////////////////////////////////
 
 DEFINE_ENUM(ERejection,
@@ -382,7 +384,151 @@ TEST_F(TThroughputAutoscalerTest, CatchUpIncludesTimerAndVisitWork)
     EXPECT_GT(Decision(id)->TargetPartitionCount, 2);
 }
 
-TEST_F(TThroughputAutoscalerTest, MissingLineageHoldsOnlyDependentDemand)
+TEST_F(TThroughputAutoscalerTest, IdleSourceWithoutLineageAllowsDownstreamScaleUp)
+{
+    const TComputationId source("source");
+    const TComputationId merge("merge");
+    const TComputationId sink("sink");
+    const TStreamId external("external");
+    const TStreamId idle("idle");
+    const TStreamId active("active");
+    const TStreamId output("output");
+    AddSourceComputation(source, external, {idle}, {{idle, {external}}});
+    AddComputation(merge, {idle, active}, {output}, {{output, {idle, active}}});
+    AddComputation(sink, {output});
+
+    auto sample = MakePipeline(StartTime, {
+            {source, MakeComputation(0, {})},
+            {merge, MakeComputation(2, {{idle, MakeStream(0)}, {active, MakeStream(100)}}, {{output, {{active, MakeLineageRatio(50)}}}})},
+            {sink, MakeComputation(2, {{output, MakeStream(50)}})},
+                                          });
+    MeasureThroughWarmup(sample, {{merge, 60}, {sink, 30}});
+    EXPECT_EQ(Autoscaler_.FindTelemetry(source)->Demand, 0);
+    EXPECT_EQ(Autoscaler_.FindTelemetry(source)->SteadyDemand, 0);
+    EXPECT_EQ(Autoscaler_.FindTelemetry(merge)->Demand, 100);
+    EXPECT_EQ(Autoscaler_.FindTelemetry(sink)->Demand, 50);
+    ASSERT_TRUE(Decision(merge));
+    EXPECT_GT(Decision(merge)->TargetPartitionCount, 2);
+    ASSERT_TRUE(Decision(sink));
+    EXPECT_GT(Decision(sink)->TargetPartitionCount, 2);
+
+    sample.Now += sample.Config->WarmupPeriod;
+    auto& observation = GetOrCrash(sample.Computations, source);
+    observation = MakeComputation(1, {});
+    Evaluate(sample);
+    EXPECT_FALSE(Autoscaler_.FindTelemetry(merge)->Demand);
+
+    observation.Streams[external] = MakeStream(0);
+    Evaluate(sample);
+    EXPECT_EQ(Autoscaler_.FindTelemetry(merge)->Demand, 100);
+
+    observation.Streams[external] = MakeStream(0, 100);
+    sample.Now += TDuration::Seconds(1);
+    Evaluate(sample);
+    EXPECT_EQ(Autoscaler_.FindTelemetry(sink)->SteadyDemand, 50);
+    EXPECT_EQ(Autoscaler_.FindTelemetry(sink)->Demand, 50);
+
+    // The source rate may still be decaying when the lineage sample expires.
+    observation.Streams[external] = MakeStream(1e-50);
+    sample.Now += LineageRetentionTime;
+    MeasureThroughWarmup(sample, {{merge, 60}, {sink, 30}});
+    EXPECT_EQ(Autoscaler_.FindTelemetry(merge)->Demand, 100);
+    EXPECT_EQ(Autoscaler_.FindTelemetry(sink)->Demand, 50);
+    ASSERT_TRUE(Decision(merge));
+    EXPECT_GT(Decision(merge)->TargetPartitionCount, 2);
+    ASSERT_TRUE(Decision(sink));
+    EXPECT_GT(Decision(sink)->TargetPartitionCount, 2);
+}
+
+TEST_F(TThroughputAutoscalerTest, VisitReadRateLimitsUpstreamForecastAndWriterAddsItsOwnBacklog)
+{
+    const TComputationId visitor("visitor");
+    const TComputationId writer("writer");
+    const TStreamId visit("visit");
+    const TStreamId output("output");
+    auto spec = New<TComputationSpec>();
+    spec->KeyVisitorStreams[visit] = New<TKeyVisitorStreamSpec>();
+    spec->OutputStreamIds.insert(output);
+    spec->StreamsDependency[output].insert(visit);
+    AddComputation(visitor, spec);
+    AddComputation(writer, {output});
+
+    auto visits = MakeStream(100, 1'440'200);
+    visits.ReadRateLimit = 120;
+    auto sample = MakePipeline(StartTime, {
+            {visitor, MakeComputation(1, {{visit, visits}}, {{output, {{visit, MakeLineageRatio(100)}}}})},
+            {writer, MakeComputation(4, {{output, MakeStream(100, 180'200)}})},
+                                          });
+    Evaluate(sample);
+    EXPECT_EQ(Autoscaler_.FindTelemetry(visitor)->Demand, 120);
+    // Summing fractional per-partition rates can round down at the threshold.
+    MeasureThroughWarmup(sample, {{visitor, 114 - 1e-12}});
+    EXPECT_FALSE(Decision(visitor));
+    EXPECT_LT(*Autoscaler_.FindTelemetry(visitor)->Demand, 120);
+    EXPECT_EQ(Autoscaler_.FindTelemetry(writer)->Demand, 220);
+    EXPECT_EQ(Autoscaler_.FindTelemetry(writer)->SteadyDemand, 100);
+}
+
+TEST_F(TThroughputAutoscalerTest, ReadLimitIsNotAMinimumRate)
+{
+    const TComputationId id("visitor");
+    const TStreamId visit("visit");
+    AddComputation(id, {visit});
+    auto visits = MakeStream(100);
+    visits.ReadRateLimit = 120;
+    auto sample = MakePipeline(StartTime, {{id, MakeComputation(10, {{visit, visits}})}});
+    MeasureThroughWarmup(sample, {{id, 100}});
+    EXPECT_EQ(Autoscaler_.FindTelemetry(id)->Demand, 100);
+    EXPECT_FALSE(Decision(id));
+
+    sample.Now += sample.Config->WarmupPeriod;
+    sample.Computations[id].Streams[visit].Ready = 18'200;
+    MeasureThroughWarmup(sample, {{id, 108}});
+    EXPECT_EQ(Autoscaler_.FindTelemetry(id)->Demand, 110);
+    ASSERT_TRUE(Decision(id));
+    EXPECT_GT(Decision(id)->TargetPartitionCount, 10);
+}
+
+TEST_F(TThroughputAutoscalerTest, AtReadLimitOnlyTheLimitedStreamMayIgnoreLag)
+{
+    const TComputationId id("visitor");
+    const TStreamId input("input");
+    const TStreamId visit("visit");
+    auto spec = New<TComputationSpec>();
+    spec->InputStreamIds.insert(input);
+    spec->KeyVisitorStreams[visit] = New<TKeyVisitorStreamSpec>();
+    AddComputation(id, spec);
+
+    auto observe = [&] (int minute, std::optional<double> processed, double inputReady, double threshold) {
+        auto visits = MakeStream(100, 1'440'200);
+        visits.ReadRateLimit = 120;
+        visits.Processed = processed;
+        auto computation = MakeComputation(10, {{visit, visits}, {input, MakeStream(200, inputReady)}});
+        auto now = StartTime + TDuration::Minutes(minute);
+        computation.Measurement = TThroughputProcessingMeasurement{
+            .Begin = now - TDuration::Minutes(3),
+            .End = now,
+            .Processed = 314,
+            .Capacity = 1'000,
+        };
+        auto sample = MakePipeline(now, {{id, std::move(computation)}});
+        sample.Config->ScaleDownInterval = TDuration::Zero();
+        sample.Config->ReadRateLimitThreshold = threshold;
+        Evaluate(std::move(sample));
+    };
+    observe(0, std::nullopt, 0, 0.95);
+    observe(3, std::nullopt, 0, 0.95);
+    EXPECT_FALSE(Decision(id));
+    observe(6, 108, 0, 0.95);
+    EXPECT_FALSE(Decision(id));
+    observe(9, 108, 900, 0.90);
+    EXPECT_FALSE(Decision(id));
+    observe(12, 108, 0, 0.90);
+    ASSERT_TRUE(Decision(id));
+    EXPECT_EQ(Decision(id)->TargetPartitionCount, 7);
+}
+
+TEST_F(TThroughputAutoscalerTest, MissingLineagePreservesLocalBacklogUntilRatioArrives)
 {
     const TComputationId sourceId("source");
     const TComputationId dependentId("dependent");
@@ -407,7 +553,7 @@ TEST_F(TThroughputAutoscalerTest, MissingLineageHoldsOnlyDependentDemand)
             },
             {
                 dependentId,
-                MakeComputation(10, {{output, MakeStream(10)}}),
+                MakeComputation(10, {{output, MakeStream(10, 90)}}),
             },
             {
                 independentId,
@@ -417,7 +563,8 @@ TEST_F(TThroughputAutoscalerTest, MissingLineageHoldsOnlyDependentDemand)
     Evaluate(sample);
 
     EXPECT_EQ(Autoscaler_.FindTelemetry(sourceId)->Demand, 100);
-    EXPECT_FALSE(Autoscaler_.FindTelemetry(dependentId)->Demand);
+    EXPECT_EQ(Autoscaler_.FindTelemetry(dependentId)->SteadyDemand, 0);
+    EXPECT_EQ(Autoscaler_.FindTelemetry(dependentId)->Demand, 90 / sample.Config->CatchUpPeriod.SecondsFloat());
     EXPECT_EQ(Autoscaler_.FindTelemetry(independentId)->Demand, 100);
     GetOrCrash(sample.Computations, sourceId).LineageRatios[output][external] = MakeLineageRatio(50, 100);
     sample.Now += TDuration::Seconds(1);
@@ -483,18 +630,17 @@ TEST_F(TThroughputAutoscalerTest, ClippedProcessingPeakCannotExpandExplorationCr
         auto& window = windows.emplace_back(jobId);
         for (int sample = 0; sample < 2; ++sample) {
             auto status = New<TJobStatus>();
-            status->JobId = jobId;
-            status->InitedTime = StartTime;
+            ToProto(status->mutable_job_id(), jobId);
+            status->set_inited_time(StartTime.MicroSeconds());
             const int seconds = sample * (index == 1 ? 360 : 180);
-            status->UpdateTime = StartTime + TDuration::Seconds(seconds);
-            auto& observation = status->ProcessingObservation;
-            observation = New<TProcessingObservation>();
-            observation->Sequence = sample + 1;
-            observation->CapturedAt = status->UpdateTime;
-            observation->ProcessedCount = index < 2 ? sample * 7200 : 0;
-            observation->ProcessingTime = TDuration::Seconds(index < 2 ? sample * 180 : 0);
-            observation->InputWaitingTime = TDuration::Seconds(seconds) - observation->ProcessingTime;
-            ASSERT_EQ(window.Add(*status, status->UpdateTime), EProcessingObservationAddResult::Accepted);
+            status->set_update_time((StartTime + TDuration::Seconds(seconds)).MicroSeconds());
+            auto* observation = status->mutable_processing_observation();
+            observation->set_sequence(sample + 1);
+            observation->set_captured_at(status->update_time());
+            observation->set_processed_count(index < 2 ? sample * 7200 : 0);
+            observation->set_processing_time(TDuration::Seconds(index < 2 ? sample * 180 : 0).MicroSeconds());
+            observation->set_input_waiting_time((TDuration::Seconds(seconds) - TDuration::MicroSeconds(observation->processing_time())).MicroSeconds());
+            ASSERT_EQ(window.Add(*status, TInstant::MicroSeconds(status->update_time())), EProcessingObservationAddResult::Accepted);
         }
     }
     std::vector<const TProcessingObservationWindow*> cohort;
@@ -784,10 +930,9 @@ protected:
             auto status = New<TPartitionJobStatus>();
             status->CurrentJobId = partition->CurrentJobId;
             auto job = New<TJobStatus>();
-            job->JobId = *partition->CurrentJobId;
-            job->InitedTime = StartTime;
-            job->FromPartitionTraverseData = New<TFromPartitionTraverseData>();
-            auto node = job->FromPartitionTraverseData->Node;
+            ToProto(job->mutable_job_id(), *partition->CurrentJobId);
+            job->set_inited_time(StartTime.MicroSeconds());
+            auto node = New<TNodeTraverseData>();
             node->IterationCycle = 1;
             auto stream = New<TStreamTraverseData>();
             stream->InflightMetrics = New<TInflightMetrics>();
@@ -795,6 +940,7 @@ protected:
             stream->InflightMetrics->ProcessedCountPerSec = 10;
             stream->InflightMetrics->ReadyCount = 0;
             node->Streams[Input_] = stream;
+            ToProto(job->mutable_traverse(), *node);
             status->CurrentJobStatus = job;
             FlowView_->Feedback->PartitionJobStatuses[partition->PartitionId] = status;
             Jobs_.push_back(job);
@@ -810,7 +956,11 @@ protected:
     {
         auto& job = Jobs_[index];
         auto next = New<TProcessingObservation>();
-        const auto& previous = job->ProcessingObservation;
+        TProcessingObservationPtr previous;
+        if (job->has_processing_observation()) {
+            previous = New<TProcessingObservation>();
+            FromProto(previous.Get(), job->processing_observation());
+        }
         next->Sequence = previous ? previous->Sequence + 1 : 1;
         next->CapturedAt = Now_;
         next->SpecGeneration = FlowView_->State->ExecutionSpec->GetEpoch();
@@ -821,7 +971,7 @@ protected:
         auto busy = TDuration::MicroSeconds(elapsed.MicroSeconds() * busyShare);
         next->ProcessingTime = (previous ? previous->ProcessingTime : TDuration::Zero()) + busy;
         next->InputWaitingTime = (previous ? previous->InputWaitingTime : TDuration::Zero()) + elapsed - busy;
-        job->ProcessingObservation = std::move(next);
+        ToProto(job->mutable_processing_observation(), *next);
     }
 
     void Poll()
@@ -830,8 +980,8 @@ protected:
         FlowView_->Feedback->UpdateTime = Now_;
         for (auto& [_, status] : FlowView_->Feedback->PartitionJobStatuses) {
             status->CurrentJobStatusUpdateTime = Now_;
-            status->CurrentJobStatus->UpdateTime = Now_;
-            status->CurrentJobStatus->Epoch = FlowView_->State->ExecutionSpec->GetEpoch();
+            status->CurrentJobStatus->set_update_time(Now_.MicroSeconds());
+            status->CurrentJobStatus->set_epoch(FlowView_->State->ExecutionSpec->GetEpoch());
         }
         const auto config = FlowView_->State->ExecutionSpec->DynamicPipelineSpec->GetValue()->JobManager->Partitioning->Throughput;
         Autoscaler_.Reconfigure(Computations_, config);
@@ -918,27 +1068,23 @@ TEST_F(TThroughputCommittedObservationTest, CommonMeasurementUsesEveryCurrentJob
     EXPECT_FALSE(Autoscaler_.FindTelemetry(ComputationId_)->Processed);
     WarmUp();
     EXPECT_EQ(Autoscaler_.FindTelemetry(ComputationId_)->Processed, 200);
-    Jobs_[1]->ProcessingObservation.Reset();
+    Jobs_[1]->clear_processing_observation();
     Poll();
     EXPECT_FALSE(Autoscaler_.FindTelemetry(ComputationId_)->Processed);
 }
 
-TEST_F(TThroughputCommittedObservationTest, FailureBlocksDecisionsButPreservesCommittedHistory)
+TEST_F(TThroughputCommittedObservationTest, RetryableErrorPreservesCapacityAndWarmup)
 {
     WarmUp();
-    Jobs_[1]->RetryableErrors.emplace("source", TError("Temporary input failure"));
-    Poll();
-    EXPECT_FALSE(Autoscaler_.FindTelemetry(ComputationId_)->Capacity);
-    Jobs_[1]->RetryableErrors.clear();
+    ToProto(&(*Jobs_[1]->mutable_retryable_errors())["source"], TError("Temporary input failure"));
+    Now_ += TDuration::Minutes(4);
+    Publish(0, 100);
     Poll();
     EXPECT_EQ(Autoscaler_.FindTelemetry(ComputationId_)->Capacity, 400);
     EXPECT_FALSE(Autoscaler_.FindTelemetry(ComputationId_)->WarmupReady);
-    Now_ += TDuration::Minutes(4);
-    Poll();
-    ASSERT_TRUE(Autoscaler_.FindTelemetry(ComputationId_)->Capacity);
-    EXPECT_FALSE(Autoscaler_.FindTelemetry(ComputationId_)->WarmupReady);
     EXPECT_FALSE(Autoscaler_.FindDecision(ComputationId_));
-    Publish(0, 100);
+
+    Jobs_[1]->clear_retryable_errors();
     Publish(1, 300);
     Poll();
     EXPECT_TRUE(Autoscaler_.FindTelemetry(ComputationId_)->WarmupReady);
@@ -955,23 +1101,57 @@ TEST_F(TThroughputCommittedObservationTest, CompletedPartitionsAreNotMissingMeas
     EXPECT_EQ(telemetry->Processed, 150);
 }
 
+TEST_F(TThroughputCommittedObservationTest, MissingOfferedRatesPreserveKnownDemand)
+{
+    const TStreamId timer("timer");
+    const TStreamId visit("visit");
+    const auto& spec = GetOrCrash(Computations_, ComputationId_).Spec;
+    spec->TimerStreams[timer] = New<TTimerSpec>();
+    spec->KeyVisitorStreams[visit] = New<TKeyVisitorStreamSpec>();
+    for (const auto& job : Jobs_) {
+        auto* streams = job->mutable_traverse()->mutable_streams();
+        GetOrCreateJobStream(streams, timer.Underlying()).mutable_inflight_metrics()->set_ready_count(0);
+        GetOrCreateJobStream(streams, visit.Underlying()).mutable_inflight_metrics()->set_ready_count(0);
+    }
+    auto* streams = Jobs_[0]->mutable_traverse()->mutable_streams();
+    GetOrCreateJobStream(streams, visit.Underlying()).mutable_inflight_metrics()->set_offered_count_per_sec(500);
+    GetOrCreateJobStream(streams, timer.Underlying()).mutable_inflight_metrics()->set_ready_count(900);
+    GetOrCreateJobStream(streams, Input_.Underlying()).mutable_inflight_metrics()->clear_offered_count_per_sec();
+
+    for (int window = 0; window < 2; ++window) {
+        Now_ += TDuration::Minutes(3);
+        Publish(0, 100);
+        Publish(1, 300);
+        Poll();
+    }
+    const auto telemetry = Autoscaler_.FindTelemetry(ComputationId_);
+    EXPECT_EQ(telemetry->SteadyDemand, 510);
+    EXPECT_EQ(telemetry->Demand, 511);
+    ASSERT_TRUE(telemetry->TargetPartitionCount);
+    EXPECT_GT(*telemetry->TargetPartitionCount, 2);
+
+    GetOrCreateJobStream(streams, Input_.Underlying()).mutable_inflight_metrics()->clear_ready_count();
+    Poll();
+    EXPECT_FALSE(Autoscaler_.FindTelemetry(ComputationId_)->Demand);
+}
+
 TEST_F(TThroughputCommittedObservationTest, BatchingAllowanceUsesComputationWideNonemptyMean)
 {
     Autoscaler_ = TThroughputAutoscaler{};
     for (auto& job : Jobs_) {
-        ++job->ProcessingObservation->Sequence;
-        job->ProcessingObservation->NonemptyEpochCount = 0;
-        job->ProcessingObservation->NonemptyEpochDuration = TDuration::Zero();
-        job->FromPartitionTraverseData->Node->Streams[Input_]->InflightMetrics->ReadyCount = 5'000;
+        job->mutable_processing_observation()->set_sequence(job->processing_observation().sequence() + 1);
+        job->mutable_processing_observation()->set_nonempty_epoch_count(0);
+        job->mutable_processing_observation()->set_nonempty_epoch_duration(TDuration::Zero().MicroSeconds());
+        GetOrCreateJobStream(job->mutable_traverse()->mutable_streams(), Input_.Underlying()).mutable_inflight_metrics()->set_ready_count(5'000);
     }
     Poll();
     Now_ += TDuration::Minutes(10);
     for (int index = 0; index < 2; ++index) {
         Publish(index, 100);
-        auto& observation = Jobs_[index]->ProcessingObservation;
-        observation->NonemptyEpochCount = index == 0 ? 4 : 1;
-        observation->NonemptyEpochDuration = TDuration::Seconds(index == 0 ? 20 : 540);
-        observation->ObservationDuration = TDuration::Seconds(1);
+        auto* observation = Jobs_[index]->mutable_processing_observation();
+        observation->set_nonempty_epoch_count(index == 0 ? 4 : 1);
+        observation->set_nonempty_epoch_duration(TDuration::Seconds(index == 0 ? 20 : 540).MicroSeconds());
+        observation->set_observation_duration(TDuration::Seconds(1).MicroSeconds());
     }
     Poll();
     ASSERT_TRUE(Autoscaler_.FindTelemetry(ComputationId_)->Demand);
@@ -983,7 +1163,7 @@ TEST_F(TThroughputCommittedObservationTest, MeasurementUpdatesOnlyAfterEveryJobC
     WarmUp();
     Now_ += TDuration::Seconds(1);
     for (auto& job : Jobs_) {
-        job->FromPartitionTraverseData->Node->IterationCycle = 100;
+        job->mutable_traverse()->set_iteration_cycle(100);
     }
     Poll();
     EXPECT_EQ(Autoscaler_.FindTelemetry(ComputationId_)->Capacity, 400);
@@ -1005,7 +1185,7 @@ TEST_F(TThroughputCommittedObservationTest, CaptureValidationUsesUnroundedFeedba
     Now_ += TDuration::MilliSeconds(1500);
     for (int index = 0; index < 2; ++index) {
         Publish(index, 1000);
-        Jobs_[index]->FromPartitionTraverseData->Node->IterationCycle.reset();
+        Jobs_[index]->mutable_traverse()->clear_iteration_cycle();
     }
     Poll();
     const auto capacity = Autoscaler_.FindTelemetry(ComputationId_)->Capacity;
@@ -1017,7 +1197,7 @@ TEST_F(TThroughputCommittedObservationTest, CaptureValidationUsesUnroundedFeedba
 TEST_F(TThroughputCommittedObservationTest, PublicationsWithoutJobReplacementPreserveWarmup)
 {
     for (const auto& job : Jobs_) {
-        job->FromPartitionTraverseData->Node->Streams[Input_]->InflightMetrics->OfferedCountPerSec = 1000;
+        GetOrCreateJobStream(job->mutable_traverse()->mutable_streams(), Input_.Underlying()).mutable_inflight_metrics()->set_offered_count_per_sec(1000);
     }
     for (int minute = 1; minute <= 4; ++minute) {
         Now_ += TDuration::Minutes(1);
@@ -1075,7 +1255,7 @@ TEST_P(TThroughputConfiguredExposureTest, LegacyClampedRecoveryUsesConfiguredExp
     config->MinimumBusyTimeShare = 0.5;
     const auto& feedback = Autoscaler_.GetFeedbackState(ComputationId_);
     for (const auto& job : Jobs_) {
-        job->FromPartitionTraverseData->Node->Streams[Input_]->InflightMetrics->OfferedCountPerSec = 100;
+        GetOrCreateJobStream(job->mutable_traverse()->mutable_streams(), Input_.Underlying()).mutable_inflight_metrics()->set_offered_count_per_sec(100);
     }
     for (int minute = 1; minute <= 4; ++minute) {
         Now_ += TDuration::Minutes(1);
@@ -1122,7 +1302,7 @@ TEST_F(TThroughputLongRetryTest, LowerRetryCapStillRetainsTheActiveWindow)
     auto config = FlowView_->State->ExecutionSpec->DynamicPipelineSpec->GetValue()->JobManager->Partitioning->Throughput;
     config->MaxRetryWarmupPeriod = TDuration::Minutes(6);
     for (const auto& job : Jobs_) {
-        job->FromPartitionTraverseData->Node->Streams[Input_]->InflightMetrics->OfferedCountPerSec = 1'000;
+        GetOrCreateJobStream(job->mutable_traverse()->mutable_streams(), Input_.Underlying()).mutable_inflight_metrics()->set_offered_count_per_sec(1'000);
     }
     for (int minute = 1; minute <= 24; ++minute) {
         Now_ += TDuration::Minutes(1);
@@ -1145,7 +1325,7 @@ TEST_F(TThroughputCommittedObservationTest, LayoutPublicationKeepsLongEpochHisto
         Now_ += TDuration::Minutes(5);
         for (int index = 0; index < 2; ++index) {
             Publish(index, 100 + 200 * index);
-            Jobs_[index]->ProcessingObservation->ObservationDuration = TDuration::Minutes(5);
+            Jobs_[index]->mutable_processing_observation()->set_observation_duration(TDuration::Minutes(5).MicroSeconds());
         }
         Poll();
     }
@@ -1194,7 +1374,7 @@ TEST_F(TThroughputCommittedObservationTest, ComputationExplorationFactorClipsThe
     GetOrCrash(Computations_, ComputationId_).PartitioningSpec->MinPartitionCount = 1;
     GetOrCrash(Computations_, ComputationId_).PartitioningSpec->ThroughputMaxExplorationFactor = 1.5;
     for (const auto& job : Jobs_) {
-        job->FromPartitionTraverseData->Node->Streams[Input_]->InflightMetrics->OfferedCountPerSec = 1000;
+        GetOrCreateJobStream(job->mutable_traverse()->mutable_streams(), Input_.Underlying()).mutable_inflight_metrics()->set_offered_count_per_sec(1000);
     }
     for (int minute = 1; minute <= 4; ++minute) {
         Now_ += TDuration::Minutes(1);
@@ -1213,7 +1393,7 @@ TEST_F(TThroughputCommittedObservationTest, LocalMeasurementPeriodDelaysGrowthUn
 {
     GetOrCrash(Computations_, ComputationId_).PartitioningSpec->ThroughputWarmupPeriod = TDuration::Minutes(6);
     for (const auto& job : Jobs_) {
-        job->FromPartitionTraverseData->Node->Streams[Input_]->InflightMetrics->OfferedCountPerSec = 1000;
+        GetOrCreateJobStream(job->mutable_traverse()->mutable_streams(), Input_.Underlying()).mutable_inflight_metrics()->set_offered_count_per_sec(1000);
     }
     for (int minute = 1; minute <= 7; ++minute) {
         Now_ += TDuration::Minutes(1);
@@ -1257,8 +1437,8 @@ TEST_F(TThroughputCommittedObservationTest, ReplacementJobNeedsItsOwnWarmObserva
     EXPECT_FALSE(Autoscaler_.FindTelemetry(ComputationId_)->Capacity);
     auto& firstStatus = FlowView_->Feedback->PartitionJobStatuses[Partitions_[0]->PartitionId];
     firstStatus->CurrentJobId = Partitions_[0]->CurrentJobId;
-    Jobs_[0]->JobId = *Partitions_[0]->CurrentJobId;
-    Jobs_[0]->ProcessingObservation.Reset();
+    ToProto(Jobs_[0]->mutable_job_id(), *Partitions_[0]->CurrentJobId);
+    Jobs_[0]->clear_processing_observation();
     Now_ += TDuration::Seconds(1);
     Publish(0, 1'000);
     Poll();
@@ -1268,7 +1448,7 @@ TEST_F(TThroughputCommittedObservationTest, ReplacementJobNeedsItsOwnWarmObserva
     EXPECT_EQ(Autoscaler_.FindTelemetry(ComputationId_)->Capacity, 2000);
 }
 
-TEST(TThroughputSampleTest, CompletedSourcePartitionsDoNotInflateDemand)
+TEST(TThroughputSampleTest, OnlyExecutingSourcePartitionsContributeToDemand)
 {
     const TComputationId sourceId("source");
     const TComputationId consumerId("consumer");
@@ -1306,10 +1486,9 @@ TEST(TThroughputSampleTest, CompletedSourcePartitionsDoNotInflateDemand)
         auto status = New<TPartitionJobStatus>();
         status->CurrentJobId = partition->CurrentJobId;
         auto job = New<TJobStatus>();
-        job->JobId = *partition->CurrentJobId;
-        job->InitedTime = StartTime;
-        job->FromPartitionTraverseData = New<TFromPartitionTraverseData>();
-        auto node = job->FromPartitionTraverseData->Node;
+        ToProto(job->mutable_job_id(), *partition->CurrentJobId);
+        job->set_inited_time(StartTime.MicroSeconds());
+        auto node = New<TNodeTraverseData>();
         node->IterationCycle = 1;
         auto stream = New<TStreamTraverseData>();
         stream->InflightMetrics = New<TInflightMetrics>();
@@ -1317,11 +1496,13 @@ TEST(TThroughputSampleTest, CompletedSourcePartitionsDoNotInflateDemand)
         stream->InflightMetrics->ProcessedCountPerSec = 100;
         stream->InflightMetrics->ReadyCount = 0;
         node->Streams[streamId] = stream;
+        ToProto(job->mutable_traverse(), *node);
         status->CurrentJobStatus = job;
         flowView->Feedback->PartitionJobStatuses[partition->PartitionId] = status;
         return partition;
     };
     auto activeSource = addPartition(sourceId, external, EPartitionState::Executing);
+    auto finishingSource = addPartition(sourceId, external, EPartitionState::Executing);
     addPartition(sourceId, external, EPartitionState::Completed);
     addPartition(consumerId, input, EPartitionState::Executing);
     flowView->EphemeralState->LineageRatios[input][MakeGlobalStreamId(sourceId, external, sourceSpec)] =
@@ -1333,13 +1514,11 @@ TEST(TThroughputSampleTest, CompletedSourcePartitionsDoNotInflateDemand)
         for (auto& [_, status] : flowView->Feedback->PartitionJobStatuses) {
             status->CurrentJobStatusUpdateTime = now;
             auto& job = status->CurrentJobStatus;
-            job->Epoch = flowView->State->ExecutionSpec->GetEpoch();
-            job->UpdateTime = now;
-            auto previous = job->ProcessingObservation;
-            job->ProcessingObservation = New<TProcessingObservation>();
-            job->ProcessingObservation->Sequence = previous ? previous->Sequence + 1 : 1;
-            job->ProcessingObservation->CapturedAt = now;
-            job->ProcessingObservation->SpecGeneration = job->Epoch;
+            job->set_epoch(flowView->State->ExecutionSpec->GetEpoch());
+            job->set_update_time(now.MicroSeconds());
+            job->mutable_processing_observation()->set_sequence(job->processing_observation().sequence() + 1);
+            job->mutable_processing_observation()->set_captured_at(now.MicroSeconds());
+            job->mutable_processing_observation()->set_spec_generation(job->epoch());
         }
         const auto config = New<TThroughputSpec>();
         autoscaler.Reconfigure(computations, config);
@@ -1350,12 +1529,28 @@ TEST(TThroughputSampleTest, CompletedSourcePartitionsDoNotInflateDemand)
         });
     };
     evaluate(0);
+    EXPECT_EQ(autoscaler.FindTelemetry(consumerId)->Demand, 200);
+
+    finishingSource->State = EPartitionState::Completing;
+    evaluate(10);
+    EXPECT_TRUE(autoscaler.FindTelemetry(sourceId)->Repartitioning);
+    EXPECT_EQ(autoscaler.FindTelemetry(sourceId)->PartitionCount, 1);
+    EXPECT_EQ(autoscaler.FindTelemetry(consumerId)->Demand, 100);
+
+    finishingSource->State = EPartitionState::Completed;
+    finishingSource->CurrentJobId.reset();
     evaluate(20);
     EXPECT_FALSE(autoscaler.FindDecision(sourceId));
     EXPECT_FALSE(autoscaler.FindDecision(consumerId));
     EXPECT_EQ(autoscaler.FindTelemetry(consumerId)->Demand, 100);
 
-    // Stale terminal-job feedback must not be sampled after the last source key completes.
+    // Ignore stale job feedback as soon as the last source stops executing.
+    activeSource->State = EPartitionState::Completing;
+    flowView->EphemeralState->LineageRatios.erase(input);
+    evaluate(30);
+    EXPECT_EQ(autoscaler.FindTelemetry(sourceId)->PartitionCount, 0);
+    EXPECT_EQ(autoscaler.FindTelemetry(consumerId)->Demand, 0);
+
     activeSource->State = EPartitionState::Completed;
     activeSource->CurrentJobId.reset();
     evaluate(40);
@@ -1366,9 +1561,18 @@ TEST(TThroughputSampleTest, CompletedSourcePartitionsDoNotInflateDemand)
     EXPECT_EQ(autoscaler.FindTelemetry(sourceId)->PartitionCount, 0);
     EXPECT_EQ(autoscaler.FindTelemetry(sourceId)->SteadyDemand, 0);
 
-    auto newSource = addPartition(sourceId, external, EPartitionState::Executing);
-    newSource->CurrentJobId.reset();
+    addPartition(sourceId, external, EPartitionState::Interrupting);
     evaluate(41);
+    EXPECT_TRUE(autoscaler.FindTelemetry(sourceId)->Repartitioning);
+    EXPECT_EQ(autoscaler.FindTelemetry(consumerId)->Demand, 0);
+
+    auto newSource = addPartition(sourceId, external, EPartitionState::Executing);
+    evaluate(42);
+    EXPECT_EQ(autoscaler.FindTelemetry(sourceId)->Demand, 100);
+
+    newSource->CurrentJobId.reset();
+    evaluate(43);
+    EXPECT_FALSE(autoscaler.FindTelemetry(sourceId)->Demand);
     EXPECT_FALSE(autoscaler.FindTelemetry(consumerId)->Demand);
 }
 

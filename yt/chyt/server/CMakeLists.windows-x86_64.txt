@@ -22,6 +22,8 @@ add_library(yt-chyt-server)
 target_include_directories(yt-chyt-server PRIVATE
   ${PROJECT_SOURCE_DIR}/contrib/clickhouse/src
   ${PROJECT_SOURCE_DIR}/contrib/clickhouse/base
+  ${PROJECT_SOURCE_DIR}/contrib/libs/cppkafka/include
+  ${PROJECT_SOURCE_DIR}/contrib/libs/librdkafka/include
   ${PROJECT_SOURCE_DIR}/contrib/libs/double-conversion
   ${PROJECT_SOURCE_DIR}/contrib/clickhouse/base/poco/Foundation/include
   ${PROJECT_SOURCE_DIR}/contrib/clickhouse/base/poco/Net/include
@@ -51,13 +53,17 @@ target_link_libraries(yt-chyt-server PUBLIC
   library-profiling-perf
   yt-library-server_program
   yt-library-signals
+  yt-library-tz_types
   cpp-yt-mlock
   contrib-clickhouse-src
+  contrib-libs-cppkafka
+  contrib-libs-protobuf
   clickhouse-base-base
 )
 
 target_sources(yt-chyt-server PRIVATE
   ${PROJECT_SOURCE_DIR}/yt/chyt/server/bootstrap.cpp
+  ${PROJECT_SOURCE_DIR}/yt/chyt/server/broker_topic.cpp
   ${PROJECT_SOURCE_DIR}/yt/chyt/server/ch_to_yt_converter.cpp
   ${PROJECT_SOURCE_DIR}/yt/chyt/server/chunk_spec_cache.cpp
   ${PROJECT_SOURCE_DIR}/yt/chyt/server/clickhouse_config.cpp
@@ -91,6 +97,7 @@ target_sources(yt-chyt-server PRIVATE
   ${PROJECT_SOURCE_DIR}/yt/chyt/server/logger.cpp
   ${PROJECT_SOURCE_DIR}/yt/chyt/server/logging_transform.cpp
   ${PROJECT_SOURCE_DIR}/yt/chyt/server/materialized_view_coordinator.cpp
+  ${PROJECT_SOURCE_DIR}/yt/chyt/server/materialized_view_refresh_handler.cpp
   ${PROJECT_SOURCE_DIR}/yt/chyt/server/memory_watchdog.cpp
   ${PROJECT_SOURCE_DIR}/yt/chyt/server/object_lock.cpp
   ${PROJECT_SOURCE_DIR}/yt/chyt/server/poco_config.cpp
@@ -98,9 +105,11 @@ target_sources(yt-chyt-server PRIVATE
   ${PROJECT_SOURCE_DIR}/yt/chyt/server/private.cpp
   ${PROJECT_SOURCE_DIR}/yt/chyt/server/query_analyzer.cpp
   ${PROJECT_SOURCE_DIR}/yt/chyt/server/query_context.cpp
+  ${PROJECT_SOURCE_DIR}/yt/chyt/server/query_execution.cpp
   ${PROJECT_SOURCE_DIR}/yt/chyt/server/query_progress.cpp
   ${PROJECT_SOURCE_DIR}/yt/chyt/server/query_registry.cpp
   ${PROJECT_SOURCE_DIR}/yt/chyt/server/query_service.cpp
+  ${PROJECT_SOURCE_DIR}/yt/chyt/server/read_from_subquery_step.cpp
   ${PROJECT_SOURCE_DIR}/yt/chyt/server/read_from_yt_step.cpp
   ${PROJECT_SOURCE_DIR}/yt/chyt/server/read_plan.cpp
   ${PROJECT_SOURCE_DIR}/yt/chyt/server/read_range_inference.cpp
@@ -151,6 +160,8 @@ add_global_library_for(yt-chyt-server.global
 target_include_directories(yt-chyt-server.global PRIVATE
   ${PROJECT_SOURCE_DIR}/contrib/clickhouse/src
   ${PROJECT_SOURCE_DIR}/contrib/clickhouse/base
+  ${PROJECT_SOURCE_DIR}/contrib/libs/cppkafka/include
+  ${PROJECT_SOURCE_DIR}/contrib/libs/librdkafka/include
   ${PROJECT_SOURCE_DIR}/contrib/libs/double-conversion
   ${PROJECT_SOURCE_DIR}/contrib/clickhouse/base/poco/Foundation/include
   ${PROJECT_SOURCE_DIR}/contrib/clickhouse/base/poco/Net/include
@@ -180,8 +191,11 @@ target_link_libraries(yt-chyt-server.global PUBLIC
   library-profiling-perf
   yt-library-server_program
   yt-library-signals
+  yt-library-tz_types
   cpp-yt-mlock
   contrib-clickhouse-src
+  contrib-libs-cppkafka
+  contrib-libs-protobuf
   clickhouse-base-base
 )
 

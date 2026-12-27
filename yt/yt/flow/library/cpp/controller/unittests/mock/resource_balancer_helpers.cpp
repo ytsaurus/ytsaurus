@@ -2,6 +2,8 @@
 
 namespace NYT::NFlow::NBalancer::NTesting {
 
+using NYT::ToProto;
+
 ////////////////////////////////////////////////////////////////////////////////
 
 namespace {
@@ -112,10 +114,10 @@ void AddPartition(
 
         auto partitionJobStatus = New<TPartitionJobStatus>();
         partitionJobStatus->CurrentJobStatus = New<TJobStatus>();
-        partitionJobStatus->CurrentJobStatus->StartTime = TInstant::Now() - TDuration::Hours(1);
+        partitionJobStatus->CurrentJobStatus->set_start_time((TInstant::Now() - TDuration::Hours(1)).MicroSeconds());
         auto inputMetrics = New<TNodeInputMetrics>();
         inputMetrics->Global.MessagesPerSecond = rps;
-        partitionJobStatus->CurrentJobStatus->InputMetrics = inputMetrics;
+        ToProto(partitionJobStatus->CurrentJobStatus->mutable_input_metrics(), *inputMetrics);
         flowView->Feedback->PartitionJobStatuses[partitionId] = partitionJobStatus;
     }
 }

@@ -25,14 +25,14 @@ struct TDataset
 void ValidateOutput(
     const NTableClient::TTableSchemaPtr& schema,
     const NChunkClient::TMemoryWriterPtr& expected,
-    const NChunkClient::TMemoryWriterPtr& actual,
+    const std::vector<NChunkClient::TMemoryWriterPtr>& actualChunks,
     i64 expectedRowCount);
 
 i64 GetEncodedSize(const NChunkClient::TMemoryWriterPtr& sink);
 
-TDataset GenerateRandomDataset(int columnCount, int rowCount);
+TDataset GenerateRandomDataset(int columnCount, int rowCount, bool sortKeys = false);
 
-TDataset ReadLocalDataset(const std::string& path);
+TDataset ReadLocalDataset(const std::string& path, bool sortKeys = false);
 
 ////////////////////////////////////////////////////////////////////////////////
 

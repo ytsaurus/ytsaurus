@@ -25,6 +25,8 @@ public class FlowCliArguments {
             description = "Validate the pipeline spec and exit without side effects; passed through to flow_server"
     )
     private boolean validateOnly;
+    @Parameter(names = "--dump-config", description = "Print the prepared static spec via flow_server and exit")
+    private boolean dumpConfig;
     @Parameter(
             names = "--skip-set-flow-core-target",
             description = "Do not update the FlowCoreTarget for this launch; passed through to flow_server"
@@ -81,6 +83,9 @@ public class FlowCliArguments {
      */
     public List<String> getFlowServerFlags() {
         List<String> flags = new ArrayList<>();
+        if (dumpConfig) {
+            flags.add("--dump-config");
+        }
         if (validateOnly) {
             flags.add("--validate-only");
         }

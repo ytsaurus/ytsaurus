@@ -18,7 +18,7 @@ struct TRunningSumState
 struct TRunningUniqState
 {
     char* Storage = nullptr;
-    size_t StorageSize = 0;
+    i64 StorageSize = 0;
     TUniqState* UniqState = nullptr;
 
     ~TRunningUniqState()
@@ -26,14 +26,14 @@ struct TRunningUniqState
         delete[] Storage;
     }
 
-    size_t GetStateSize(i8 bufferSizePower) const
+    i64 ComputeStateSize(i8 bufferSizePower) const
     {
-        return sizeof(TUniqState) + sizeof(ui32) * (static_cast<size_t>(1) << bufferSizePower);
+        return sizeof(TUniqState) + sizeof(ui32) * (1 << bufferSizePower);
     }
 
     void AllocateOwnedState(i8 bufferSizePower)
     {
-        StorageSize = GetStateSize(bufferSizePower);
+        StorageSize = ComputeStateSize(bufferSizePower);
         Storage = new char[StorageSize];
         UniqState = new (Storage) TUniqState();
         UniqState->BufferSizePower = bufferSizePower;
@@ -47,7 +47,7 @@ struct TRunningUniqState
     {
         TUnversionedValue stateValue;
         stateValue.Type = EValueType::String;
-        stateValue.Length = static_cast<i64>(GetStateSize(UniqState->BufferSizePower));
+        stateValue.Length = ComputeStateSize(UniqState->BufferSizePower);
         stateValue.Data.String = reinterpret_cast<char*>(UniqState);
 
         auto* adapted = TUniqState::Adapt(context, &stateValue);
@@ -56,7 +56,7 @@ struct TRunningUniqState
             return;
         }
 
-        auto newSize = GetStateSize(adapted->BufferSizePower);
+        auto newSize = ComputeStateSize(adapted->BufferSizePower);
         auto* newStorage = new char[newSize];
         memcpy(newStorage, adapted, newSize);
 
@@ -129,7 +129,7 @@ extern "C" void running_uniq(
         state->AllocateOwnedState(TUniqState::DefaultBufferSizePower);
     }
 
-    auto hash = static_cast<ui32>(UniqGetFingerprint(newValue, 1));
+    auto hash = static_cast<ui32>(UniqGetFingerprint(newValue, /*valueCount*/ 1));
 
     if (state->UniqState->IsGood(hash)) {
         state->UniqState->InsertImpl(hash);
@@ -157,6 +157,7 @@ extern "C" void running_difference(
 
     if (newValue->Type == EValueType::Null) {
         result->Type = EValueType::Null;
+
         return;
     }
 

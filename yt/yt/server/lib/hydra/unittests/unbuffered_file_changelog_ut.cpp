@@ -74,9 +74,9 @@ protected:
 
         auto changelog = CreateUnbufferedFileChangelog(
             IOEngine_,
-            /*memoryUsageTracker*/ nullptr,
             TempFile_->Name(),
-            config);
+            config,
+            {.WorkloadDescriptor = TWorkloadDescriptor(EWorkloadCategory::UserBatch)});
         changelog->Create(/*meta*/ {}, GetFormatParam());
         AppendRecords(changelog, 0, recordCount);
         return changelog;
@@ -129,9 +129,9 @@ protected:
 
         auto changelog = CreateUnbufferedFileChangelog(
             IOEngine_,
-            /*memoryUsageTracker*/ nullptr,
             TempFile_->Name(),
-            config);
+            config,
+            {.WorkloadDescriptor = TWorkloadDescriptor(EWorkloadCategory::UserBatch)});
         changelog->Open();
         return changelog;
     }
@@ -234,7 +234,7 @@ protected:
                 /*memoryUsageTracker*/ nullptr,
                 TempIndexFile_->Name(),
                 DefaultFileChangelogConfig_,
-                EWorkloadCategory::Idle);
+                TWorkloadDescriptor(EWorkloadCategory::Idle));
             EXPECT_EQ(EFileChangelogIndexOpenResult::ExistingOpened, index->Open());
             EXPECT_EQ(flushIndex ? 1 : 0, index->GetRecordCount());
         }
@@ -246,18 +246,18 @@ TEST_P(TUnbufferedFileChangelogTest, Empty)
     {
         auto changelog = CreateUnbufferedFileChangelog(
             IOEngine_,
-            /*memoryUsageTracker*/ nullptr,
             TempFile_->Name(),
-            New<TFileChangelogConfig>());
+            New<TFileChangelogConfig>(),
+            {.WorkloadDescriptor = TWorkloadDescriptor(EWorkloadCategory::UserBatch)});
         changelog->Create(/*meta*/ {}, GetFormatParam());
         EXPECT_EQ(0, changelog->GetRecordCount());
     }
     {
         auto changelog = CreateUnbufferedFileChangelog(
             IOEngine_,
-            /*memoryUsageTracker*/ nullptr,
             TempFile_->Name(),
-            New<TFileChangelogConfig>());
+            New<TFileChangelogConfig>(),
+            {.WorkloadDescriptor = TWorkloadDescriptor(EWorkloadCategory::UserBatch)});
         changelog->Open();
         EXPECT_EQ(0, changelog->GetRecordCount());
     }
@@ -382,7 +382,7 @@ TEST_P(TUnbufferedFileChangelogTest, IndexFlushOnClose)
             /*memoryUsageTracker*/ nullptr,
             TempIndexFile_->Name(),
             DefaultFileChangelogConfig_,
-            EWorkloadCategory::Idle);
+            TWorkloadDescriptor(EWorkloadCategory::Idle));
         EXPECT_EQ(EFileChangelogIndexOpenResult::ExistingOpened, index->Open());
         EXPECT_EQ(RecordCount, index->GetRecordCount());
     }

@@ -24,15 +24,17 @@
 Режим `Draining` нужен для сброса пайплайна &mdash; в нём `Computation` перестанет запускать таймеры и доставать новые события из `Source`.
 
 Команда `stop-pipeline` останавливает весь пайплайн через полный сброс. В отдельных `Computation` режим можно выставлять для дебага. ||
+|| `drained_batch_period` | **Тип**: `std::optional<`[TDuration](./all_yson_structs#TDuration)`>`
+Ограничивает паузу перед чтением из входного буфера после неполного или пустого батча. В режиме `Draining`, когда все входные потоки текущего поколения перешли в состояние `Drained` или `Completed`, буфер выбирает меньшее из значений `batch_duration` и `drained_batch_period`. Если пропустить `drained_batch_period`, пауза ограничена 15 секундами. Минимальная длительность — 1 мс. Чтобы отключить это ограничение и использовать только `batch_duration`, задайте для `drained_batch_period` значение `#`. ||
 || `empty_batch_backoff` | **Тип**: [TDuration](./all_yson_structs#TDuration)
 **Значение по умолчанию**: `250ms`
-В случае пустой эпохи `Computation` дополнительно «спит» указанное время. Не рекомендуется выставлять параметр меньше 100 мс. ||
+Максимальная длительность дополнительной паузы после пустой эпохи. При изменении настроек вычисления или состояния входного потока пауза может закончиться раньше или вовсе не начаться. Рекомендуем задавать не менее 100 мс. ||
 || `lease_check_period` | **Тип**: [TDuration](./all_yson_structs#TDuration)
 **Значение по умолчанию**: `1m`
  ||
 || `retryable_request` | **Тип**: `NYT::TIntrusivePtr<`[NYT::NFlow::TDynamicRetryableRequestSpec](./all_yson_structs#NYT_NFlow_TDynamicRetryableRequestSpec)`>`
 **Значение по умолчанию**: `{}`
- ||
+Политика повторов основного YT-клиента вычисления и менеджера транзакций. Отдельные клиенты, создаваемые расширениями, могут использовать собственные настройки повторов. ||
 || `tracer` | **Тип**: `NYT::TIntrusivePtr<`[NYT::NFlow::TDynamicPartitionTracerSpec](./all_yson_structs#NYT_NFlow_TDynamicPartitionTracerSpec)`>`
 **Значение по умолчанию**: `{}`
  ||
@@ -50,15 +52,18 @@
 || `sinks` | **Тип**: `THashMap<`[NYT::NFlow::TSinkId](./all_yson_structs#NYT_NFlow_TSinkId)`, NYT::TIntrusivePtr<`[NYT::NFlow::TDynamicSinkSpec](./all_yson_structs#NYT_NFlow_TDynamicSinkSpec)`>>`
 **Значение по умолчанию**: `{}`
 Динамические параметры всех `Sinks`. ||
-|| `external_state_managers` | **Тип**: `THashMap<std::string, NYT::TIntrusivePtr<`[NYT::NFlow::TDynamicExternalStateManagerSpec](./all_yson_structs#NYT_NFlow_TDynamicExternalStateManagerSpec)`>>`
+|| `external_state_managers` | **Тип**: `THashMap<`[NYT::NFlow::TStateName](./all_yson_structs#NYT_NFlow_TStateName)`, NYT::TIntrusivePtr<`[NYT::NFlow::TDynamicExternalStateManagerSpec](./all_yson_structs#NYT_NFlow_TDynamicExternalStateManagerSpec)`>>`
 **Значение по умолчанию**: `{}`
  ||
-|| `external_state_joiners` | **Тип**: `THashMap<std::string, NYT::TIntrusivePtr<`[NYT::NFlow::TDynamicExternalStateJoinerSpec](./all_yson_structs#NYT_NFlow_TDynamicExternalStateJoinerSpec)`>>`
+|| `external_state_joiners` | **Тип**: `THashMap<`[NYT::NFlow::TStateName](./all_yson_structs#NYT_NFlow_TStateName)`, NYT::TIntrusivePtr<`[NYT::NFlow::TDynamicExternalStateJoinerSpec](./all_yson_structs#NYT_NFlow_TDynamicExternalStateJoinerSpec)`>>`
 **Значение по умолчанию**: `{}`
  ||
-|| `state_joiners` | **Тип**: `THashMap<std::string, NYT::TIntrusivePtr<`[NYT::NFlow::TDynamicStateJoinerSpec](./all_yson_structs#NYT_NFlow_TDynamicStateJoinerSpec)`>>`
+|| `state_joiners` | **Тип**: `THashMap<`[NYT::NFlow::TStateName](./all_yson_structs#NYT_NFlow_TStateName)`, NYT::TIntrusivePtr<`[NYT::NFlow::TDynamicStateJoinerSpec](./all_yson_structs#NYT_NFlow_TDynamicStateJoinerSpec)`>>`
 **Значение по умолчанию**: `{}`
  ||
+|| `async_processors` | **Тип**: `THashMap<std::string, NYT::TIntrusivePtr<`[NYT::NFlow::TDynamicAsyncProcessorSpec](./all_yson_structs#NYT_NFlow_TDynamicAsyncProcessorSpec)`>>`
+**Значение по умолчанию**: `{}`
+Лимиты асинхронных процессоров `Computation` по именам процессоров, то есть по именам, переданным в `IJobInitContext::InitAsyncProcessor`, а в process function — в `IRuntimeInitContext::InitAsyncProcessor`. Процессор без записи работает с лимитами по умолчанию. Джоба завершается с ошибкой, если запись называет процессор, который `Computation` не регистрирует. ||
 || `state_manager` | **Тип**: `NYT::TIntrusivePtr<`[NYT::NFlow::TDynamicStateManagerSpec](./all_yson_structs#NYT_NFlow_TDynamicStateManagerSpec)`>`
 **Значение по умолчанию**: `{}`
  ||
@@ -80,6 +85,9 @@
 || `blocked_time_window` | **Тип**: [TDuration](./all_yson_structs#TDuration)
 **Значение по умолчанию**: `10m`
 Окно усреднения для доли времени, которую джоба провела заблокированной на каждом из лимитов (`blocked_share` в диагностиках). Доля нормируется на время жизни джобы, поэтому джоба, заблокированная с самого старта, показывает `~1` независимо от своего возраста. ||
+|| `stale_input_boost_age` | **Тип**: [TDuration](./all_yson_structs#TDuration)
+**Значение по умолчанию**: `2h`
+Входные сообщения старше этого значения по `SystemTimestamp` обрабатываются раньше более свежих независимо от [приоритетов стримов](../concepts/ordering.md#stream-priorities) и `stream_delays`; между собой они упорядочиваются по приоритету. При длительной перегрузке это может замедлить более приоритетные стримы. Значение `0` отключает ускорение, и приоритет становится строгим. ||
 || `input_rows_throttler_id` | **Тип**: `std::optional<`[NYT::NFlow::TThrottlerId](./all_yson_structs#NYT_NFlow_TThrottlerId)`>`
 Id троттлера для ограничения скорости обработки сообщений. Если задан, перед каждой итерацией `Computation` ждёт квоту, равную числу сообщений во входном батче. Id должен присутствовать в `dynamic_spec/throttlers`. Подробнее в разделе [Distributed Throttler](../concepts/distributed_throttler.md). ||
 || `input_bytes_throttler_id` | **Тип**: `std::optional<`[NYT::NFlow::TThrottlerId](./all_yson_structs#NYT_NFlow_TThrottlerId)`>`
@@ -96,3 +104,15 @@ YTQL-предикат, по которому входные сообщения �
 Применяется как к `input`-, так и к `source`-потокам. Число пропущенных сообщений экспортируется метриками `input_streams/skipped_by_expression_count` и `source_streams/skipped_by_expression_count`. ||
 |#
 
+
+{% cut "**Дополнительные параметры**" %}
+
+
+#|
+|| `input_stream_limit_idle_timeout` | **Тип**: [TDuration](./all_yson_structs#TDuration)
+**Значение по умолчанию**: `10m`
+После указанного времени простоя принимающий джоб перестаёт сообщать отправителю доступный лимит в байтах для этого входного стрима на данном соединении. Отсчёт начинается заново, когда отправитель сообщает о наличии сообщений в очереди или джоб принимает сообщение. После простоя для отправки первого сообщения может понадобиться дополнительный цикл отправки. Значение `0` отключает таймаут. ||
+|#
+
+
+{% endcut %}

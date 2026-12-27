@@ -144,9 +144,6 @@ public:
 
     bool HasDataWeight() const;
 
-    void Save(NCellMaster::TSaveContext& context) const override;
-    void Load(NCellMaster::TLoadContext& context) override;
-
 private:
     int PrimaryMediumIndex_ = NChunkClient::DefaultStoreMediumIndex;
     int HunkPrimaryMediumIndex_ = NChunkClient::GenericMediumIndex;
@@ -158,12 +155,15 @@ private:
     TChunkOwnerDataStatistics ComputeUpdateStatistics() const;
 
     NSecurityServer::TClusterResources GetDiskUsage(const TChunkOwnerDataStatistics& statistics) const;
+
+    PHOENIX_DECLARE_POLYMORPHIC_TYPE(TChunkOwnerBase, 0x04c09c88);
+    PHOENIX_DECLARE_YSON_DUMPABLE_POLYMORPHIC_MIXIN(TChunkOwnerBase);
 };
 
 DEFINE_MASTER_OBJECT_TYPE(TChunkOwnerBase)
 
 // Think twice before increasing this.
-YT_STATIC_ASSERT_SIZEOF_SANITY(TChunkOwnerBase, 568);
+YT_STATIC_ASSERT_SIZEOF_SANITY(TChunkOwnerBase, 584);
 
 ////////////////////////////////////////////////////////////////////////////////
 

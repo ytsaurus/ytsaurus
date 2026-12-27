@@ -2,6 +2,7 @@ package NYql.NProto;
 option java_package = "ru.yandex.yql.proto";
 
 import "yql/essentials/public/issue/protos/issue_message.proto";
+import "yql/essentials/core/project_settings/proto/project_settings.proto";
 
 enum ESyntax {
     UNKNOWN_SYNTAX = 0;
@@ -118,14 +119,6 @@ message TUserAuthData {
     optional bytes QueryIdentityToken = 3;
 }
 
-message TProjectSettings {
-    message TPragma {
-        optional string Name = 1;     // e.g. "yt.StaticPool"
-        repeated string Value = 2;    // multi-value
-    }
-    repeated TPragma Pragmas = 1;
-}
-
 message TProjectData {
     optional string AbcServiceSlug = 1;
     optional TProjectSettings Settings = 2;
@@ -180,6 +173,11 @@ message TTaskData {
         SPYT = 10;
     }
 
+    enum ETaskProducer {
+        YQLSERVICE = 0;
+        QT = 1;
+    }
+
     optional string Id = 1;
     optional ESyntax Syntax = 2;
     optional string Program = 3;
@@ -217,6 +215,11 @@ message TTaskData {
     optional string Runner = 32;
     optional string Host = 33;
     optional bool StrictConfigValidation = 34 [default = false];
+
+    optional ETaskProducer TaskProducer = 35 [default = YQLSERVICE];
+
+    optional bool UserIsAgent = 36;
+    optional string AgentOwner = 37;
 }
 
 message TTaskError {

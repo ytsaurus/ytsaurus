@@ -5,6 +5,7 @@ SRCS(
 )
 
 PEERDIR(
+    library/cpp/uri
     yt/yql/providers/yt/gateway/fmr
     yt/yql/providers/yt/gateway/lib
     yt/yql/providers/yt/fmr/coordinator/client

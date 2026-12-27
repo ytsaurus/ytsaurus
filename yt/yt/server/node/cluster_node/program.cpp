@@ -295,13 +295,14 @@ private:
     void DoPrintCompatibilityInfo() override
     {
         if (UseYson_) {
-            NYson::TYsonWriter writer(&Cout, NYson::EYsonFormat::Pretty);
+            NYson::TBufferedYsonWriter writer(&Cout, NYson::EYsonFormat::Pretty);
             auto info = NYTree::BuildYsonStringFluently()
                 .BeginMap()
                     .Item("current_tablet_reign").Value(NTabletNode::GetCurrentReign())
                     .Item("current_chaos_reign").Value(NChaosNode::GetCurrentReign())
                 .EndMap();
             NYson::Serialize(info, &writer);
+            writer.Flush();
             Cout << Endl;
         } else {
             Cout << "Current Tablet Reign: " << NTabletNode::GetCurrentReign() << Endl;

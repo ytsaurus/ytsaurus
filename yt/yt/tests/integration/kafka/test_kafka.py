@@ -217,6 +217,8 @@ class KafkaProxyBase(TestQueueAgentBase, YTEnvSetup):
 
 
 class TestKafkaProxy(KafkaProxyBase):
+    NUM_TEST_PARTITIONS = 2
+
     @authors("nadya73")
     def test_check_cypress(self):
         address = self.Env.get_kafka_proxy_address()
@@ -908,7 +910,7 @@ class TestKafkaProxy(KafkaProxyBase):
 
             c.close()
 
-        consumer_thread = self.spawn_additional_thread(target=consumer_func, name="consumer_thread")
+        consumer_future = self.submit_additional_task(consumer_func)
 
         # Start writing only once the consumer is ready to read, so that reads and writes overlap.
         wait(assigned.is_set)
@@ -940,7 +942,7 @@ class TestKafkaProxy(KafkaProxyBase):
                 insert_rows(queue_path, rows)
                 time.sleep(0.1)
 
-        consumer_thread.join()
+        consumer_future.result()
 
         assert len(errors) == 0
 

@@ -8,6 +8,9 @@
 
 #include <yt/yt_proto/yt/client/table_chunk_format/proto/chunk_meta.pb.h>
 
+#include <yt/yt/core/phoenix/type_def.h>
+#include <yt/yt/core/phoenix/yson_def.h>
+
 namespace NYT::NTableServer {
 
 using namespace NConcurrency;
@@ -121,21 +124,15 @@ TComparator TCompactTableSchema::ToComparator(TCallback<TUUComparerSignature> cg
     return TComparator(SortOrders_, std::move(cgComparator));
 }
 
-void TCompactTableSchema::Save(NCellMaster::TSaveContext& context) const
+void TCompactTableSchema::RegisterMetadata(auto&& registrar)
 {
-    using NYT::Save;
+    PHOENIX_REGISTER_FIELD(1, TableSchema_);
 
-    Save(context, TableSchema_);
-}
-
-void TCompactTableSchema::Load(NCellMaster::TLoadContext& context)
-{
-    using NYT::Load;
-
-    Load(context, TableSchema_);
-    NTableClient::NProto::TTableSchemaExt protoTableSchema;
-    YT_VERIFY(protoTableSchema.ParseFromString(TableSchema_));
-    InitializeFromProto(protoTableSchema);
+    registrar.AfterLoad([] (TThis* this_, auto& /*context*/) {
+        NTableClient::NProto::TTableSchemaExt protoTableSchema;
+        YT_VERIFY(protoTableSchema.ParseFromString(this_->TableSchema_));
+        this_->InitializeFromProto(protoTableSchema);
+    });
 }
 
 void TCompactTableSchema::InitializePartial(
@@ -178,6 +175,9 @@ void TCompactTableSchema::SerializeToProto(NTableClient::NProto::TTableSchemaExt
         protoSchema->ParseFromString(TableSchema_),
         "Failed to deserialize table schema from wire protobuf");
 }
+
+PHOENIX_DEFINE_TYPE(TCompactTableSchema);
+PHOENIX_DEFINE_YSON_DUMPABLE_TYPE_MIXIN(TCompactTableSchema);
 
 ////////////////////////////////////////////////////////////////////////////////
 

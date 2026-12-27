@@ -32,6 +32,13 @@ IDistributedThrottlerServicePtr CreateDistributedThrottlerService(
     NLogging::TLogger logger = {},
     NProfiling::TProfiler profiler = {});
 
+IDistributedThrottlerServicePtr CreateDistributedThrottlerServiceWithAdaptiveController(
+    TDistributedThrottlerServiceConfigPtr config,
+    IInvokerPtr invoker,
+    NLogging::TLogger logger,
+    NProfiling::TProfiler profiler,
+    TAdaptiveThrottlerControllerPtr adaptiveController);
+
 ////////////////////////////////////////////////////////////////////////////////
 
 } // namespace NYT::NFlow::NDistributedThrottler

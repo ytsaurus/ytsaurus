@@ -1,6 +1,6 @@
 # External State in {{product-name}} Flow (Java)
 
-External State is a mechanism for working with external state stored in an external dynamic table in {{product-name}}. You create the table to store the state yourself{% if audience == "internal" %} (for example, using [YtSync]({{yt-sync-docs}})){% endif %} on the same cluster where the pipeline is deployed.
+External State is a mechanism for working with external state stored in an external dynamic table in {{product-name}}. You create the table to store the state yourself{% if audience == "internal" %} (for example, using [YtSync](../../../../ru/pando/index.md)){% endif %} on the same cluster where the pipeline is deployed.
 
 For general information about stateful processing, see the [Stateful processing](../../../flow/concepts/stateful.md) section.
 
@@ -274,7 +274,7 @@ You must create the table for External State in advance. The schema of the table
 | `show_time` | `uint64` | | |
 | `click_time` | `uint64` | | |
 
-{% if audience == "internal" %}To create the table, we recommend using [YtSync]({{yt-sync-docs}}/).{% endif %}
+{% if audience == "internal" %}To create the table, we recommend using [YtSync](../../../../ru/pando/index.md).{% endif %}
 
 ## Complete example
 

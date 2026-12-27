@@ -153,20 +153,20 @@ func PrepareAPI(t *testing.T, familyName string, factory strawberry.ControllerFa
 	proxy := os.Getenv("YT_PROXY")
 
 	c := api.HTTPAPIConfig{
-		BaseAPIConfig: api.APIConfig{
-			ControllerFactories: map[string]strawberry.ControllerFactory{
-				familyName: factory,
-			},
-			ControllerMappings: map[string]string{
-				"*": familyName,
-			},
+		ControllerFactories: map[string]strawberry.ControllerFactory{
+			familyName: factory,
 		},
-		ClusterInfos: []strawberry.AgentInfo{
+		ControllerMappings: map[string]string{
+			"*": familyName,
+		},
+		ClusterConfigs: []api.APIConfig{
 			{
-				StrawberryRoot: env.StrawberryRoot,
-				Stage:          "test_stage",
-				Proxy:          proxy,
-				Family:         familyName,
+				AgentInfo: strawberry.AgentInfo{
+					StrawberryRoot: env.StrawberryRoot,
+					Stage:          "test_stage",
+					Proxy:          proxy,
+					Family:         familyName,
+				},
 			},
 		},
 		LocationAliases: map[string][]string{

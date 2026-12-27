@@ -22,7 +22,7 @@ set_property(TARGET yt-flow-tests-process_function_graph-unittests PROPERTY OUTP
 target_link_libraries(yt-flow-tests-process_function_graph-unittests PUBLIC
   contrib-libs-cxxsupp
   yutil
-  build-cow-on
+  build-cow-off
   library-cpp-cpuid_check
   cpp-testing-gtest
   cpp-testing-gtest_main

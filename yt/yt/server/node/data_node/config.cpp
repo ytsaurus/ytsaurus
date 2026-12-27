@@ -417,9 +417,6 @@ void TLayerLocationConfig::Register(TRegistrar registrar)
     registrar.Parameter("quota", &TThis::Quota)
         .Default();
 
-    registrar.Parameter("location_is_absolute", &TThis::LocationIsAbsolute)
-        .Default(true);
-
     registrar.Parameter("resides_on_tmpfs", &TThis::ResidesOnTmpfs)
         .Default(false);
 
@@ -679,6 +676,9 @@ void TIOThroughputMeterConfig::Register(TRegistrar registrar)
 
     registrar.Parameter("testing_time_hard_limit", &TThis::TestingTimeHardLimit)
         .Default(TDuration::Minutes(120));
+
+    registrar.Parameter("use_device_io_stats", &TThis::UseDeviceIOStats)
+        .Default(true);
 }
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -1267,6 +1267,7 @@ void TDataNodeDynamicConfig::Register(TRegistrar registrar)
         .Default();
 
     registrar.Parameter("io_statistics_update_timeout", &TThis::IOStatisticsUpdateTimeout)
+        .GreaterThanOrEqual(TDuration::MilliSeconds(1))
         .Default(TDuration::Seconds(10));
 
     registrar.Parameter("read_meta_timeout_fraction", &TThis::ReadMetaTimeoutFraction)

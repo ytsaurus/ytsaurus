@@ -127,7 +127,7 @@ protected:
 
     TDynamicStoreId GenerateDynamicStoreId();
 
-    void CheckForUnlockedStore(IDynamicStore* store);
+    void CheckForUnlockedStore(TSortedDynamicStore* store);
 
     void InvalidateCachedChunkReaders();
 
@@ -143,6 +143,8 @@ protected:
     TTimestamp GenerateMonotonicCommitTimestamp(TTimestamp timestampHint);
 
 private:
+    void RemoveHunkChunk(const THunkChunkPtr& hunkChunk);
+
     void ResetLastPeriodicRotationTime();
 };
 

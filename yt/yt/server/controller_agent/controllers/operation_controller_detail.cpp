@@ -238,6 +238,33 @@ TError GetMaxFailedJobCountReachedError(int maxFailedJobCount)
         .With("max_failed_job_count", maxFailedJobCount);
 }
 
+TError MakeControllerCrashError(const TAssertionFailedException& ex, TOperationId operationId)
+{
+    return TError(
+        NScheduler::EErrorCode::OperationControllerCrashed,
+        "Operation controller crashed; please file a ticket at YTADMINREQ and attach a link to this operation")
+        .With("failed_condition", ex.GetExpression())
+        .With("stack_trace", ex.GetStackTrace())
+        .With("core_path", ex.GetCorePath())
+        .With("operation_id", operationId);
+}
+
+void ValidateLayerMedium(
+    const std::vector<std::string>& allowedMedia,
+    const TRichYPath& layerPath,
+    const std::string& primaryMedium)
+{
+    if (std::ranges::find(allowedMedia, primaryMedium) == allowedMedia.end()) {
+        THROW_ERROR_EXCEPTION(
+            "Layer %v is stored on medium %Qv which is not allowed on this cluster; allowed layer media: %v",
+            layerPath,
+            primaryMedium,
+            allowedMedia)
+            .With("layer_path", layerPath.GetPath())
+            .With("primary_medium", primaryMedium);
+    }
+}
+
 TSchedulingTagFilter GetFinalSchedulingTagFilter(
     const TBooleanFormula& operationSpecFilter,
     const TPoolTreeControllerSettingsMap& poolTreeControllerSettingsMap)
@@ -330,7 +357,7 @@ TOperationControllerBase::TOperationControllerBase(
         GetCancelableInvoker(),
         BIND(&TThis::UpdateAggregatedRunningJobStatistics, MakeWeak(this)),
         Config_->RunningJobStatisticsUpdatePeriod))
-    , CachedJobMetricsReportPeriodCpuDuration_(Config_->JobMetricsReportPeriod)
+    , CachedJobMetricsReportPeriod_(Config_->JobMetricsReportPeriod)
     , ScheduleAllocationStatistics_(New<TScheduleAllocationStatistics>(Config_->ScheduleAllocationStatisticsMovingAverageWindowSize))
     , CheckTimeLimitExecutor_(New<TPeriodicExecutor>(
         GetCancelableInvoker(),
@@ -905,6 +932,7 @@ TOperationControllerInitializeResult TOperationControllerBase::InitializeClean()
 
 bool TOperationControllerBase::HasUserJobFilesOrLayers() const
 {
+    // A probing layer requires a job with file paths, which InitializeStructures registers in UserJobFiles_.
     return std::ranges::any_of(
         UserJobFiles_ | std::views::values,
         [] (const auto& files) { return !files.empty(); });
@@ -1636,12 +1664,6 @@ TOperationControllerReviveResult TOperationControllerBase::Revive(bool suspended
         IntermediateChunkScraper_->Start();
     }
 
-    UpdateGroupedNeededResources();
-    // NB(eshcherbin): This update is done to ensure that needed resources amount is computed.
-    UpdateAllTasks();
-
-    result.NeededResources = GetNeededResources();
-
     ReinstallLivePreview();
 
     if (!Config_->EnableJobRevival) {
@@ -1655,11 +1677,18 @@ TOperationControllerReviveResult TOperationControllerBase::Revive(bool suspended
         AbortAllJoblets(EAbortReason::JobRevivalDisabled, /*honestly*/ true);
     }
 
+    UpdateGroupedNeededResources();
+    // NB(eshcherbin): This update is done to ensure that needed resources amount is computed.
+    UpdateAllTasks();
+
+    result.NeededResources = GetNeededResources();
+
     ShouldUpdateProgressAttributesInCypress_ = true;
     ShouldUpdateLightOperationAttributes_ = true;
 
     // XXX(namorniradnug): duplication (see SafeMaterialize)
     // Probably something like "StartExecutors" would make sense
+    PeakMemoryUsageUpdateExecutor_->Start();
     CheckTimeLimitExecutor_->Start();
     ProgressBuildExecutor_->Start();
     ExecNodesCheckExecutor_->Start();
@@ -4102,7 +4131,10 @@ void TOperationControllerBase::OnJobRunning(
         // We actually got fresh running job statistics.
 
         UpdateJobMetrics(joblet, *jobSummary, /*isJobFinished*/ false);
+    }
 
+    // NB(coteeq): Brief statistics have no sense unless they came from JP.
+    if (jobSummary->Statistics && jobSummary->HasJobProxyStatistics) {
         TErrorOr<TBriefJobStatisticsPtr> briefStatisticsOrError;
 
         try {
@@ -4350,7 +4382,7 @@ void TOperationControllerBase::OnChunkFailed(TChunkId chunkId, TJobId jobId)
             .With("ChunkId", chunkId)
             .With("JobId", jobId);
         IntermediateChunkScraper_->OnChunkBecameUnavailable(chunkId);
-        if (!OnIntermediateChunkUnavailable(chunkId)) {
+        if (!OnIntermediateChunkUnavailable(chunkId, EChunkUnavailabilitySource::Job)) {
             return;
         }
 
@@ -4374,7 +4406,7 @@ void TOperationControllerBase::SafeOnIntermediateChunkBatchLocated(
 
             case EChunkAvailability::Unavailable:
                 ++unavailableCount;
-                OnIntermediateChunkUnavailable(chunkInfo.ChunkId);
+                OnIntermediateChunkUnavailable(chunkInfo.ChunkId, EChunkUnavailabilitySource::Scraper);
                 break;
 
             case EChunkAvailability::Missing:
@@ -4389,7 +4421,9 @@ void TOperationControllerBase::SafeOnIntermediateChunkBatchLocated(
         .With("UnavailableCount", unavailableCount);
 }
 
-bool TOperationControllerBase::OnIntermediateChunkUnavailable(TChunkId chunkId)
+bool TOperationControllerBase::OnIntermediateChunkUnavailable(
+    TChunkId chunkId,
+    EChunkUnavailabilitySource source)
 {
     auto& completedJob = GetOrCrash(ChunkOriginMap_, chunkId);
 
@@ -4410,7 +4444,18 @@ bool TOperationControllerBase::OnIntermediateChunkUnavailable(TChunkId chunkId)
     // If completedJob->Restartable == false, that means that source pool/task don't support lost jobs
     // and we have to use scraper to find new replicas of intermediate chunks.
 
+    bool shouldFail = false;
     if (!completedJob->Restartable && Spec_->UnavailableChunkTactics == EUnavailableChunkAction::Fail) {
+        if (Config_->EnableChunkProbationForFailTactics) {
+            bool wasOnProbation = completedJob->UnavailableChunks.contains(chunkId);
+            bool confirmedByScraper = wasOnProbation && source == EChunkUnavailabilitySource::Scraper;
+            shouldFail = confirmedByScraper;
+        } else {
+            shouldFail = true;
+        }
+    }
+
+    if (shouldFail) {
         auto error = TError("Intermediate chunk is unavailable")
             .With("chunk_id", chunkId);
         OnOperationFailed(error, true);
@@ -4704,10 +4749,14 @@ void TOperationControllerBase::SafeTerminate(EControllerState finalState)
         .ThrowOnError();
 
     YT_VERIFY(finalState == EControllerState::Aborted || finalState == EControllerState::Failed);
+    bool shouldBuildFinalProgress = finalState == EControllerState::Aborted && IsPrepared();
     State_ = finalState;
 
+    if (shouldBuildFinalProgress) {
+        BuildAndSaveProgress();
+    }
+
     // Flush once more to write final brief progress in Cypress.
-    // TODO(bystrovserg): Build final progress.
     FlushOperationNode(/*checkFlushResult*/ false);
 
     LogProgress(/*force*/ true);
@@ -5083,7 +5132,7 @@ void TOperationControllerBase::UpdateConfig(const TControllerAgentConfigPtr& con
 
     Config_ = config;
 
-    CachedJobMetricsReportPeriodCpuDuration_.store(config->JobMetricsReportPeriod);
+    CachedJobMetricsReportPeriod_.store(config->JobMetricsReportPeriod);
 
     RunningJobStatisticsUpdateExecutor_->SetPeriod(config->RunningJobStatisticsUpdatePeriod);
     SendRunningAllocationTimeStatisticsUpdatesExecutor_->SetPeriod(config->RunningAllocationTimeStatisticsUpdatesSendPeriod);
@@ -5672,7 +5721,7 @@ TCompositeNeededResources TOperationControllerBase::GetNeededResources() const
 {
     YT_ASSERT_THREAD_AFFINITY_ANY();
 
-    // NB(pogorelov): This check give us happens-before relation with restoring resources without taking a lock in Revive().
+    // NB(pogorelov): This check gives us happens-before relation with restoring resources without taking a lock in Revive().
     if (State_ != EControllerState::Running) {
         return TCompositeNeededResources{};
     }
@@ -5705,7 +5754,8 @@ void TOperationControllerBase::SafeUpdateGroupedNeededResources()
         try {
             allocationGroupResources = {
                 .MinNeededResources = task->GetMinNeededResources(),
-                .AllocationCount = task->GetPendingJobCount().DefaultCount};
+                .AllocationCount = task->GetPendingJobCountWithSlowStart().DefaultCount,
+            };
         } catch (const std::exception& ex) {
             auto error = TError("Failed to update minimum needed resources or pending job count")
                 .With("task", taskName)
@@ -5798,9 +5848,14 @@ void TOperationControllerBase::OnOperationCompleted(bool interrupted)
     }
 
     GetCancelableInvoker()->Invoke(
-        BIND([this, this_ = MakeStrong(this)] {
+        BIND([this, this_ = MakeStrong(this), interrupted] {
+            auto safeAssertionsGuard = CreateSafeAssertionGuard();
             try {
                 AbortAllJoblets(EAbortReason::OperationCompleted, /*honestly*/ true);
+
+                if (interrupted && AutoMergeTask_ && Spec_->AutoMerge->EnableTeleportRemainingChunks) {
+                    AutoMergeTask_->TeleportRemainingChunks();
+                }
 
                 BuildAndSaveProgress();
                 FlushOperationNode(/*checkFlushResult*/ true);
@@ -5808,6 +5863,11 @@ void TOperationControllerBase::OnOperationCompleted(bool interrupted)
                 LogProgress(/*force*/ true);
 
                 Host_->OnOperationCompleted();
+            } catch (const TAssertionFailedException& ex) {
+                RecordAssertionFailure(ex);
+                Error_ = MakeControllerCrashError(ex, OperationId_);
+                State_ = EControllerState::Failed;
+                Host_->OnOperationFailed(Error_);
             } catch (const std::exception& ex) {
                 // NB(coteeq): Nothing we can do about it. Agent should've been disconnected from master.
                 YT_TLOG_WARNING("Failed to complete operation")
@@ -6077,7 +6137,7 @@ void TOperationControllerBase::ProcessSafeException(const std::exception& ex)
     OnOperationFailed(error, /*flush*/ false, /*abortAllJoblets*/ false);
 }
 
-void TOperationControllerBase::ProcessSafeException(const TAssertionFailedException& ex)
+void TOperationControllerBase::RecordAssertionFailure(const TAssertionFailedException& ex)
 {
     TControllerAgentCounterManager::Get()->IncrementAssertionsFailed(OperationType_);
 
@@ -6085,14 +6145,12 @@ void TOperationControllerBase::ProcessSafeException(const TAssertionFailedExcept
         .With("FailedCondition", ex.GetExpression())
         .With("StackTrace", ex.GetStackTrace())
         .With("CorePath", ex.GetCorePath());
+}
 
-    auto error = TError(
-        NScheduler::EErrorCode::OperationControllerCrashed,
-        "Operation controller crashed; please file a ticket at YTADMINREQ and attach a link to this operation")
-        .With("failed_condition", ex.GetExpression())
-        .With("stack_trace", ex.GetStackTrace())
-        .With("core_path", ex.GetCorePath())
-        .With("operation_id", OperationId_);
+void TOperationControllerBase::ProcessSafeException(const TAssertionFailedException& ex)
+{
+    RecordAssertionFailure(ex);
+    auto error = MakeControllerCrashError(ex, OperationId_);
 
     OnOperationFailed(error, /*flush*/ false, /*abortAllJoblets*/ false);
 }
@@ -7667,7 +7725,7 @@ void TOperationControllerBase::ValidateUserFileSizes()
         for (auto& file : files) {
             if (file.Type == EObjectType::Table) {
                 for (const auto& chunkSpec : file.ChunkSpecs) {
-                    auto chunk = New<TInputChunk>(chunkSpec);
+                    auto chunk = New<TInputChunk>(chunkSpec, file.Schema->GetKeyColumnCount());
                     file.Chunks.emplace_back(chunk);
                     if (file.Path.GetColumns() && Spec_->UserFileColumnarStatistics->Enabled) {
                         auto stableColumnNames = MapNamesToStableNames(
@@ -7830,6 +7888,10 @@ void TOperationControllerBase::GetUserFilesAttributes()
 {
     // XXX(babenko): refactor; in particular, request attributes from external cells
     YT_TLOG_INFO("Getting user files attributes");
+
+    // Dynamic config can change while the batch is in flight.
+    auto layerMediaRestrictions = Config_->LayerMediaRestrictions;
+
     for (const auto& [_, files] : UserJobFiles_) {
         for (const auto& file : files) {
             if (file.Path.GetCluster().has_value()) {
@@ -7910,6 +7972,7 @@ void TOperationControllerBase::GetUserFilesAttributes()
                         attributeKeys.emplace_back("executable");
                         attributeKeys.emplace_back("filesystem");
                         attributeKeys.emplace_back("access_method");
+                        attributeKeys.emplace_back("primary_medium");
                         break;
 
                     case EObjectType::Table:
@@ -7941,6 +8004,18 @@ void TOperationControllerBase::GetUserFilesAttributes()
                 batchReq->AddRequest(req, "get_link_attributes");
             }
         }
+    }
+
+    bool validateBaseLayerMedium = BaseLayer_ && !layerMediaRestrictions.empty();
+    if (validateBaseLayerMedium) {
+        auto req = TYPathProxy::Get(BaseLayer_->GetObjectIdPath() + "/@");
+        SetTransactionId(req, *BaseLayer_->TransactionId);
+        ToProto(
+            req->mutable_attributes()->mutable_keys(),
+            std::vector<std::string>{
+                "primary_medium",
+            });
+        batchReq->AddRequest(req, "get_base_layer_attributes");
     }
 
     auto batchRspOrError = WaitFor(batchReq->Invoke());
@@ -7999,6 +8074,11 @@ void TOperationControllerBase::GetUserFilesAttributes()
                             if (file.Layer) {
                                 if (attributes.Get<i64>("chunk_count") == 0) {
                                     THROW_ERROR_EXCEPTION("File %v is empty", file.Path);
+                                }
+
+                                if (!layerMediaRestrictions.empty()) {
+                                    auto primaryMedium = attributes.Get<std::string>("primary_medium");
+                                    ValidateLayerMedium(layerMediaRestrictions, file.Path, primaryMedium);
                                 }
 
                                 auto accessMethod = file.Path.GetAccessMethod();
@@ -8105,6 +8185,15 @@ void TOperationControllerBase::GetUserFilesAttributes()
                 .With(ex);
         }
     }
+
+    if (validateBaseLayerMedium) {
+        auto rspOrError = batchRsp->GetResponse<TYPathProxy::TRspGet>("get_base_layer_attributes");
+        THROW_ERROR_EXCEPTION_IF_FAILED(rspOrError, "Error getting attributes of base layer %v", BaseLayer_->Path);
+
+        auto attributes = ConvertToAttributes(TYsonString(rspOrError.Value()->value()));
+        auto primaryMedium = attributes->Get<std::string>("primary_medium");
+        ValidateLayerMedium(layerMediaRestrictions, BaseLayer_->Path, primaryMedium);
+    }
 }
 
 void TOperationControllerBase::PrepareInputQuery()
@@ -8148,6 +8237,9 @@ void TOperationControllerBase::ParseInputQuery(const NScheduler::TInputlyQueryab
     if (hasPerTableInputQuery && spec.InputQueryFilterOptions->EnableRowFilter) {
         // TODO: Implement EnableRowFilter. Should work only without table->Path.GetColumns().
         THROW_ERROR_EXCEPTION("Cannot use per-table \"input_query\" with \"enable_row_filter\" mode");
+    }
+    if (hasPerTableInputQuery && spec.InputQueryOptions->UseSystemColumns) {
+        THROW_ERROR_EXCEPTION("Cannot use per-table \"input_query\" with \"use_system_columns\" enabled");
     }
     // We allow hasPerTableInputQuery && hasColumnSelector because per-table input_query cannot contain ProjectClause.
 
@@ -8253,8 +8345,6 @@ void TOperationControllerBase::ParseInputQuery(const NScheduler::TInputlyQueryab
                 spec.InputSchema ? New<TTableSchema>(*spec.InputSchema) : table->Schema,
                 failOnExternalFunctions);
             table->InputQuerySpec.emplace(std::move(query), externalCGInfo, spec.InputQueryFilterOptions);
-            bool allowTimestampColumns = table->Path.GetVersionedReadOptions().ReadMode == EVersionedIOMode::LatestTimestamp;
-            validateQuery(table->InputQuerySpec->Query, allowTimestampColumns);
 
             if (table->InputQuerySpec->Query->ProjectClause) {
                 THROW_ERROR_EXCEPTION("Per-table \"input_query\" does not support projections");
@@ -8412,7 +8502,6 @@ void TOperationControllerBase::InitAccountResourceUsageLeases()
                 }
 
                 if (volume->DiskRequest->GetType() == NExecNode::EVolumeType::Nbd) {
-                    // Allow only NBD media.
                     if (!Config_->NbdMedia.contains(mediumName)) {
                         THROW_ERROR_EXCEPTION("Inappropriate medium for NBD")
                             .With("medium_name", mediumName);
@@ -9124,6 +9213,8 @@ void TOperationControllerBase::RegisterStderr(const TJobletPtr& joblet, const TJ
     for (const auto& chunkSpec : stderrResult.chunk_specs()) {
         RegisterOutputChunkReplicas(jobSummary, chunkSpec);
 
+        YT_VERIFY(!chunkSpec.has_lower_limit());
+        YT_VERIFY(!chunkSpec.has_upper_limit());
         auto chunk = New<TInputChunk>(chunkSpec);
         chunk->BoundaryKeys() = std::make_unique<TOwningBoundaryKeys>(TOwningBoundaryKeys{
             .MinKey = FromProto<TLegacyOwningKey>(stderrResult.min()),
@@ -9187,6 +9278,8 @@ void TOperationControllerBase::RegisterCores(const TJobletPtr& joblet, const TJo
     for (const auto& chunkSpec : coreResult.chunk_specs()) {
         RegisterOutputChunkReplicas(jobSummary, chunkSpec);
 
+        YT_VERIFY(!chunkSpec.has_lower_limit());
+        YT_VERIFY(!chunkSpec.has_upper_limit());
         auto chunk = New<TInputChunk>(chunkSpec);
         chunk->BoundaryKeys() = std::make_unique<TOwningBoundaryKeys>(TOwningBoundaryKeys{
             .MinKey = FromProto<TLegacyOwningKey>(coreResult.min()),
@@ -9500,7 +9593,7 @@ TOperationJobMetrics TOperationControllerBase::PullJobMetricsDelta(bool force)
     auto guard = Guard(JobMetricsDeltaPerTreeLock_);
 
     auto now = NProfiling::GetCpuInstant();
-    auto reportPeriod = CachedJobMetricsReportPeriodCpuDuration_.load();
+    auto reportPeriod = CachedJobMetricsReportPeriod_.load();
     if (!force && LastJobMetricsDeltaReportTime_ + DurationToCpuDuration(reportPeriod) > now) {
         return {};
     }
@@ -10894,17 +10987,6 @@ void TOperationControllerBase::InitUserJobSpecTemplate(
     // Local environment.
     fillEnvironment(jobSpecConfig->Environment);
 
-    jobSpec->add_environment(Format("YT_OPERATION_ID=%v", OperationId_));
-
-    if (jobSpecConfig->ExtraEnvironment.contains(EExtraEnvironment::DiscoveryServerAddresses)) {
-        auto addresses = ConvertToYsonString(Client_->GetNativeConnection()->GetDiscoveryServerAddresses(), EYsonFormat::Text);
-        jobSpec->add_environment(Format("YT_DISCOVERY_ADDRESSES=%v", addresses));
-    }
-
-    if (jobSpecConfig->DockerImage) {
-        jobSpec->add_environment(Format("YT_JOB_DOCKER_IMAGE=%v", *jobSpecConfig->DockerImage));
-    }
-
     BuildFileSpecs(jobSpec, files, jobSpecConfig, Config_->EnableBypassArtifactCache);
 
     if (jobSpecConfig->Monitoring->Enable) {
@@ -10954,8 +11036,7 @@ void TOperationControllerBase::InitUserJobSpecTemplate(
         ToProto(&protoSidecar, *sidecarSpec);
 
         if (sidecarSpec->DockerImage) {
-            auto normalizedImageOpt = normalizeDockerImage(*sidecarSpec->DockerImage, needDockerAuth);
-            if (normalizedImageOpt) {
+            if (auto normalizedImageOpt = normalizeDockerImage(*sidecarSpec->DockerImage, needDockerAuth)) {
                 protoSidecar.set_docker_image(*normalizedImageOpt);
             } else {
                 // ToProto(..) sets the docker_image as-is, but we want either the normalized one,
@@ -10967,6 +11048,17 @@ void TOperationControllerBase::InitUserJobSpecTemplate(
         for (const auto& volumeMount : sidecarSpec->SidecarVolumeMounts) {
             ToProto(protoSidecar.add_sidecar_volume_mounts(), *volumeMount);
         }
+    }
+
+    AddSharedJobEnvironmentVariable(jobSpec, "YT_OPERATION_ID", ToString(OperationId_));
+
+    if (jobSpecConfig->ExtraEnvironment.contains(EExtraEnvironment::DiscoveryServerAddresses)) {
+        auto addresses = ConvertToYsonString(Client_->GetNativeConnection()->GetDiscoveryServerAddresses(), EYsonFormat::Text);
+        AddSharedJobEnvironmentVariable(jobSpec, "YT_DISCOVERY_ADDRESSES", addresses.AsStringBuf());
+    }
+
+    if (jobSpecConfig->DockerImage) {
+        AddSharedJobEnvironmentVariable(jobSpec, "YT_JOB_DOCKER_IMAGE", *jobSpecConfig->DockerImage);
     }
 
     // If any of the Docker images from the main job or from the sidecars requires Docker auth,
@@ -11019,6 +11111,7 @@ void TOperationControllerBase::InitUserJobSpec(
     }
 
     jobSpec->set_memory_reserve(joblet->UserJobMemoryReserve);
+    jobSpec->set_enable_adaptive_tmpfs_memory_reserve(Spec_->EnableAdaptiveTmpfsMemoryReserve);
     jobSpec->set_job_proxy_memory_reserve(
         joblet->EstimatedResourceUsage.GetFootprintMemory() +
         joblet->EstimatedResourceUsage.GetJobProxyMemory() * joblet->JobProxyMemoryReserveFactor.value());
@@ -11029,6 +11122,11 @@ void TOperationControllerBase::InitUserJobSpec(
             joblet->EstimatedResourceUsage.GetJobProxyMemory() +
             joblet->EstimatedResourceUsage.GetFootprintMemory() +
             Options_->SlotContainerMemoryOverhead);
+    }
+
+    // COMPAT(krasovav): Older snapshots only store the template environment on the main job.
+    if (!jobSpec->sidecars().empty()) {
+        RestoreSidecarTemplateEnvironments(jobSpec, *joblet->Task->GetUserJobSpec());
     }
 
     auto fillEnvironment = [&] (const auto& setEnvironmentVariable) {
@@ -11046,11 +11144,11 @@ void TOperationControllerBase::InitUserJobSpec(
     };
 
     fillEnvironment([&jobSpec] (TStringBuf key, TStringBuf value) {
-        jobSpec->add_environment(Format("%v=%v", key, value));
+        AddSharedJobEnvironmentVariable(jobSpec, key, value);
     });
 
     if (joblet->StartRowIndex >= 0) {
-        jobSpec->add_environment(Format("YT_START_ROW_INDEX=%v", joblet->StartRowIndex));
+        AddSharedJobEnvironmentVariable(jobSpec, "YT_START_ROW_INDEX", ToString(joblet->StartRowIndex));
     }
 
     if (jobSpec->has_gpu_check_binary_path()) {
@@ -11574,13 +11672,15 @@ void TOperationControllerBase::RegisterMetadata(auto&& registrar)
     PHOENIX_REGISTER_FIELD(23, CellTagToRequiredOutputChunkListCount_);
     PHOENIX_REGISTER_FIELD(82, CellTagToRequiredOutputHunkChunkListCount_);
     PHOENIX_REGISTER_FIELD(24, CellTagToRequiredDebugChunkListCount_);
-    registrar.template PropertyField<25,
+    registrar.PropertyField(
+        /*tag*/ 25,
+        "PendingJobCount_",
         [] (const TThis* this_) {
             return this_->CachedPendingJobCount_.Load();
         },
         [] (TThis* this_, TCompositePendingJobCount pendingJobCount) {
             this_->CachedPendingJobCount_.Store(pendingJobCount);
-        }>("PendingJobCount_")();
+        })();
     PHOENIX_REGISTER_FIELD(26, CachedNeededResources_);
     PHOENIX_REGISTER_FIELD(27, ChunkOriginMap_);
 
@@ -11677,6 +11777,9 @@ void TOperationControllerBase::RegisterMetadata(auto&& registrar)
             TMapSerializer<TDefaultSerializer, TDefaultSerializer, TUnsortedTag>,
             TUnsortedTag>>()
         .SinceVersion(ESnapshotVersion::JournalNbd));
+
+    PHOENIX_REGISTER_FIELD(84, PeakMemoryUsage_,
+        .SinceVersion(ESnapshotVersion::FixMissingFieldPersistence));
 
     // NB: Keep this at the end of persist as it requires some of the previous
     // fields to be already initialized.

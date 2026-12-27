@@ -12,6 +12,7 @@ SRCS(
     column_format_ut.cpp
     columnar_statistics_ut.cpp
     complex_column_ut.cpp
+    dense_column_append_ut.cpp
     floating_point_column_ut.cpp
     granule_min_max_filter_ut.cpp
     hunks_ut.cpp
@@ -19,11 +20,15 @@ SRCS(
     meta_aggregating_writer_ut.cpp
     min_hash_digest_builder_ut.cpp
     null_column_ut.cpp
+    performance_counters_ut.cpp
     rows_digest_ut.cpp
+    samples_fetcher_ut.cpp
     schemaless_blocks_ut.cpp
     schemaless_chunks_ut.cpp
+    schemaless_multi_chunk_writer_ut.cpp
     schemaless_column_ut.cpp
     string_column_ut.cpp
+    table_row_range_index_ut.cpp
     table_schema_ut.cpp
     timestamp_column_ut.cpp
     value_consumer_ut.cpp

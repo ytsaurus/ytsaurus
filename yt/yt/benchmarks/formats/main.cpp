@@ -144,27 +144,30 @@ void BenchmarkSchemalessWrite(ISchemalessFormatWriterPtr writer)
     Cerr << timer.GetElapsedTime().MicroSeconds() / 1e6 << Endl;
 }
 
-void BenchmarkWrite(IUnversionedRowsetWriterPtr writer)
+void BenchmarkWrite(ISchemafulFormatWriterPtr writer)
 {
     Cerr << "Preparing" << Endl;
 
     std::vector<TUnversionedRow> rows(RowCount);
-    TChunkedMemoryPool pool;
+    auto pool = std::make_unique<TChunkedMemoryPool>();
 
     for (int i = 0; i < RowCount; ++i) {
-        auto row = TMutableUnversionedRow::Allocate(&pool, ColumnCount);
+        auto row = TMutableUnversionedRow::Allocate(pool.get(), ColumnCount);
         for (int j = 0; j < ColumnCount; ++j) {
             row[j] = MakeUnversionedInt64Value(std::numeric_limits<i64>::max(), j);
         }
         rows[i] = row;
     }
 
+    auto sharedRows = MakeSharedRange(std::move(rows), std::move(pool));
     Cerr << "Writing" << Endl;
 
     NProfiling::TWallTimer timer;
     {
-        YT_VERIFY(writer->Write(rows));
-        YT_VERIFY(WaitFor(writer->Close()).IsOK());
+        WaitForFast(writer->WriteRows(std::move(sharedRows)))
+            .ThrowOnError();
+        WaitForFast(writer->Close())
+            .ThrowOnError();
     }
     Cerr << timer.GetElapsedTime().MicroSeconds() / 1e6 << Endl;
 }
@@ -263,8 +266,9 @@ int main(int argc, char** argv)
 
         TBufferedOutput output(&Cout, 1024 * 1024);
         if (format == "yson") {
-            NYson::TYsonWriter consumer(&output, NYson::EYsonFormat::Binary, NYson::EYsonType::ListFragment);
+            NYson::TBufferedYsonWriter consumer(&output, NYson::EYsonFormat::Binary, NYson::EYsonType::ListFragment);
             BenchmarkConsume(keys, values, &consumer);
+            consumer.Flush();
         } else if (format == "json") {
             auto jsonConsumer = CreateJsonConsumer(&output, NYson::EYsonType::ListFragment, GetJsonConfig());
             BenchmarkConsume(keys, values, jsonConsumer.get());

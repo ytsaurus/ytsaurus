@@ -70,7 +70,7 @@ def test_directory_cleanup_stops_at_quota(yt_env, limits, create_table, remainin
         client.create("table", table)
 
     # Each case needs one directory removal. The table fits its quota and
-    # stays; directory nodes are counted only during empty-directory cleanup.
+    # stays; unrelated empty branches are counted during directory cleanup.
     run_clear_tmp(
         yt_env.yt_instance.get_proxy_address(),
         COMMON_ARGS + ["--directory", directory, "--safe-age", "0"] + limits)
@@ -95,7 +95,7 @@ def create_account_with_directory(client, account, disk_space, node_count, chunk
     return directory
 
 
-def test_directory_nodes_count_only_for_empty_directory_cleanup(yt_env):  # noqa
+def test_empty_branches_do_not_force_table_removal(yt_env):  # noqa
     proxy_address = yt_env.yt_instance.get_proxy_address()
     client = yt_env.yt_client
 

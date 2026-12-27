@@ -34,7 +34,7 @@ add_executable(resource_usage_roren)
 target_link_libraries(resource_usage_roren PUBLIC
   contrib-libs-cxxsupp
   yutil
-  build-cow-on
+  build-cow-off
   library-cpp-cpuid_check
   yt_proto-yt-formats
   cpp-roren-interface

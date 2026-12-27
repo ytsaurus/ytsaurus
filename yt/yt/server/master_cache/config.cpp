@@ -56,6 +56,12 @@ void TMasterCacheDynamicConfig::Register(TRegistrar registrar)
 
     registrar.Parameter("master_cell_directory_synchronizer", &TThis::MasterCellDirectorySynchronizer)
         .DefaultNew();
+
+    registrar.Parameter("solomon_exporter", &TThis::SolomonExporter)
+        .DefaultNew();
+
+    registrar.Parameter("chaos_cache", &TThis::ChaosCache)
+        .DefaultNew();
 }
 
 ////////////////////////////////////////////////////////////////////////////////

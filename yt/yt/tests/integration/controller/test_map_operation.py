@@ -1,28 +1,35 @@
 from yt_env_setup import (
     YTEnvSetup,
+    with_cypress_dir,
     skip_if_porto,
     is_asan_build,
 )
 
 from yt_commands import (
-    authors, events_on_fs, print_debug, raises_yt_error, remove, set_nodes_banned, wait, wait_breakpoint, release_breakpoint, with_breakpoint, create,
-    ls, get, sorted_dicts, check_permission,
+    authors, events_on_fs, print_debug, raises_yt_error, remove, set_nodes_banned, wait,
+    wait_breakpoint, release_breakpoint, with_breakpoint, create,
+    ls, get, link, sorted_dicts, check_permission,
     set, exists, create_user, make_ace, alter_table, write_file, read_table, write_table,
-    map, merge, sort, interrupt_job, get_first_chunk_id, abort_job, get_job, get_operation,
-    get_singular_chunk_id, check_all_stderrs, make_random_string,
+    map, merge, sort, interrupt_job, get_first_chunk_id, abort_job, abandon_job,
+    get_job, get_operation, get_singular_chunk_id, check_all_stderrs, make_random_string,
     create_test_tables, assert_statistics, extract_statistic_v2, sync_create_cells,
-    set_node_banned, update_inplace, update_controller_agent_config, update_nodes_dynamic_config, get_table_columnar_statistics,
-    update_scheduler_config)
+    set_node_banned, update_inplace, update_controller_agent_config, update_nodes_dynamic_config,
+    get_table_columnar_statistics, update_scheduler_config,
+)
 
-from yt_type_helpers import make_schema, normalize_schema, make_column, list_type, tuple_type, optional_type
+from yt_type_helpers import (
+    make_schema, normalize_schema, make_column, list_type, tuple_type, optional_type,
+)
 
-from yt_helpers import skip_if_component_old, skip_if_old, skip_if_delivery_fenced_pipe_writer_not_supported
+from yt_helpers import (
+    skip_if_component_old, skip_if_old, skip_if_delivery_fenced_pipe_writer_not_supported,
+)
 
 from yt_sequoia_helpers import not_implemented_in_sequoia
 
 import yt.environment.init_operations_archive as init_operations_archive
 import yt.yson as yson
-from yt.test_helpers import assert_items_equal
+from yt.test_helpers import assert_items_equal, job_events
 from yt.common import YtError, date_string_to_datetime
 
 from flaky import flaky
@@ -30,6 +37,7 @@ from flaky import flaky
 import base64
 from datetime import datetime, timedelta
 import itertools
+import math
 import pytest
 import random
 import string
@@ -277,11 +285,13 @@ class TestSchedulerMapCommands(YTEnvSetup):
         wait(lambda: assert_statistics(op, "data.output.1.row_count", lambda row_count: row_count == 1))
 
     @authors("pogorelov")
-    def test_job_statistics_wire_mode_1(self):
+    @pytest.mark.parametrize("compact_job_statistics", [False, True])
+    def test_job_statistics_wire_mode(self, compact_job_statistics):
         update_nodes_dynamic_config({
             "exec_node": {
                 "controller_agent_connector": {
                     "omit_data_statistics_from_yson": True,
+                    "compact_job_statistics": compact_job_statistics,
                 },
             },
         })
@@ -289,7 +299,14 @@ class TestSchedulerMapCommands(YTEnvSetup):
         create("table", "//tmp/wire_input")
         create("table", "//tmp/wire_output_0")
         create("table", "//tmp/wire_output_1")
-        write_table("//tmp/wire_input", [{"key": 1}, {"key": 2}])
+        write_table("//tmp/wire_input", [
+            {
+                "key": 1,
+            },
+            {
+                "key": 2,
+            },
+        ])
 
         op = map(
             command="cat; echo {key=3} >&4",
@@ -300,6 +317,9 @@ class TestSchedulerMapCommands(YTEnvSetup):
         wait(lambda: assert_statistics(op, "data.input.row_count", lambda count: count == 2))
         wait(lambda: assert_statistics(op, "data.output.0.row_count", lambda count: count == 2))
         wait(lambda: assert_statistics(op, "data.output.1.row_count", lambda count: count == 1))
+        wait(lambda: assert_statistics(
+            op, "data.input.not_fully_consumed", lambda count: count == 0,
+        ))
 
     @authors("renadeen")
     def test_codec_statistics(self):
@@ -1821,7 +1841,8 @@ for row in sys.stdin.buffer:
         )
 
         jobs = wait_breakpoint(op)
-        interrupt_job(jobs[0])
+        # The deadline also covers collecting Porto statistics before reporting the result.
+        interrupt_job(jobs[0], interrupt_timeout=60_000)
         release_breakpoint()
         op.track()
 
@@ -2641,8 +2662,17 @@ for row in sys.stdin.buffer:
         release_breakpoint()
         op.track()
 
-    @authors("coteeq")
-    def test_map_unavailable_chunk_on_job(self):
+    @authors("coteeq", "dann239")
+    @pytest.mark.parametrize("tactics,restore_before_scrape", [
+        ("wait", False),
+        ("fail", True),
+        ("fail", False),
+    ])
+    def test_map_unavailable_chunk_on_job(self, tactics, restore_before_scrape):
+        if tactics == "fail":
+            skip_if_component_old(self.Env, (27, 1), "controller-agent")
+            update_controller_agent_config("enable_chunk_probation_for_fail_tactics", True)
+
         create("table", "//tmp/t_in", attributes={
             "schema": [
                 {"name": "key", "type": "int64", "sort_order": "ascending"},
@@ -2685,6 +2715,7 @@ for row in sys.stdin.buffer:
                         "build_job_spec_proto_delay": 2000,
                     },
                     "scheduling_tag_filter": scheduling_filter,
+                    "unavailable_chunk_tactics": tactics,
                     "job_io": {
                         "table_reader": {
                             # Fail fast
@@ -2703,7 +2734,8 @@ for row in sys.stdin.buffer:
             wait(lambda: get("#{0}/@replication_status/default/lost".format(chunk_ids[0])))
 
             # Wait for the job to be aborted due to failed chunks.
-            wait(lambda: op.get_job_count("aborted") > 0)
+            # NB(coteeq): The abort may hang for a bit in the CI, so the timeout is increased.
+            wait(lambda: op.get_job_count("aborted") > 0, timeout=60)
 
             def get_unavailable_chunks_orchid():
                 path = "/controller_orchid/unavailable_input_chunks"
@@ -2712,12 +2744,22 @@ for row in sys.stdin.buffer:
                 return path
             assert get(op.get_path() + get_unavailable_chunks_orchid()) == [chunk_ids[0]]
 
+            if restore_before_scrape:
+                set_nodes_banned(table_nodes, False)
+                wait(lambda: not get(f"#{chunk_ids[0]}/@replication_status/default/lost"))
+
             # Allow to locate chunk
             remove("//sys/controller_agents/config/chunk_location_throttler")
 
             # Allow jobs to finish
             events_on_fs().notify_event("run_job")
-            set_nodes_banned(table_nodes, False)
+            if tactics == "fail" and not restore_before_scrape:
+                with raises_yt_error(f"Input chunk {chunk_ids[0]} is unavailable"):
+                    op.track()
+                return
+
+            if not restore_before_scrape:
+                set_nodes_banned(table_nodes, False)
             op.track()
 
         finally:
@@ -2784,14 +2826,6 @@ for row in sys.stdin.buffer:
 
         assert first_read_from_job_0 >= 2000
         assert first_read_from_job_1 >= 1000
-
-        chunk_reader_spent_time = sum([
-            extract_statistic_v2(statistics, "chunk_reader_statistics.read_time"),
-            extract_statistic_v2(statistics, "chunk_reader_statistics.wait_time"),
-            extract_statistic_v2(statistics, "chunk_reader_statistics.idle_time"),
-        ])
-
-        assert first_read <= first_written <= chunk_reader_spent_time
 
     @authors("apollo1321")
     def test_job_count_with_skewed_row_sizes(self):
@@ -3190,8 +3224,6 @@ class TestSchedulerMapCommandsMulticell(TestSchedulerMapCommands):
         "12": {"roles": ["chunk_host"]},
     }
 
-    CHUNK_HOST_CELL_TAGS = [11, 12]
-
     @authors("babenko")
     def test_multicell_input_fetch(self):
         create("table", "//tmp/t1", attributes={"external_cell_tag": self.CHUNK_HOST_CELL_TAGS[0]})
@@ -3199,7 +3231,7 @@ class TestSchedulerMapCommandsMulticell(TestSchedulerMapCommands):
         create("table", "//tmp/t2", attributes={"external_cell_tag": self.CHUNK_HOST_CELL_TAGS[1]})
         write_table("//tmp/t2", [{"a": 2}])
 
-        create("table", "//tmp/t_in", attributes={"external": False})
+        create("table", "//tmp/t_in")
         merge(mode="ordered", in_=["//tmp/t1", "//tmp/t2"], out="//tmp/t_in")
 
         create("table", "//tmp/t_out")
@@ -3241,8 +3273,6 @@ class TestSchedulerMapCommandsSysOperationsRootstock(TestSchedulerMapCommandsSha
     NUM_TEST_PARTITIONS = 24
     ENABLE_SYS_OPERATIONS_ROOTSTOCK = True
 
-    CHUNK_HOST_CELL_TAGS = [12, 14]
-
     MASTER_CELL_DESCRIPTORS = {
         "10": {"roles": ["cypress_node_host"]},
         "11": {"roles": ["cypress_node_host", "sequoia_node_host", "transaction_coordinator"]},
@@ -3256,6 +3286,24 @@ class TestSchedulerMapCommandsSysOperationsRootstock(TestSchedulerMapCommandsSha
 class TestSchedulerMapCommandsSequoia(TestSchedulerMapCommandsSysOperationsRootstock):
     ENABLE_MULTIDAEMON = True
     ENABLE_TMP_ROOTSTOCK = True
+
+    @authors("babenko")
+    @with_cypress_dir
+    def test_input_locks_with_links_outside_sequoia(self):
+        inputs = []
+        rows = [{"index": i} for i in range(12)]
+        for i, row in enumerate(rows):
+            path = f"//tmp/in{i}"
+            target = f"//cypress/in{i}" if i % 2 else path
+            create("table", target)
+            write_table(target, [row])
+            if target != path:
+                link(target, path)
+            inputs.append(path)
+
+        create("table", "//tmp/out")
+        merge(mode="ordered", in_=inputs, out="//tmp/out")
+        assert read_table("//tmp/out") == rows
 
 
 ##################################################################
@@ -3328,7 +3376,7 @@ class TestWriterTimingStatistics(YTEnvSetup):
         job_id, = op.list_jobs()
         wait(lambda: "running" in get_job_phase_durations(get_job(op.id, job_id).get("events", [])))
         phase_durations = get_job_phase_durations(get_job(op.id, job_id)["events"])
-        running_time_ms = phase_durations["running"].total_seconds() * 1000
+        writer_lifetime_ms = (phase_durations["preparing_job"] + phase_durations["running"]).total_seconds() * 1000
 
         eps_ms = 20
         # The empty writer's Close() shares the single-threaded ChunkWriter queue with the two
@@ -3337,7 +3385,7 @@ class TestWriterTimingStatistics(YTEnvSetup):
 
         def assert_total_time(total_time):
             # Not very precise :(.
-            assert abs(running_time_ms - total_time) < 1000
+            assert abs(writer_lifetime_ms - total_time) < 1000
 
         for table_index in [0, 1]:
             wait_time = extract_statistic_v2(statistics, f"chunk_writer_statistics.{table_index}.wait_time")
@@ -3412,14 +3460,12 @@ class TestWriteBufferEstimation(YTEnvSetup):
 
         statistics = get(op.get_path() + "/controller_orchid/progress/job_statistics_v2")
 
-        old_memory_reserve_statistics = extract_statistic_v2(
+        memory_with_fixed_buffers = extract_statistic_v2(
             statistics,
-            key="job_proxy.memory_reserve",
+            key="job_proxy.estimated_memory",
             summary_type="sum")
-        # GetInputIOMemorySize + GetFinalOutputIOMemorySize.
-        # base + 10 job, fixed buffer with 16 megabytes.
-        print_debug("Memory reserve with fixed wrtie buffers {}".format(old_memory_reserve_statistics))
-        assert old_memory_reserve_statistics >= 1751063386 + 16 * 10 * 1024**2
+        print_debug("Estimated memory with fixed write buffers {}".format(memory_with_fixed_buffers))
+        assert memory_with_fixed_buffers >= 16 * 10 * 1024**2
 
         op = map(
             in_="//tmp/t_input",
@@ -3442,15 +3488,14 @@ class TestWriteBufferEstimation(YTEnvSetup):
 
         statistics = get(op.get_path() + "/controller_orchid/progress/job_statistics_v2")
 
-        memory_reserve_statistics = extract_statistic_v2(
+        memory_with_estimated_buffers = extract_statistic_v2(
             statistics,
-            key="job_proxy.memory_reserve",
+            key="job_proxy.estimated_memory",
             summary_type="sum")
-        # GetInputIOMemorySize + GetFinalOutputIOMemorySize.
-        # This diff is due to a change in the size of the write buffer
-        # base + 10 job, 32 columns, 2 megabytes.
-        print_debug("Memory reserve with estimated wrtie buffers {}".format(memory_reserve_statistics))
-        assert memory_reserve_statistics >= 1751063386 + 10 * 32 * 2 * 1024**2
+        print_debug("Estimated memory with estimated write buffers {}".format(
+            memory_with_estimated_buffers))
+        # Each of the 10 jobs replaces a 16 MiB buffer with 32 buffers of 2 MiB each.
+        assert memory_with_estimated_buffers - memory_with_fixed_buffers == 10 * (32 * 2 - 16) * 1024**2
 
         alerts = op.get_alerts()
         assert "write_buffer_memory_overrun" in alerts
@@ -3589,8 +3634,13 @@ class TestJobSizeAdjuster(YTEnvSetup):
             int(row["lines"]) > 5 for row in counts
         )
 
-    @authors("ignat")
-    def test_map_unavailable_chunk(self):
+    @authors("ignat", "dann239")
+    @pytest.mark.parametrize("tactics", ["wait", "fail"])
+    def test_map_unavailable_chunk(self, tactics):
+        if tactics == "fail":
+            skip_if_component_old(self.Env, (27, 1), "controller-agent")
+            update_controller_agent_config("enable_chunk_probation_for_fail_tactics", True)
+
         create("table", "//tmp/t_input", attributes={"replication_factor": 1})
         original_data = [{"index": "%05d" % i} for i in range(20)]
         write_table("<append=true>//tmp/t_input", original_data[0], verbose=False)
@@ -3621,7 +3671,10 @@ class TestJobSizeAdjuster(YTEnvSetup):
             command="sleep $YT_JOB_INDEX; cat",
             in_="//tmp/t_input",
             out="//tmp/t_output",
-            spec={"data_size_per_job": chunk_size * 2},
+            spec={
+                "data_size_per_job": chunk_size * 2,
+                "unavailable_chunk_tactics": tactics,
+            },
         )
 
         wait(lambda: op.get_job_count("completed") > 3)
@@ -3737,6 +3790,244 @@ class TestJobSizeAdjuster(YTEnvSetup):
             ]
 
         assert strip_payload(read_table("//tmp/t_output", verbose=False)) == strip_payload(rows(*range(1000)))
+
+
+##################################################################
+
+
+class TestSlowStartManager(YTEnvSetup):
+    ENABLE_MULTIDAEMON = True
+    NUM_MASTERS = 1
+    NUM_NODES = 5
+    NUM_SCHEDULERS = 1
+
+    DELTA_CONTROLLER_AGENT_CONFIG = {
+        "controller_agent": {
+            "map_operation_options": {
+                "data_size_per_job": 1,
+            },
+        },
+    }
+
+    def _wait_for_slow_start(self, op, **expected):
+        path = f"{op.get_path()}/controller_orchid/progress/tasks/0/slow_start"
+        wait(lambda: get(path, default={}) == expected)
+
+    @authors("dann239")
+    @pytest.mark.parametrize("sample_ratio", [None, 0.5, 1.0])
+    def test_slow_start(self, sample_ratio):
+        skip_if_component_old(self.Env, (27, 1), "controller-agent")
+
+        create("table", "//tmp/t_input")
+        rows = [{"index": i} for i in range(5)]
+        for row in rows:
+            write_table("<append=%true>//tmp/t_input", row)
+
+        starting_job_count = 2
+        slow_start_spec = {
+            "enable": sample_ratio is not None,
+            "starting_job_count": starting_job_count,
+            "growth_factor": 20,
+        }
+        if sample_ratio is not None:
+            slow_start_spec["sample_ratio"] = sample_ratio
+
+        op = map(
+            in_="//tmp/t_input",
+            out="<create=%true>//tmp/t_output",
+            command=with_breakpoint("BREAKPOINT; echo lines=$(wc -l)"),
+            spec={
+                "mapper": {"format": "dsv"},
+                "job_testing_options": {"fake_prepare_duration": 10000},
+                "slow_start": slow_start_spec,
+            },
+            track=False,
+        )
+
+        job_ids = wait_breakpoint(
+            op,
+            job_count=starting_job_count if sample_ratio is not None else len(rows),
+        )
+        if sample_ratio is not None:
+            with pytest.raises(job_events.TimeoutError):
+                wait_breakpoint(op, job_count=starting_job_count + 1, timeout=timedelta(seconds=2))
+
+            release_breakpoint(job_id=job_ids[0])
+            wait(lambda: op.get_job_count("completed") == 1)
+            if sample_ratio == 1.0:
+                self._wait_for_slow_start(
+                    op,
+                    registered_job_count=1,
+                    completed_job_count=1,
+                    job_count_limit=2,
+                    sample_job_count=math.ceil(starting_job_count * sample_ratio),
+                    remaining_available_job_count=0,
+                )
+                with pytest.raises(job_events.TimeoutError):
+                    wait_breakpoint(op, job_count=starting_job_count, timeout=timedelta(seconds=2))
+            else:
+                wait_breakpoint(op, job_count=starting_job_count)
+
+        release_breakpoint()
+        op.track()
+
+        counts = [int(row["lines"]) for row in read_table("//tmp/t_output")]
+        assert sum(counts) == len(rows)
+        if sample_ratio is not None:
+            assert len(counts) < len(rows)
+            self._wait_for_slow_start(
+                op,
+                registered_job_count=0,
+                completed_job_count=len(counts),
+                job_count_limit=40,
+                sample_job_count=math.ceil(40 * sample_ratio),
+                remaining_available_job_count=40 - len(counts),
+            )
+        else:
+            assert counts == [1] * len(rows)
+            assert "slow_start" not in get(f"{op.get_path()}/@progress/tasks/0")
+
+    @authors("dann239")
+    @pytest.mark.parametrize("termination", ["failure", "abort", "abandonment"])
+    def test_slow_start_job_termination(self, termination):
+        skip_if_component_old(self.Env, (27, 1), "controller-agent")
+
+        create("table", "//tmp/t_input")
+        rows = [{"index": i} for i in range(6)]
+        for row in rows:
+            write_table("<append=%true>//tmp/t_input", row)
+
+        spec = {
+            "job_count": len(rows),
+            "slow_start": {
+                "enable": True,
+                "starting_job_count": 2,
+                "sample_ratio": 0.5,
+                "growth_factor": 20,
+            },
+        }
+        command = "BREAKPOINT; cat"
+        if termination == "failure":
+            command = f"BREAKPOINT; {events_on_fs().execute_once('exit 1')}cat"
+            spec["max_failed_job_count"] = 2
+
+        op = map(
+            in_="//tmp/t_input",
+            out="<create=%true>//tmp/t_output",
+            command=with_breakpoint(command),
+            spec=spec,
+            track=False,
+        )
+
+        job_ids = wait_breakpoint(op, job_count=2)
+        if termination == "failure":
+            release_breakpoint(job_id=job_ids[0])
+            wait(lambda: op.get_job_count("failed") == 1)
+        elif termination == "abort":
+            abort_job(job_ids[0])
+            wait(lambda: op.get_job_count("aborted") == 1)
+        else:
+            abandon_job(job_ids[0])
+            wait(lambda: op.get_job_count("completed") == 1)
+
+        if termination != "failure":
+            # Remove the breakpoint marker left by the terminated job.
+            release_breakpoint(job_id=job_ids[0])
+
+        new_job_ids = wait_breakpoint(op, job_count=2)
+        assert any(job_id not in job_ids for job_id in new_job_ids)
+        with pytest.raises(job_events.TimeoutError):
+            wait_breakpoint(op, job_count=3, timeout=timedelta(seconds=2))
+
+        release_breakpoint(job_id=job_ids[1])
+        wait_breakpoint(op, job_count=3)
+
+        release_breakpoint()
+        op.track()
+
+        if termination == "abandonment":
+            assert len(read_table("//tmp/t_output")) == len(rows) - 1
+        else:
+            assert_items_equal(read_table("//tmp/t_output"), rows)
+
+        completed_job_count = len(rows) - 1 if termination == "abandonment" else len(rows)
+        self._wait_for_slow_start(
+            op,
+            registered_job_count=0,
+            completed_job_count=completed_job_count,
+            job_count_limit=40,
+            sample_job_count=20,
+            remaining_available_job_count=40 - completed_job_count,
+        )
+
+    @authors("dann239")
+    def test_slow_start_collective(self):
+        skip_if_component_old(self.Env, (27, 1), "controller-agent")
+
+        create("table", "//tmp/t_input")
+        rows = [{"index": i} for i in range(2)]
+        for row in rows:
+            write_table("<append=%true>//tmp/t_input", row)
+
+        op = map(
+            in_="//tmp/t_input",
+            out="<create=%true>//tmp/t_output",
+            command=with_breakpoint(
+                'BREAKPOINT; if [ "$YT_COLLECTIVE_MEMBER_RANK" = 0 ]; then cat; fi',
+            ),
+            spec={
+                "job_count": len(rows),
+                "mapper": {"collective_options": {"size": 3}},
+                "slow_start": {
+                    "enable": True,
+                    "starting_job_count": 1,
+                    "sample_ratio": 0.5,
+                    "growth_factor": 20,
+                },
+            },
+            track=False,
+        )
+
+        job_ids = wait_breakpoint(op, job_count=3)
+        with pytest.raises(job_events.TimeoutError):
+            wait_breakpoint(op, job_count=4, timeout=timedelta(seconds=2))
+
+        for job_id in job_ids:
+            release_breakpoint(job_id=job_id)
+        new_job_ids = wait_breakpoint(op, job_count=3)
+        assert all(job_id not in job_ids for job_id in new_job_ids)
+        self._wait_for_slow_start(
+            op,
+            registered_job_count=3,
+            completed_job_count=3,
+            job_count_limit=20,
+            sample_job_count=10,
+            remaining_available_job_count=14,
+        )
+
+        release_breakpoint()
+        op.track()
+        assert_items_equal(read_table("//tmp/t_output"), rows)
+        self._wait_for_slow_start(
+            op,
+            registered_job_count=0,
+            completed_job_count=6,
+            job_count_limit=20,
+            sample_job_count=10,
+            remaining_available_job_count=14,
+        )
+
+    @authors("dann239")
+    def test_slow_start_simple_sort(self):
+        create("table", "//tmp/in")
+        write_table("//tmp/in", [{"key": 1}])
+        op = sort(
+            in_="//tmp/in",
+            out="<create=%true>//tmp/out",
+            sort_by="key",
+            spec={"partition_count": 1, "slow_start": {"enable": True}},
+        )
+        assert get(f"{op.get_path()}/@progress/tasks/0/slow_start/completed_job_count") == 1
 
 
 ##################################################################

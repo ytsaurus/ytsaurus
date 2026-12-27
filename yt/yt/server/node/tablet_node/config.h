@@ -320,6 +320,11 @@ struct TGlobalStoresUpdateThrottlerConfig
     : public NYTree::TYsonStruct
 {
     bool Enable;
+
+    // COMPAT(alexelexa)
+    bool EnableFlush;
+    bool EnableSweep;
+
     TDuration RpcTimeout;
 
     // COMPAT(alexelexa)
@@ -687,6 +692,8 @@ struct TSmoothMovementTrackerDynamicConfig
     TDuration PreloadWaitTimeout;
 
     TDuration SourceTabletSnapshotEvictionTimeout;
+
+    TDuration BarrierTransactionAbortDelay;
 
     REGISTER_YSON_STRUCT(TSmoothMovementTrackerDynamicConfig);
 

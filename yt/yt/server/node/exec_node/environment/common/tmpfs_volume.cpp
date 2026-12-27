@@ -120,6 +120,11 @@ const std::string& THostTmpfsVolume::GetPath() const
     return Path_;
 }
 
+std::vector<std::string> THostTmpfsVolume::GetMountPaths() const
+{
+    return {GetPath()};
+}
+
 ////////////////////////////////////////////////////////////////////////////////
 
 } // namespace NYT::NExecNode

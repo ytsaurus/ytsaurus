@@ -13,7 +13,7 @@
 || `process_function_graph` | **Тип**: `NYT::TIntrusivePtr<`[NYT::NFlow::TProcessFunctionGraphSpec](./all_yson_structs#NYT_NFlow_TProcessFunctionGraphSpec)`>`
 Несколько process function, связанных идентификаторами стримов и выполняемых в одном `TProcessFunctionComputation`, `TProcessFunctionSwiftMapComputation` или `TProcessFunctionSourceComputation`. Можно объединять batch и per-message функции. ID внутренних сообщений выводятся из исходных родителей на границе графа, выходного стрима и suffix; timestamps и внешние ID назначаются по правилам host computation. Swift требует детерминированного replay; batch функции задают родителей каждого результата через `SetParents`. Объединение разных входных сообщений требует `parameters/allow_batching_with_relaxed_guarantees = %true` и даёт гарантию at-least-once. В `TProcessFunctionSourceComputation` узлы читают `source_streams`, внутренние сообщения сохраняют ключ сообщения источника, из которого они получены, таймеры у узлов не поддерживаются, а каждый выход должен происходить из одного сообщения источника. Сообщение, добавленное с `distribute = %false`, продвигает watermark, если записано в выходной стрим computation; узлы, читающие его стрим, его не получают. Раннер заменяет граф полями `processing_function`, `processing_function_parameters`, `timer_streams`, `streams_dependency` и `allow_timer_self_dependency`, поэтому не задавайте эти поля вместе с графом. ||
 || `processing_function` | **Тип**: `std::optional<std::string>`
-Полное имя process function, зарегистрированной через `YT_FLOW_DEFINE_PROCESS_FUNCTION`. Обязательно для адаптеров `TProcessFunction*Computation`, если не задан `process_function_graph`. ||
+Полное имя process function, зарегистрированной через `YT_FLOW_DEFINE_PROCESS_FUNCTION`. Обязательно для `TSwiftStableBatchSourceComputation`, а для адаптеров `TProcessFunction*Computation` — если не задан `process_function_graph`. ||
 || `processing_function_parameters` | **Тип**: `NYT::TIntrusivePtr<NYT::NYTree::IMapNode>`
 Статические параметры process function. Тип параметров задаётся при регистрации `YT_FLOW_DEFINE_PROCESS_FUNCTION`. ||
 || `group_by_schema` | **Тип**: `NYT::TIntrusivePtr<NYT::NTableClient::TTableSchema>`
@@ -22,6 +22,8 @@
 
 * Не содержит никаких правил на порядок.
 * Может содержать вычислимые поля.
+* В выражениях вычислимых полей можно использовать виртуальные колонки метаданных сообщения: `[$message_id]` и `[$stream_id]` (тип `string`), а также `[$system_timestamp]`, `[$event_timestamp]` и `[$alignment_timestamp]` (тип `uint64`). Эти имена зарезервированы для выражений, их нельзя указывать в качестве имён колонок.
+* В вычислениях с простым менеджером внешнего состояния виртуальные колонки метаданных сообщения нельзя использовать в выражениях группировки.
 * Должна быть пустой только у `SourceComputation`.
 * Для остальных `Computation` первая колонка должна иметь тип `uint64`. Рекомендуется, чтобы эта колонка была вычислимым хешем от остальных колонок (например, `farm_hash`). Нужно иметь ввиду, что использование операции взятия остатка при целочисленном делении `%` и `bigb_hash` в `expression` запрещено. ||
 || `experimental_enable_non_uint_key` | **Тип**: `std::optional<bool>`
@@ -69,21 +71,24 @@
 || `sinks` | **Тип**: `THashMap<`[NYT::NFlow::TSinkId](./all_yson_structs#NYT_NFlow_TSinkId)`, NYT::TIntrusivePtr<`[NYT::NFlow::TSinkSpec](./all_yson_structs#NYT_NFlow_TSinkSpec)`>>`
 **Значение по умолчанию**: `{}`
 Настройки всех `sink`. Ключи должны соответствовать `[0-9A-Za-z_-]+`. ||
-|| `external_state_managers` | **Тип**: `THashMap<std::string, NYT::TIntrusivePtr<`[NYT::NFlow::TExternalStateManagerSpec](./all_yson_structs#NYT_NFlow_TExternalStateManagerSpec)`>>`
+|| `external_state_managers` | **Тип**: `THashMap<`[NYT::NFlow::TStateName](./all_yson_structs#NYT_NFlow_TStateName)`, NYT::TIntrusivePtr<`[NYT::NFlow::TExternalStateManagerSpec](./all_yson_structs#NYT_NFlow_TExternalStateManagerSpec)`>>`
 **Значение по умолчанию**: `{}`
 Декларативное объявление [external state](../cpp/state.md#external-state) менеджеров для этого `Computation`. Ключ — имя клиента, которое process function передаёт в `InitExternalStateClient` (должен начинаться с `/`, например `/state`); значение содержит имя класса менеджера и его параметры. ||
-|| `external_state_joiners` | **Тип**: `THashMap<std::string, NYT::TIntrusivePtr<`[NYT::NFlow::TExternalStateJoinerSpec](./all_yson_structs#NYT_NFlow_TExternalStateJoinerSpec)`>>`
+|| `external_state_joiners` | **Тип**: `THashMap<`[NYT::NFlow::TStateName](./all_yson_structs#NYT_NFlow_TStateName)`, NYT::TIntrusivePtr<`[NYT::NFlow::TExternalStateJoinerSpec](./all_yson_structs#NYT_NFlow_TExternalStateJoinerSpec)`>>`
 **Значение по умолчанию**: `{}`
 Декларативное объявление [external state](../cpp/state.md#external-state-joiner) joiner'ов (read-only-доступ к внешним стейтам через join по ключу) для этого `Computation`. Ключ — имя клиента, которое process function передаёт в `InitExternalStateClient` (должен начинаться с `/`, например `/state`); значение содержит имя класса joiner'а и его параметры. ||
-|| `state_joiners` | **Тип**: `THashMap<std::string, NYT::TIntrusivePtr<`[NYT::NFlow::TStateJoinerSpec](./all_yson_structs#NYT_NFlow_TStateJoinerSpec)`>>`
+|| `state_joiners` | **Тип**: `THashMap<`[NYT::NFlow::TStateName](./all_yson_structs#NYT_NFlow_TStateName)`, NYT::TIntrusivePtr<`[NYT::NFlow::TStateJoinerSpec](./all_yson_structs#NYT_NFlow_TStateJoinerSpec)`>>`
 **Значение по умолчанию**: `{}`
 Декларативное объявление [state](../cpp/state.md#state-joiner) joiner'ов (read-only-доступ к внутреннему стейту другого `Computation` через join по ключу) для этого `Computation`. Ключ — имя клиента, которое process function передаёт в `InitClient` (должен начинаться с `/`); значение указывает целевой `computation_id`, его `state_name` и `join_on`. ||
 || `heavy_hitters` | **Тип**: [NYT::NFlow::THeavyHittersSpec](./all_yson_structs#NYT_NFlow_THeavyHittersSpec)
 **Значение по умолчанию**: `{}`
 Настройки обнаружения высокочастотных ключей. ||
-|| `pivot_finder` | **Тип**: [NYT::NFlow::TPivotFinderSpec](./all_yson_structs#NYT_NFlow_TPivotFinderSpec)
-**Значение по умолчанию**: `{}`
- ||
+|| `pivot_finder` | **Тип**: `std::optional<`[NYT::NFlow::TPivotFinderSpec](./all_yson_structs#NYT_NFlow_TPivotFinderSpec)`>`
+Джобы вычисляют ключи для разделения диапазонов только по ключам из входных потоков. Если у джобы есть только источник или только `key visitor`, она не выдаёт ключей для разделения даже при `pivot_finder = {}`.
+
+По умолчанию джобы вычисляют такие ключи, когда они нужны контроллеру. Если включён `experimental_enable_non_uint_key`, но воркеру недоступны параметры разбиения диапазонов, он также выполняет расчёт. Чтобы включить расчёт при любом способе партиционирования, задайте `pivot_finder`. Пустой блок `{}` включает расчёт с настройками по умолчанию. Значение `part_count` 0 или 1 отключает расчёт.
+
+Раньше Flow сохранял в статической спецификации настройки `pivot_finder` по умолчанию, даже если вы не задавали это поле. Flow считает такие настройки явно заданными. Чтобы после обновления перейти на новое поведение по умолчанию, повторно примените исходную статическую спецификацию без `pivot_finder`. ||
 || `input_ordering` | **Тип**: `NYT::TIntrusivePtr<`[NYT::NFlow::TInputOrderingSpec](./all_yson_structs#NYT_NFlow_TInputOrderingSpec)`>`
 **Значение по умолчанию**: `{}`
 Настройки порядка обработки входных потоков. ||
@@ -100,11 +105,25 @@
 Использовать компактную таблицу `compact_input_messages` для [дедупликации входных сообщений](../concepts/guarantees.md) вместо `input_messages`. Компактный ключ дедупликации хранит только хеш `key[0]` и `CityHash128(message_id)`, что снижает размер строки (~200 байт → ~71 байт).
 
 Необязательный параметр. Если значение не задано, таблица выбирается автоматически: компактная используется всегда, кроме случая, когда включён `experimental_enable_non_uint_key` (тогда первая колонка ключа может быть не `uint64`, и для дедупликации нужен полный ключ). Явно заданное значение имеет приоритет над автоматическим выбором. Включать `use_compact_input_messages` вместе с `experimental_enable_non_uint_key` запрещено. ||
+|| `disable_frontier_deduplication` | **Тип**: `bool`
+**Значение по умолчанию**: `true`
+По умолчанию потребители используют `input_messages` для выходных потоков этого компьютейшена. Чтобы разрешить [дедупликацию по фронтирам](../concepts/guarantees.md#input-dedup), задайте `%false` у каждого производителя потока. Меняйте параметр только после успешного дрейна до `Stopped`.
+
+При `%false` [Swift ordered source и stable batch source](../concepts/swift.md#determinism) отклоняют пользовательские суффиксы ID сообщений и суффиксы по хешу payload, даже если ни один потребитель не использует фронтиры. ||
+|| `input_deduplication` | **Тип**: [NYT::NFlow::EInputDeduplication](./all_yson_structs#NYT_NFlow_EInputDeduplication)
+**Значение по умолчанию**: `input_messages`
+Способ [дедупликации входных сообщений](../concepts/guarantees.md#input-dedup) для transform-компьютейшена. По умолчанию (`input_messages`) Flow хранит отдельную строку для каждого обработанного сообщения. В режиме `frontier` каждая партиция потребителя хранит собственный прогресс по подходящим потокам и ссылки на строки предков. Для остальных потоков используется `input_messages`. Режим `frontier_shadow` позволяет проверить работу фронтиров до переключения.
+
+В аварийном режиме `frontier_fallback` Flow продолжает проверять сохранённые фронтиры и ведёт новые отметки в `input_messages` или `compact_input_messages`. Все три режима с фронтирами требуют `processing_mode` = `exactly_once`.
+
+Меняйте этот статический параметр в состоянии `Stopped` после успешного дрейна. Единственное исключение — переход из `frontier` в `frontier_fallback` в состоянии `Paused` с `force=True`. Для выхода из аварийного режима нужен полный дрейн. ||
 || `timer_store_backend` | **Тип**: [NYT::NFlow::ETimerStoreBackend](./all_yson_structs#NYT_NFlow_ETimerStoreBackend)
 **Значение по умолчанию**: `in_memory`
 Хранилище таймеров этого `Computation`: `in_memory` (все таймеры партиции резидентны в памяти воркера, персистятся в таблице `timers`) или `paged` (таймеры лежат страницами в динамической таблице, в памяти только страницы, нужные для срабатывания).
 
-Статический: смена значения означает остановку и конвертацию таймеров при следующем старте. Хранилище `paged` пока не поддерживает `watermark_percentile` меньше 100 у `Computation` с таймерными потоками. ||
+Статический: смена значения означает остановку и конвертацию таймеров при следующем старте. Хранилище `paged` пока не поддерживает `watermark_percentile` меньше 100 у `Computation` с таймерными потоками.
+
+При хранилище `paged` автоматическое партиционирование игнорирует `desired_average_partition_timer_count`. ||
 || `timer_page_size` | **Тип**: [NYT::NYTree::TSize](./all_yson_structs#NYT_NYTree_TSize)
 **Значение по умолчанию**: `4Ki`
 Размер страницы таймеров (число таймеров) для хранилища `paged`. Минимум 16. Страницы постепенно режутся и сливаются под бюджетом обслуживания. Строки таймеров остаются в своём семействе. ||

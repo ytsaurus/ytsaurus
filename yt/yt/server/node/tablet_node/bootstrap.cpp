@@ -176,7 +176,7 @@ public:
             GetConfig()->QueryAgent->QueryThreadPoolSize,
             QueryThreadPoolName,
             {
-                .PoolWeightProvider=QueryPoolWeightProvider_
+                .PoolWeightProvider = QueryPoolWeightProvider_,
             });
 
         PullRowsThreadPool_ = CreateFairShareThreadPool(

@@ -11,6 +11,7 @@
 #include <yt/yt/flow/library/cpp/common/state_client.h>
 #include <yt/yt/flow/library/cpp/common/stream_spec_storage.h>
 
+#include <yt/yt/flow/library/cpp/companion/client/batch_codec.h>
 #include <yt/yt/flow/library/cpp/companion/client/companion_proxy.h>
 
 #include <yt/yt/flow/library/cpp/computation/simple_external_state_manager.h>
@@ -30,6 +31,8 @@
 #include <library/cpp/monlib/encode/json/json.h>
 
 #include <library/cpp/testing/common/network.h>
+
+#include <util/folder/tempdir.h>
 
 #include <util/generic/map.h>
 #include <util/stream/str.h>
@@ -165,9 +168,7 @@ public:
         ++*Internal_.GetState(message);
 
         auto external = External_.GetState(message->Key);
-        TPayloadBuilder builder(external->Schema);
-        builder.Set(ui64{43}, "key");
-        external->Payload = builder.Finish();
+        external->SetColumnValue("key", ui64{43});
     }
 
 private:
@@ -230,7 +231,8 @@ class TProfilingTest
     : public ::testing::Test
 {
 protected:
-    ::NTesting::TPortHolder Port_;
+    TTempDir SocketDirectory_;
+    const std::string SocketPath_ = (SocketDirectory_.Path() / "rpc.sock").GetPath();
     ::NTesting::TPortHolder MonitoringPort_;
     NProfiling::TSolomonRegistryPtr Registry_ = New<NProfiling::TSolomonRegistry>();
     TCompanionServerPtr Server_;
@@ -244,11 +246,10 @@ protected:
     void SetUp() override
     {
         TBufferedProducingFunction::ProducerCount = 1;
-        Port_ = ::NTesting::GetFreePort();
         MonitoringPort_ = ::NTesting::GetFreePort();
 
         auto config = New<NCompanion::TCompanionExecutionConfig>();
-        config->Port = Port_;
+        config->UnixDomainSocketPath = SocketPath_;
         config->MonitoringPort = MonitoringPort_;
         config->PipelinePath = "//tmp/pipeline";
         config->ClusterUrl = "test-cluster";
@@ -266,8 +267,7 @@ protected:
         Server_->Start();
         // Collect synchronously so summaries belong to the batch under test.
         Server_->GetMonitoring()->GetSolomonExporter()->Stop();
-        Proxy_.emplace(NCompanion::CreateCompanionProxy(
-            Format("localhost:%v", static_cast<int>(Port_))));
+        Proxy_.emplace(NCompanion::CreateUnixSocketCompanionProxy(SocketPath_));
 
         THashMap<TStreamId, TMap<TStreamSpecId, TStreamSpecPtr>> streamSpecMap;
         for (const auto& [streamId, specId, schema] : {
@@ -693,7 +693,10 @@ TEST_F(TProfilingTest, StateSizesCoverEveryWireSection)
     externalItem->set_reset(false);
     TPayloadBuilder externalPayloadBuilder(Schema_);
     externalPayloadBuilder.Set(ui64{42}, "key");
-    externalItem->set_state(ToProto<TProtobufString>(externalPayloadBuilder.Finish()));
+    NCompanion::AddBatchAttachment(
+        &req->Attachments(),
+        externalItem->mutable_state_attachment(),
+        TSharedRef::FromString(ToProto<TProtobufString>(externalPayloadBuilder.Finish())));
     auto* resetItem = externalState->add_stateitems();
     ToProto(resetItem->mutable_key(), MakeKey(ui64{99}));
     resetItem->set_reset(true);
@@ -737,12 +740,21 @@ TEST_F(TProfilingTest, StateSizesCoverEveryWireSection)
 
     ASSERT_EQ(rsp->data().internal_states_size(), 1);
     ASSERT_EQ(rsp->data().external_states_size(), 1);
+    auto getWireSize = [] (const NProto::NCompanion::TState& state, const std::vector<TSharedRef>& attachments) {
+        auto size = state.ByteSizeLong();
+        for (const auto& item : state.stateitems()) {
+            if (item.has_state_attachment()) {
+                size += NCompanion::GetBatchAttachment(attachments, item.state_attachment()).Size();
+            }
+        }
+        return size;
+    };
     const THashMap<std::string, ui64> expectedSizes = {
-        {"request/internal/declared", req->internal_states(0).ByteSizeLong()},
-        {"request/external/external", req->external_states(0).ByteSizeLong()},
-        {"request/joined_external/joined", req->joined_external_states(0).ByteSizeLong()},
-        {"response/internal/declared", rsp->data().internal_states(0).ByteSizeLong()},
-        {"response/external/external", rsp->data().external_states(0).ByteSizeLong()},
+        {"request/internal/declared", getWireSize(req->internal_states(0), req->Attachments())},
+        {"request/external/external", getWireSize(req->external_states(0), req->Attachments())},
+        {"request/joined_external/joined", getWireSize(req->joined_external_states(0), req->Attachments())},
+        {"response/internal/declared", getWireSize(rsp->data().internal_states(0), rsp->Attachments())},
+        {"response/external/external", getWireSize(rsp->data().external_states(0), rsp->Attachments())},
     };
     for (const auto& [labels, size] : expectedSizes) {
         ASSERT_TRUE(stateMetrics.contains(labels)) << labels << " is missing from " << Format("%v", stateMetrics);

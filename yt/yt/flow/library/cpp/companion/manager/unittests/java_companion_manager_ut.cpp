@@ -8,7 +8,7 @@
 
 #include <yt/yt/flow/library/cpp/common/spec.h>
 
-#include <yt/yt/flow/library/cpp/misc/status_profiler.h>
+#include <yt/yt/flow/library/cpp/status_profiler/status_profiler.h>
 
 #include <yt/yt/core/concurrency/action_queue.h>
 #include <yt/yt/core/ytree/convert.h>
@@ -30,6 +30,7 @@ namespace {
 TEST(TJavaCompanionManagerParametersTest, DefaultsAreSane)
 {
     auto params = New<TJavaCompanionManagerParameters>();
+    EXPECT_EQ(ECompanionTransport::Grpc, params->Transport);
     EXPECT_TRUE(params->JdkBinPath.empty());
     EXPECT_TRUE(params->Classpath.empty());
     EXPECT_TRUE(params->MainClass.empty());
@@ -42,6 +43,7 @@ TEST(TJavaCompanionManagerParametersTest, DefaultsAreSane)
 TEST(TJavaCompanionManagerParametersTest, ParseConvenienceForm)
 {
     auto yson = NYson::TYsonString(TStringBuf(R"({
+        "transport" = "grpc";
         "jdk_bin_path" = "/opt/jdk/bin";
         "classpath" = "/opt/app/*";
         "main_class" = "com.example.Main";
@@ -56,6 +58,19 @@ TEST(TJavaCompanionManagerParametersTest, ParseConvenienceForm)
     EXPECT_EQ("persisted", params->Entrypoint->Env.at("OPTION"));
     EXPECT_TRUE(params->Entrypoint->Executable.empty());
     EXPECT_TRUE(params->Entrypoint->Args.empty());
+}
+
+TEST(TJavaCompanionManagerParametersTest, RejectsYtRpcTransport)
+{
+    auto yson = NYson::TYsonString(TStringBuf(R"({
+        "transport" = "yt_rpc";
+        "jdk_bin_path" = "/opt/jdk/bin";
+        "classpath" = "/opt/app/*";
+        "main_class" = "com.example.Main";
+    })"));
+    EXPECT_THROW_WITH_SUBSTRING(
+        NYTree::ConvertTo<TJavaCompanionManagerParametersPtr>(yson),
+        "Java companions require transport grpc");
 }
 
 TEST(TJavaCompanionManagerParametersTest, ParseGenericEntrypointForm)

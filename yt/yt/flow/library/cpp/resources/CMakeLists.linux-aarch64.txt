@@ -36,6 +36,7 @@ target_link_libraries(library-cpp-resources PUBLIC
   yutil
   library-cpp-common
   library-cpp-misc
+  library-cpp-status_profiler
   yt-library-process
   yt-client-cache
   yt-client-hedging
@@ -71,6 +72,7 @@ target_link_libraries(library-cpp-resources.global PUBLIC
   yutil
   library-cpp-common
   library-cpp-misc
+  library-cpp-status_profiler
   yt-library-process
   yt-client-cache
   yt-client-hedging

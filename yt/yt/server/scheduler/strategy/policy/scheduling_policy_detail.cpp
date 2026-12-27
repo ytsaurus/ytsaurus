@@ -175,6 +175,7 @@ bool IsEligibleForSsdPriorityPreemption(
 
 EOperationPreemptionPriority GetOperationPreemptionPriority(
     const TPoolTreeOperationElement* operationElement,
+    const TOperationState& operationState,
     EOperationPreemptionPriorityScope scope,
     bool ssdPriorityPreemptionEnabled,
     const THashSet<int>& ssdPriorityPreemptionMedia,
@@ -201,7 +202,7 @@ EOperationPreemptionPriority GetOperationPreemptionPriority(
     }
 
     bool isEligibleForDefaultGpuFullHostPreemption = defaultGpuFullHostPreemptionEnabled &&
-        operationElement->IsDefaultGpuFullHost() &&
+        TSchedulingPolicy::IsDefaultGpuFullHostOperation(operationElement, operationState) &&
         operationElement->PersistentAttributes().BelowFairShareSince.has_value() &&
         *operationElement->PersistentAttributes().BelowFairShareSince +
             operationElement->TreeConfig()->DefaultGpuFullHostPreemption->Timeout < now;
@@ -958,7 +959,7 @@ bool TScheduleAllocationsContext::CanUseDefaultGpuFullHostPreemption(const std::
 {
     if (std::ssize(allocationInfos) == 1) {
         const auto& [allocation, preemptionStatus, operationElement] = allocationInfos[0];
-        if (operationElement->IsDefaultGpuFullHost() && preemptionStatus != EAllocationPreemptionStatus::Preemptible) {
+        if (IsDefaultGpuFullHostOperation(operationElement) && preemptionStatus != EAllocationPreemptionStatus::Preemptible) {
             YT_TLOG_DEBUG("Skipping GPU full host preemption for node because there is another full host operation")
                 .With("AllocationId", allocation->GetId())
                 .With("OperationId", operationElement->GetOperationId());
@@ -1609,7 +1610,20 @@ bool TScheduleAllocationsContext::ScheduleAllocation(TPoolTreeOperationElement* 
     }
 
     TEnumIndexedArray<EJobResourceWithDiskQuotaType, bool> unsatisfiedResources;
-    if (!HasAllocationsSatisfyingResourceLimits(element, &unsatisfiedResources)) {
+    bool hasAllocationsSatisfyingResourceLimits = false;
+    for (const auto& [_, allocationGroupResources] : element->GroupedNeededResources()) {
+        bool considerDiskUsage = allocationGroupResources.MinNeededResources.GetGpu() !=
+            TreeSnapshot_->TreeConfig()->GpuSchedulingPolicy->FullHostAllocationGpuDemand;
+        hasAllocationsSatisfyingResourceLimits = SchedulingHeartbeatContext_->CanStartAllocation(
+            allocationGroupResources.MinNeededResources,
+            considerDiskUsage,
+            &unsatisfiedResources);
+        if (hasAllocationsSatisfyingResourceLimits) {
+            break;
+        }
+    }
+
+    if (!hasAllocationsSatisfyingResourceLimits) {
         YT_ELEMENT_LOG_DETAILED(element, "No pending allocations can satisfy available resources on node")
             .With("FreeAllocationResources", FormatResources(SchedulingHeartbeatContext_->GetNodeFreeResourcesWithoutDiscount()))
             .With("DiskResources", SchedulingHeartbeatContext_->DiskResources())
@@ -1775,7 +1789,7 @@ std::optional<EDeactivationReason> TScheduleAllocationsContext::TryStartSchedule
     TJobResources availableResourceLimits;
 
     std::optional<TJobResources> fairShareLimits;
-    if (GetStageType() == EAllocationSchedulingStage::PreemptiveDefaultGpuFullHost && element->IsDefaultGpuFullHost()) {
+    if (GetStageType() == EAllocationSchedulingStage::PreemptiveDefaultGpuFullHost && IsDefaultGpuFullHostOperation(element)) {
         fairShareLimits = element->GetTotalResourceLimits() *
             (element->Attributes().GetFairShare().Total + TResourceVector::Epsilon());
     }
@@ -1802,7 +1816,13 @@ std::optional<EDeactivationReason> TScheduleAllocationsContext::TryStartSchedule
     *availableResourcesOutput = Min(
         availableResourceLimits,
         SchedulingHeartbeatContext_->GetNodeFreeResourcesWithDiscount());
-    *availableDiskResourcesOutput = SchedulingHeartbeatContext_->GetNodeFreeDiskResourcesWithDiscount(minNeededResources);
+
+    // TODO(renadeen): Remove this temporary dependency on the GPU policy config.
+    // Full-host disk accounting is also used by the classic policy, so its threshold
+    // must be provided without reading another policy's configuration.
+    bool considerDiskUsage = minNeededResources.GetGpu() !=
+        TreeSnapshot_->TreeConfig()->GpuSchedulingPolicy->FullHostAllocationGpuDemand;
+    *availableDiskResourcesOutput = GetDiskResourcesForAllocation(SchedulingHeartbeatContext_, considerDiskUsage);
     return {};
 }
 
@@ -1916,6 +1936,7 @@ EOperationPreemptionPriority TScheduleAllocationsContext::GetOperationPreemption
     bool defaultGpuFullHostPreemptionEnabled = GetStageType() == EAllocationSchedulingStage::PreemptiveDefaultGpuFullHost;
     return NPolicy::GetOperationPreemptionPriority(
         operationElement,
+        *GetPoolTreeSnapshotState(TreeSnapshot_)->GetEnabledOperationState(operationElement),
         scope,
         SsdPriorityPreemptionEnabled_,
         SsdPriorityPreemptionMedia_,
@@ -2049,6 +2070,12 @@ std::optional<EDeactivationReason> TScheduleAllocationsContext::CheckBlocked(con
     return std::nullopt;
 }
 
+bool TScheduleAllocationsContext::IsDefaultGpuFullHostOperation(const TPoolTreeOperationElement* element) const
+{
+    const auto& operationState = GetPoolTreeSnapshotState(TreeSnapshot_)->GetEnabledOperationState(element);
+    return TSchedulingPolicy::IsDefaultGpuFullHostOperation(element, *operationState);
+}
+
 bool TScheduleAllocationsContext::IsSchedulingSegmentCompatibleWithNode(const TPoolTreeOperationElement* element) const
 {
     if (TreeSnapshot_->TreeConfig()->SchedulingSegments->Mode == ESegmentedSchedulingMode::Disabled) {
@@ -2089,21 +2116,6 @@ bool TScheduleAllocationsContext::IsOperationResourceUsageOutdated(const TPoolTr
 void TScheduleAllocationsContext::UpdateOperationResourceUsage(TPoolTreeOperationElement* element)
 {
     DynamicAttributesManager_.UpdateOperationResourceUsage(element, SchedulingHeartbeatContext_->GetNow());
-}
-
-bool TScheduleAllocationsContext::HasAllocationsSatisfyingResourceLimits(
-    const TPoolTreeOperationElement* element,
-    TEnumIndexedArray<EJobResourceWithDiskQuotaType, bool>* unsatisfiedResources) const
-{
-    for (const auto& [_, allocationGroupResources] : element->GroupedNeededResources()) {
-        bool canStartAllocation = SchedulingHeartbeatContext_->CanStartAllocation(
-            allocationGroupResources.MinNeededResources,
-            unsatisfiedResources);
-        if (canStartAllocation) {
-            return true;
-        }
-    }
-    return false;
 }
 
 TStrategyPackingConfigPtr TScheduleAllocationsContext::GetPackingConfig() const
@@ -2674,7 +2686,10 @@ TError TSchedulingPolicy::OnOperationMaterialized(const TPoolTreeOperationElemen
     operationState->AggregatedInitialMinNeededResources = element->GetAggregatedInitialMinNeededResources();
     operationState->SingleAllocationVanillaOperation = element->IsSingleAllocationVanillaOperation();
 
-    return SchedulingSegmentManager_.InitOrUpdateOperationSchedulingSegment(operationId, operationState);
+    return SchedulingSegmentManager_.InitOrUpdateOperationSchedulingSegment(
+        operationId,
+        operationState,
+        Config_->GpuSchedulingPolicy->FullHostAllocationGpuDemand);
 }
 
 TError TSchedulingPolicy::CheckOperationSchedulingInSeveralTreesAllowed(const TPoolTreeOperationElement* element) const
@@ -3037,7 +3052,10 @@ void TSchedulingPolicy::UpdateConfig(TStrategyTreeConfigPtr config)
     if (oldConfig->SchedulingSegments->Mode != Config_->SchedulingSegments->Mode) {
         for (const auto& [operationId, operationState] : OperationIdToState_) {
             // TODO(ignat): support abortion for operations with invalid scheduling segment configuration.
-            Y_UNUSED(SchedulingSegmentManager_.InitOrUpdateOperationSchedulingSegment(operationId, operationState));
+            Y_UNUSED(SchedulingSegmentManager_.InitOrUpdateOperationSchedulingSegment(
+                operationId,
+                operationState,
+                Config_->GpuSchedulingPolicy->FullHostAllocationGpuDemand));
         }
     }
 
@@ -3881,6 +3899,15 @@ void TSchedulingPolicy::UpdateSsdNodeSchedulingAttributes(
     }
 }
 
+bool TSchedulingPolicy::IsDefaultGpuFullHostOperation(
+    const TPoolTreeOperationElement* element,
+    const TOperationState& operationState)
+{
+    return operationState.SchedulingSegment == ESchedulingSegment::Default &&
+        element->AggregatedInitialMinNeededAllocationResources().GetGpu() ==
+            element->TreeConfig()->GpuSchedulingPolicy->FullHostAllocationGpuDemand;
+}
+
 void TSchedulingPolicy::CountOperationsByPreemptionPriority(
     TFairSharePostUpdateContext* fairSharePostUpdateContext,
     TPostUpdateContextImpl* postUpdateContext) const
@@ -3893,6 +3920,7 @@ void TSchedulingPolicy::CountOperationsByPreemptionPriority(
                     TOperationPreemptionPriorityParameters parameters{scope, ssdPriorityPreemptionEnabled, defaultGpuFullHostPreemptionEnabled};
                     auto priority = NPolicy::GetOperationPreemptionPriority(
                         element,
+                        *postUpdateContext->StaticAttributesList.AttributesOf(element).OperationState,
                         scope,
                         ssdPriorityPreemptionEnabled,
                         postUpdateContext->SsdPriorityPreemptionMedia,
@@ -4009,14 +4037,9 @@ void TSchedulingPolicy::ApplyNodeSchedulingSegmentsChanges(const TSetNodeSchedul
         .With("TotalMovedNodeCount", movedNodes.size());
 
     std::array<TSetNodeSchedulingSegmentOptionsList, MaxNodeShardCount> movedNodesPerNodeShard;
-    for (auto&& [nodeId, nodeAddress, oldSegment, newSegment] : movedNodes) {
-        auto shardId = StrategyHost_->GetNodeShardId(nodeId);
-        movedNodesPerNodeShard[shardId].push_back(TSetNodeSchedulingSegmentOptions{
-            .NodeId = nodeId,
-            .NodeAddress = std::move(nodeAddress),
-            .OldSegment = oldSegment,
-            .NewSegment = newSegment,
-        });
+    for (const auto& options : movedNodes) {
+        auto shardId = StrategyHost_->GetNodeShardId(options.NodeId);
+        movedNodesPerNodeShard[shardId].push_back(options);
     }
 
     const auto& nodeShardInvokers = StrategyHost_->GetNodeShardInvokers();
@@ -4026,22 +4049,25 @@ void TSchedulingPolicy::ApplyNodeSchedulingSegmentsChanges(const TSetNodeSchedul
             [&, this_ = MakeStrong(this), shardId, movedNodes = std::move(movedNodesPerNodeShard[shardId])] {
                 auto& nodeStates = NodeStateShards_[shardId].NodeIdToState;
                 std::vector<std::pair<std::string, ESchedulingSegment>> missingNodeAddressesWithSegments;
-                for (const auto& [nodeId, nodeAddress, _, newSegment] : movedNodes) {
-                    auto it = nodeStates.find(nodeId);
+                for (const auto& options : movedNodes) {
+                    auto it = nodeStates.find(options.NodeId);
                     if (it == nodeStates.end()) {
-                        missingNodeAddressesWithSegments.emplace_back(nodeAddress, newSegment);
+                        missingNodeAddressesWithSegments.emplace_back(options.NodeAddress, options.NewSegment);
                         continue;
                     }
                     const auto& node = it->second;
 
-                    YT_VERIFY(node->SchedulingSegment != newSegment);
+                    if (!TryApplyNodeSchedulingSegmentChange(node.Get(), options)) {
+                        YT_TLOG_DEBUG("Skipping scheduling segment change for a re-registered node")
+                            .With("Address", options.NodeAddress)
+                            .With("SnapshotRegistrationId", options.NodeRegistrationId)
+                            .With("CurrentRegistrationId", node->RegistrationId);
+                        continue;
+                    }
 
                     YT_TLOG_DEBUG("Setting new scheduling segment for node")
-                        .With("Address", nodeAddress)
-                        .With("Segment", newSegment);
-
-                    node->SchedulingSegment = newSegment;
-                    node->ForceRunningAllocationStatisticsUpdate = true;
+                        .With("Address", options.NodeAddress)
+                        .With("Segment", options.NewSegment);
                 }
 
                 YT_TLOG_DEBUG_UNLESS(missingNodeAddressesWithSegments.empty(), "Trying to set scheduling segments for missing nodes")

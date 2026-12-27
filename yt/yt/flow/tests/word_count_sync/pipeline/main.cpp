@@ -1,5 +1,4 @@
 #include <yt/yt/flow/library/cpp/common/message.h>
-#include <yt/yt/flow/library/cpp/common/payload.h>
 #include <yt/yt/flow/library/cpp/common/process_function.h>
 #include <yt/yt/flow/library/cpp/common/registry.h>
 #include <yt/yt/flow/library/cpp/common/runtime_context.h>
@@ -170,9 +169,7 @@ public:
 
         auto state = StateClient_.GetState(message->Key);
         auto count = state->GetColumnValue<std::optional<i64>>("count").value_or(0);
-        TPayloadBuilder builder(state->Schema);
-        builder.Set(count + 1, "count");
-        state->Payload = builder.Finish();
+        state->SetColumnValue("count", count + 1);
     }
 
     void Sync(const IRetryableTransactionPtr& transaction, const IRuntimeContextPtr& /*context*/) override

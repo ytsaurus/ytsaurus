@@ -59,6 +59,7 @@
             "CompanionManager" = {
                 "resource_class_name" = "NYT::NFlow::NCompanion::TCompanionManager";
                 "parameters" = {
+                    "transport" = "yt_rpc";
                     "entrypoint" = {
                         "executable" = "/path/to/companion_word_count";
                     };

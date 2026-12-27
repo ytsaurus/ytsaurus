@@ -18,6 +18,8 @@
 
 #include <yt/yt/library/monitoring/http_integration.h>
 
+#include <yt/yt/library/profiling/solomon/exporter.h>
+
 #include <yt/yt/library/program/helpers.h>
 #include <yt/yt/library/program/config.h>
 
@@ -61,12 +63,13 @@ namespace NYT::NMasterCache {
 using namespace NAdmin;
 using namespace NApi::NNative;
 using namespace NConcurrency;
-using namespace NMonitoring;
-using namespace NOrchid;
-using namespace NYTree;
-using namespace NNodeTrackerClient;
 using namespace NFusion;
+using namespace NMonitoring;
+using namespace NNodeTrackerClient;
+using namespace NOrchid;
+using namespace NProfiling;
 using namespace NServer;
+using namespace NYTree;
 
 ////////////////////////////////////////////////////////////////////////////////
 
@@ -287,8 +290,8 @@ private:
         TSingletonManager::Reconfigure(newConfig);
 
         RpcServer_->OnDynamicConfigChanged(newConfig->RpcServer);
-
         Connection_->GetMasterCellDirectorySynchronizer()->ApplyDynamicConfigOverride(newConfig->MasterCellDirectorySynchronizer);
+        ServiceLocator_->GetServiceOrThrow<TSolomonExporterPtr>()->Reconfigure(newConfig->SolomonExporter);
     }
 };
 

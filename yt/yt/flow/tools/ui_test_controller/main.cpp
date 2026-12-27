@@ -210,6 +210,11 @@ private:
         ThrowCommandNotSupported("delete-states");
     }
 
+    TYsonString ActOnFailedMessage(const TYsonString& /*argument*/, bool /*repair*/) override
+    {
+        ThrowCommandNotSupported("failed-messages");
+    }
+
     [[noreturn]] static void ThrowCommandNotSupported(TStringBuf command)
     {
         THROW_ERROR_EXCEPTION("Command %Qv is not supported by UI test controller", command);

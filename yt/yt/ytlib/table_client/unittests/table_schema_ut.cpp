@@ -106,7 +106,10 @@ TEST_F(TTableSchemaTest, ReplicationLogColumnCountWithColumnAttributes)
             /*uniqueKeys*/ sorted,
             ETableSchemaModification::None,
             {TDeletedColumn(TColumnStableName("deleted_value"))});
-        EXPECT_EQ(schema.ToReplicationLog()->GetColumnCount(), schema.GetReplicationLogColumnCount());
+        auto logSchema = schema.ToReplicationLog();
+        EXPECT_EQ(logSchema->GetColumnCount(), schema.GetReplicationLogColumnCount());
+        EXPECT_EQ(logSchema->GetColumnOrThrow("value:hunk_value").MaxInlineHunkSize(), 128);
+        EXPECT_EQ(logSchema->GetHunkColumnIds().size(), 1u);
     }
 }
 
@@ -226,6 +229,34 @@ TEST_F(TTableSchemaTest, ColumnSchemaUpdateValidation)
         ValidateColumnSchema(pairOfSchemas[1]);
         ValidateColumnSchemaUpdate(pairOfSchemas[0], pairOfSchemas[1], TypeCompatibilityOptions);
     }
+}
+
+TEST_F(TTableSchemaTest, MaxInlineHunkSizeResetValidation)
+{
+    const auto hunkSchema = TTableSchema({
+        TColumnSchema("value", EValueType::String).SetMaxInlineHunkSize(512),
+    });
+    const auto inlineSchema = TTableSchema({TColumnSchema("value", EValueType::String)});
+    const auto incompatibleSchema = TTableSchema({TColumnSchema("value", EValueType::Int64)});
+
+    EXPECT_THROW(ValidateTableSchemaUpdate(hunkSchema, inlineSchema, /*isTableDynamic*/ true), std::exception);
+
+    EXPECT_NO_THROW(ValidateTableSchemaUpdateInternal(
+        hunkSchema,
+        inlineSchema,
+        /*enabledFeatures*/ {},
+        /*isTableDynamic*/ true,
+        /*isTableEmpty*/ false,
+        /*allowAlterKeyColumnToAny*/ false,
+        /*allowResetMaxInlineHunkSize*/ true));
+    EXPECT_THROW(ValidateTableSchemaUpdateInternal(
+        hunkSchema,
+        incompatibleSchema,
+        /*enabledFeatures*/ {},
+        /*isTableDynamic*/ true,
+        /*isTableEmpty*/ false,
+        /*allowAlterKeyColumnToAny*/ false,
+        /*allowResetMaxInlineHunkSize*/ true), std::exception);
 }
 
 TEST_F(TTableSchemaTest, TableSchemaValidation)

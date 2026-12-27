@@ -47,8 +47,8 @@
 #    include <boost/numeric/conversion/cast.hpp>
 #    include <boost/range/algorithm.hpp>
 #    include <boost/range/algorithm_ext/erase.hpp>
-#    error #include <google/protobuf/descriptor.h>
-#    error #include <google/protobuf/descriptor.pb.h>
+#    include <google/protobuf/descriptor.h>
+#    include <google/protobuf/descriptor.pb.h>
 
 
 namespace DB
@@ -1231,7 +1231,7 @@ namespace
                 {
                     write_function = [this](const DecimalType & decimal) { writeInt(decimalToNumber<Int64>(decimal)); };
                     read_function = [this]() -> DecimalType { return numberToDecimal(readInt()); };
-                    default_function = [this]() -> DecimalType { return numberToDecimal(field_descriptor.default_value_int64()); };
+                    default_function = [this]() -> DecimalType { return numberToDecimal<Int64>(field_descriptor.default_value_int64()); };
                     break;
                 }
 
@@ -1239,7 +1239,7 @@ namespace
                 {
                     write_function = [this](const DecimalType & decimal) { writeSInt(decimalToNumber<Int64>(decimal)); };
                     read_function = [this]() -> DecimalType { return numberToDecimal(readSInt()); };
-                    default_function = [this]() -> DecimalType { return numberToDecimal(field_descriptor.default_value_int64()); };
+                    default_function = [this]() -> DecimalType { return numberToDecimal<Int64>(field_descriptor.default_value_int64()); };
                     break;
                 }
 
@@ -1247,7 +1247,7 @@ namespace
                 {
                     write_function = [this](const DecimalType & decimal) { writeUInt(decimalToNumber<UInt64>(decimal)); };
                     read_function = [this]() -> DecimalType { return numberToDecimal(readUInt()); };
-                    default_function = [this]() -> DecimalType { return numberToDecimal(field_descriptor.default_value_uint64()); };
+                    default_function = [this]() -> DecimalType { return numberToDecimal<UInt64>(field_descriptor.default_value_uint64()); };
                     break;
                 }
 
@@ -1271,7 +1271,7 @@ namespace
                 {
                     write_function = [this](const DecimalType & decimal) { writeFixed<UInt64>(decimalToNumber<UInt64>(decimal)); };
                     read_function = [this]() -> DecimalType { return numberToDecimal(readFixed<UInt64>()); };
-                    default_function = [this]() -> DecimalType { return numberToDecimal(field_descriptor.default_value_uint64()); };
+                    default_function = [this]() -> DecimalType { return numberToDecimal<UInt64>(field_descriptor.default_value_uint64()); };
                     break;
                 }
 
@@ -1279,7 +1279,7 @@ namespace
                 {
                     write_function = [this](const DecimalType & decimal) { writeFixed<Int64>(decimalToNumber<Int64>(decimal)); };
                     read_function = [this]() -> DecimalType { return numberToDecimal(readFixed<Int64>()); };
-                    default_function = [this]() -> DecimalType { return numberToDecimal(field_descriptor.default_value_int64()); };
+                    default_function = [this]() -> DecimalType { return numberToDecimal<Int64>(field_descriptor.default_value_int64()); };
                     break;
                 }
 
@@ -1786,7 +1786,11 @@ namespace
                 return parse<UUID>(text_buffer);
             };
 
-            default_function = [this]() -> UUID { return parse<UUID>(field_descriptor.default_value_string()); };
+            default_function = [this]() -> UUID
+            {
+                const auto & value = field_descriptor.default_value_string();
+                return parse<UUID>(value.data(), value.size());
+            };
         }
 
         static void uuidToString(const UUID & uuid, String & str)
@@ -1869,7 +1873,11 @@ namespace
                 return value;
             };
 
-            default_function = [this]() -> IPv6 { return parse<IPv6>(field_descriptor.default_value_string()); };
+            default_function = [this]() -> IPv6
+            {
+                const auto & value = field_descriptor.default_value_string();
+                return parse<IPv6>(value.data(), value.size());
+            };
         }
 
         std::function<void(IPv6)> write_function;

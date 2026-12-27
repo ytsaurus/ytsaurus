@@ -111,18 +111,20 @@ class YTToolRunnerMCP:
             return self._simplify_structured(list(data))
 
         try:
-            json.dump(data)
+            data = json.dumps(data)
         except TypeError:
             # TODO: convert to dict
             data = repr(data)
 
         return data
 
-    def return_structured(self, data):
-        if isinstance(data, yt.format.RowsIterator):
+    def return_structured(self, data, *, metadata=None):
+        if isinstance(data, (yt.format.RowsIterator, typing.Iterator)):
             data = list(data)
         elif isinstance(data, (ResponseStream, EmptyResponseStream)):
             data = data.read().decode("utf-8", errors="replace")
+        if metadata is not None:
+            data = {"meta": metadata, "rows": data}
         return TextContent(type="text", text=json.dumps(self._simplify_structured(data)))
 
     def _add_tool_to_mcp(self, mcp: FastMCP, tool: "yt.mcp.lib.tools.helpers.YTToolBase"):

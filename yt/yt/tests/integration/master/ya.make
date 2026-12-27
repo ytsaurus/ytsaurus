@@ -2,6 +2,7 @@ PY3_LIBRARY()
 
 TEST_SRCS(
     test_access_logs.py
+    test_account_master_cell_groups.py
     test_account_resource_usage_lease.py
     test_accounts.py
     test_chunk_locations.py
@@ -25,6 +26,7 @@ TEST_SRCS(
     test_media.py
     test_node_tracker.py
     test_object_service_cache.py
+    test_object_snapshot_dump.py
     test_racks.py
     test_response_keeper.py
     test_rff.py

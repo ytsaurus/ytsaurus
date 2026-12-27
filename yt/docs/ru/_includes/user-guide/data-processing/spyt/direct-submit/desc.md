@@ -50,19 +50,44 @@
 
 Информацию о сборке собственного Docker-образа можно найти в [разделе про конфигурирование кластера](../../../../../user-guide/data-processing/spyt/cluster/configuration.md#build-image).
 
-Передача Docker-образа или Porto-слоёв выполняется через дополнительные параметры:
+Чтобы использовать один образ для драйвера и экзекьюторов в {{product-name}}, задайте `spark.ytsaurus.docker.image` в конфигурации Spark. В примере приложение запускается в режиме `cluster`.
 
 ```bash
-OP_SPEC='{"docker_image"="[REGISTRY/]IMAGE:TAG";}'
-
 spark-submit --master "ytsaurus://<cluster-host>:<port>" \
              --deploy-mode cluster \
              --num-executors 1 \
-             --queue <pool> \
-             --conf spark.ytsaurus.executor.task.parameters="$OP_SPEC" \
-             --conf spark.ytsaurus.driver.task.parameters="$OP_SPEC" \
+             --queue "<pool>" \
+             --conf spark.ytsaurus.docker.image=registry.example.org/team/spark:1.0 \
              ./spark-job.py
 ```
+
+Для приватного реестра задайте [`SPYT_DOCKER_AUTH`](../../../../../user-guide/data-processing/spyt/cluster/configuration.md#docker-image) в окружении процесса, который запускает `spark-submit`.
+
+```bash
+SPYT_DOCKER_AUTH='{username="<registry-user>"; password="<registry-password>"}' \
+spark-submit --master "ytsaurus://<cluster-host>:<port>" \
+             --deploy-mode cluster \
+             --num-executors 1 \
+             --queue "<pool>" \
+             --conf spark.ytsaurus.docker.image=registry.example.org/team/spark:1.0 \
+             ./spark-job.py
+```
+
+В режиме `cluster` экзекьюторы получают учётные данные из защищённого хранилища драйвера. В режиме `client` локальный драйвер читает их из своего окружения.
+
+Чтобы использовать разные образы для драйвера и экзекьюторов, задайте `docker_image` отдельно в `spark.ytsaurus.driver.task.parameters` и `spark.ytsaurus.executor.task.parameters`.
+
+```bash
+spark-submit --master "ytsaurus://<cluster-host>:<port>" \
+             --deploy-mode cluster \
+             --num-executors 1 \
+             --queue "<pool>" \
+             --conf 'spark.ytsaurus.driver.task.parameters={docker_image="registry.example.org/team/driver:1.0"}' \
+             --conf 'spark.ytsaurus.executor.task.parameters={docker_image="registry.example.org/team/executor:1.0"}' \
+             ./spark-job.py
+```
+
+Чтобы переопределить Porto-слои по умолчанию, задайте в `spark.ytsaurus.porto.layer.paths` список путей к слоям через запятую.
 
 Подробнее можно прочитать в разделе [образы корневой файловой системы](../../../../../user-guide/data-processing/layers/layer-paths.md).
 

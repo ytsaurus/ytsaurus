@@ -8,7 +8,8 @@ namespace NYT::NQueryClient {
 
 TQueryEvaluationContextPtr CreateQueryEvaluationContext(
     TConstExpressionPtr expression,
-    const TTableSchemaPtr& schema)
+    const TTableSchemaPtr& schema,
+    const TConstFunctionProfilerMapPtr& functionProfilers)
 {
     auto context = New<TQueryEvaluationContext>();
     context->Expression = std::move(expression);
@@ -20,7 +21,7 @@ TQueryEvaluationContextPtr CreateQueryEvaluationContext(
         &context->Variables,
         /*useCanonicalNullRelations*/ false,
         /*executionBackend*/ NCodegen::EExecutionBackend::Native,
-        GetBuiltinFunctionProfilers())();
+        functionProfilers)();
 
     context->Instance = context->Image.Instantiate();
 
@@ -32,4 +33,4 @@ TQueryEvaluationContextPtr CreateQueryEvaluationContext(
 
 ////////////////////////////////////////////////////////////////////////////////
 
-} // namespace NYT::NOrm::NQuery
+} // namespace NYT::NQueryClient

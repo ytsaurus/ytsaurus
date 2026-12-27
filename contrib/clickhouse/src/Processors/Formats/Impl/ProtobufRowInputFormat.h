@@ -6,7 +6,7 @@
 #   include <Processors/Formats/IRowInputFormat.h>
 #   include <Processors/Formats/ISchemaReader.h>
 #   include <Formats/FormatSchemaInfo.h>
-#   error #include <Formats/ProtobufSchemas.h>
+#   include <Formats/ProtobufSchemas.h>
 
 namespace DB
 {

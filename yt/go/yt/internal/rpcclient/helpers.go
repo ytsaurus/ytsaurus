@@ -15,6 +15,7 @@ import (
 	"go.ytsaurus.tech/yt/go/proto/client/table_client"
 	"go.ytsaurus.tech/yt/go/proto/core/misc"
 	"go.ytsaurus.tech/yt/go/proto/core/ytree"
+	"go.ytsaurus.tech/yt/go/ypath"
 	"go.ytsaurus.tech/yt/go/yson"
 	"go.ytsaurus.tech/yt/go/yt"
 	"go.ytsaurus.tech/yt/go/yt/internal"
@@ -173,6 +174,31 @@ func makeAttributeFilter(f *ytree.TAttributeFilter) []string {
 		return nil
 	}
 	return f.GetKeys()
+}
+
+// convertRichPath serializes path the way TRichYPath::Parse reads it: attributes followed by the unquoted path.
+func convertRichPath(path ypath.YPath) ([]byte, error) {
+	var rich ypath.Rich
+	switch p := path.(type) {
+	case ypath.Path:
+		return []byte(p), nil
+	case *ypath.Path:
+		return []byte(*p), nil
+	case ypath.Rich:
+		rich = p
+	case *ypath.Rich:
+		rich = *p
+	default:
+		return []byte(path.YPath()), nil
+	}
+
+	rawPath := rich.Path
+	rich.Path = ""
+	attrs, err := yson.Marshal(rich)
+	if err != nil {
+		return nil, err
+	}
+	return append(bytes.TrimSuffix(attrs, []byte(`""`)), rawPath...), nil
 }
 
 func convertTransactionOptions(opts *yt.TransactionOptions) *rpc_proxy.TTransactionalOptions {
@@ -1318,6 +1344,49 @@ func convertTableReplicaMode(mode *yt.TableReplicaMode) (*rpc_proxy.ETableReplic
 	}
 
 	return &ret, nil
+}
+
+func convertPartitionMode(mode *yt.PartitionMode) (*rpc_proxy.EPartitionTablesMode, error) {
+	if mode == nil {
+		return rpc_proxy.EPartitionTablesMode_TPM_UNORDERED.Enum(), nil
+	}
+
+	switch *mode {
+	case yt.PartitionModeSorted:
+		return rpc_proxy.EPartitionTablesMode_TPM_SORTED.Enum(), nil
+	case yt.PartitionModeOrdered:
+		return rpc_proxy.EPartitionTablesMode_TPM_ORDERED.Enum(), nil
+	case yt.PartitionModeUnordered:
+		return rpc_proxy.EPartitionTablesMode_TPM_UNORDERED.Enum(), nil
+	default:
+		return nil, xerrors.Errorf("unexpected partition mode %q", *mode)
+	}
+}
+
+func makeTablePartitions(partitions []*rpc_proxy.TMultiTablePartition) ([]yt.TablePartition, error) {
+	ret := make([]yt.TablePartition, 0, len(partitions))
+	for _, partition := range partitions {
+		tableRanges := make([]ypath.Rich, 0, len(partition.GetTableRanges()))
+		for _, rawPath := range partition.GetTableRanges() {
+			path, err := ypath.Parse(string(rawPath))
+			if err != nil {
+				return nil, xerrors.Errorf("unable to parse table range: %w", err)
+			}
+			tableRanges = append(tableRanges, *path)
+		}
+
+		statistics := partition.GetAggregateStatistics()
+		ret = append(ret, yt.TablePartition{
+			TableRanges: tableRanges,
+			Cookie:      partition.GetCookie(),
+			AggregateStatistics: yt.PartitionStatistics{
+				ChunkCount: statistics.GetChunkCount(),
+				DataWeight: statistics.GetDataWeight(),
+				RowCount:   statistics.GetRowCount(),
+			},
+		})
+	}
+	return ret, nil
 }
 
 func convertTimestamp(ts *yt.Timestamp) *uint64 {

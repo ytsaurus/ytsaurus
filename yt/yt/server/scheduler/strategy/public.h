@@ -22,6 +22,7 @@ DECLARE_REFCOUNTED_STRUCT(IPoolTree)
 DECLARE_REFCOUNTED_STRUCT(IPoolTreeElementHost)
 
 struct IPoolTreeHost;
+class TPoolPermissionValidationFilter;
 
 DECLARE_REFCOUNTED_CLASS(TPoolTreeElement)
 DECLARE_REFCOUNTED_CLASS(TPoolTreeOperationElement)

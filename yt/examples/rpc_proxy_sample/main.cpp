@@ -117,8 +117,9 @@ protected:
             auto result = WaitFor(Client_->GetNode(path));
             if (!ValidateResult(result)) return;
 
-            NYson::TYsonWriter writer(&Cout, NYson::EYsonFormat::Pretty);
+            NYson::TBufferedYsonWriter writer(&Cout, NYson::EYsonFormat::Pretty);
             NYson::Serialize(result.Value(), &writer);
+            writer.Flush();
         }
 
         if (ValidateSignature("list", {"path"}, tokens)) {
@@ -126,8 +127,9 @@ protected:
             auto result = WaitFor(Client_->ListNode(path));
             if (!ValidateResult(result)) return;
 
-            NYson::TYsonWriter writer(&Cout, NYson::EYsonFormat::Pretty);
+            NYson::TBufferedYsonWriter writer(&Cout, NYson::EYsonFormat::Pretty);
             NYson::Serialize(result.Value(), &writer);
+            writer.Flush();
         }
 
         struct TPrepareRows

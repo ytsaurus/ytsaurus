@@ -416,11 +416,12 @@ public:
         int id,
         const std::string& path,
         const TChangelogMeta& meta,
-        const TFileChangelogConfigPtr& config) override
+        const TFileChangelogConfigPtr& config,
+        TFileChangelogCreateOptions options) override
     {
         return BIND(&TFileChangelogDispatcher::DoCreateChangelog, MakeStrong(this))
             .AsyncVia(GetInvoker())
-            .Run(id, path, meta, config)
+            .Run(id, path, meta, config, std::move(options))
             .ToUncancelable();
     }
 
@@ -609,9 +610,17 @@ private:
         int id,
         const std::string& path,
         const TChangelogMeta& meta,
-        const TFileChangelogConfigPtr& config)
+        const TFileChangelogConfigPtr& config,
+        const TFileChangelogCreateOptions& options)
     {
-        auto unbufferedChangelog = CreateUnbufferedFileChangelog(IOEngine_, IndexMemoryUsageTracker_, path, config);
+        auto unbufferedChangelog = CreateUnbufferedFileChangelog(
+            IOEngine_,
+            path,
+            config,
+            {
+                .MemoryUsageTracker = IndexMemoryUsageTracker_,
+                .WorkloadDescriptor = options.WorkloadDescriptor,
+            });
         unbufferedChangelog->Create(meta);
         return CreateFileChangelog(id, this, config, unbufferedChangelog);
     }
@@ -621,7 +630,16 @@ private:
         const std::string& path,
         const TFileChangelogConfigPtr& config)
     {
-        auto unbufferedChangelog = CreateUnbufferedFileChangelog(IOEngine_, IndexMemoryUsageTracker_, path, config);
+        auto unbufferedChangelog = CreateUnbufferedFileChangelog(
+            IOEngine_,
+            path,
+            config,
+            {
+                .MemoryUsageTracker = IndexMemoryUsageTracker_,
+                // TODO(krock21): Propagate the actual open-path workload descriptor
+                // instead of falling back to UserBatch here.
+                .WorkloadDescriptor = TWorkloadDescriptor(EWorkloadCategory::UserBatch),
+            });
         unbufferedChangelog->Open();
         return CreateFileChangelog(id, this, config, unbufferedChangelog);
     }
@@ -807,4 +825,3 @@ IFileChangelogDispatcherPtr CreateFileChangelogDispatcher(
 ////////////////////////////////////////////////////////////////////////////////
 
 } // namespace NYT::NHydra
-

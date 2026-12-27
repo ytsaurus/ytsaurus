@@ -717,7 +717,7 @@ void TBlobSession::PreparePutBlocks(
         if (!Location_->HasEnoughSpace(block.Size())) {
             THROW_ERROR_EXCEPTION(
                 NChunkClient::EErrorCode::NoLocationAvailable,
-                "No enough space left on location");
+                "Not enough space left on location");
         }
 
         auto& slot = GetSlot(blockIndex);
@@ -957,6 +957,9 @@ TFuture<TBlobSession::TSendBlocksResult> TBlobSession::DoSendBlocks(
     if (fairShareState) {
         req->set_io_consumed(fairShareState->IOConsumed);
         req->set_io_fair_share_weight(fairShareState->IOFairShareWeight);
+        if (!fairShareState->ConsumerId.IsEmpty()) {
+            ToProto(req->mutable_io_consumer_id(), fairShareState->ConsumerId);
+        }
     }
 
     i64 requestSize = 0;

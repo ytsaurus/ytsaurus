@@ -160,7 +160,9 @@ private:
                         .With("TableId", tableId)
                         .With("IndexId", secondaryIndex->GetId());
 
-                    THROW_ERROR_EXCEPTION_IF(!IsObjectAlive(table), "Failed to find table %v of secondary index %v",
+                    THROW_ERROR_EXCEPTION_IF(
+                        !IsObjectAlive(table),
+                        "Failed to find table %v of secondary index %v",
                         tableId,
                         secondaryIndex->GetId());
 
@@ -174,10 +176,11 @@ private:
                     ETableToIndexCorrespondence::Unknown);
 
                 if (newCorrespondence == ETableToIndexCorrespondence::Injective &&
-                    secondaryIndex->GetKind() == ESecondaryIndexKind::Unique)
+                    (secondaryIndex->GetKind() == ESecondaryIndexKind::Unique ||
+                        secondaryIndex->GetKind() == ESecondaryIndexKind::Projection))
                 {
                     THROW_ERROR_EXCEPTION("Secondary indices of %Qlv kind cannot have %Qlv correspondence",
-                        ESecondaryIndexKind::Unique,
+                        secondaryIndex->GetKind(),
                         ETableToIndexCorrespondence::Injective);
                 }
 

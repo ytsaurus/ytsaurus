@@ -31,6 +31,7 @@ END()
 
 RECURSE(
     admin
+    api_service
     cell_server
     cellar_agent
     chaos_cache
@@ -58,7 +59,6 @@ RECURSE(
     node
     node_tracker_server
     object_server
-    rpc_proxy
     s3
     scheduler
     security_server

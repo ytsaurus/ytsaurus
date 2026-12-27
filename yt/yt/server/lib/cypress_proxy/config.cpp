@@ -1,5 +1,7 @@
 #include "config.h"
 
+#include <yt/yt/ytlib/api/internal_proxy/config.h>
+
 #include <yt/yt/ytlib/api/native/config.h>
 
 namespace NYT::NCypressProxy {
@@ -74,9 +76,6 @@ void TObjectServiceDynamicConfig::Register(TRegistrar registrar)
     registrar.Parameter("enable_fast_path_prerequisite_transaction_check", &TThis::EnableFastPathPrerequisiteTransactionCheck)
         .Default(true);
 
-    registrar.Parameter("sync_ground_update_queue_on_every_request", &TThis::SyncGroundUpdateQueueOnEveryRequest)
-        .Default(false);
-
     registrar.Postprocessor([] (TThis* config) {
         THROW_ERROR_EXCEPTION_IF(
             config->DistributedThrottler->Mode == NDistributedThrottler::EDistributedThrottlerMode::Precise,
@@ -137,6 +136,8 @@ void TCypressProxyDynamicConfig::Register(TRegistrar registrar)
         .DefaultNew();
     registrar.Parameter("api_service", &TThis::ApiService)
         .DefaultNew();
+    registrar.Parameter("queue_export", &TThis::QueueExport)
+        .DefaultNew();
     registrar.Parameter("thread_pool_size", &TThis::ThreadPoolSize)
         .Default(DefaultThreadPoolSize);
     registrar.Parameter("default_get_response_size_limit", &TThis::DefaultGetResponseSizeLimit)
@@ -150,6 +151,10 @@ void TCypressProxyDynamicConfig::Register(TRegistrar registrar)
         .Default();
     registrar.Parameter("enable_access_log", &TThis::EnableAccessLog)
         .Default(false);
+    registrar.Parameter("enable_recursive_copy_access_log", &TThis::EnableRecursiveCopyAccessLog)
+        .Default(false);
+    registrar.Parameter("solomon_exporter", &TThis::SolomonExporter)
+        .DefaultNew();
 }
 
 ////////////////////////////////////////////////////////////////////////////////

@@ -64,7 +64,7 @@ public:
 private:
     TScopedAlloc Alloc_;
     TTypeEnvironment Env_;
-    TMemoryUsageInfo MemoryUsageInfo_;
+    TMemoryUsageHolder MemoryUsageInfo_;
     THolderFactory HolderFactory_;
     TDefaultValueBuilder ValueBuilder_;
     TRuntimeSettings::TConstPtr RuntimeSettings_;

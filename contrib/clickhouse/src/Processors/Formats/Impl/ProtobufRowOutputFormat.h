@@ -5,7 +5,7 @@
 #if USE_PROTOBUF
 #    include <Processors/Formats/IRowOutputFormat.h>
 #    include <Formats/FormatSchemaInfo.h>
-#    error #include <Formats/ProtobufSchemas.h>
+#    include <Formats/ProtobufSchemas.h>
 
 namespace DB
 {

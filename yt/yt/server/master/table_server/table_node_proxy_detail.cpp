@@ -300,19 +300,26 @@ void TTableNodeProxy::ListSystemAttributes(std::vector<TAttributeDescriptor>* de
         .SetWritable(true)
         .SetExternal(isExternal)
         .SetPresent(isDynamic && trunkTable->GetReplicationCardId()));
-    if (isChaosTable) {
+
+    if (!isReplicated) {
         descriptors->push_back(TAttributeDescriptor(EInternedAttributeKey::Era)
-            .SetExternal(isExternal));
+            .SetExternal(isExternal)
+            .SetPresent(isChaosTable));
         descriptors->push_back(TAttributeDescriptor(EInternedAttributeKey::CoordinatorCellIds)
-            .SetExternal(isExternal));
+            .SetExternal(isExternal)
+            .SetPresent(isChaosTable));
         descriptors->push_back(TAttributeDescriptor(EInternedAttributeKey::Replicas)
-            .SetExternal(isExternal));
+            .SetExternal(isExternal)
+            .SetPresent(isChaosTable));
         descriptors->push_back(TAttributeDescriptor(EInternedAttributeKey::ReplicatedTableOptions)
-            .SetExternal(isExternal));
+            .SetExternal(isExternal)
+            .SetPresent(isChaosTable));
         descriptors->push_back(TAttributeDescriptor(EInternedAttributeKey::CollocatedReplicationCardIds)
             .SetExternal(isExternal)
+            .SetPresent(isChaosTable)
             .SetOpaque(true));
     }
+
     descriptors->push_back(TAttributeDescriptor(EInternedAttributeKey::ReplicationProgress)
         .SetExternal(isExternal)
         .SetPresent(isDynamic)
@@ -325,7 +332,7 @@ void TTableNodeProxy::ListSystemAttributes(std::vector<TAttributeDescriptor>* de
         .SetExternal(isExternal)
         .SetOpaque(true));
     descriptors->push_back(TAttributeDescriptor(EInternedAttributeKey::HunkReferenceStatistics)
-        .SetExternal(isExternal && isDynamic)
+        .SetExternal(isExternal)
         .SetOpaque(true));
     descriptors->push_back(TAttributeDescriptor(EInternedAttributeKey::HunkStatistics)
         .SetExternal(isExternal && isDynamic)
@@ -2606,7 +2613,8 @@ DEFINE_YPATH_SERVICE_METHOD(TTableNodeProxy, Alter)
 
         if (table->IsDynamic()) {
             if (auto index = table->GetIndexTo()) {
-                THROW_ERROR_EXCEPTION_IF(table->IsSequoia(),
+                THROW_ERROR_EXCEPTION_IF(
+                    table->IsSequoia(),
                     "Alter of index table %v with secondary index %v is not supported at the moment in Sequoia",
                     table->GetId(),
                     index->GetId());
@@ -2622,8 +2630,9 @@ DEFINE_YPATH_SERVICE_METHOD(TTableNodeProxy, Alter)
                     index->UnfoldedColumns());
             }
 
-            for (const auto index : GetValuesSortedByKey(table->SecondaryIndices())) {
-                THROW_ERROR_EXCEPTION_IF(table->IsSequoia(),
+            for (const auto& index : GetValuesSortedByKey(table->SecondaryIndices())) {
+                THROW_ERROR_EXCEPTION_IF(
+                    table->IsSequoia(),
                     "Alter of indexed table %v with secondary index %v is not supported at the moment in Sequoia",
                     table->GetId(),
                     index->GetId());

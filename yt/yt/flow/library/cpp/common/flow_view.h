@@ -2,8 +2,10 @@
 
 #include "public.h"
 
+#include "job_status.h"
 #include "key.h"
 #include "persisted_state_control.h"
+#include "progress.h"
 #include "spec.h"
 #include "stream_spec_storage_state.h"
 #include "stream_statistics.h"
@@ -206,7 +208,7 @@ struct TNodePerformanceMetrics
 
 DEFINE_REFCOUNTED_TYPE(TNodePerformanceMetrics);
 
-void NodePerformanceMetricsAdd(const TNodePerformanceMetricsPtr& result, const TNodePerformanceMetricsPtr& metric);
+void NodePerformanceMetricsAdd(const TNodePerformanceMetricsPtr& result, const TJobStatus::TNodePerformanceMetrics& metric);
 
 ////////////////////////////////////////////////////////////////////////////////
 
@@ -224,7 +226,7 @@ struct TAggregatedNodePerformanceMetrics
 
 DEFINE_REFCOUNTED_TYPE(TAggregatedNodePerformanceMetrics);
 
-TAggregatedNodePerformanceMetricsPtr AggregateNodePerformanceMetrics(const std::vector<TNodePerformanceMetricsPtr>& metrics);
+TAggregatedNodePerformanceMetricsPtr AggregateNodePerformanceMetrics(const std::vector<const TJobStatus::TNodePerformanceMetrics*>& metrics);
 
 ////////////////////////////////////////////////////////////////////////////////
 
@@ -260,7 +262,7 @@ struct TAggregatedNodeInputStreamMetrics
 
 DEFINE_REFCOUNTED_TYPE(TAggregatedNodeInputStreamMetrics);
 
-TAggregatedNodeInputStreamMetricsPtr AggregateNodeInputStreamMetrics(const std::vector<TNodeInputStreamMetrics>& metrics);
+TAggregatedNodeInputStreamMetricsPtr AggregateNodeInputStreamMetrics(const std::vector<const TJobStatus::TInputStreamMetrics*>& metrics);
 
 ////////////////////////////////////////////////////////////////////////////////
 
@@ -294,19 +296,33 @@ struct TAggregatedNodeInputMetrics
 
 DEFINE_REFCOUNTED_TYPE(TAggregatedNodeInputMetrics);
 
-TAggregatedNodeInputMetricsPtr AggregateNodeInputMetrics(const std::vector<TNodeInputMetricsPtr>& metrics);
+TAggregatedNodeInputMetricsPtr AggregateNodeInputMetrics(const std::vector<const TJobStatus::TInputMetrics*>& metrics);
 THashMap<TComputationId, TAggregatedNodeInputMetricsPtr> AggregateInputMetricsByComputation(
     const TFlowViewPtr& flowView,
     TInstant minJobStatusUpdateTime);
 
 ////////////////////////////////////////////////////////////////////////////////
 
-//! Keys of the per-limit maps in #TJobStatus::InputLimits and OutputLimits.
+//! Keys of the per-limit maps in #NProto::TJobStatus input and output limits.
 inline constexpr TStringBuf InputBufferBytesLimitType = "input_buffer_bytes";
 inline constexpr TStringBuf OutputBufferBytesLimitType = "output_buffer_bytes";
 //! Not a buffer: the controller withholding a stream. Carries a blocked-time
 //! share and nothing else.
 inline constexpr TStringBuf ControllerLimitType = "controller";
+//! Not a buffer either: a saturated async processor holding back a swift timer stream. The limit type
+//! is the prefix with the name of the processor; its entries are in #NProto::TJobStatus input limits.
+inline constexpr TStringBuf AsyncProcessorLimitTypePrefix = "async_processor/";
+
+inline std::string MakeAsyncProcessorLimitType(TStringBuf processorName)
+{
+    return std::string(AsyncProcessorLimitTypePrefix) + std::string(processorName);
+}
+
+//! Whether the entries of |limitType| carry a blocked-time share and nothing else.
+inline bool IsBlockedTimeOnlyLimitType(TStringBuf limitType)
+{
+    return limitType == ControllerLimitType || limitType.StartsWith(AsyncProcessorLimitTypePrefix);
+}
 
 ////////////////////////////////////////////////////////////////////////////////
 
@@ -320,55 +336,14 @@ struct TJobEntityLimitStatus
     //! Excludes speculative output probes. Absent for an override, in v1 mode and before the
     //! first manage tick of a job.
     std::optional<i64> Demand;
-    //! Share of the time the job spent with this buffer blocking the epoch loop,
-    //! averaged over the window from the spec. Normalized by the job lifetime, so
-    //! a job blocked since its start reports ~1 however young it is.
+    //! Exponentially weighted share of observed time this buffer blocked the epoch loop.
+    //! Available from the first measured interval.
     double BlockedTimeShare{};
 
     REGISTER_YSON_STRUCT_LITE(TJobEntityLimitStatus);
 
     static void Register(TRegistrar registrar);
 };
-
-////////////////////////////////////////////////////////////////////////////////
-
-struct TJobStatus
-    : public NYTree::TYsonStruct
-{
-    TJobId JobId;
-
-    bool IsFinished{};
-    TError Error;
-    // Component -> error.
-    THashMap<std::string, TError> RetryableErrors;
-    TInstant StartTime;
-    std::optional<TInstant> FinishTime;
-    TInstant UpdateTime;
-    std::optional<TInstant> InitedTime;
-
-    i64 Epoch{};
-
-    TFromPartitionTraverseDataPtr FromPartitionTraverseData;
-    TProcessingObservationPtr ProcessingObservation;
-    std::optional<THashMap<TKey, TInstant>> ObservedKeys;
-
-    TNodePerformanceMetricsPtr PerformanceMetrics;
-    TNodeInputMetricsPtr InputMetrics;
-
-    NYTree::IMapNodePtr PartitionStatus;
-
-    THashMap<std::string, double> EpochPartTimes;
-    // Limits of input buffer. Source buffers may be added.
-    THashMap<std::string, THashMap<TStreamId, TJobEntityLimitStatus>> InputLimits;
-    // Output buffer limits and controller blocking. Sink buffers may be added.
-    THashMap<std::string, THashMap<TStreamId, TJobEntityLimitStatus>> OutputLimits;
-
-    REGISTER_YSON_STRUCT(TJobStatus);
-
-    static void Register(TRegistrar registrar);
-};
-
-DEFINE_REFCOUNTED_TYPE(TJobStatus);
 
 ////////////////////////////////////////////////////////////////////////////////
 
@@ -638,12 +613,15 @@ DEFINE_REFCOUNTED_TYPE(TVersionedWatermarkState);
 
 DEFINE_REFCOUNTED_TYPE(TVersionedPipelineState);
 DEFINE_REFCOUNTED_TYPE(TVersionedStreamsTraverse);
+DEFINE_REFCOUNTED_TYPE(TVersionedInputProgress);
 DEFINE_REFCOUNTED_TYPE(TVersionedFlowCoreTarget);
 DEFINE_REFCOUNTED_TYPE(TVersionedResourceTargetRevisions);
 
 struct TExecutionSpec
     : public NYTree::TYsonStruct
 {
+    TVersion ExecutionConfigVersion;
+
     TVersionedPipelineStatePtr PipelineState;
 
     TVersionedPipelineSpecPtr PipelineSpec; // It is not ground of truth, it is just replica.
@@ -656,15 +634,17 @@ struct TExecutionSpec
     //! Flow core binary target explicitly set by user.
     TVersionedFlowCoreTargetPtr FlowCoreTarget;
 
-    i64 GetEpoch() const;
-
     TVersionedStreamSpecStorageStatePtr StreamSpecStorageState;
 
     TVersionedStreamsTraversePtr InputStreamsTraverse;
+    TVersionedInputProgressPtr InputStreamsProgress;
     TVersionedWatermarkStatePtr WatermarkState;
 
     //! Target revisions published by the resource controllers, delivered to every worker.
     TVersionedResourceTargetRevisionsPtr ResourceTargetRevisions;
+
+    TVersion GetEffectiveExecutionConfigVersion() const;
+    i64 GetEpoch() const;
 
     void AttachToControl(TPersistedStateControlPtr<std::string> control);
     void SetAsSlave();
@@ -690,7 +670,7 @@ bool CheckFlowCoreTarget(const TFlowViewPtr& flowView, const std::string& actual
 struct TExecutionSpecVersions
     : public NYTree::TYsonStruct
 {
-    i64 GetEpoch() const;
+    TVersion ExecutionConfigVersion;
 
     TVersion PipelineStateVersion;
 
@@ -704,8 +684,11 @@ struct TExecutionSpecVersions
     TVersion StreamSpecStorageStateVersion;
 
     TVersion InputStreamsTraverseVersion;
+    TVersion InputStreamsProgressVersion;
     TVersion WatermarkStateVersion;
     TVersion ResourceTargetRevisionsVersion;
+
+    i64 GetEpoch() const;
 
     REGISTER_YSON_STRUCT(TExecutionSpecVersions);
 
@@ -799,7 +782,9 @@ DEFINE_REFCOUNTED_TYPE(TBalancerState);
 struct TJobManagerState
     : public NYTree::TYsonStruct
 {
-    THashMap<TComputationId, THashMap<std::string, NYson::TYsonString>> Computations;
+    THashMap<TComputationId, THashMap<TStateName, NYson::TYsonString>> Computations;
+    //! Computations whose legacy partitioning blob was written for rollback.
+    THashSet<TComputationId> ProjectedLegacySinkStates;
 
     REGISTER_YSON_STRUCT(TJobManagerState);
 
@@ -810,10 +795,15 @@ DEFINE_REFCOUNTED_TYPE(TJobManagerState);
 
 ////////////////////////////////////////////////////////////////////////////////
 
+using TSavedPartitionStatus = TRefCountedProto<NProto::TJobStatus::TPartitionStatus>;
+
 struct TPartitionJobStatusBase
 {
-    TFromPartitionTraverseDataPtr LastTraverseData;
-    NYTree::IMapNodePtr LastPartitionStatus;
+    TTraverseSnapshot LastTraverseData;
+    //! Outputs reported complete by the current job in the current window epoch.
+    THashSet<TStreamId> LastCompletedOutputStreamIds;
+    //! Retained across job changes until the next partition report.
+    TIntrusivePtr<TSavedPartitionStatus> LastPartitionStatus;
     std::optional<TJobId> CurrentJobId;
     TInstant CurrentJobStatusUpdateTime; // max(statusInstanceCreateTime, actualStatusReceivingTime).
     TJobStatusPtr CurrentJobStatus;      // Can be nullptr.
@@ -858,21 +848,23 @@ DEFINE_REFCOUNTED_TYPE(TFlowFeedback);
 
 ////////////////////////////////////////////////////////////////////////////////
 
-//! The dynamic per-partition spec delivered to the job with every heartbeat:
-//! generic job-control fields owned by the controller's job manager plus opaque
-//! computation-type-specific parameters owned by the computation controller
-//! (parsed on the job via YT_FLOW_EXTEND_DYNAMIC_PARTITION_SPEC).
+//! Partition controls and computation-specific parameters delivered to the job on each heartbeat.
 struct TDynamicPartitionSpec
     : public NYTree::TYsonStruct
 {
-    //! Finish the job after its current epoch (graceful rebalance): set by the
-    //! job manager, cleared by it when the job is recreated on the target worker.
+    //! Finish the current job after its epoch so the partition can move to another worker.
     bool FinishAfterCurrentEpoch = false;
 
-    //! Computation-type-specific parameters. Null until the computation
-    //! controller sets them; the spec is not delivered to the worker (and the
-    //! job is not started) until then — in particular, a source partition's job
-    //! never starts without its ActiveSource.
+    //! Outputs blocked until overlapping interrupting partitions finish those streams.
+    THashSet<TStreamId> BlockedOutputStreams;
+
+    //! Suppress source diagnostics for this partition's unavailable group.
+    bool AvailabilityGroupUnavailable{};
+
+    //! Settings from the source that owns this partition.
+    NYTree::IMapNodePtr ActiveSource;
+
+    //! A non-null map means the coordinator has prepared this partition for the worker.
     NYTree::IMapNodePtr ComputationPartitionSpec;
 
     REGISTER_YSON_STRUCT(TDynamicPartitionSpec);
@@ -897,10 +889,10 @@ struct TPartitionEphemeralState
 
     TDynamicPartitionSpecPtr DynamicPartitionSpec;
 
-    //! If set, the partition is being gracefully migrated to this worker address.
-    //! The current job will finish after its current epoch, then a new job will be
-    //! created on this worker. Stored on the controller side only.
+    //! Only the controller tracks the target worker for the current job's graceful rebalance.
     std::optional<std::string> PendingGracefulRebalanceWorkerAddress;
+
+    void ClearGracefulRebalance();
 
     REGISTER_YSON_STRUCT(TPartitionEphemeralState);
 
@@ -966,6 +958,7 @@ struct TFlowEphemeralState
     THashMap<TIncarnationId, THashSet<TJobId>> WorkerIncarnationsJobs;
     TMessageTransferingInfoPtr MessageTransferingInfo;
     NYPath::TRichYPath PipelinePath;
+    TPartitionId PartitionMissingTraverseData;
     THashSet<TComputationId> TraverseUncoveredComputations;
     THashSet<TComputationId> KeyCountPartitioningBlockedComputations;
     THashMap<TComputationId, NYTree::IMapNodePtr> KeyCountPartitioning;
@@ -1009,6 +1002,7 @@ struct TFlowState
 
     // Aggregated TraverseData
     TPipelineTraverseDataPtr TraverseData;
+    TPipelineStatusPtr Progress;
 
     TJobManagerStatePtr JobManagerState;
 

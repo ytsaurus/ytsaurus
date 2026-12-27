@@ -2078,23 +2078,31 @@ private:
         const auto& context = subrequest->RpcContext;
 
         if (response.Origin != EMutationResponseOrigin::Commit) {
-            const auto& responseKeeper = Bootstrap_->GetHydraFacade()->GetResponseKeeper();
-            auto mutationId = context->GetMutationId();
-            if (mutationId != NullMutationId) {
+            if (auto mutationId = context->GetMutationId(); mutationId != NullMutationId) {
+                const auto& responseKeeper = Bootstrap_->GetHydraFacade()->GetResponseKeeper();
                 auto sequenceNumber = responseKeeper->GetGroundUpdateQueueSequenceNumber(mutationId);
-                if (sequenceNumber) {
+                if (sequenceNumber == response.GroundUpdateQueueSequenceNumber) {
+                    if (sequenceNumber) {
+                        subrequest->GroundUpdateQueueSequenceNumber = *sequenceNumber;
+                    }
+                } else {
                     // We should have patched it before.
                     if (!response.GroundUpdateQueueSequenceNumber) {
                         YT_TLOG_ALERT("Mutation response is missing GroundUpdateQueueSequenceNumber")
                             .With("MutationId", mutationId)
-                            .With("GroundUpdateQueueSequenceNumber", sequenceNumber)
+                            .With("ResponseKeeperGroundUpdateQueueSequenceNumber", sequenceNumber)
                             .With("Origin", response.Origin);
                         subrequest->GroundUpdateQueueSequenceNumber = *sequenceNumber;
-                    }
-                    if (response.GroundUpdateQueueSequenceNumber && response.GroundUpdateQueueSequenceNumber != sequenceNumber) {
+                    } else if (!sequenceNumber) {
+                        YT_TLOG_ALERT("Response keeper is missing GroundUpdateQueueSequenceNumber")
+                            .With("MutationId", mutationId)
+                            .With("MutationResponseGroundUpdateQueueSequenceNumber", response.GroundUpdateQueueSequenceNumber)
+                            .With("Origin", response.Origin);
+                        subrequest->GroundUpdateQueueSequenceNumber = *response.GroundUpdateQueueSequenceNumber;
+                    } else {
                         YT_TLOG_ALERT("GroundUpdateQueueSequenceNumber differs between response keeper and mutation response")
                             .With("MutationId", mutationId)
-                            .With("ResponseGroundUpdateQueueSequenceNumber", response.GroundUpdateQueueSequenceNumber)
+                            .With("MutationResponseGroundUpdateQueueSequenceNumber", response.GroundUpdateQueueSequenceNumber)
                             .With("ResponseKeeperGroundUpdateQueueSequenceNumber", sequenceNumber);
                         subrequest->GroundUpdateQueueSequenceNumber = std::max(*response.GroundUpdateQueueSequenceNumber, *sequenceNumber);
                     }
@@ -2107,7 +2115,7 @@ private:
             context->AnnotateResponse()
                 .With("KeptResponse", true);
             context->Reply(response.Data);
-        }  else if (response.GroundUpdateQueueSequenceNumber) {
+        } else if (response.GroundUpdateQueueSequenceNumber) {
             subrequest->GroundUpdateQueueSequenceNumber = *response.GroundUpdateQueueSequenceNumber;
         }
 
@@ -2494,14 +2502,12 @@ private:
                 groundUpdateQueueSequenceNumber)
             .AsyncVia(AutomatonInvoker_)
             .Run()
-            .Subscribe(BIND([error, this, this_ = MakeStrong(this)] (const TError& syncError) {
-                if (!ReplyScheduled_.exchange(true)) {
-                    if (!syncError.IsOK()) {
-                        // Hope cypress proxies retry that.
-                        RpcContext_->Reply(error);
-                    } else {
-                        RpcContext_->Reply();
-                    }
+            .Subscribe(BIND([this, this_ = MakeStrong(this)] (const TError& syncError) {
+                if (!syncError.IsOK()) {
+                    // Hope cypress proxies retry that.
+                    RpcContext_->Reply(syncError);
+                } else {
+                    RpcContext_->Reply();
                 }
             }).Via(TObjectService::GetRpcInvoker()));
         } else {

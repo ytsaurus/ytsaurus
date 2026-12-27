@@ -35,7 +35,7 @@ protected:
         TWriteContext context;
         context.Phase = EWritePhase::Commit;
         context.CommitTimestamp = GenerateTimestamp();
-        EXPECT_NE(TOrderedDynamicRow(), Store_->WriteRow(row, &context));
+        Store_->WriteRow(row, &context);
         return context.CommitTimestamp;
     }
 

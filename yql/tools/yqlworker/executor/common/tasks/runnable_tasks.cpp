@@ -7,6 +7,8 @@
 #include <yql/tools/yqlworker/executor/common/udf_snapshot_handler_task.h>
 #include <yql/tools/yqlworker/executor/task_executor.h>
 
+#include <yql/essentials/core/project_settings/convert/convert.h>
+
 #include <yt/yql/providers/yt/gateway/native/yql_yt_native.h>
 #include <yt/yql/providers/yt/gateway/profile/yql_yt_profiling.h>
 #include <yt/yql/providers/yt/gateway/mixed/yql_yt_mixed.h>
@@ -40,7 +42,7 @@
 #include <yql/essentials/core/layers/remote_layer_provider.h>
 #include <yql/essentials/core/services/yql_plan.h>
 #include <yql/essentials/core/services/mounts/yql_mounts.h>
-#include <yql/essentials/core/file_storage/file_storage.h>
+#include <yql/essentials/core/file_storage/impl/file_storage.h>
 #include <yql/essentials/core/file_storage/http_download/http_download.h>
 #include <yql/essentials/core/url_lister/url_lister_manager.h>
 #include <yql/essentials/core/url_preprocessing/url_preprocessing.h>
@@ -118,6 +120,7 @@ static const ui32 ISSUE_TAIL_LEVELS = 3;
 
 const TString GeneralInfoComponent = "GeneralInfo";
 const TString UsernameLabel = "Username";
+const TString TaskProducerLabel = "TaskProducer";
 const TString UserIsRobotLabel = "UserIsRobot";
 const TString ExcludeFromQPlayerLabel = "ExcludeFromQPlayer";
 const TString EndTimeLabel = "EndTime";
@@ -138,14 +141,6 @@ void AddFatalMessageToTaskResult(NProto::TTaskResult* taskResult, const TString&
 }
 
 namespace {
-
-TProjectSettings ConvertProjectSettings(const NProto::TTaskData& taskData) {
-    TProjectSettings settings;
-    for (const auto& pragma : taskData.GetProject().GetSettings().GetPragmas()) {
-        settings.AddPragma(pragma.GetName(), TVector<TString>(pragma.GetValue().begin(), pragma.GetValue().end()));
-    }
-    return settings;
-}
 
 const size_t MAX_RESULT_LIMIT = 15 << 20; // 15Mb. MongoDB has 16Mb limit for one document
 constexpr TStringBuf AST_TOO_LARGE =
@@ -518,7 +513,7 @@ public:
             ExtAddRemoteLayersProvider(programFactory, baseLayerProvider);
         }
 
-        programFactory->SetProjectSettings(ConvertProjectSettings(*TaskData));
+        programFactory->SetProjectSettings(ProjectSettingsFromProto(TaskData->GetProject().GetSettings()));
 
         for (ui8 i = 0; i < (HiddenMode != EHiddenMode::Disable ? 2 : 1); i++) {
             bool isHidden = i == 1;
@@ -547,6 +542,10 @@ public:
 
             if (TaskData->HasUsername()) {
                 program->SetAuthenticatedUser(TaskData->GetUsername());
+            }
+            program->SetIsAgent(TaskData->GetUserIsAgent());
+            if (TaskData->HasAgentOwner()) {
+                program->SetAgentOwner(TaskData->GetAgentOwner());
             }
             if (TaskData->GetPersistedId()) {
                 program->SetOperationId(TaskData->GetId());
@@ -614,6 +613,7 @@ public:
         if (TaskData->HasUsername()) {
             QContext_.GetWriter()->Put({GeneralInfoComponent, UsernameLabel}, TaskData->GetUsername()).GetValueSync();
         }
+        QContext_.GetWriter()->Put({GeneralInfoComponent, TaskProducerLabel}, NProto::TTaskData::ETaskProducer_Name(TaskData->GetTaskProducer())).GetValueSync();
         QContext_.GetWriter()->Put({GeneralInfoComponent, UserIsRobotLabel}, isRobot ? "1" : "0").GetValueSync();
         bool excludeFromQPlayer = status == TProgram::TStatus::Ok && isRobot && !EnableQPlayerForRobot_;
         QContext_.GetWriter()->Put({GeneralInfoComponent, ExcludeFromQPlayerLabel}, excludeFromQPlayer ? "1" : "0").GetValueSync();
@@ -631,6 +631,9 @@ public:
         }
         try {
             bool success = status == TProgram::TStatus::Ok;
+            if (success) {
+                GetPrimary()->SaveFlexibleStats();
+            }
             QContext_.GetWriter()->Put({GeneralInfoComponent, IsSuccessLabel}, success ? "1" : "0").GetValueSync();
             QContext_.GetWriter()->Put({GeneralInfoComponent, EndTimeLabel}, TInstant::Now().ToStringLocalUpToSeconds()).GetValueSync();
             QContext_.GetWriter()->Commit().GetValueSync();
@@ -1167,11 +1170,12 @@ private:
         UserMetrics->IncCounter("syntax", NProto::ESyntax_Name(TaskData->GetSyntax()));
         TLangVersion langVersion = MinLangVersion;
         if (TaskData->HasLangVer()) {
-            YQL_LOG(INFO) << "LangVer: " << TaskData->GetLangVer();
             if (!ParseLangVersion(TaskData->GetLangVer(), langVersion)) {
                 throw TTaskProcessingException() << "Can't parse LangVer";
             }
         }
+        YQL_LOG(INFO) << "Effective LangVer: " << FormatLangVersion(langVersion).GetOrElse("unknown")
+            << ", source: " << (TaskData->HasLangVer() ? "task" : "default");
         ProgramFactory->SetLanguageVersion(langVersion);
 
         if (TaskData->HasMaxLangVer()) {
@@ -1567,7 +1571,7 @@ private:
                 TTaskResultChanges::REVISION;
 
         changesMask |= FillAst(taskResultChanges.get());
-        changesMask |= FillErrorsWithFinal(taskResultChanges.get());
+        changesMask |= FillErrors(taskResultChanges.get());
         changesMask |= FillResults(taskResultChanges.get());
         changesMask |= TemporarilyFillAstAndPlan(taskResultChanges.get());
         changesMask |= FillStatistics(taskResultChanges.get());
@@ -1592,7 +1596,7 @@ private:
                 TTaskResultChanges::REVISION;
 
         changesMask |= FillAst(taskResultChanges.get());
-        changesMask |= FillErrorsWithFinal(taskResultChanges.get());
+        changesMask |= FillErrors(taskResultChanges.get());
         changesMask |= TemporarilyFillAstAndPlan(taskResultChanges.get());
         changesMask |= FillStatistics(taskResultChanges.get());
 
@@ -1636,15 +1640,15 @@ private:
     }
 
     TTaskResultChanges::TMask FillErrors(NProto::TTaskResult* taskResultDelta) {
-        return NYql::FillErrors(Program->GetPrimary()->Issues(), TaskResult.get(), taskResultDelta);
-    }
-
-    TTaskResultChanges::TMask FillErrorsWithFinal(NProto::TTaskResult* taskResultDelta) {
         if (!Program) {
+            // Initialization can record issues directly on the task before a program exists.
+            if (TaskResult->ErrorsSize() || TaskResult->IssuesSize()) {
+                TTaskResultChanges::Copy(taskResultDelta, *TaskResult, TTaskResultChanges::ERRORS);
+                return TTaskResultChanges::ERRORS;
+            }
             return 0;
         }
-        Program->GetPrimary()->FinalizeIssues();
-        return FillErrors(taskResultDelta);
+        return NYql::FillErrors(Program->GetPrimary()->Issues(), TaskResult.get(), taskResultDelta);
     }
 
     TTaskResultChanges::TMask FillResults(NProto::TTaskResult* taskResultDelta) {
@@ -1743,7 +1747,7 @@ private:
 
     NSQLTranslation::TTranslationSettings GetSqlTranslationSettings() const {
         NSQLTranslation::TTranslationSettings settings;
-        settings.ProjectSettings = ConvertProjectSettings(*TaskData);
+        settings.ProjectSettings = ProjectSettingsFromProto(TaskData->GetProject().GetSettings());
         settings.ClusterMapping = Clusters;
         settings.ClusterPathPrefixes = ClusterPathPrefixes;
         if (DefaultTranslationCluster) {
@@ -2347,7 +2351,7 @@ struct TYqlRunnableTaskFactory::TImpl {
 
         const auto projectSettings = qContext.CanRead()
             ? ProjectSettingsFromQContext(qContext)
-            : taskData ? ConvertProjectSettings(*taskData) : TProjectSettings{};
+            : taskData ? ProjectSettingsFromProto(taskData->GetProject().GetSettings()) : TProjectSettings{};
         InitModuleResolver(data, projectSettings);
     }
 
@@ -2417,14 +2421,14 @@ struct TYqlRunnableTaskFactory::TImpl {
         MetricsDecorator = std::move(decorator);
     }
 
-    TProgramFactoryPtr NewProgramFactory(const TString& runner) {
+    TProgramFactoryPtr NewProgramFactory(const TString& runner, NProto::TTaskData::ETaskProducer taskProducer) {
         // TODO (jamel): make TProgramFactory thread-safe
         auto progFactory = MakeIntrusive<TProgramFactory>(
                     !!GetEnv("YQL_DETERMINISTIC_MODE"),
                     FuncRegistry.Get(), LibrariesContext.NextUniqueId,
                     DataProvidersInit, runner);
 
-        progFactory->SetIssueReportTarget(" to YQL (st/YQLSUPPORT)");
+        progFactory->SetIssueReportTarget(ExtGetIssueReportTarget(taskProducer));
         progFactory->SetUdfIndex(UdfIndex, UdfIndexPackageSet);
         progFactory->SetGatewaysConfig(&GatewaysConfig);
         progFactory->AddUserDataTable(UserData);
@@ -2461,7 +2465,7 @@ struct TYqlRunnableTaskFactory::TImpl {
                 return CreateSqlLibraryMetaTask(std::move(data), std::move(watcher), std::move(userMetrics), ModuleResolver);
             default:
                 return MakeIntrusive<TYqlRunnableTask>(
-                    NewProgramFactory(runner),
+                    NewProgramFactory(runner, data->GetTaskProducer()),
                     Clusters,
                     ClusterPathPrefixes,
                     DefaultTranslationCluster,

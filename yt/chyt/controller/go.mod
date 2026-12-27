@@ -1,6 +1,8 @@
 module go.ytsaurus.tech/yt/chyt/controller
 
-go 1.26.3
+go 1.27.0
+
+toolchain go1.27.4
 
 require (
 	github.com/go-chi/chi/v5 v5.2.2
@@ -13,9 +15,8 @@ require (
 	go.ytsaurus.tech/library/go/core/metrics v0.0.2
 	go.ytsaurus.tech/library/go/httputil/headers v0.0.3
 	go.ytsaurus.tech/library/go/ptr v0.0.2
-	go.ytsaurus.tech/yt/go v0.0.33
+	go.ytsaurus.tech/yt/go v0.0.36
 	golang.org/x/exp v0.0.0-20260218203240-3dfff04db8fa
-	golang.org/x/xerrors v0.0.0-20240903120638-7835f813f4da
 )
 
 require (
@@ -30,7 +31,7 @@ require (
 	github.com/golang/protobuf v1.5.4 // indirect
 	github.com/golang/snappy v1.0.0 // indirect
 	github.com/inconshreveable/mousetrap v1.1.0 // indirect
-	github.com/klauspost/compress v1.18.4 // indirect
+	github.com/klauspost/compress v1.18.7 // indirect
 	github.com/lufia/plan9stats v0.0.0-20251013123823-9fd1530e3ec3 // indirect
 	github.com/mitchellh/copystructure v1.2.0 // indirect
 	github.com/mitchellh/reflectwalk v1.0.2 // indirect
@@ -55,8 +56,9 @@ require (
 	go.ytsaurus.tech/library/go/core/xerrors v0.0.4 // indirect
 	go.ytsaurus.tech/library/go/x/xreflect v0.0.3 // indirect
 	go.ytsaurus.tech/library/go/x/xruntime v0.0.4 // indirect
-	golang.org/x/crypto v0.53.0 // indirect
+	golang.org/x/crypto v0.55.0 // indirect
 	golang.org/x/sys v0.47.0 // indirect
+	golang.org/x/xerrors v0.0.0-20240903120638-7835f813f4da // indirect
 	google.golang.org/protobuf v1.36.11 // indirect
 	gopkg.in/yaml.v3 v3.0.1 // indirect
 )

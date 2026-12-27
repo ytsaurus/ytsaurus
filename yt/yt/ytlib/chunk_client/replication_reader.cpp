@@ -415,12 +415,6 @@ private:
     TCallback<TError(i64, TDuration)> SlownessChecker_;
 
 
-    bool HasActiveNodeDirectorySynchronizer() const
-    {
-        auto nodeDirectorySynchronizer = Client_->GetNativeConnection()->GetNodeDirectorySynchronizer();
-        return nodeDirectorySynchronizer && nodeDirectorySynchronizer->IsStarted();
-    }
-
     bool CanFetchSeedsFromMaster() const
     {
         return Options_->AllowFetchingSeedsFromMaster && !Options_->UseProxyingDataNodeService;
@@ -832,7 +826,9 @@ protected:
         }
 
         auto mediumDescriptor = MediumDirectory_->FindByIndex(rsp->medium_index());
-        NodeDirectory_->MergeFrom(rsp->node_directory());
+        if (rsp->has_node_directory()) {
+            NodeDirectory_->MergeFrom(rsp->node_directory());
+        }
 
         return {
             .NetThrottling = rsp->net_throttling(),
@@ -901,6 +897,9 @@ protected:
 
     //! Seed replicas for the current retry.
     TAllyReplicasInfo SeedReplicas_;
+
+    //! Highest known ally replicas revision for the current retry.
+    std::atomic<NHydra::TRevision> AllyReplicasRevision_ = NHydra::NullRevision;
 
     //! Set of peers banned for the current retry.
     THashSet<TPeerId> BannedPeers_;
@@ -1312,7 +1311,10 @@ protected:
         const std::optional<TPeer>& backupPeer,
         const std::optional<THedgingChannelOptions>& hedgingOptions)
     {
-        if (backupPeer && hedgingOptions) {
+        // Hedging reuses the primary replica spec, so offshore peers require separate requests.
+        if (backupPeer && hedgingOptions &&
+            !primaryPeer.Id.IsOffshore && !backupPeer->Id.IsOffshore)
+        {
             return CreateHedgingChannel(
                 GetChannel(primaryPeer.Id),
                 GetChannel(backupPeer->Id),
@@ -1374,6 +1376,26 @@ protected:
             GetBackoffDuration(RetryIndex_));
     }
 
+    virtual bool ShouldFetchNodeDescriptors() const
+    {
+        auto reader = Reader_.Lock();
+        return ReaderConfig_->FetchNodeDescriptors ||
+            (reader && !HasActiveNodeDirectorySynchronizer(reader->Client_->GetNativeConnection()));
+    }
+
+    NHydra::TRevision GetAllyReplicasRevision() const
+    {
+        return AllyReplicasRevision_.load();
+    }
+
+    void UpdateAllyReplicasRevision(NHydra::TRevision revision)
+    {
+        auto currentRevision = AllyReplicasRevision_.load();
+        while (currentRevision < revision &&
+            !AllyReplicasRevision_.compare_exchange_weak(currentRevision, revision))
+        { }
+    }
+
     void MaybeUpdateSeeds(const TAllyReplicasInfo& allyReplicas)
     {
         auto reader = Reader_.Lock();
@@ -1385,11 +1407,25 @@ protected:
             return;
         }
 
+        if (!HasActiveNodeDirectorySynchronizer(reader->Client_->GetNativeConnection())) {
+            for (auto replica : allyReplicas.Replicas) {
+                auto nodeId = replica.GetNodeId();
+                if (nodeId != OffshoreNodeId && !NodeDirectory_->FindDescriptor(nodeId)) {
+                    YT_TLOG_WARNING("Skipping ally replicas update because node descriptor is missing")
+                        .With("NodeId", nodeId)
+                        .With("AllyReplicas", allyReplicas);
+
+                    return;
+                }
+            }
+        }
+
         // NB: We could have changed current pass seeds,
         // but for the sake of simplicity that will be done upon next retry within standard reading pipeline.
         reader->Client_->GetNativeConnection()->GetChunkReplicaCache()->UpdateReplicas(
             DecodeChunkId(ChunkId_).Id,
             allyReplicas);
+        UpdateAllyReplicasRevision(allyReplicas.Revision);
     }
 
     void DiscardSeeds()
@@ -1958,6 +1994,16 @@ private:
                 });
         }
 
+        auto allyReplicasRevision = SeedReplicas_.Revision;
+        if (allyReplicasRevision == NHydra::NullRevision && reader->CanFetchSeedsFromMaster()) {
+            const auto& chunkReplicaCache = reader->Client_->GetNativeConnection()->GetChunkReplicaCache();
+            if (auto cachedRevision = chunkReplicaCache->FindReplicasRevision(DecodeChunkId(ChunkId_).Id)) {
+                allyReplicasRevision = *cachedRevision;
+            }
+        }
+
+        AllyReplicasRevision_.store(allyReplicasRevision);
+
         auto error = reader->OnChunkReplicasLocated(SeedReplicas_);
         if (!error.IsOK()) {
             RegisterError(error);
@@ -2135,7 +2181,7 @@ private:
                 .Session = MakeStrong(this),
                 .PrimaryPeer = peer,
                 .EnableP2P = ReaderConfig_->FetchFromPeers,
-                .FetchNodeDescriptors = ReaderConfig_->FetchNodeDescriptors
+                .FetchNodeDescriptors = ShouldFetchNodeDescriptors(),
             });
 
         if (peer.NodeSuspicionMarkTime) {
@@ -2625,6 +2671,11 @@ private:
     };
 
 
+    bool ShouldFetchNodeDescriptors() const override
+    {
+        return FetchNodeDescriptors_ || TSessionBase::ShouldFetchNodeDescriptors();
+    }
+
     void NextPass() override
     {
         if (!PrepareNextPass()) {
@@ -3005,7 +3056,9 @@ private:
         auto netThrottling = rsp->net_throttling();
         auto diskThrottling = rsp->disk_throttling();
 
-        NodeDirectory_->MergeFrom(rsp->node_directory());
+        if (rsp->has_node_directory()) {
+            NodeDirectory_->MergeFrom(rsp->node_directory());
+        }
 
         UpdatePeerBlockMap(
             respondedPeer,
@@ -3134,13 +3187,9 @@ private:
     {
         YT_VERIFY(std::ssize(blockIndexes) <= std::ssize(BlockIndexes_));
 
-        // NB(achains): If P2P is enabled but node directory synchronizer is not active,
-        //              we must forcefully request node descriptors (see YT-26951).
-        bool fetchNodeDescriptors = FetchNodeDescriptors_;
-        if (!fetchNodeDescriptors && EnableP2P_ && !reader->HasActiveNodeDirectorySynchronizer()) {
-            YT_TLOG_DEBUG("Forcing node descriptor fetch because node directory synchronizer is inactive");
-            fetchNodeDescriptors = true;
-        }
+        // NB(achains): If node directory synchronizer is not active, we must forcefully
+        // request node descriptors for P2P peers and ally replicas (see YT-26951).
+        bool fetchNodeDescriptors = ShouldFetchNodeDescriptors();
 
         TFuture<IRequestBatcher::TGetBlocksResult> future;
         if (backupPeer && SessionOptions_.AdaptiveHedgingManager) {
@@ -3189,7 +3238,7 @@ private:
 
             future = RequestBatcher_->GetBlockSet(
                 IRequestBatcher::TRequest{
-                    .Channel = GetChannel(primaryPeerId),
+                    .Channel = channel,
                     .BlockIndexes = blockIndexes,
                     .Session = MakeStrong(this),
                     .Barriers = FillP2PBarriers(peers, blockIndexes),
@@ -3511,7 +3560,7 @@ private:
         req->SetMultiplexingBand(SessionOptions_.MultiplexingBand);
         req->SetMultiplexingParallelism(SessionOptions_.MultiplexingParallelism);
         SetRequestWorkloadDescriptor(req, WorkloadDescriptor_);
-        SetRequestReadIoFairShareState(req, SessionOptions_, ReaderConfig_->IoFairShareWeight);
+        SetRequestReadIOFairShareState(req, SessionOptions_, ReaderConfig_->IoFairShareWeight);
         ToProto(req->mutable_chunk_id(), ChunkId_);
         req->set_first_block_index(FirstBlockIndex_);
         req->set_block_count(BlockCount_);
@@ -3826,7 +3875,7 @@ private:
         req->SetMultiplexingBand(SessionOptions_.MultiplexingBand);
         req->SetMultiplexingParallelism(SessionOptions_.MultiplexingParallelism);
         SetRequestWorkloadDescriptor(req, WorkloadDescriptor_);
-        SetRequestReadIoFairShareState(req, SessionOptions_, ReaderConfig_->IoFairShareWeight);
+        SetRequestReadIOFairShareState(req, SessionOptions_, ReaderConfig_->IoFairShareWeight);
         req->set_enable_throttling(true);
         ToProto(req->mutable_chunk_id(), ChunkId_);
         req->set_all_extension_tags(!ExtensionTags_);
@@ -4761,8 +4810,8 @@ private:
     {
         // Keep each job's fair-share state and I/O accounting in its own request.
         const auto& options = request.Session->SessionOptions_;
-        if (const auto& state = options.ForwardedIoFairShareState) {
-            return state->IoConsumed.has_value() && state->IoFairShareWeight.has_value();
+        if (const auto& state = options.ForwardedIOFairShareState) {
+            return state->IOConsumed.has_value() && state->IOFairShareWeight.has_value();
         }
 
         return options.JobIoMeter &&
@@ -4875,7 +4924,7 @@ private:
         ToProto(req->mutable_chunk_id(), ChunkId_);
         ToProto(req->mutable_block_indexes(), std::move(blockIndexes));
         req->SetAcknowledgementTimeout(std::nullopt);
-        req->set_ally_replicas_revision(ToProto(queuedBatch.Session->SeedReplicas_.Revision));
+        req->set_ally_replicas_revision(ToProto(queuedBatch.Session->GetAllyReplicasRevision()));
 
         req->set_enable_p2p(queuedBatch.EnableP2P);
         req->set_fetch_node_descriptors(queuedBatch.FetchNodeDescriptors);
@@ -4894,7 +4943,7 @@ private:
         req->SetMultiplexingBand(queuedBatch.Session->SessionOptions_.MultiplexingBand);
         req->SetMultiplexingParallelism(queuedBatch.Session->SessionOptions_.MultiplexingParallelism);
         SetRequestWorkloadDescriptor(req, queuedBatch.Session->SessionOptions_.WorkloadDescriptor);
-        SetRequestReadIoFairShareState(req, queuedBatch.Session->SessionOptions_, ReaderConfig_->IoFairShareWeight);
+        SetRequestReadIOFairShareState(req, queuedBatch.Session->SessionOptions_, ReaderConfig_->IoFairShareWeight);
         ToProto(req->mutable_chunk_id(), ChunkId_);
 
         auto blockIndexes = std::vector(queuedBatch.BlockIds.begin(), queuedBatch.BlockIds.end());
@@ -4914,6 +4963,7 @@ private:
         ToProto(req->mutable_block_indexes(), blockIndexes);
         req->set_populate_cache(ReaderConfig_->PopulateCache);
         ToProto(req->mutable_read_session_id(), queuedBatch.Session->SessionOptions_.ReadSessionId);
+        req->set_ally_replicas_revision(ToProto(queuedBatch.Session->GetAllyReplicasRevision()));
 
         req->set_enable_p2p(queuedBatch.EnableP2P);
         req->set_fetch_node_descriptors(queuedBatch.FetchNodeDescriptors);
@@ -4998,13 +5048,16 @@ private:
         nextBatch.BackupPeer = request.BackupPeer;
         nextBatch.Barriers = request.Barriers;
         nextBatch.EnableP2P = request.EnableP2P;
-        nextBatch.FetchNodeDescriptors = request.FetchNodeDescriptors;
-        nextBatch.RequestCount++;
 
-        if (!nextBatch.RequestIsInitialized) {
+        if (nextBatch.RequestIsInitialized) {
+            nextBatch.FetchNodeDescriptors |= request.FetchNodeDescriptors;
+        } else {
+            nextBatch.FetchNodeDescriptors = request.FetchNodeDescriptors;
             nextBatch.RequestResult = NewPromise<TResponse>();
             nextBatch.RequestIsInitialized = true;
         }
+
+        nextBatch.RequestCount++;
 
         for (auto index : request.BlockIndexes) {
             nextBatch.BlockIds.insert(index);

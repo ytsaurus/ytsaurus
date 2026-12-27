@@ -24,17 +24,21 @@
 #include <yt/yt/ytlib/transaction_client/action.h>
 #include <yt/yt/ytlib/transaction_client/transaction_manager.h>
 
-#include <yt/yt/ytlib/sequoia_client/connection.h>
 #include <yt/yt/ytlib/sequoia_client/client.h>
 #include <yt/yt/ytlib/sequoia_client/transaction.h>
 
 #include <yt/yt/client/table_client/unversioned_row.h>
+
+#include <yt/yt/core/phoenix/type_def.h>
+#include <yt/yt/core/phoenix/yson_def.h>
 
 #include <yt/yt/core/concurrency/periodic_executor.h>
 
 #include <yt/yt/library/profiling/producer.h>
 
 #include <yt/yt/library/numeric/algorithm_helpers.h>
+
+#include <ranges>
 
 namespace NYT::NSequoiaServer {
 
@@ -64,16 +68,25 @@ struct TTableUpdateQueueRecord
     EGroundUpdateAction Action;
     TPromise<void> SyncPromise;
 
-    void Persist(const NCellMaster::TPersistenceContext& context)
-    {
-        using NYT::Persist;
+    using TSaveContext = NCellMaster::TSaveContext;
+    using TLoadContext = NCellMaster::TLoadContext;
 
-        Persist(context, Table);
-        Persist(context, Row);
-        Persist(context, SequenceNumber);
-        Persist(context, Action);
-    }
+    PHOENIX_DECLARE_TYPE(TTableUpdateQueueRecord, 0x8da78285);
+    PHOENIX_DECLARE_YSON_DUMPABLE_MIXIN(TTableUpdateQueueRecord);
 };
+
+void TTableUpdateQueueRecord::RegisterMetadata(auto&& registrar)
+{
+    PHOENIX_REGISTER_FIELD(1, Table);
+    PHOENIX_REGISTER_FIELD(2, Row);
+    PHOENIX_REGISTER_FIELD(3, SequenceNumber);
+    PHOENIX_REGISTER_FIELD(4, Action);
+}
+
+PHOENIX_DEFINE_TYPE(TTableUpdateQueueRecord);
+PHOENIX_DEFINE_YSON_DUMPABLE_TYPE_MIXIN(TTableUpdateQueueRecord);
+
+////////////////////////////////////////////////////////////////////////////////
 
 struct TTableUpdateQueueState
 {
@@ -87,16 +100,23 @@ struct TTableUpdateQueueState
         return !Records.empty() && !OngoingFlushTransactionId;
     }
 
-    void Persist(const NCellMaster::TPersistenceContext& context)
-    {
-        using NYT::Persist;
+    using TSaveContext = NCellMaster::TSaveContext;
+    using TLoadContext = NCellMaster::TLoadContext;
 
-        Persist(context, Records);
-        Persist(context, OngoingFlushTransactionId);
-        Persist(context, NextRecordSequenceNumber);
-        Persist(context, LastFlushedSequenceNumber);
-    }
+    PHOENIX_DECLARE_TYPE(TTableUpdateQueueState, 0xba6eb808);
+    PHOENIX_DECLARE_YSON_DUMPABLE_MIXIN(TTableUpdateQueueState);
 };
+
+void TTableUpdateQueueState::RegisterMetadata(auto&& registrar)
+{
+    PHOENIX_REGISTER_FIELD(1, Records);
+    PHOENIX_REGISTER_FIELD(2, OngoingFlushTransactionId);
+    PHOENIX_REGISTER_FIELD(3, NextRecordSequenceNumber);
+    PHOENIX_REGISTER_FIELD(4, LastFlushedSequenceNumber);
+}
+
+PHOENIX_DEFINE_TYPE(TTableUpdateQueueState);
+PHOENIX_DEFINE_YSON_DUMPABLE_TYPE_MIXIN(TTableUpdateQueueState);
 
 ////////////////////////////////////////////////////////////////////////////////
 
@@ -150,6 +170,13 @@ public:
 
         return IYPathService::FromProducer(BIND(&TGroundUpdateQueueManager::BuildOrchid, MakeStrong(this)))
             ->Via(Bootstrap_->GetHydraFacade()->GetGuardedAutomatonInvoker(EAutomatonThreadQueue::GroundUpdateQueueManager));
+    }
+
+    void SetFlushPausedForSnapshot(bool paused) override
+    {
+        YT_ASSERT_THREAD_AFFINITY(AutomatonThread);
+
+        FlushPausedForSnapshot_ = paused;
     }
 
     void BuildOrchid(IYsonConsumer* consumer) const
@@ -221,6 +248,24 @@ public:
         return queueState.LastFlushedSequenceNumber;
     }
 
+    void VisitPendingRecordsInReverse(
+        EGroundUpdateQueue queue,
+        TFunctionRef<void(ESequoiaTable, TUnversionedRow, EGroundUpdateAction)> visitor) const override
+    {
+        VerifyPersistentStateRead();
+
+        const auto& queueState = QueueStates_[queue];
+        if (queueState.OngoingFlushTransactionId) {
+            THROW_ERROR_EXCEPTION("Ground update queue %Qlv has an ongoing flush", queue)
+                .With("cell_id", Bootstrap_->GetCellId())
+                .With("transaction_id", queueState.OngoingFlushTransactionId);
+        }
+
+        for (const auto& record : std::views::reverse(queueState.Records)) {
+            visitor(record.Table, record.Row.Get(), record.Action);
+        }
+    }
+
     TFuture<void> Sync(
         EGroundUpdateQueue queue,
         std::optional<i64> recordSequenceNumber) override
@@ -264,6 +309,7 @@ public:
 private:
     TEnumIndexedArray<EGroundUpdateQueue, TPeriodicExecutorPtr> FlushExecutors_;
     TEnumIndexedArray<EGroundUpdateQueue, TTableUpdateQueueState> QueueStates_;
+    bool FlushPausedForSnapshot_ = false;
 
     TPeriodicExecutorPtr ProfilingExecutor_;
     TBufferedProducerPtr BufferedProducer_;
@@ -413,6 +459,7 @@ private:
             }
         }
         FlushExecutors_ = {};
+        FlushPausedForSnapshot_ = false;
     }
 
     void OnQueueFlush(EGroundUpdateQueue queue)
@@ -420,7 +467,7 @@ private:
         const auto& config = GetDynamicConfig();
         const auto& queueConfig = config->GetQueueConfig(queue);
 
-        if (queueConfig->PauseFlush) {
+        if (queueConfig->PauseFlush || FlushPausedForSnapshot_) {
             return;
         }
 
@@ -431,8 +478,7 @@ private:
         }
 
         Y_UNUSED(WaitFor(Bootstrap_
-            ->GetSequoiaConnection()
-            ->CreateClient(NRpc::GetRootAuthenticationIdentity())
+            ->GetRootSequoiaClient()
             ->StartTransaction(
                 ESequoiaTransactionType::GroundUpdateQueueFlush,
                 /*options*/ {},
@@ -440,7 +486,7 @@ private:
             .Apply(BIND([queue, this, this_ = MakeStrong(this)] (const ISequoiaTransactionPtr& transaction) {
                 auto& queueState = QueueStates_[queue];
 
-                if (!queueState.IsFlushNeeded()) {
+                if (FlushPausedForSnapshot_ || !queueState.IsFlushNeeded()) {
                     return OKFuture;
                 }
 

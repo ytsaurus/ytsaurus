@@ -4,6 +4,7 @@ PY_SRCS(
     common.py
     compare.py
     dq_file.py
+    dq_dyntables.py
     hybrid_file.py
     yt_file.py
     yt_interaction.py

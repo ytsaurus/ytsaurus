@@ -8,4 +8,5 @@ RECURSE(
     url_downloader
     wait_click_join
     word_count
+    word_count_external
 )

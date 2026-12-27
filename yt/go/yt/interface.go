@@ -263,6 +263,10 @@ type LinkNodeOptions struct {
 	*PrerequisiteOptions
 }
 
+type ConcatenateOptions struct {
+	*TransactionOptions
+}
+
 type CypressClient interface {
 	// http:verb:"create"
 	// http:params:"path","type"
@@ -363,6 +367,21 @@ type CypressClient interface {
 		link ypath.YPath,
 		options *LinkNodeOptions,
 	) (id NodeID, err error)
+
+	// Concatenate concatenates tables or files into destination, which is created if it does not exist.
+	//
+	// Destination is overwritten, unless it has the append attribute.
+	//
+	// Many sources are concatenated in several batches, so for a sorted destination they must go in key order.
+	//
+	// http:verb:"concatenate"
+	// http:params:"source_paths","destination_path"
+	Concatenate(
+		ctx context.Context,
+		sources []ypath.YPath,
+		destination ypath.YPath,
+		options *ConcatenateOptions,
+	) (err error)
 }
 
 type StartTxOptions struct {
@@ -536,13 +555,12 @@ type ReadTableOptions struct {
 	StartRowIndexOnly *bool `http:"start_row_index_only,omitnil"`
 
 	// Smart flag enables client side retries.
+	// ReadTable ignores Smart when Unordered or ControlAttributes is set.
 	//
 	// When used outside of transaction, ReadTable automatically creates new transaction and
 	// acquires table snapshot lock.
 	//
 	// When used inside of transaction, ReadTable does not create any additional transactions.
-	//
-	// Internal retries continue indefinitely. User must set appropriate timeout on request context.
 	//
 	// This is experimental option, that is currently off by default.
 	Smart *bool
@@ -552,6 +570,7 @@ type ReadTableOptions struct {
 }
 
 type PartitionTablesOptions struct {
+	// DataWeightPerPartition is the desired data weight of a partition, it must be positive.
 	DataWeightPerPartition int64          `http:"data_weight_per_partition"`
 	MaxPartitionCount      *int           `http:"max_partition_count,omitnil"`
 	PartitionMode          *PartitionMode `http:"partition_mode,omitnil"`
@@ -561,6 +580,9 @@ type PartitionTablesOptions struct {
 	*AccessTrackingOptions
 }
 
+// PartitionStatistics are aggregate statistics of a partition.
+//
+// The RPC client does not fill ValueCount and CompressedDataSize.
 type PartitionStatistics struct {
 	ChunkCount         int64 `yson:"chunk_count"`
 	DataWeight         int64 `yson:"data_weight"`
@@ -587,6 +609,13 @@ type ReadTablePartitionOptions struct {
 	// complex values. It is not sent to the server.
 	TableSchema *schema.Schema
 
+	// TableReader is YSON-serializable table reader config.
+	//
+	// Only the RPC client supports it, the HTTP command has no such parameter.
+	TableReader any
+
+	ControlAttributes any `http:"control_attributes,omitnil"`
+
 	*TransactionOptions
 	*AccessTrackingOptions
 }
@@ -595,6 +624,34 @@ type ReadTablePartitionOptions struct {
 // It embeds TableReader for future extensibility.
 type TablePartitionReader interface {
 	TableReader
+}
+
+type GetTableColumnarStatisticsOptions struct {
+	FetcherMode              *ColumnarStatisticsFetcherMode `http:"fetcher_mode,omitnil"`
+	MaxChunksPerNodeFetch    *int                           `http:"max_chunks_per_node_fetch,omitnil"`
+	EnableEarlyFinish        *bool                          `http:"enable_early_finish,omitnil"`
+	EnableReadSizeEstimation *bool                          `http:"enable_read_size_estimation,omitnil"`
+
+	*TransactionOptions
+	*TimeoutOptions
+	*ReadRetryOptions
+}
+
+// ColumnarStatistics holds per-column statistics of a single table (or table range).
+//
+// Maps are keyed by column name. Value statistics (min, max, non-null counts) and
+// estimated unique counts are present only when the table chunks carry them.
+type ColumnarStatistics struct {
+	ColumnDataWeights           map[string]int64 `yson:"column_data_weights"`
+	TimestampTotalWeight        *int64           `yson:"timestamp_total_weight,omitempty"`
+	LegacyChunksDataWeight      int64            `yson:"legacy_chunks_data_weight"`
+	ColumnMinValues             map[string]any   `yson:"column_min_values,omitempty"`
+	ColumnMaxValues             map[string]any   `yson:"column_max_values,omitempty"`
+	ColumnNonNullValueCounts    map[string]int64 `yson:"column_non_null_value_counts,omitempty"`
+	ColumnEstimatedUniqueCounts map[string]int64 `yson:"column_estimated_unique_counts,omitempty"`
+	ChunkRowCount               *int64           `yson:"chunk_row_count,omitempty"`
+	LegacyChunkRowCount         *int64           `yson:"legacy_chunk_row_count,omitempty"`
+	ReadSizeEstimate            *int64           `yson:"read_size_estimate,omitempty"`
 }
 
 type TableClient interface {
@@ -639,6 +696,20 @@ type TableClient interface {
 		cookie []byte,
 		options *ReadTablePartitionOptions,
 	) (r TablePartitionReader, err error)
+
+	// GetTableColumnarStatistics returns per-column statistics for each of the given tables.
+	//
+	// Columns are taken from the column selector of each path (e.g. ypath.Rich with Columns set).
+	// For a path without a column selector, statistics are reported for all columns of the table schema;
+	// such a path fails for a table without a schema.
+	//
+	// http:verb:"get_table_columnar_statistics"
+	// http:params:"paths"
+	GetTableColumnarStatistics(
+		ctx context.Context,
+		paths []ypath.YPath,
+		options *GetTableColumnarStatisticsOptions,
+	) (statistics []ColumnarStatistics, err error)
 }
 
 type StartOperationOptions struct {

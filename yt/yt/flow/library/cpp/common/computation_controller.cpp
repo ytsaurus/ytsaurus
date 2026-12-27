@@ -1,5 +1,7 @@
 #include "computation_controller.h"
 
+#include "spec.h"
+
 namespace NYT::NFlow {
 
 using namespace NApi;
@@ -32,8 +34,16 @@ void IComputationController::TParametersBase::Register(TRegistrar /*registrar*/)
 
 ////////////////////////////////////////////////////////////////////////////////
 
-void IComputationController::TDynamicParametersBase::Register(TRegistrar /*registrar*/)
-{ }
+void IComputationController::TDynamicParametersBase::Register(TRegistrar registrar)
+{
+    registrar.Parameter("weight_multiplier", &TThis::WeightMultiplier)
+        .Default(1.0)
+        .GreaterThan(0);
+
+    registrar.Parameter("interrupting_weight_multiplier", &TThis::InterruptingWeightMultiplier)
+        .Default(0.1)
+        .GreaterThan(0);
+}
 
 ////////////////////////////////////////////////////////////////////////////////
 
