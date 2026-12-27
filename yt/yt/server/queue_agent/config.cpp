@@ -95,7 +95,7 @@ void TQueueExporterDynamicConfig::Register(TRegistrar registrar)
     registrar.Parameter("retry_backoff", &TThis::RetryBackoff)
         .Default(DefaultRetryBackoff);
     registrar.Parameter("implementation", &TThis::Implementation)
-        .Default(EQueueExporterImplementation::Old);
+        .Default(EQueueExporterImplementation::New);
     registrar.Parameter("enable_row_count_check", &TThis::EnableRowCountCheck)
         .Default(true);
     registrar.Parameter("max_hunk_chunk_count_per_fetch", &TThis::MaxHunkChunkCountPerFetch)
