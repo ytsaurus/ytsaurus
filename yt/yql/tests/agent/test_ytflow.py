@@ -315,6 +315,7 @@ class TestYtflowBase(TestQueueAgentBase):
                 dict(name='_FiniteStreams', value=str(run_vanilla_operation)),
                 dict(name='_YtUseSourceWatermark', value='false'),
                 dict(name='EnableComputationPatternResources', value='false'),
+                dict(name='DistinctAggregationMaxSetSize', value='10000'),
                 dict(name='_ControllerWriteFullLogsToYT', value='true'),
                 dict(name='_ControllerWriteLogsToFile', value='false'),
                 dict(name='_ControllerLogLevel', value='debug'),

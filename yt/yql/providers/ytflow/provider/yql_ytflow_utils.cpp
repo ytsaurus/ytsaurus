@@ -1,5 +1,7 @@
 #include "yql_ytflow_utils.h"
 
+#include <yql/essentials/ast/yql_ast.h>
+
 #include <yql/essentials/core/expr_nodes/yql_expr_nodes.h>
 #include <yql/essentials/core/expr_nodes_gen/yql_expr_nodes_gen.h>
 #include <yql/essentials/core/yql_expr_csee.h>
@@ -94,6 +96,29 @@ TMaybe<TVector<TYtflowConsumer>> GetConsumersUnorderedImpl(
 }
 
 } // anonymous namespace
+
+TExprNode::TPtr BuildExprFromSExprFactory(
+    TStringBuf factorySExpr,
+    TExprNode::TListType dependencies,
+    TPositionHandle pos,
+    TExprContext& ctx,
+    TTypeAnnotationContext& types)
+{
+    auto factoryAst = ParseAst(factorySExpr);
+    YQL_ENSURE(factoryAst.IsOk());
+
+    TExprNode::TPtr factory;
+    YQL_ENSURE(CompileExpr(*factoryAst.Root, factory, ctx, nullptr, nullptr));
+
+    dependencies.insert(dependencies.begin(), std::move(factory));
+    auto factoryApply = ctx.NewCallable(pos, "Apply", std::move(dependencies));
+
+    TExprNode::TPtr result;
+    ctx.Step.Repeat(TExprStep::ExpandApplyForLambdas);
+    YQL_ENSURE(ExpandApplyNoRepeat(factoryApply, result, ctx, types) == IGraphTransformer::TStatus::Ok);
+
+    return result;
+}
 
 IDataProvider* GetDataProvider(
     const TExprNode& node,

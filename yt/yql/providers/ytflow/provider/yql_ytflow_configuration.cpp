@@ -276,6 +276,9 @@ TYtflowConfiguration::TYtflowConfiguration()
     REGISTER_SETTING(*this, LookupJoinLookupTimeout)
         .Lower(TDuration::Zero());
 
+    REGISTER_SETTING(*this, DistinctAggregationMaxSetSize)
+        .Lower(1);
+
     REGISTER_SETTING(*this, LogbrokerAbcService);
     REGISTER_SETTING(*this, LogbrokerAbcId);
     REGISTER_SETTING(*this, LogbrokerResponsible);

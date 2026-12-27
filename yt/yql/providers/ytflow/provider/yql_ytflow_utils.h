@@ -23,6 +23,13 @@ class Any;
 
 namespace NYql {
 
+TExprNode::TPtr BuildExprFromSExprFactory(
+    TStringBuf factorySExpr,
+    TExprNode::TListType dependencies,
+    TPositionHandle pos,
+    TExprContext& ctx,
+    TTypeAnnotationContext& types);
+
 IDataProvider* GetDataProvider(
     const TExprNode& node,
     const TTypeAnnotationContext& typeCtx);
