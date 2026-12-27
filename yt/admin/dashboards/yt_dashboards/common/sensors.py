@@ -113,6 +113,11 @@ TabNodeRpc =       ProjectSensor("tab_node_rpc",        "yt-tablet-node.*", base
 TabNodeRpcClient = ProjectSensor("tab_node_rpc_client", "yt-tablet-node.*", base=RpcBase)  # noqa: E222
 TabNodeYtcfgen =   ProjectSensor("tab_node_ytcfgen",    "yt-tablet-node.*")  # noqa: E222
 
+# Chaos cells run on either mixed nodes or dedicated chaos nodes.
+ChaosNode =        ProjectSensor("node|chaos_node")  # noqa: E222
+ChaosNodeCpu =     ProjectSensor("node_cpu|chaos_node_cpu")  # noqa: E222
+ChaosNodeTablet =  ProjectSensor("node_tablet|chaos_node_tablet")  # noqa: E222
+
 # Generic sensor for tablet metrics.
 NodeTablet =       ProjectSensor("node_tablet",         "yt-tablet-node.*")  # noqa: E222
 

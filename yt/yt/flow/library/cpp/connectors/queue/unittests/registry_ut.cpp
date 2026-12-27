@@ -129,7 +129,7 @@ TEST(TQueueRegistryTest, TwoSinksIntoOneQueueAreValid)
             s = { schema = [ { name = key; type = string; } ]; };
         };
     })"));
-    ValidatePipelineSpec(spec);
+    ValidatePipelineSpec(spec, {});
 }
 
 TPipelineSpecPtr MakeMultiClusterSinkAndStateManagerSpec(
@@ -187,14 +187,14 @@ TPipelineSpecPtr MakeMultiClusterSinkAndStateManagerSpec(
 TEST(TQueueRegistryTest, MultiClusterSinkClaimsItsClustersOnly)
 {
     auto disjointSpec = MakeMultiClusterSinkAndStateManagerSpec("//tmp/state");
-    ValidatePipelineSpec(disjointSpec, "c");
-    ValidatePipelineSpec(MakeMultiClusterSinkAndStateManagerSpec("//tmp/producer"), "c");
+    ValidatePipelineSpec(disjointSpec, TSpecValidationContext("c"));
+    ValidatePipelineSpec(MakeMultiClusterSinkAndStateManagerSpec("//tmp/producer"), TSpecValidationContext("c"));
 
     EXPECT_THROW_WITH_SUBSTRING(
-        { ValidatePipelineSpec(disjointSpec, "a"); },
+        { ValidatePipelineSpec(disjointSpec, TSpecValidationContext("a")); },
         "claimed for writing");
     EXPECT_THROW_WITH_SUBSTRING(
-        { ValidatePipelineSpec(MakeMultiClusterSinkAndStateManagerSpec("<cluster=b>//tmp/state"), "c"); },
+        { ValidatePipelineSpec(MakeMultiClusterSinkAndStateManagerSpec("<cluster=b>//tmp/state"), TSpecValidationContext("c")); },
         "claimed for writing");
 }
 
@@ -222,9 +222,9 @@ TEST(TQueueRegistryTest, MultiClusterSinkClaimsUnionOfClusterAttributes)
     EXPECT_EQ(collectQueueClusters("<cluster=a;clusters=[b]>//tmp/state"), (std::vector<std::string>{"a", "b"}));
 
     auto mixedQueuePath = "<cluster=a;clusters=[b]>//tmp/state";
-    ValidatePipelineSpec(MakeMultiClusterSinkAndStateManagerSpec("//tmp/state", mixedQueuePath), "c");
+    ValidatePipelineSpec(MakeMultiClusterSinkAndStateManagerSpec("//tmp/state", mixedQueuePath), TSpecValidationContext("c"));
     EXPECT_THROW_WITH_SUBSTRING(
-        { ValidatePipelineSpec(MakeMultiClusterSinkAndStateManagerSpec("<cluster=b>//tmp/state", mixedQueuePath), "c"); },
+        { ValidatePipelineSpec(MakeMultiClusterSinkAndStateManagerSpec("<cluster=b>//tmp/state", mixedQueuePath), TSpecValidationContext("c")); },
         "claimed for writing");
 }
 

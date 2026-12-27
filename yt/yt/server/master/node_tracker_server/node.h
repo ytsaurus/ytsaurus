@@ -308,6 +308,15 @@ public:
 
     TNodeDescriptor GetDescriptor(NNodeTrackerClient::EAddressType addressType = NNodeTrackerClient::EAddressType::InternalRpc) const;
 
+    //! The borrowed node and topology data must remain alive and unchanged while the view is used.
+    NNodeTrackerClient::TNodeDescriptorView<THashSet<std::string>> GetDescriptorView(
+        NNodeTrackerClient::EAddressType addressType = NNodeTrackerClient::EAddressType::InternalRpc) const Y_LIFETIME_BOUND;
+
+    //! Serializes directly from node state, without constructing an owning descriptor.
+    void FillDescriptor(
+        NNodeTrackerClient::NProto::TNodeDescriptor* protoDescriptor,
+        NNodeTrackerClient::EAddressType addressType = NNodeTrackerClient::EAddressType::InternalRpc) const;
+
     const TNodeAddressMap& GetNodeAddresses() const;
     void SetNodeAddresses(const TNodeAddressMap& nodeAddresses);
     const TAddressMap& GetAddressesOrThrow(NNodeTrackerClient::EAddressType addressType) const;

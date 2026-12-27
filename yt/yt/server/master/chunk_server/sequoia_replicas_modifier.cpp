@@ -13,7 +13,6 @@
 #include <yt/yt/server/master/node_tracker_server/node_tracker.h>
 
 #include <yt/yt/ytlib/sequoia_client/client.h>
-#include <yt/yt/ytlib/sequoia_client/connection.h>
 #include <yt/yt/ytlib/sequoia_client/helpers.h>
 #include <yt/yt/ytlib/sequoia_client/table_descriptor.h>
 #include <yt/yt/ytlib/sequoia_client/transaction.h>
@@ -170,8 +169,7 @@ private:
         Profile_.StartedReplicaCount.Increment(ReplicaCount_);
 
         auto result = WaitFor(Bootstrap_
-            ->GetSequoiaConnection()
-            ->CreateClient(NRpc::GetRootAuthenticationIdentity())
+            ->GetRootSequoiaClient()
             ->StartTransaction(
                 TransactionType_,
                 {.CellTag = Bootstrap_->GetCellTag()})

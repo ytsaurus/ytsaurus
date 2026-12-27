@@ -411,6 +411,8 @@ items:
                href: user-guide/data-processing/spyt/spark-ui.md
              - name: Building an offline Docker image of SPYT
                href: user-guide/data-processing/spyt/offline-image.md
+             - name: Bucketed tables
+               href: user-guide/data-processing/spyt/bucketing.md
              - name: Using the {{product-name}} Shuffle service
                href: user-guide/data-processing/spyt/shuffle.md
              - name: API
@@ -451,7 +453,15 @@ items:
              - name: Overview
                href: user-guide/data-processing/flyt/overview.md
              - name: Apache Flink Connector {{product-name}}
-               href: user-guide/data-processing/flyt/flink-connector-ytsaurus.md
+               items:
+                 - name: Overview
+                   href: user-guide/data-processing/flyt/flink-connector-ytsaurus.md
+                 - name: Quick Start
+                   href: user-guide/data-processing/flyt/flink-connector-ytsaurus-quickstart.md
+                 - name: Examples
+                   href: user-guide/data-processing/flyt/flink-connector-ytsaurus-examples.md
+                 - name: Reference
+                   href: user-guide/data-processing/flyt/flink-connector-ytsaurus-reference.md
              - name: Apache Flink YSON Formatter
                href: user-guide/data-processing/flyt/flink-yson.md
          - name: YQL

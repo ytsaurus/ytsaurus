@@ -20,8 +20,6 @@ final class PortoJobEnvironment extends AbstractJobEnvironment {
 
     private final List<String> layers;
     private final String systemLayerPath;
-    // Null when the mounted layers carry no known java path (the worker declares its own layers).
-    @Nullable
     private final String defaultJdkBinPath;
     // True for the env override, which wins over hand-written task layers.
     private final boolean overrideTaskLayers;
@@ -30,13 +28,26 @@ final class PortoJobEnvironment extends AbstractJobEnvironment {
             EnvironmentReader envReader,
             List<String> layers,
             String systemLayerPath,
-            @Nullable String defaultJdkBinPath,
+            String defaultJdkBinPath,
             boolean overrideTaskLayers) {
         super(envReader);
         this.layers = layers;
         this.systemLayerPath = systemLayerPath;
         this.defaultJdkBinPath = defaultJdkBinPath;
         this.overrideTaskLayers = overrideTaskLayers;
+    }
+
+    void inheritTaskLayers(YTreeMapNode worker, YTreeMapNode controller) {
+        if (overrideTaskLayers || hasExplicitLayers(controller) || !hasExplicitLayers(worker)
+                || controller.get("docker_image").filter(image -> !image.isEntityNode()).isPresent()) {
+            return;
+        }
+        controller.put("layers", YTree.deepCopy(worker.getOrThrow("layers")));
+        if (!controller.containsKey("system_layer_path")) {
+            worker.get("system_layer_path")
+                    .filter(path -> !path.isEntityNode())
+                    .ifPresent(path -> controller.put("system_layer_path", YTree.deepCopy(path)));
+        }
     }
 
     @Override
@@ -58,8 +69,9 @@ final class PortoJobEnvironment extends AbstractJobEnvironment {
     }
 
     @Override
-    protected String doResolveJdkBinPath(@Nullable String handWrittenBinPath, @Nullable String envBinPath) {
-        if (defaultJdkBinPath != null) {
+    protected String doResolveJdkBinPath(
+            @Nullable String handWrittenBinPath, @Nullable String envBinPath, YTreeMapNode task) {
+        if (overrideTaskLayers || !hasExplicitLayers(task)) {
             // The launcher owns the java path when it delivers the JDK itself; a hand-written path
             // in this mode is a leftover that would point nowhere inside the mounted layer. The
             // env value is the operator's explicit override of the layer's java.
@@ -78,18 +90,17 @@ final class PortoJobEnvironment extends AbstractJobEnvironment {
         if (envBinPath != null) {
             return envBinPath;
         }
-        // The worker's hand-written layers carry no known java path, so demand an explicit one up
+        // Hand-written layers carry no known java path, so demand an explicit one up
         // front instead of failing at job runtime.
         throw new IllegalStateException(
-                "The worker declares its own layers, so the java binary of the job environment"
+                "The companion host task declares its own layers, so the java binary of the job environment"
                         + " must be set explicitly: put jdk_bin_path into the companion resource"
                         + " parameters or set " + ENV_VAR_JDK_BIN_PATH
                         + ", e.g. /opt/java/openjdk/bin/java");
     }
 
-    // Mirrors JobEnvironmentResolver#hasExplicitLayers; an empty or entity value means "not set",
-    // as in C++.
-    private boolean hasExplicitLayers(YTreeMapNode task) {
+    // An empty or entity value means "not set", as in C++.
+    static boolean hasExplicitLayers(YTreeMapNode task) {
         YTreeNode layers = task.get("layers").orElse(null);
         return layers != null && layers.isListNode() && !layers.asList().isEmpty();
     }

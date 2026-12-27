@@ -372,22 +372,35 @@ TClickHouseKeys ToClickHouseKeys(
         int ytBoundSize = ytBound.Prefix.GetCount();
         int prefixSizeToConvert = std::min(usedKeyColumnCount, ytBoundSize);
 
-        // Convert prefix values as is.
+        bool cutAtPlainTzColumn = false;
         for (int index = 0; index < prefixSizeToConvert; ++index) {
             const auto& value = ytBound.Prefix[index];
             auto logicalType = schema.Columns()[index].LogicalType();
 
-            if (value.Type == EValueType::Null) {
+            if (value.Type == EValueType::Null && IsOptionalTzTypeReadAsTuple(logicalType)) {
+                chKey[index] = dataTypes[index]->getDefault();
+            } else if (value.Type == EValueType::Null) {
                 // NOTE(dakovalkov): In YT nulls are less than any other value, so replace them with DB::NEGATIVE_INFINITY.
                 // It is a special null value which is treated appropriately in KeyCondition.
                 chKey[index] = DB::NEGATIVE_INFINITY;
             } else {
                 chKey[index] = ToField(value, logicalType);
             }
+
+            // Several YT values of a tz column read as a plain CH value may be mapped to the same CH value,
+            // so a YT bound does not restrict CH values of this column to be strictly less (or greater)
+            // than the converted one, and does not restrict the following columns at all.
+            // E.g. a bound (DateTime64(42)|'Europe/Moscow', 5) bounds rows (DateTime64(42)|<other tz>, <anything>) as well.
+            // To keep the CH bound conservative, the bound is cut right after such a column and made inclusive.
+            if (IsTzTypeReadAsPlainValue(logicalType)) {
+                prefixSizeToConvert = index + 1;
+                cutAtPlainTzColumn = true;
+                break;
+            }
         }
 
         // Key shortening always makes it inclusive.
-        bool isInclusive = ytBound.IsInclusive || ytBoundSize > usedKeyColumnCount;
+        bool isInclusive = ytBound.IsInclusive || ytBoundSize > usedKeyColumnCount || cutAtPlainTzColumn;
 
         if (!isInclusive && tryMakeBoundsInclusive && prefixSizeToConvert > 0) {
             int lastConvertedIndex = prefixSizeToConvert - 1;

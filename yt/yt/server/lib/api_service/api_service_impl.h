@@ -593,7 +593,8 @@ private:
     template <class TRequest>
     NQueryTrackerClient::TQueryTrackerServiceProxy GetQueryTrackerProxy(
         const NRpc::IServiceContextPtr& context,
-        const TRequest* request);
+        const TRequest* request,
+        std::optional<std::string>* clusterName = nullptr);
 
     void ValidateFormat(const std::string& user, const NYTree::INodePtr& formatNode);
 

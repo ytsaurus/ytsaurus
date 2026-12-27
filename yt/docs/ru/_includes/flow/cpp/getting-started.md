@@ -90,9 +90,7 @@ public:
     {
         auto state = StateClient_.GetState(message->Key);
         i64 count = state->GetColumnValue<std::optional<i64>>("count").value_or(0);
-        TPayloadBuilder builder(state->Schema);
-        builder.Set(count + 1, "count");
-        state->Payload = builder.Finish();
+        state->SetColumnValue("count", count + 1);
     }
 
 private:

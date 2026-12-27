@@ -22,6 +22,8 @@ A schema for grouping all input streams. It is a dynamic table schema. Schema pr
 
 * Does not contain any ordering rules.
 * Can contain computed fields.
+* Computed field expressions can reference these virtual message metadata columns: `[$message_id]` and `[$stream_id]` (`string`), and `[$system_timestamp]`, `[$event_timestamp]`, and `[$alignment_timestamp]` (`uint64`). These names are reserved for use in expressions and cannot be declared as columns.
+* Computations that use the simple external state manager cannot reference virtual message metadata in grouping expressions.
 * Must be empty only for `SourceComputation`.
 * For other `Computation` instances, the first column must be of type `uint64`. It is recommended that this column be a computed hash of the other columns (for example, `farm_hash`). Note that using the modulo operator `%` and `bigb_hash` in `expression` is prohibited. ||
 || `experimental_enable_non_uint_key` | **Type**: `std::optional<bool>`
@@ -81,9 +83,12 @@ A declarative declaration of [state](../cpp/state.md#state-joiner) joiners (read
 || `heavy_hitters` | **Type**: [NYT::NFlow::THeavyHittersSpec](./all_yson_structs#NYT_NFlow_THeavyHittersSpec)
 **Default value**: `{}`
 Settings for detecting high-frequency keys. ||
-|| `pivot_finder` | **Type**: [NYT::NFlow::TPivotFinderSpec](./all_yson_structs#NYT_NFlow_TPivotFinderSpec)
-**Default value**: `{}`
- ||
+|| `pivot_finder` | **Type**: `std::optional<`[NYT::NFlow::TPivotFinderSpec](./all_yson_structs#NYT_NFlow_TPivotFinderSpec)`>`
+Jobs compute pivot keys only from input stream keys. A job with only a source or only a key visitor produces no pivots, even with `pivot_finder = {}`.
+
+By default, jobs compute pivots when the controller needs them to split key ranges. Workers also compute pivots if `experimental_enable_non_uint_key` is enabled but the range partitioning settings are unavailable. Set `pivot_finder` to enable this calculation for any partitioning mode. An empty map (`{}`) uses the default settings. A `part_count` of 0 or 1 disables the calculation.
+
+Earlier versions saved the default `pivot_finder` settings in the static spec even when you omitted this field. Flow treats those settings as explicit. To use the new default after upgrading, reapply the original static spec without `pivot_finder`. ||
 || `input_ordering` | **Type**: `NYT::TIntrusivePtr<`[NYT::NFlow::TInputOrderingSpec](./all_yson_structs#NYT_NFlow_TInputOrderingSpec)`>`
 **Default value**: `{}`
 Settings for the processing order of input streams. ||
@@ -100,6 +105,18 @@ Settings for the distribution order of output messages. Controls whether a race 
 Use the `compact_input_messages` table for [input message deduplication](../concepts/guarantees.md) instead of `input_messages`. The compact deduplication key stores only the hash of `key[0]` and `CityHash128(message_id)`, which reduces the row size (~200 bytes → ~71 bytes).
 
 An optional parameter. If not set, the table is chosen automatically: the compact table is always used except when `experimental_enable_non_uint_key` is enabled (in that case, the first key column may not be `uint64`, and deduplication requires the full key). An explicitly set value takes priority over automatic selection. Enabling `use_compact_input_messages` together with `experimental_enable_non_uint_key` is prohibited. ||
+|| `disable_frontier_deduplication` | **Type**: `bool`
+**Default value**: `true`
+By default, consumers use `input_messages` for this computation’s outputs. To allow [frontier deduplication](../concepts/guarantees.md#input-dedup) on a stream, set this parameter to `%false` on every producer of that stream. Change it only after a successful drain to `Stopped`.
+
+With `%false`, [Swift ordered and stable batch sources](../concepts/swift.md#determinism) reject user-defined and payload-hash message ID suffixes even if no consumer uses frontiers. ||
+|| `input_deduplication` | **Type**: [NYT::NFlow::EInputDeduplication](./all_yson_structs#NYT_NFlow_EInputDeduplication)
+**Default value**: `input_messages`
+How a transform computation [deduplicates input messages](../concepts/guarantees.md#input-dedup). The default mode, `input_messages`, stores a row for each processed message. In `frontier` mode, each consumer partition stores its own progress for eligible streams and references to its predecessors’ rows. Other streams keep using `input_messages`. Use `frontier_shadow` to check frontier deduplication before switching.
+
+In `frontier_fallback` recovery mode, Flow still checks saved frontiers and writes new markers to `input_messages` or `compact_input_messages`. All three frontier modes require `processing_mode` = `exactly_once`.
+
+Change this static parameter when the pipeline is `Stopped` after a successful drain. The only exception is switching from `frontier` to `frontier_fallback` while `Paused` with `force=True`. Leaving recovery mode requires a full drain. ||
 || `timer_store_backend` | **Type**: [NYT::NFlow::ETimerStoreBackend](./all_yson_structs#NYT_NFlow_ETimerStoreBackend)
 **Default value**: `in_memory`
 Timer store of this `Computation`: `in_memory` (all timers of a partition are resident in worker memory and persisted in the `timers` table) or `paged` (timers live in pages of a dynamic table, only the pages needed for firing are resident).

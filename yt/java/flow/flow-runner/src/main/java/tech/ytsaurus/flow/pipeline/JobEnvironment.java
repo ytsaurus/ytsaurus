@@ -5,7 +5,7 @@ import tech.ytsaurus.ysontree.YTreeMapNode;
 
 /**
  * The job environment of the vanilla tasks: how a JDK reaches the job and which java binary the
- * worker spawns the companion with.
+ * host spawns the companion with.
  *
  * <p>{@link JobEnvironmentResolver} picks the implementation from the hand-written vanilla config:
  * a {@code docker_image} on any task selects {@link DockerJobEnvironment}, otherwise
@@ -20,10 +20,10 @@ interface JobEnvironment {
     void patchVanillaConfig(YTreeMapNode vanilla);
 
     /**
-     * Resolves the java binary the worker spawns the companion with; |handWrittenBinPath| is the
+     * Resolves the java binary the host spawns the companion with; |handWrittenBinPath| is the
      * {@code jdk_bin_path} written in the companion resource parameters, if any. The hand-written
      * path comes first, then {@code YT_FLOW_JDK_BIN_PATH}, then the environment's own default;
      * a launcher-mounted JDK layer owns the path and ignores a hand-written one.
      */
-    String resolveJdkBinPath(@Nullable String handWrittenBinPath);
+    String resolveJdkBinPath(@Nullable String handWrittenBinPath, YTreeMapNode task);
 }

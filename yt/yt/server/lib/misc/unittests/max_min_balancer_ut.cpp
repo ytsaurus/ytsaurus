@@ -32,7 +32,6 @@ std::vector<int> Shuffle(TTestBalancer& balancer, TChooseWinner chooseWinner)
     constexpr std::array weights = {100, 80, 90, 60, 70};
     for (int contender = 0; contender < std::ssize(weights); ++contender) {
         auto winner = chooseWinner();
-        EXPECT_TRUE(winner);
         EXPECT_GE(winner.value_or(-1), contender);
         balancer.AddWeight(contender, weights[contender]);
     }
@@ -104,10 +103,10 @@ INSTANTIATE_TEST_SUITE_P(
 
 TEST(TMaxMinBalancerTest, ChooseRangeWinner)
 {
-    TTestBalancer balancer(0.1, TDuration::Hours(1));
-    balancer.AddContender(1, 20);
-    balancer.AddContender(2, 10);
-    balancer.AddContender(3, 5);
+    TTestBalancer balancer(/*decayFactor*/ 0.1, TDuration::Hours(1));
+    balancer.AddContender(/*contender*/ 1, /*initialWeight*/ 20);
+    balancer.AddContender(/*contender*/ 2, /*initialWeight*/ 10);
+    balancer.AddContender(/*contender*/ 3, /*initialWeight*/ 5);
 
     EXPECT_FALSE(balancer.TryAddContender(1));
     EXPECT_EQ(balancer.ChooseRangeWinner(std::array{1, 2}), 2);

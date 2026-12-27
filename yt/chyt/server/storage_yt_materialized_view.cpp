@@ -1,6 +1,8 @@
 #include "storage_yt_materialized_view.h"
 
+#include "broker_topic.h"
 #include "config.h"
+#include "host.h"
 #include "query_context.h"
 #include "storage_distributor.h"
 #include "table.h"
@@ -11,6 +13,10 @@
 #include <yt/yt/client/api/client.h>
 
 #include <yt/yt/client/cypress_client/public.h>
+
+#include <yt/yt/client/object_client/helpers.h>
+
+#include <yt/yt/client/transaction_client/public.h>
 
 #include <yt/yt/core/concurrency/scheduler.h>
 
@@ -77,11 +83,8 @@ void RemoveNonCommonColumns(const DB::Block& sourceHeader, DB::Block& targetHead
     targetHeader.erase(targetOnlyPositions);
 }
 
-const DB::ASTSelectQuery& GetSingleSelectQuery(const DB::ASTCreateQuery& create)
+DB::ASTSelectQuery& GetSingleSelectQuery(DB::ASTSelectWithUnionQuery* selectWithUnion)
 {
-    const auto* selectWithUnion = create.select
-        ? create.select->as<const DB::ASTSelectWithUnionQuery>()
-        : nullptr;
     if (!selectWithUnion ||
         !selectWithUnion->list_of_selects ||
         selectWithUnion->list_of_selects->children.size() != 1)
@@ -89,12 +92,17 @@ const DB::ASTSelectQuery& GetSingleSelectQuery(const DB::ASTCreateQuery& create)
         THROW_ERROR_EXCEPTION("Materialized view SELECT must contain a single query");
     }
 
-    const auto* select = selectWithUnion->list_of_selects->children[0]->as<const DB::ASTSelectQuery>();
+    auto* select = selectWithUnion->list_of_selects->children[0]->as<DB::ASTSelectQuery>();
     if (!select) {
         THROW_ERROR_EXCEPTION("Materialized view SELECT must contain a simple SELECT query");
     }
 
     return *select;
+}
+
+const DB::ASTSelectQuery& GetSingleSelectQuery(const DB::ASTCreateQuery& create)
+{
+    return GetSingleSelectQuery(create.select);
 }
 
 struct TMaterializedViewSource
@@ -113,7 +121,7 @@ TMaterializedViewSource GetMaterializedViewSource(
         const auto* function = tableExpression->table_function->as<const DB::ASTFunction>();
         if (!function || function->name != "concatYtTablesRange") {
             THROW_ERROR_EXCEPTION(
-                "Materialized view SELECT must read from a single YT table or concatYtTablesRange");
+                "Materialized view SELECT must read from a single YT table, broker topic table or concatYtTablesRange");
         }
 
         const auto& arguments = function->arguments->as<const DB::ASTExpressionList&>().children;
@@ -139,7 +147,7 @@ TMaterializedViewSource GetMaterializedViewSource(
         : nullptr;
     if (!identifier) {
         THROW_ERROR_EXCEPTION(
-            "Materialized view SELECT must read from a single YT table or concatYtTablesRange");
+            "Materialized view SELECT must read from a single YT table, broker topic table or concatYtTablesRange");
     }
 
     auto tableId = identifier->getTableId();
@@ -437,12 +445,12 @@ TMaterializedViewConfiguration BuildMaterializedViewConfiguration(
         materializedView->ResolveTargetDistributor(context),
         "target");
     auto targetPath = targetTable->GetPath();
-    if (targetTable->Dynamic) {
-        THROW_ERROR_EXCEPTION("Materialized view target table must be static")
-            .With("target_path", targetPath);
-    }
-
     if (clonedCreate.refresh_strategy) {
+        THROW_ERROR_EXCEPTION_IF(targetTable->Dynamic,
+            "Materialized view target table %v must be static",
+            targetPath)
+            .With("target_path", targetPath);
+
         std::optional<TInstant> nextRefreshTime;
         std::optional<TInstant> lastCompletedTimeslot;
         if (clonedCreate.is_create_empty) {
@@ -463,6 +471,15 @@ TMaterializedViewConfiguration BuildMaterializedViewConfiguration(
     }
 
     auto source = GetMaterializedViewSource(clonedCreate, context);
+    if (targetTable->Dynamic) {
+        auto atomicity = ConvertTo<NTransactionClient::EAtomicity>(WaitFor(queryContext->Client()->GetNode(
+            FromObjectId(targetTable->ObjectId) + "/@atomicity"))
+            .ValueOrThrow());
+        THROW_ERROR_EXCEPTION_IF(atomicity != NTransactionClient::EAtomicity::Full,
+            "Materialized view target table %v requires full atomicity",
+            targetPath);
+    }
+
     if (!source.TableId) {
         return {
             .CreateStatement = DB::getObjectDefinitionFromCreateQuery(cloned),
@@ -471,15 +488,45 @@ TMaterializedViewConfiguration BuildMaterializedViewConfiguration(
             .SourcePath = source.TableRangePath,
             .TargetPath = targetPath,
             .SourceObjectId = GetTableRangeObjectId(queryContext, source.TableRangePath),
+            .TargetDynamic = targetTable->Dynamic,
             .Populate = populate,
         };
     }
 
     auto sourceStorage = DB::DatabaseCatalog::instance().getTable(*source.TableId, context);
+    if (auto brokerTable = TryGetPersistedBrokerTableSource(sourceStorage)) {
+        auto& select = GetSingleSelectQuery(clonedCreate.select);
+        auto* tableExpression = GetSingleTableExpressionOrThrow(&select);
+        auto& identifier = tableExpression->database_and_table_name->as<DB::ASTTableIdentifier&>();
+        identifier.resetTable(source.TableId->database_name, source.TableId->table_name);
+
+        auto* host = queryContext->Host;
+        auto snapshot = WaitFor(host->GetBrokerMetadataFetcher()->FetchSnapshot(sourceStorage))
+            .ValueOrThrow();
+        THROW_ERROR_EXCEPTION_IF(!snapshot.TopicId && !host->GetConfig()->MaterializedViews->AllowBrokerTopicsWithoutId,
+            "Broker does not expose a topic ID for table %Qv",
+            sourceStorage->getStorageID().getFullTableName());
+
+        return {
+            .CreateStatement = DB::getObjectDefinitionFromCreateQuery(cloned),
+            .Creator = user,
+            .SourceType = EMaterializedViewSourceType::BrokerTopic,
+            .TargetPath = targetPath,
+            .SourceObjectId = brokerTable->ObjectId,
+            .TargetDynamic = targetTable->Dynamic,
+            .Populate = populate,
+            .BrokerSnapshot = std::move(snapshot),
+            .BrokerSourceIdentity = std::move(brokerTable->SourceIdentity),
+        };
+    }
+
     auto sourceTable = getSingleTable(
         std::dynamic_pointer_cast<IStorageDistributor>(sourceStorage),
         "source");
     auto sourcePath = sourceTable->GetPath();
+    THROW_ERROR_EXCEPTION_IF(sourceTable->ObjectId == targetTable->ObjectId,
+        "Materialized view target table %v cannot also be its source",
+        targetPath);
     if (sourceTable->Dynamic) {
         if (sourceTable->Schema->IsSorted()) {
             THROW_ERROR_EXCEPTION("Materialized view dynamic source must be an ordered table")
@@ -500,6 +547,7 @@ TMaterializedViewConfiguration BuildMaterializedViewConfiguration(
         .SourcePath = sourcePath,
         .TargetPath = targetPath,
         .SourceObjectId = sourceTable->ObjectId,
+        .TargetDynamic = targetTable->Dynamic,
         .Populate = populate,
     };
 }

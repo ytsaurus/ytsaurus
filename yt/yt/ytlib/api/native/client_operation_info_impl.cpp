@@ -739,46 +739,30 @@ TOperation TClient::DoGetOperation(
             operationId = ResolveOperationAlias(alias, options, deadline);
         });
 
-    const auto retryInterval = Connection_->GetConfig()->DefaultGetOperationRetryInterval;
     auto getOperationOptions = options;
     if (Connection_->GetConfig()->StrictOperationInfoAccessValidation && getOperationOptions.Attributes) {
         // Request runtime_parameters to perform access control validation.
         getOperationOptions.Attributes->insert("runtime_parameters");
     }
-    while (true) {
-        try {
-            auto operation = DoGetOperationImpl(operationId, deadline, getOperationOptions);
+    auto operation = DoGetOperationImpl(operationId, deadline, getOperationOptions);
 
-            // COMPAT(gepardo): this must be preserved until the operations without provided_spec (i.e. started before mid-2022)
-            // are no longer in the operations archive.
-            if ((!options.Attributes || options.Attributes->contains("provided_spec")) &&
-                !operation.ProvidedSpec)
-            {
-                operation.ProvidedSpec = operation.Spec;
-            }
+    // COMPAT(gepardo): this must be preserved until the operations without provided_spec (i.e. started before mid-2022)
+    // are no longer in the operations archive.
+    if ((!options.Attributes || options.Attributes->contains("provided_spec")) &&
+        !operation.ProvidedSpec)
+    {
+        operation.ProvidedSpec = operation.Spec;
+    }
 
-            if (Connection_->GetConfig()->StrictOperationInfoAccessValidation) {
-                ValidateOperationAccess(operationId, operation, NullJobId, EPermissionSet::Read);
-                if (options.Attributes && !options.Attributes->contains("runtime_parameters")) {
-                    // Remove runtime_parameters field if it was not requested.
-                    operation.RuntimeParameters = {};
-                }
-            }
-
-            return operation;
-        } catch (const TErrorException& error) {
-            YT_TLOG_DEBUG("Failed to get operation")
-                .With("OperationId", operationId)
-                .With(error);
-            if (!error.Error().FindMatching(NApi::EErrorCode::RetriableArchiveError)) {
-                throw;
-            }
-            if (TInstant::Now() + retryInterval > deadline) {
-                throw;
-            }
-            TDelayedExecutor::WaitForDuration(retryInterval);
+    if (Connection_->GetConfig()->StrictOperationInfoAccessValidation) {
+        ValidateOperationAccess(operationId, operation, NullJobId, EPermissionSet::Read);
+        if (options.Attributes && !options.Attributes->contains("runtime_parameters")) {
+            // Remove runtime_parameters field if it was not requested.
+            operation.RuntimeParameters = {};
         }
     }
+
+    return operation;
 }
 
 // Searches in Cypress for operations satisfying given filters.

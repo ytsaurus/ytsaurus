@@ -6,6 +6,7 @@ RECURSE(
     buffers
     client
     delta_codecs
+    flea_delta
     native_client
     serializer
     common

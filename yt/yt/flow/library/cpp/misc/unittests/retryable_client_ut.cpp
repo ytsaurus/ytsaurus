@@ -5,6 +5,9 @@
 #include <yt/yt/client/object_client/public.h>
 #include <yt/yt/client/table_client/helpers.h>
 #include <yt/yt/client/table_client/name_table.h>
+
+#include <yt/yt/client/tablet_client/public.h>
+
 #include <yt/yt/client/transaction_client/timestamp_provider.h>
 #include <yt/yt/client/unittests/mock/client.h>
 #include <yt/yt/client/unittests/mock/timestamp_provider.h>
@@ -14,6 +17,10 @@
 #include <yt/yt/core/concurrency/action_queue.h>
 
 #include <yt/yt/core/misc/backoff_strategy.h>
+
+#include <yt/yt/core/rpc/public.h>
+
+#include <yt/yt/core/ytree/public.h>
 
 #include <yt/yt/core/test_framework/framework.h>
 
@@ -88,31 +95,64 @@ TEST(TRetryableClientTest, RetryAndSuccess)
     EXPECT_EQ(result.Rowset, rowset);
 }
 
-TEST(TRetryableClientTest, GetNodeRetryAndSuccess)
+TEST(TRetryableClientTest, GetNodeKnownErrorIsRetriedWhenUnknownRetriesDisabled)
 {
     auto client = New<TStrictMockClient>();
     auto schema = NYson::TYsonString(TStringBuf("[]"));
     EXPECT_CALL(*client, GetNode("//path/@schema", _))
-        .WillOnce(Return(MakeFuture<NYson::TYsonString>(TError(NYT::EErrorCode::Timeout, "Fake timeout"))))
+        .WillOnce(Return(MakeFuture<NYson::TYsonString>(TError(NTabletClient::EErrorCode::TabletResharded, "Tablet resharded"))))
         .WillOnce(Return(MakeFuture(schema)));
 
     auto retryableClient = CreateRetryableClient(client, GetSyncInvoker(), CreateSyncStatusProfiler(), TLogger("test"));
-    retryableClient->Reconfigure(MakeShortRetrySpec());
+    auto spec = MakeShortRetrySpec();
+    spec->RetryUnknownErrors = false;
+    retryableClient->Reconfigure(spec);
     auto result = WaitFor(retryableClient->GetNode("//path/@schema", /*options*/ {}))
         .ValueOrThrow();
     EXPECT_EQ(result, schema);
 }
 
-TEST(TRetryableClientTest, GetNodeNonRetriableError)
+TEST(TRetryableClientTest, GetNodeGenericErrorIsRetried)
 {
     auto client = New<TStrictMockClient>();
     EXPECT_CALL(*client, GetNode("//path/@schema", _))
-        .WillOnce(Return(MakeFuture<NYson::TYsonString>(TError("Schema unavailable"))));
+        .WillOnce(Return(MakeFuture<NYson::TYsonString>(TError("Schema unavailable"))))
+        .WillOnce(Return(MakeFuture(NYson::TYsonString(TStringBuf("[]")))));
 
     auto retryableClient = CreateRetryableClient(client, GetSyncInvoker(), CreateSyncStatusProfiler(), TLogger("test"));
     retryableClient->Reconfigure(MakeShortRetrySpec());
-    auto result = WaitFor(retryableClient->GetNode("//path/@schema", /*options*/ {}));
-    EXPECT_FALSE(result.IsOK());
+    auto result = WaitFor(retryableClient->GetNode("//path/@schema", /*options*/ {}))
+        .ValueOrThrow();
+    EXPECT_EQ(result, NYson::TYsonString(TStringBuf("[]")));
+}
+
+TEST(TRetryableClientTest, GetNodeUnknownErrorIsNotRetriedWhenDisabled)
+{
+    auto client = New<TStrictMockClient>();
+    EXPECT_CALL(*client, GetNode("//path", _))
+        .WillOnce(Return(MakeFuture<NYson::TYsonString>(TError("Schema unavailable"))));
+
+    auto retryableClient = CreateRetryableClient(client, GetSyncInvoker(), CreateSyncStatusProfiler(), TLogger("test"));
+    auto spec = MakeShortRetrySpec();
+    spec->RetryUnknownErrors = false;
+    retryableClient->Reconfigure(spec);
+    EXPECT_FALSE(WaitFor(retryableClient->GetNode("//path", /*options*/ {})).IsOK());
+}
+
+TEST(TRetryableClientTest, CanceledRequestIsNotRetried)
+{
+    auto canceled = TError(NYT::EErrorCode::Canceled, "Canceled in test");
+    EXPECT_EQ(IsFlowRetriableError(canceled.With(TError(NYT::EErrorCode::Timeout, "Inner timeout"))), false);
+    EXPECT_EQ(IsFlowRetriableError(TError("Request failed").With(canceled)), std::nullopt);
+
+    auto client = New<TStrictMockClient>();
+    EXPECT_CALL(*client, GetNode("//path", _))
+        .WillOnce(Return(MakeFuture<NYson::TYsonString>(TError(NYT::EErrorCode::Canceled, "Canceled in test")
+                .With(TError(NYT::EErrorCode::Timeout, "Inner timeout")))));
+
+    auto retryableClient = CreateRetryableClient(client, GetSyncInvoker(), CreateSyncStatusProfiler(), TLogger("test"));
+    retryableClient->Reconfigure(MakeShortRetrySpec());
+    EXPECT_FALSE(WaitFor(retryableClient->GetNode("//path", /*options*/ {})).IsOK());
 }
 
 TEST(TRetryableClientTest, Timeout)
@@ -169,21 +209,63 @@ TEST(TRetryableClientTest, RetryableErrors)
     aqueue->Shutdown();
 }
 
-TEST(TRetryableClientTest, PrerequisiteCheckFailedIsNotRetriable)
+TEST(TRetryableClientTest, LeaseErrorsAreNotRetriable)
 {
-    auto client = New<TStrictMockClient>();
-    // StrictMock with a single expectation: a second (retry) call would fail the test.
-    EXPECT_CALL(*client, LookupRows(_, _, _, _))
-        .WillOnce([&] () {
-            return NYT::MakeFuture<TUnversionedLookupRowsResult>(
-                TError("Error committing transaction")
-                    .With(TError(NObjectClient::EErrorCode::PrerequisiteCheckFailed, "Prerequisite check failed")));
-        });
+    for (auto errorCode : {TErrorCode(NObjectClient::EErrorCode::PrerequisiteCheckFailed), TErrorCode(EErrorCode::JobLeaseExpired)}) {
+        auto client = New<TStrictMockClient>();
+        EXPECT_CALL(*client, LookupRows(_, _, _, _))
+            .WillOnce(Return(MakeFuture<TUnversionedLookupRowsResult>(
+                TError(NYT::EErrorCode::Timeout, "Error committing transaction")
+                    .With(TError(errorCode, "Lease expired").With(FlowNonRetriableAttribute, true)))));
 
-    auto retryableClient = CreateRetryableClient(client, GetSyncInvoker(), CreateSyncStatusProfiler(), TLogger("test"));
-    auto result = WaitFor(retryableClient->LookupRows("//path", {}, {}, {}));
-    ASSERT_FALSE(result.IsOK());
-    EXPECT_TRUE(result.FindMatching(NObjectClient::EErrorCode::PrerequisiteCheckFailed).has_value());
+        auto retryableClient = CreateRetryableClient(client, GetSyncInvoker(), CreateSyncStatusProfiler(), TLogger("test"));
+        auto result = WaitFor(retryableClient->LookupRows("//path", /*nameTable*/ {}, /*keys*/ {}, /*options*/ {}));
+        ASSERT_FALSE(result.IsOK());
+        EXPECT_TRUE(result.FindMatching(errorCode));
+    }
+}
+
+TEST(TRetryableClientTest, ErrorClassification)
+{
+    const auto leaseId = TGuid::Create();
+    const auto prerequisite = TError(NObjectClient::EErrorCode::PrerequisiteCheckFailed, "Prerequisite failed");
+    const auto timeout = TError(NYT::EErrorCode::Timeout, "Timeout");
+    const auto transport = TError(NRpc::EErrorCode::TransportError, "Transport error");
+    const auto terminal = TError("Component failure").With(FlowNonRetriableAttribute, true);
+    const auto missingLease = TError(NYTree::EErrorCode::ResolveError, "Missing lease");
+
+    const std::vector<std::pair<TError, std::optional<bool>>> cases = {
+        {TError("Unknown"), std::nullopt},
+        {TError(EErrorCode::JobLeaseExpired, "Unattributed Flow error"), std::nullopt},
+        {TError(NYT::EErrorCode::Canceled, "Canceled").With(timeout), false},
+        {timeout, true},
+        {timeout.With(terminal), false},
+        {TError("Not terminal").With(FlowNonRetriableAttribute, false), std::nullopt},
+        {TError("Malformed").With(FlowNonRetriableAttribute, "invalid"), std::nullopt},
+        {TError("Malformed").With(FlowNonRetriableAttribute, "invalid").With(terminal), false},
+        {prerequisite, false},
+        {prerequisite.With(timeout), true},
+        {prerequisite.With(transport), true},
+        {prerequisite.With(TError(NRpc::EErrorCode::Unavailable, "Unavailable")), true},
+        {timeout.With(prerequisite), false},
+        {TError("Mixed errors").With(transport).With(prerequisite), false},
+        {prerequisite.With(timeout).With(TError("Permanent failure")), false},
+        {prerequisite.With(transport.With(prerequisite)), false},
+        {prerequisite.With(transport.With(TError("Transport detail"))), true},
+        {prerequisite.With(transport.With(terminal)), false},
+        {missingLease.With("chaos_lease_id", leaseId), false},
+        {timeout.With(missingLease.With("chaos_lease_id", leaseId)), false},
+        {missingLease.With("chaos_lease_id", TGuid::Create()), std::nullopt},
+        {missingLease.With("chaos_lease_id", "invalid"), std::nullopt},
+        {missingLease, std::nullopt},
+        {TError(NTransactionClient::EErrorCode::NoSuchTransaction, "Unrelated transaction"), std::nullopt},
+    };
+    for (const auto& [error, expected] : cases) {
+        SCOPED_TRACE(ToString(error));
+        EXPECT_EQ(IsFlowRetriableError(error, /*retryProxyBanned*/ true, leaseId), expected);
+    }
+    EXPECT_EQ(IsFlowRetriableError(timeout.With(terminal)), false);
+    EXPECT_EQ(IsFlowRetriableError(missingLease.With("chaos_lease_id", leaseId)), std::nullopt);
 }
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -201,13 +283,12 @@ IRetryableClientPtr MakeRetryableClientOverTimestampProvider(
     return retryableClient;
 }
 
-TEST(TRetryableTimestampProviderTest, RetryAndSuccess)
+TEST(TRetryableTimestampProviderTest, UnknownErrorAndSuccess)
 {
     auto aqueue = New<TActionQueue>();
     auto underlying = New<TStrictMockTimestampProvider>();
     EXPECT_CALL(*underlying, GenerateTimestamps(_, _))
-        .WillOnce(Return(MakeFuture<TTimestamp>(TError(NYT::EErrorCode::Timeout, "Fake timeout"))))
-        .WillOnce(Return(MakeFuture<TTimestamp>(TError(NYT::EErrorCode::Timeout, "Fake timeout"))))
+        .WillOnce(Return(MakeFuture<TTimestamp>(TError(TErrorCode(1234567), "Unknown YT error"))))
         .WillOnce(Return(MakeFuture<TTimestamp>(42_ts)));
 
     auto statusProfiler = CreateSyncStatusProfiler();
@@ -247,7 +328,7 @@ TEST(TRetryableTimestampProviderTest, BudgetExhausted)
     auto aqueue = New<TActionQueue>();
     auto underlying = New<TStrictMockTimestampProvider>();
     EXPECT_CALL(*underlying, GenerateTimestamps(_, _))
-        .WillRepeatedly(Return(MakeFuture<TTimestamp>(TError(NYT::EErrorCode::Timeout, "Fake timeout"))));
+        .WillRepeatedly(Return(MakeFuture<TTimestamp>(TError("Clock unavailable"))));
 
     auto spec = New<TDynamicRetryableClientSpec>();
     spec->Timeout = TDuration::MilliSeconds(200);

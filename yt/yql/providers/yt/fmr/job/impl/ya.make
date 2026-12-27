@@ -21,6 +21,7 @@ PEERDIR(
     library/cpp/yson
     library/cpp/yson/node
     yt/cpp/mapreduce/interface
+    yt/cpp/mapreduce/interface/raw_io_interface
     yt/yql/providers/yt/fmr/job/interface
     yt/yql/providers/yt/fmr/utils
     yt/yql/providers/yt/fmr/utils/comparator

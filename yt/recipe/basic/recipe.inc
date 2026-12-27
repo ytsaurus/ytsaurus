@@ -25,7 +25,7 @@ DEFAULT(YT_WITH_QUERY_TRACKER no)
 DEFAULT(YT_WITH_JOB_LOG_VIEWER no)
 DEFAULT(YT_WITH_PANDO no)
 DEFAULT(PANDO_CONFIG_PATCH {})
-# yqla resource, built by yt/yql/package/build_local_yt_yqla.sh (adcd0a538e7a4c601d802df738d28dfc53bb38ca)
+# yqla resource, built by yt/yql/package/build_local_yt_yqla.sh (8bddf22067d3bbd485ef1a2c426111a693d79883)
 DEFAULT(YQLA_RESOURCE sbr://14491213612)
 DEFAULT(YT_REMOVE_RUNTIME_DATA no)
 

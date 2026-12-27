@@ -1,14 +1,17 @@
 from helpers import get_object_attribute_cache_config
 
 from yt_commands import (authors, create, create_dynamic_table, create_user, exists, get,
-                         insert_rows, issue_token, make_ace, raises_yt_error, remove, set,
-                         sync_create_cells, sync_mount_table, wait, write_table)
+                         insert_rows, issue_token, make_ace, raises_yt_error, read_table, remove, set,
+                         sync_create_cells, sync_mount_table, sync_unmount_table, trim_rows, wait, write_table)
 
 from base import (ClickHouseTestBase, ClickHouseTestBaseWithSharedClique, Clique, QueryFailedError,
                   enable_sequoia)
 
 import yt.yson as yson
 
+import pytest
+
+from confluent_kafka import Consumer, TopicPartition
 from google.protobuf import descriptor_pb2, message_factory
 
 import gzip
@@ -431,6 +434,179 @@ class TestClickHouseBrokerRead(ClickHouseTestBase):
                 clique.make_query("SELECT b FROM broker_events")
             assert re.search(r"\bpartition[ :]+1\b", str(errors[0]))
             assert re.search(r"\boffset[ :]+2\b", str(errors[0]))
+
+    @authors("buyval01")
+    def test_broker_table_materialized_view_requires_topic_id(self):
+        _, config_patch = self._create_broker_queue()
+        target_path = f"{self.tmp_path}/target"
+        create("table", target_path, attributes={"schema": [{"name": "payload", "type": "string"}]})
+        with Clique(1, config_patch=config_patch) as clique:
+            clique.make_query("CREATE TABLE broker_events (payload String) ENGINE = BrokerTopic(events)")
+            with raises_yt_error("Broker does not expose a topic ID"):
+                clique.make_query(
+                    f"CREATE MATERIALIZED VIEW mv TO \"{target_path}\" AS SELECT payload FROM broker_events",
+                )
+            assert not exists(f"{clique.storage_artifacts_path}/YT.mv")
+            assert not read_table(target_path)
+
+    @authors("buyval01")
+    def test_broker_table_materialized_view_creation(self):
+        queue_path, config_patch = self._create_broker_queue()
+        config_patch["yt"] = {"materialized_views": {"allow_broker_topics_without_id": True}}
+        insert_rows(queue_path, [
+            {"$tablet_index": 0, "key": "event", "value": "trimmed"},
+            {"$tablet_index": 0, "key": "event", "value": "first"},
+            {"$tablet_index": 0, "key": "event", "value": "second"},
+            {"$tablet_index": 1, "key": "event", "value": "third"},
+        ])
+        trim_rows(queue_path, 0, 1)
+
+        collection = config_patch["clickhouse"]["named_collections"]["events"]
+        consumer = Consumer({
+            "bootstrap.servers": collection["kafka_broker_list"],
+            "group.id": "broker_mv",
+            "security.protocol": collection["kafka"]["security_protocol"],
+            "sasl.mechanisms": "PLAIN",
+            "sasl.username": collection["kafka"]["sasl_username"],
+            "sasl.password": collection["kafka"]["sasl_password"],
+        })
+        try:
+            first_offset, end_offset = consumer.get_watermark_offsets(TopicPartition(queue_path, 0), timeout=5)
+            assert first_offset in (0, 1)
+            assert end_offset == 3
+        finally:
+            consumer.close()
+
+        target_path = f"{self.tmp_path}/target"
+        create("table", target_path, attributes={"schema": [{"name": "payload", "type": "string"}]})
+        with Clique(1, config_patch=config_patch) as clique:
+            clique.make_query("CREATE TABLE broker_events (payload String) ENGINE = BrokerTopic(events)")
+            source_id = get(f"{clique.storage_artifacts_path}/YT.broker_events/@id")
+            for name, populate, expected in [
+                ("mv", 0, [(0, 3, 3), (1, 1, 1)]),
+                ("mv_populate", 1, [(0, first_offset, 3), (1, 0, 1)]),
+            ]:
+                clique.make_query(
+                    f"CREATE MATERIALIZED VIEW {name} TO \"{target_path}\" AS SELECT payload FROM broker_events",
+                    settings={"chyt.materialized_view_populate": populate},
+                )
+                path = f"{clique.storage_artifacts_path}/YT.{name}"
+                config = yson.loads(yson.get_bytes(get(path + "/@value")))
+                assert config["source_type"] == "broker_topic"
+                assert config["source_object_id"] == source_id
+                assert config["broker_source_identity"]
+                assert "broker_topic_id" not in config
+
+                view_id = get(path + "/@id")
+                progress = get(f"{clique.materialized_views_path}/progress/{view_id}")
+                assert all(p["object_id"] == source_id for p in progress["partitions"])
+                assert sorted(
+                    (p["partition_index"], p["next_row_index"], p["total_row_count"])
+                    for p in progress["partitions"]
+                ) == expected
+            assert not read_table(target_path)
+
+    @authors("buyval01")
+    @pytest.mark.parametrize(("recreate_topic", "repeat_source"), [(False, False), (True, False), (False, True)])
+    def test_broker_table_materialized_view(self, recreate_topic: bool, repeat_source: bool) -> None:
+        """Check one-row refresh batches and how source changes affect progress."""
+        queue_path, config_patch = self._create_broker_queue()
+        config_patch["yt"] = {
+            "election_manager": {
+                "lock_path": f"{self.tmp_path}/leader_lock",
+                "lock_acquisition_period": 300,
+            },
+            "materialized_views": {
+                "scan_period": 100,
+                "max_rows_per_refresh": 1,
+                "allow_broker_topics_without_id": True,
+            },
+        }
+        target_path = f"{self.tmp_path}/target"
+        broker_path = f"{self.tmp_path}/broker.events"
+        output_schema = [{"name": "b", "type": "uint64"}]
+        create("table", target_path, attributes={"schema": output_schema})
+
+        with Clique(1, config_patch=config_patch) as clique:
+            for name in (f"`{broker_path}`", "broker_lookup"):
+                clique.make_query(
+                    f"CREATE TABLE {name} (a UInt8, b UInt8) ENGINE = BrokerTopic(events) "
+                    "SETTINGS kafka_format = 'RowBinary'",
+                )
+            source = f"YT.`{broker_path}`"
+            if recreate_topic:
+                select = f"SELECT b FROM {source} LIMIT 1 SETTINGS enable_analyzer = 0"
+            else:
+                predicate = (
+                    f"src.b < (SELECT max(b) FROM {source})" if repeat_source
+                    else "src.b <= (SELECT max(b) FROM YT.broker_lookup)"
+                )
+                select = (
+                    f"SELECT src.* EXCEPT (a) REPLACE (sum(src.b) AS b) FROM {source} AS src "
+                    f"WHERE {predicate} HAVING count() > 0 "
+                    "SETTINGS chyt.storage_conflict_resolve_mode = 'yt'"
+                )
+            clique.make_query(
+                f"CREATE MATERIALIZED VIEW mv TO \"{target_path}\" AS {select}",
+            )
+
+            if not repeat_source:
+                create("table", broker_path, attributes={"schema": output_schema})
+                write_table(broker_path, [{"b": 99}])
+            insert_rows(queue_path, [
+                {"$tablet_index": 0, "key": "event", "value": bytes((1, 11))},
+                {"$tablet_index": 0, "key": "event", "value": bytes((2, 22))},
+                {"$tablet_index": 1, "key": "event", "value": bytes((3, 33))},
+            ])
+            view_path = f"{clique.storage_artifacts_path}/YT.mv"
+            view_id = get(view_path + "/@id")
+            progress_path = f"{clique.materialized_views_path}/progress/{view_id}"
+
+            def get_offsets():
+                return sorted(
+                    (partition["partition_index"], partition["next_row_index"])
+                    for partition in get(progress_path)["partitions"]
+                )
+
+            wait(lambda: get_offsets() == [(0, 2), (1, 1)])
+            config = yson.loads(yson.get_bytes(get(view_path + "/@value")))
+            assert all(p["object_id"] == config["source_object_id"] for p in get(progress_path)["partitions"])
+            expected = [{"b": 11}, {"b": 22}] if repeat_source else [{"b": 11}, {"b": 22}, {"b": 33}]
+            assert sorted(read_table(target_path), key=lambda row: row["b"]) == expected
+
+            if recreate_topic:
+                error_path = progress_path + "/last_error"
+                if "broker_topic_id" not in config:
+                    # Wait for the coordinator to see the simulated ID before replacing the topic.
+                    config["broker_topic_id"] = "AAAAAAAAAAAAAAAAAAAAAQ"
+                    set(view_path, yson.dumps(config, yson_format="text"))
+                    clique.make_query("DROP TABLE broker_lookup")
+                    wait(lambda: "Broker topic ID changed" in get(error_path))
+
+                sync_unmount_table(queue_path)
+                remove(queue_path)
+                create_dynamic_table(queue_path, tablet_count=2, schema=[
+                    {"name": "key", "type": "string"},
+                    {"name": "value", "type": "string", "required": True},
+                ])
+                set(queue_path + "/@acl/end", make_ace("allow", "broker_reader", "read"))
+                sync_mount_table(queue_path)
+                insert_rows(queue_path, [
+                    {"$tablet_index": 0, "key": "event", "value": bytes((4, 44))},
+                    {"$tablet_index": 0, "key": "event", "value": bytes((5, 55))},
+                    {"$tablet_index": 0, "key": "event", "value": bytes((6, 66))},
+                    {"$tablet_index": 1, "key": "event", "value": bytes((7, 77))},
+                ])
+                revision_path = progress_path + "/@revision"
+                revision = get(revision_path)
+                wait(lambda: get(revision_path) != revision and "Broker topic ID changed" in get(error_path))
+                assert get_offsets() == [(0, 2), (1, 1)]
+            else:
+                clique.make_query(f"DROP TABLE `{broker_path}`", settings={
+                    "chyt.storage_conflict_resolve_mode": "clique",
+                })
+                wait(lambda: "changed after the materialized view was created" in get(progress_path)["last_error"])
+            assert sorted(read_table(target_path), key=lambda row: row["b"]) == expected
 
     @authors("buyval01")
     def test_broker_table_protobuf_read(self, tmp_path):

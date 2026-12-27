@@ -27,6 +27,8 @@
 #include <yt/yt/client/hedging/options.h>
 #include <yt/yt/client/hedging/rpc.h>
 
+#include <yt/yt/client/object_client/helpers.h>
+
 #include <yt/yt/core/concurrency/scheduler_api.h>
 
 #include <yt/yt/core/https/client.h>
@@ -42,6 +44,16 @@ using namespace NRoren;
 DEFINE_ENUM(EAclPermission,
     (Read)
     (Write)
+);
+
+// The master resolves a path without links to a node of the primary cell. It goes on to a Cypress node of a secondary cell
+// only through a portal entrance and to a Sequoia node only through a rootstock.
+DEFINE_ENUM(ENodeKind,
+    (PrimaryCell)
+    (SecondaryCell)
+    (Sequoia)
+    (PortalEntrance)
+    (Rootstock)
 );
 
 const THashMap<TString, NSecurityClient::ESecurityAction> STRING_TO_SECURITY_ACTION = {
@@ -414,6 +426,7 @@ struct TRowAfterMap
 {
     TString Group;
     bool InheritAcl;
+    ENodeKind Kind = ENodeKind::PrimaryCell;
     TString Path;
     TAclDump ReadAcl;
     TAclDump WriteAcl;
@@ -421,6 +434,7 @@ struct TRowAfterMap
     Y_SAVELOAD_DEFINE(
         Group,
         InheritAcl,
+        Kind,
         Path,
         ReadAcl,
         WriteAcl);
@@ -432,10 +446,22 @@ class TAclRowExtractor
     : public IDoFn<TInputMessage, TRowAfterMap>
 {
 public:
+    TAclRowExtractor() = default;
+
+    explicit TAclRowExtractor(NObjectClient::TCellTag primaryCellTag)
+        : PrimaryCellTag_(primaryCellTag)
+    { }
+
     void Do(const TInputMessage& row, TOutput<TRowAfterMap>& output)
     {
-        // The master exports an object ID for a node unreachable from the root in the view of the row's transaction,
-        // so the row has no Cypress path to place its ACL at.
+        // The master computes the path of a branch in the view of its transaction: outside of it, the path may be
+        // absent or belong to another node. The trunk row of the node has the same ACL.
+        if (row.HasCypressTransactionId()) {
+            return;
+        }
+
+        // The master exports an object ID for a node unreachable from the root, so the row has no Cypress path
+        // to place its ACL at.
         if (row.GetPath().StartsWith('#')) {
             return;
         }
@@ -444,11 +470,25 @@ public:
                 row.GetPath());
         }
 
+        auto nodeId = NObjectClient::TObjectId::FromString(row.GetId());
+        auto nodeType = NObjectClient::TypeFromId(nodeId);
+        // The master copies the ACL of a portal exit or a scion from the entrance or the rootstock at the same path.
+        if (nodeType == NObjectClient::EObjectType::PortalExit || nodeType == NObjectClient::EObjectType::Scion) {
+            return;
+        }
+
         TNode aclNode = NodeFromYsonString(row.GetAcl());
-        if (!row.GetInheritAcl() || (aclNode.IsList() && !aclNode.AsList().empty())) {
+        auto kind = ComputeNodeKind(nodeId);
+        // A portal entrance or a rootstock is needed even without its own ACL: it makes the nodes below it reachable.
+        if (kind == ENodeKind::PortalEntrance ||
+            kind == ENodeKind::Rootstock ||
+            !row.GetInheritAcl() ||
+            (aclNode.IsList() && !aclNode.AsList().empty()))
+        {
             TRowAfterMap result;
             result.Group = "root";
             result.InheritAcl = row.GetInheritAcl();
+            result.Kind = kind;
             result.Path = row.GetPath();
 
             auto acls = MapAcl(aclNode);
@@ -464,6 +504,28 @@ public:
         attributes.SetIsPure();
         return attributes;
     }
+
+private:
+    NObjectClient::TCellTag PrimaryCellTag_;
+
+    ENodeKind ComputeNodeKind(NObjectClient::TObjectId nodeId) const
+    {
+        auto nodeType = NObjectClient::TypeFromId(nodeId);
+        if (nodeType == NObjectClient::EObjectType::PortalEntrance) {
+            return ENodeKind::PortalEntrance;
+        }
+        if (nodeType == NObjectClient::EObjectType::Rootstock) {
+            return ENodeKind::Rootstock;
+        }
+        if (NObjectClient::IsSequoiaId(nodeId)) {
+            return ENodeKind::Sequoia;
+        }
+        return NObjectClient::CellTagFromId(nodeId) == PrimaryCellTag_
+            ? ENodeKind::PrimaryCell
+            : ENodeKind::SecondaryCell;
+    }
+
+    Y_SAVELOAD_DEFINE_OVERRIDE(PrimaryCellTag_);
 };
 
 std::vector<TRowAfterMap> GetSortedRows(const TInputPtr<TRowAfterMap>& rowIterator)
@@ -478,11 +540,35 @@ std::vector<TRowAfterMap> GetSortedRows(const TInputPtr<TRowAfterMap>& rowIterat
     return rows;
 }
 
+bool HasAncestorIn(const THashSet<TStringBuf>& paths, TStringBuf path)
+{
+    for (auto component : SplitPathComponents(path)) {
+        // //home/a -> "", "/", "//home"
+        if (paths.contains(path.substr(0, component.data() - path.data() - 1))) {
+            return true;
+        }
+    }
+    return false;
+}
+
 TACLTrie BuildTAclTrie(const TInputPtr<TRowAfterMap>& rowIterator)
 {
     TACLTrie trie = TACLTrie();
     std::vector<TRowAfterMap> sortedRows = GetSortedRows(rowIterator);
+    THashSet<TStringBuf> portalEntrancePaths;
+    THashSet<TStringBuf> rootstockPaths;
+    // The rows of ancestors precede the rows of their descendants.
     for (const auto& entry : sortedRows) {
+        if (entry.Kind == ENodeKind::PortalEntrance) {
+            portalEntrancePaths.insert(entry.Path);
+        } else if (entry.Kind == ENodeKind::Rootstock) {
+            rootstockPaths.insert(entry.Path);
+        }
+        if ((entry.Kind == ENodeKind::SecondaryCell && !HasAncestorIn(portalEntrancePaths, entry.Path)) ||
+            (entry.Kind == ENodeKind::Sequoia && !HasAncestorIn(rootstockPaths, entry.Path)))
+        {
+            continue;
+        }
         trie.SetAcl(entry.Path, entry.InheritAcl, LoadAclFromDict(entry.ReadAcl), LoadAclFromDict(entry.WriteAcl));
     }
     return trie;
@@ -523,12 +609,13 @@ TPipeline CreateEmptyPipeline(const TString& cluster,
 void MakeAclTreePipeline(
     const TString& input,
     const TString& output,
+    NObjectClient::TCellTag primaryCellTag,
     const TPipeline& pipeline)
 {
     pipeline | TGenericApplicator("ImportSnapshot", [&] (const TPCollection<void>& root) {
         root
         | YtRead<TInputMessage>(input)
-        | "BulkAclCheckerParDo" >> MakeParDo<TAclRowExtractor>()
+        | "BulkAclCheckerParDo" >> MakeParDo<TAclRowExtractor>(primaryCellTag)
         | ParDo([](const TRowAfterMap& row) -> TKV<TString, TRowAfterMap> {
             TKV<TString, TRowAfterMap> kv;
             kv.Key() = row.Group;
@@ -663,6 +750,8 @@ int TImportSnapshotsMain::ImportSnapshots()
 
     auto pipeline = CreateEmptyPipeline(Options_.Cluster, tmpDir, Options_.Pool, Options_.MemoryLimit);
 
+    auto primaryCellTag = NObjectClient::TCellTag(ytClient->Get("//sys/@primary_cell_tag").IntCast<ui16>());
+
     std::vector<TString> tmpSkeletonPaths;
     std::vector<TString> skeletonPaths;
     tmpSkeletonPaths.reserve(snapshots.size());
@@ -682,7 +771,7 @@ int TImportSnapshotsMain::ImportSnapshots()
 
         Cerr << NYT::Format("Attempting import of [%v]", snapshotId) << Endl;
 
-        MakeAclTreePipeline(exportPath, tmpSkeletonPath, pipeline);
+        MakeAclTreePipeline(exportPath, tmpSkeletonPath, primaryCellTag, pipeline);
 
         tmpSkeletonPaths.push_back(std::move(tmpSkeletonPath));
         skeletonPaths.push_back(std::move(skeletonPath));

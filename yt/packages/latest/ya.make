@@ -15,13 +15,13 @@ ENDIF()
 # E.g: ya make -DYT_RECIPE_BUILD_FROM_SOURCE=yes -r -tt yt/idm-integration/internal/app/gotest/
 IF (NOT YT_RECIPE_BUILD_FROM_SOURCE)
     FROM_SANDBOX(
-        FILE 13970901195
+        FILE 14533905357
         OUT ytserver-all RENAME result/ytserver-all
         EXECUTABLE
     )
 
     FROM_SANDBOX(
-        FILE 13970917910
+        FILE 14533910423
         OUT yt_local RENAME result/yt_local
         EXECUTABLE
     )

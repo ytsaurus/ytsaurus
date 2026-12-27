@@ -9,6 +9,8 @@ Each criteria can be followed by the sorting direction:
 
 Multiple sorting criteria will be applied left-to-right.
 
+`ORDER BY` treats `NaN` as greater than any other value of the sort key. `NaN` values come last in ascending order (`ASC`) and first in descending order (`DESC`).
+
 ## Example
 
 ```yql

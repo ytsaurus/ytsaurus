@@ -3,6 +3,7 @@
 #include "yql_ytflow_config_clusters.h"
 #include "yql_ytflow_logbroker_cm_clients_cache.h"
 #include "yql_ytflow_monium_clients_cache.h"
+#include "yql_ytflow_yt_clients_cache.h"
 
 #include <library/cpp/yt/memory/ref_counted.h>
 
@@ -12,6 +13,7 @@
 
 #include <yt/yql/providers/yt/lib/yt_token_resolver/yt_token_resolver.h>
 
+#include <yt/yt/core/actions/cancelable_context.h>
 #include <yt/yt/core/actions/future.h>
 #include <yt/yt/core/actions/invoker.h>
 
@@ -25,6 +27,7 @@ struct TContext
     TConfigClusters::TPtr ConfigClusters;
     IYtTokenResolver::TPtr YtTokenResolver;
     TCredentials::TPtr Credentials;
+    NYT::TCancelableContextPtr CancelationContext = {};
 };
 
 DECLARE_REFCOUNTED_CLASS(IAction);
@@ -36,11 +39,37 @@ public:
     virtual NYT::TFuture<void> Run(NYT::IInvokerPtr invoker) = 0;
 };
 
-IActionPtr CreatePipelineNodeAction();
+DECLARE_REFCOUNTED_CLASS(IResultPrepareAction);
 
-IActionPtr CreateYtConsumersAction();
-IActionPtr CreateYtProducersAction();
-IActionPtr CreateOutputTablesAction();
+class IResultPrepareAction
+    : public virtual IAction
+{
+public:
+    virtual NYT::TFuture<void> Cleanup(NYT::IInvokerPtr invoker) = 0;
+};
+
+IResultPrepareActionPtr CreateResultPrepareAction(
+    IYtClientsCachePtr ytClientsCache,
+    ILogbrokerCmClientsCachePtr cmClientsCache,
+    TString ydbToken);
+
+IActionPtr CreateYtPrepareAction(IYtClientsCachePtr clientsCache);
+IResultPrepareActionPtr CreateResultYtPrepareAction(IYtClientsCachePtr clientsCache);
+
+IActionPtr CreatePipelineNodeAction(IYtClientsCachePtr clientsCache);
+IActionPtr CreateResultPipelineNodeAction(IYtClientsCachePtr clientsCache);
+
+IActionPtr CreateYtConsumersAction(IYtClientsCachePtr clientsCache);
+IActionPtr CreateResultYtConsumersAction(IYtClientsCachePtr clientsCache);
+
+IActionPtr CreateYtProducersAction(IYtClientsCachePtr clientsCache);
+
+IActionPtr CreateOutputTablesAction(IYtClientsCachePtr clientsCache);
+IActionPtr CreateResultOutputTablesAction(IYtClientsCachePtr clientsCache);
+
+IResultPrepareActionPtr CreateResultLogbrokerPrepareAction(
+    ILogbrokerCmClientsCachePtr cmClientsCache,
+    TString ydbToken);
 
 IActionPtr CreateLogbrokerDirectories(
     ILogbrokerCmClientsCachePtr cmClientsCache,

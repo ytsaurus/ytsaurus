@@ -1,5 +1,6 @@
 #pragma once
 
+#include "broker_topic.h"
 #include "private.h"
 
 #include <yt/yt/core/ypath/public.h>
@@ -37,9 +38,13 @@ struct TMaterializedViewConfiguration
     NYPath::TYPath SourcePath;
     NYPath::TYPath TargetPath;
     NObjectClient::TObjectId SourceObjectId;
+    bool TargetDynamic = false;
     bool Populate = false;
     std::optional<TInstant> NextRefreshTime;
     std::optional<TInstant> LastCompletedTimeslot;
+
+    TBrokerTopicSnapshot BrokerSnapshot;
+    std::string BrokerSourceIdentity;
 };
 
 TMaterializedViewConfiguration BuildMaterializedViewConfiguration(

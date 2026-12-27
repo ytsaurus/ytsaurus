@@ -6,12 +6,16 @@
 #include "host.h"
 #include "query_context.h"
 
+#include <yt/yt/client/api/transaction.h>
+
 #include <yt/yt/client/table_client/row_buffer.h>
 #include <yt/yt/client/table_client/schema.h>
 #include <yt/yt/client/table_client/wire_protocol.h>
 
 #include <yt/yt/core/actions/future.h>
+#include <yt/yt/core/actions/invoker.h>
 
+#include <yt/yt/core/concurrency/delayed_executor.h>
 #include <yt/yt/core/concurrency/scheduler.h>
 
 #include <yt/yt/core/misc/finally.h>
@@ -22,6 +26,7 @@
 
 #include <Interpreters/Context.h>
 #include <Interpreters/executeQuery.h>
+#include <Interpreters/ProcessList.h>
 #include <Interpreters/Session.h>
 
 #include <Parsers/ASTSetQuery.h>
@@ -59,7 +64,7 @@ class TQueryExecution
 {
 public:
     TQueryExecution(THost* host, TQueryExecutionOptions options)
-        : Host_(host)
+        : Host_(MakeStrong(host))
         , Options_(std::move(options))
     { }
 
@@ -75,20 +80,32 @@ public:
         auto completedPromise = NewPromise<void>();
         auto completedFuture = completedPromise.ToFuture();
 
-        ThreadFromGlobalPool masterThread([this, promise = std::move(completedPromise)] () mutable {
+        ThreadFromGlobalPool masterThread([this_ = MakeStrong(this), promise = std::move(completedPromise)] () mutable {
             try {
-                Run();
+                this_->Run();
                 promise.Set();
             } catch (const std::exception& ex) {
                 promise.Set(TError(ex));
             }
         });
 
-        auto finalizer = Finally([&masterThread] () {
-            masterThread.join();
+        auto finalizer = Finally([&] {
+            if (Options_.Timeout && !completedFuture.IsSet()) {
+                // A distributed query can block while canceling its workers.
+                masterThread.detach();
+                {
+                    auto guard = std::lock_guard(QueryContextMutex_);
+                    TimedOut_ = true;
+                }
+                Host_->GetWorkerInvoker()->Invoke(BIND(&TQueryExecution::CancelTimedOutQuery, MakeWeak(this)));
+            } else {
+                masterThread.join();
+            }
         });
 
-        TError error = WaitFor(completedFuture);
+        TError error = WaitFor(Options_.Timeout
+            ? completedFuture.ToUncancelable().WithTimeout(*Options_.Timeout)
+            : completedFuture);
 
         if (!error.IsOK()) {
             return error;
@@ -106,16 +123,40 @@ public:
     }
 
 private:
-    THost* const Host_;
+    const THostPtr Host_;
     const TQueryExecutionOptions Options_;
 
     std::atomic<bool> Started_ = false;
 
     std::mutex QueryContextMutex_;
     DB::Context* QueryContext_ = nullptr;
+    TQueryId ActiveQueryId_;
+    bool TimedOut_ = false;
 
     TConversionSettingsPtr ConversionSettings_;
     std::vector<TQueryRowset> Result_;
+
+    void CancelTimedOutQuery()
+    {
+        TQueryId queryId;
+        {
+            auto guard = std::lock_guard(QueryContextMutex_);
+            queryId = ActiveQueryId_;
+        }
+        if (!queryId) {
+            return;
+        }
+
+        auto context = Host_->GetContext();
+        auto result = context->getProcessList().sendCancelToQuery(ToString(queryId), Options_.User);
+        if (result == DB::CancellationCode::NotFound) {
+            // The timeout can race with registration inside executeQuery.
+            TDelayedExecutor::Submit(
+                BIND(&TQueryExecution::CancelTimedOutQuery, MakeWeak(this)),
+                TDuration::MilliSeconds(10),
+                Host_->GetWorkerInvoker());
+        }
+    }
 
     void Run()
     {
@@ -131,7 +172,7 @@ private:
         if (queries.size() > 1) {
             // Need fake context to get additional_query_ids from queryRegistry while polling progress.
             SetupHostContext(
-                Host_,
+                Host_.Get(),
                 queryContext,
                 Options_.QueryId,
                 traceContext,
@@ -155,13 +196,24 @@ private:
         auto clearQueryContext = Finally([this] {
             auto guard = std::lock_guard(QueryContextMutex_);
             QueryContext_ = nullptr;
+            ActiveQueryId_ = {};
         });
 
         for (ssize_t i = 0; i < std::ssize(queries); ++i) {
-            SetupHostContext(Host_, queryContext, additionalQueryIds[i], traceContext);
+            SetupHostContext(Host_.Get(), queryContext, additionalQueryIds[i], traceContext);
+            if (Options_.WriteTransaction) {
+                GetQueryContext(queryContext)->SetExternalDynamicTableWriteTransaction(Options_.WriteTransaction);
+            }
             queryContext->setCurrentQueryId(ToString(additionalQueryIds[i]));
             queryContext->setInitialQueryId(ToString(Options_.QueryId));
             PrepareSettings(queryContext);
+
+            if (Options_.Timeout) {
+                auto guard = std::lock_guard(QueryContextMutex_);
+                THROW_ERROR_EXCEPTION_IF(TimedOut_, "Query execution timed out");
+                ActiveQueryId_ = additionalQueryIds[i];
+            }
+
             blockIO = DB::executeQuery(queries[i], queryContext).second;
             ProcessPipeline(&blockIO);
         }

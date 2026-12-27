@@ -497,7 +497,8 @@ class ChaosTestBase(DynamicTablesBase):
                 create(type, path, **kwargs)
                 return True
             except YtError as err:
-                if not err.contains_code(yt_error_codes.Unavailable):
+                if not (err.contains_code(yt_error_codes.Unavailable) or
+                        err.contains_code(yt_error_codes.SomeParticipantsAreDown)):
                     raise
                 print_debug("Create of {0} failed: ".format(path), err)
                 return False

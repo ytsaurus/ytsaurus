@@ -57,8 +57,6 @@ bool TSingleMessageValueFetcher::FetchValue(NKikimr::NUdf::TUnboxedValue& value)
         value = InputCodec->Convert(convertedPayload.Underlying());
     }
 
-    LastConsumedInputMessageId = MessageHolder->GetMessage().MessageId.Underlying();
-
     FetchedValue = true;
 
     return true;
@@ -66,10 +64,6 @@ bool TSingleMessageValueFetcher::FetchValue(NKikimr::NUdf::TUnboxedValue& value)
 
 bool TSingleMessageValueFetcher::HasMore() const {
     return !FetchedValue;
-}
-
-const TString& TSingleMessageValueFetcher::GetLastConsumedInputMessageId() const {
-    return LastConsumedInputMessageId;
 }
 
 TMessageSequenceValueFetcher::TMessageSequenceValueFetcher(
@@ -104,10 +98,6 @@ bool TMessageSequenceValueFetcher::FetchValue(NKikimr::NUdf::TUnboxedValue& valu
 
 bool TMessageSequenceValueFetcher::HasMore() const {
     return Current != End;
-}
-
-const TString& TMessageSequenceValueFetcher::GetLastConsumedInputMessageId() const {
-    return UnderlyingValueFetcher->GetLastConsumedInputMessageId();
 }
 
 TStreamValue::TStreamValue(

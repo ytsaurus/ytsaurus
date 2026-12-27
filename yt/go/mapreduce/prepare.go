@@ -54,32 +54,77 @@ func isRetriableUploadError(err error) bool {
 		xerrors.Is(err, io.ErrUnexpectedEOF)
 }
 
-func classifyBinaryError(err error) error {
+func classifyCacheUploadError(err error, afterCreate bool) error {
 	var permanent *backoff.PermanentError
-	if err != nil && !xerrors.As(err, &permanent) &&
-		!yterrors.ContainsErrorCode(err, yterrors.CodeConcurrentTransactionLockConflict) &&
-		!isRetriableUploadError(err) {
-		return backoff.Permanent(err)
+	if err == nil || xerrors.As(err, &permanent) {
+		return err
 	}
-	return err
+	if !yterrors.ContainsErrorCode(err, yterrors.CodeAuthorizationError) &&
+		!yterrors.ContainsErrorCode(err, yterrors.CodeNoSuchTransaction) &&
+		(isRetriableUploadError(err) || yterrors.ContainsErrorCode(err, yterrors.CodeConcurrentTransactionLockConflict) ||
+			(afterCreate && yterrors.ContainsResolveError(err))) {
+		return err
+	}
+	return backoff.Permanent(err)
 }
 
-func (p *prepare) uploadSelf(ctx context.Context) (file spec.File, err error) {
-	err = p.fileLocks.retry(ctx, p.mr.config.UploadSelfBackoff, func() error {
+func (p *prepare) uploadSelf(ctx context.Context) (spec.File, error) {
+	file := spec.File{FileName: "go-binary", Executable: true}
+	return p.uploadCachedFile(ctx, p.mr.config.UploadSelfBackoff, file, p.mr.uploadSelf)
+}
+
+func (p *prepare) uploadCachedFile(
+	ctx context.Context,
+	b backoff.BackOff,
+	file spec.File,
+	upload func(context.Context) (ypath.Path, error),
+) (spec.File, error) {
+	var lockedFile spec.File
+	err := p.fileLocks.retry(ctx, b, func() error {
 		if err := p.fileLocks.begin(ctx); err != nil {
 			return err
 		}
 		uploadCtx, cancel := p.fileLocks.contextUntilFinished(ctx)
 		defer cancel()
 
-		path, err := p.mr.uploadSelf(uploadCtx)
-		if err != nil {
-			return classifyBinaryError(err)
+		var err error
+		if file.CypressPath == "" {
+			file.CypressPath, err = upload(uploadCtx)
+			if err != nil {
+				return err
+			}
 		}
-		file, err = p.fileLocks.lock(uploadCtx, spec.File{FileName: "go-binary", CypressPath: path, Executable: true})
+		lockedFile, err = p.fileLocks.lock(uploadCtx, file)
+		if yterrors.ContainsResolveError(err) {
+			// A missing file needs a fresh lookup. Other retries can reuse the upload.
+			file.CypressPath = ""
+		}
 		return err
 	})
-	return
+	return lockedFile, err
+}
+
+func (p *prepare) uploadJobBinary(userScript *spec.UserScript) prepareAction {
+	return func(ctx context.Context, p *prepare) error {
+		binary := userScript.JobBinary
+		var file spec.File
+		switch {
+		case binary.LocalPath != "" && binary.CypressPath == "" && binary.TransactionID == nil:
+			var err error
+			file, err = p.uploadLocalFile(ctx, binary.LocalPath, LocalFileOptions{MD5CheckSum: binary.MD5CheckSum})
+			if err != nil {
+				return xerrors.Errorf("mr: upload job binary %q: %w", binary.LocalPath, err)
+			}
+		case binary.CypressPath != "" && binary.LocalPath == "" && binary.MD5CheckSum == "":
+			file = spec.File{CypressPath: binary.CypressPath, TransactionID: binary.TransactionID}
+		default:
+			return xerrors.New("mr: job binary must be a local path with an optional MD5 or a Cypress path with an optional transaction")
+		}
+		file.FileName = "go-binary"
+		file.Executable = true
+		userScript.FilePaths = append(userScript.FilePaths, file)
+		return nil
+	}
 }
 
 func (p *prepare) uploadJobState(userScript *spec.UserScript, state *jobState) prepareAction {
@@ -325,6 +370,23 @@ func createSkiffFormat(schemas []skiff.Schema) skiff.Format {
 	}
 }
 
+func isClusterQualifiedPath(path ypath.YPath) bool {
+	switch path := path.(type) {
+	case ypath.Rich:
+		return path.Cluster != ""
+	case *ypath.Rich:
+		return path.Cluster != ""
+	case ypath.Path:
+		rich, err := ypath.Parse(path.String())
+		return err == nil && rich.Cluster != ""
+	case *ypath.Path:
+		rich, err := ypath.Parse(path.String())
+		return err == nil && rich.Cluster != ""
+	default:
+		return false
+	}
+}
+
 func (p *prepare) getInputTableSchemas() ([]*schema.Schema, error) {
 	var yc yt.CypressClient = p.mr.yc
 	if p.mr.tx != nil {
@@ -333,6 +395,10 @@ func (p *prepare) getInputTableSchemas() ([]*schema.Schema, error) {
 
 	schemas := make([]*schema.Schema, len(p.spec.InputTablePaths))
 	for i, inputTablePath := range p.spec.InputTablePaths {
+		if isClusterQualifiedPath(inputTablePath) {
+			continue
+		}
+
 		var attrs struct {
 			Schema     schema.Schema `yson:"schema"`
 			SchemaMode string        `yson:"schema_mode"`
@@ -396,18 +462,26 @@ func (p *prepare) prepare(opts []OperationOption) error {
 		}
 	}
 
-	if !skipSelfUpload {
+	var selfUploadScripts []*spec.UserScript
+	p.spec.VisitUserScripts(func(us *spec.UserScript) {
+		if us.JobBinary != nil {
+			p.actions = append(p.actions, p.uploadJobBinary(us))
+		} else if !skipSelfUpload {
+			selfUploadScripts = append(selfUploadScripts, us)
+		}
+	})
+	if len(selfUploadScripts) > 0 {
 		file, err := p.uploadSelf(p.ctx)
 		if err != nil {
 			return err
 		}
-		p.spec.VisitUserScripts(func(us *spec.UserScript) {
+		for _, us := range selfUploadScripts {
 			us.FilePaths = append(us.FilePaths, file)
-		})
+		}
 	}
 
 	if p.spec.SecureVault == nil {
-		p.spec.SecureVault = map[string]string{}
+		p.spec.SecureVault = map[string]any{}
 	}
 
 	var jobStateKey bytes.Buffer
@@ -431,6 +505,10 @@ func (p *prepare) prepare(opts []OperationOption) error {
 
 	if p.spec.Type != yt.OperationRemoteCopy {
 		for _, inputTablePath := range p.spec.InputTablePaths {
+			if isClusterQualifiedPath(inputTablePath) {
+				continue
+			}
+
 			var tableAttrs struct {
 				Typ    yt.NodeType   `yson:"type"`
 				Schema schema.Schema `yson:"schema"`

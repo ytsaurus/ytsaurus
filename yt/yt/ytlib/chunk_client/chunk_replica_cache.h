@@ -21,6 +21,8 @@ struct IChunkReplicaCache
     virtual std::vector<TErrorOr<TAllyReplicasInfo>> FindReplicas(
         const std::vector<TChunkId>& chunkIds) = 0;
 
+    virtual std::optional<NHydra::TRevision> FindReplicasRevision(TChunkId chunkId) = 0;
+
     virtual std::vector<TFuture<TAllyReplicasInfo>> GetReplicas(
         const std::vector<TChunkId>& chunkIds) = 0;
 

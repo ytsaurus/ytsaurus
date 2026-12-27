@@ -1,4 +1,5 @@
 from datetime import datetime, timezone
+import glob
 import os
 import shlex
 import subprocess
@@ -193,17 +194,19 @@ class NativeSnapshotRunner(SnapshotBuilderBase):
 
         return int(snapshot_time.timestamp())
 
-    def _run_export(
-            self,
-            yt_client: YtClient,
-            binary,
-            snapshot_path,
-            config_path,
-            export_config,
-            snapshot_exports_destination,
-            user_exports_destination,
-            append_to_snapshot,
-            snapshot_time):
+    def _get_secondary_cell_snapshots(self) -> list[tuple[str, str]]:
+        """Return the paths of the latest snapshot and of the config of each secondary cell."""
+        snapshots = []
+        for cell_dir in sorted(glob.glob(os.path.join(self.path_to_run, "runtime_data", "master_secondary_*"))):
+            snapshot_path = max(glob.glob(os.path.join(cell_dir, "0", "snapshots", "*.snapshot")))
+            # The config of master_secondary_0 is master-1-0.yson.
+            cell_index = int(cell_dir.rsplit("_", 1)[1]) + 1
+            config_path = os.path.join(self.path_to_run, "configs", f"master-{cell_index}-0.yson")
+            snapshots.append((snapshot_path, config_path))
+        return snapshots
+
+    def _export_cell_snapshot(self, binary, snapshot_path, config_path, export_config) -> tuple[bytes, bytes]:
+        """Return the exported nodes and users of one master cell."""
         command = [
             binary,
             "--export-snapshot", snapshot_path,
@@ -226,6 +229,21 @@ class NativeSnapshotRunner(SnapshotBuilderBase):
 
                 tmp_file4.seek(0)
                 fd4_output = tmp_file4.read()
+
+        return fd1_output, fd4_output
+
+    def _run_export(
+            self,
+            yt_client: YtClient,
+            binary,
+            snapshot_path,
+            config_path,
+            export_config,
+            snapshot_exports_destination,
+            user_exports_destination,
+            append_to_snapshot,
+            snapshot_time):
+        fd1_output, fd4_output = self._export_cell_snapshot(binary, snapshot_path, config_path, export_config)
 
         export_table_schema = create_schema()
 
@@ -266,6 +284,14 @@ class NativeSnapshotRunner(SnapshotBuilderBase):
             snapshot_exports_destination,
             yson.loads(fd1_output, yson_type="list_fragment"),
         )
+        for secondary_snapshot_path, secondary_config_path in self._get_secondary_cell_snapshots():
+            # Like export_snapshot.py, take users from the primary cell only.
+            secondary_cell_nodes, _ = self._export_cell_snapshot(
+                binary, secondary_snapshot_path, secondary_config_path, export_config)
+            yt_client.write_table(
+                f"<append=%true;>{snapshot_exports_destination}",
+                yson.loads(secondary_cell_nodes, yson_type="list_fragment"),
+            )
         if not isinstance(append_to_snapshot, NoneType):
             yt_client.write_table(f"<append=%true;>{snapshot_exports_destination}", append_to_snapshot)
 

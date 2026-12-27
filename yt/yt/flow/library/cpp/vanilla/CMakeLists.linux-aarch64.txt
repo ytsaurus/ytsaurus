@@ -33,6 +33,7 @@ target_link_libraries(library-cpp-vanilla PUBLIC
   linux-headers-generic::linux-headers-generic
   contrib-libs-cxxsupp
   yutil
+  library-cpp-common
   library-cpp-native_client
   yt-yt-client
   yt-client-cache

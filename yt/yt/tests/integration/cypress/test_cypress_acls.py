@@ -6,8 +6,10 @@ from yt_commands import (
     remove_group, remove_user, start_transaction, lock, read_table, write_table, alter_table, map,
     set_account_disk_space_limit, raises_yt_error, gc_collect, build_snapshot, create_access_control_object_namespace,
     create_access_control_object, get_active_primary_master_leader_address, concatenate, get_driver,
-    abort_transaction, unlock, make_rl_ace,
+    abort_transaction, unlock, make_rl_ace, link,
 )
+
+from yt_error_codes import AuthorizationErrorCode
 
 from yt_type_helpers import make_schema
 
@@ -2245,6 +2247,28 @@ class TestCypressAcls(CheckPermissionBase):
 
         # Explicit full_read.
         alter_table("//tmp/t", schema=new_schema_2, authenticated_user="u_with_explicit_full_read")
+
+    @authors("kvk1920")
+    def test_object_type(self):
+        set("//sys/@config/security_manager/fix_object_type_in_authorization_error", True)
+
+        create_user("u")
+
+        create("map_node", "//tmp/m1/m2", recursive=True, attributes={
+            "acl": [{"action": "deny", "subjects": ["u"], "permissions": ["read"]}]
+        })
+        with raises_yt_error(code=AuthorizationErrorCode) as errors:
+            get("//tmp/m1/m2", authenticated_user="u")
+        error = errors[0].find_matching_error(code=AuthorizationErrorCode)
+        assert error.attributes["object_type"] == "map_node"
+
+        link("//tmp/m1/m2", "//tmp/link", attributes={
+            "acl": [{"action": "deny", "subjects": ["u"], "permissions": ["read"]}]
+        })
+        with raises_yt_error(code=AuthorizationErrorCode) as errors:
+            get("//tmp/link&/@target_path", authenticated_user="u")
+        error = errors[0].find_matching_error(code=AuthorizationErrorCode)
+        assert error.attributes["object_type"] == "link"
 
 
 class TestRowAcls(YTEnvSetup):

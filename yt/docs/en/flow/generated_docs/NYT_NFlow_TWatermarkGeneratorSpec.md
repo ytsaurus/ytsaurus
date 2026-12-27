@@ -7,7 +7,7 @@ Source: [yt/yt/flow/library/cpp/common/spec.h]({{source-root}}/yt/yt/flow/librar
 || **Parameter** | **Description** ||
 || `use_source_watermark` | **Type**: `bool`
 **Default value**: `false`
-Use `SourceWatermark` for `EventWatermark` generation. This option completely disables all heuristics for determining `EventWatermark`. Use it strictly when the input stream contains special markers with `EventWatermark`. ||
+Use `SourceWatermark` as the partition's `EventWatermark`. Enable this option only if the input stream contains `EventWatermark` markers. The controller still applies the configured heuristics when calculating the overall `EventWatermark`. ||
 || `out_of_orderness_bound` | **Type**: [TDuration](./all_yson_structs#TDuration)
 **Default value**: `0`
 The upper bound on possible event reordering, used for estimating `EventWatermark`. Event reordering is not accounted for by default. ||

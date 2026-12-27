@@ -6,14 +6,28 @@
 
 #include <yt/yt/flow/library/cpp/process_function/host/computation_runtime_context.h>
 
+#include <library/cpp/yt/system/atomic_object.h>
+
+#include <memory>
+
 namespace NYT::NFlow::NCompanionServer {
+
+////////////////////////////////////////////////////////////////////////////////
+
+struct TThrottlerAttempt
+{
+    TBatchCallbacksPtr Callbacks;
+    bool NoThrottlers = false;
+};
+
+//! Shared by both runtime contexts and all handles of a single job.
+using TThrottlerBindingPtr = std::shared_ptr<TAtomicObject<TThrottlerAttempt>>;
 
 ////////////////////////////////////////////////////////////////////////////////
 
 DECLARE_REFCOUNTED_CLASS(TCompanionRuntimeContext);
 
-//! Companion-side IRuntimeContext: the production context minus worker-only
-//! facilities (distributed throttlers) and minus
+//! Companion-side IRuntimeContext without
 //! #TComputationStreamSpecStorage::ComputeKey() for a computed group-by schema:
 //! process functions take the key from the input, which arrives with it.
 class TCompanionRuntimeContext
@@ -26,6 +40,8 @@ public:
     //! `function_parameters` node.
     void RefreshBatchState(const TBatchInput& input, NYTree::IMapNodePtr dynamicParametersNode);
 
+    void SetThrottlerBinding(TThrottlerBindingPtr binding);
+
     NConcurrency::IThroughputThrottlerPtr GetThrottlerOrThrow(const TThrottlerId& throttlerId) override;
     NConcurrency::IThroughputThrottlerPtr TryGetThrottler(const TThrottlerId& throttlerId) override;
 
@@ -35,6 +51,7 @@ public:
 
 private:
     bool HasCurrentTimestamp_ = false;
+    TThrottlerBindingPtr ThrottlerBinding_;
 };
 
 DEFINE_REFCOUNTED_TYPE(TCompanionRuntimeContext);

@@ -21,6 +21,8 @@
 #include <yt/yt/client/cache/cache.h>
 #include <yt/yt/client/ypath/rich.h>
 
+#include <yt/yt/core/actions/public.h>
+
 #include <yt/yt/core/ytree/yson_struct.h>
 
 #include <yt/yt/core/logging/log.h>
@@ -50,6 +52,8 @@ DEFINE_REFCOUNTED_TYPE(ITimerPageCatalogue);
 struct TComputationContextBase
 {
     TComputationSpecPtr ComputationSpec;
+    //! Input streams deduplicated by frontiers, see #TExtendedComputationSpec.
+    THashSet<TStreamId> FrontierDeduplicationInputStreamIds;
     bool FailureHandlerEnabled = false;
     EProgressMode ProgressMode = EProgressMode::Traverse;
     TFlowCoreTarget FlowCoreTarget;
@@ -95,6 +99,8 @@ struct TComputationContext
     : public TRefCounted
     , public TComputationContextBase
 {
+    //! Cancels background work when the worker job stops. Null outside a worker job.
+    TCancelableContextPtr JobCancelableContext;
 };
 
 DEFINE_REFCOUNTED_TYPE(TComputationContext);

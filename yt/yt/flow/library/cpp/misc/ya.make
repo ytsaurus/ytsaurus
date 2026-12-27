@@ -24,6 +24,7 @@ SRCS(
     node_address_provider.cpp
     node_info.cpp
     ordered_memory.cpp
+    read_plan.cpp
     reconfigurable.cpp
     retryable_client_spec.cpp
     retryable_client.cpp
@@ -37,6 +38,7 @@ PEERDIR(
     contrib/libs/openssl
     contrib/libs/pdqsort
     library/cpp/build_info
+    library/cpp/int128
     library/cpp/yt/error
     library/cpp/yt/memory
     library/cpp/yt/misc

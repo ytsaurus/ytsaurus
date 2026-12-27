@@ -123,16 +123,10 @@ protected:
     //! Puts job info to the companion and re-sends it whenever the dynamic spec is reconfigured.
     void PutJobInfoToCompanionWithReconfigure();
 
-    //! Sends the idempotent init command for every required companion resource
-    //! on this computation's own channel.
+    //! Initializes required resources once without changing subscriptions.
     void PutRequiredCompanionResourcesToCompanion();
 
-    //! Puts required companion resources to the companion and re-sends init
-    //! whenever a resource publishes a prepared generation.
-    /*!
-     *  This method should be called from DoInit() of the derived class, after
-     *  FetchAndValidateCompanionInfo() and before PutJobInfoToCompanion().
-     */
+    //! Initializes required resources and subscribes to their updates.
     void PutRequiredCompanionResourcesToCompanionWithReconfigure();
 
     //! Runs the init sequence shared by every companion computation: validates
@@ -192,22 +186,16 @@ private:
     //! Resolves direct companion resources required by this computation.
     std::vector<TRequiredCompanionResource> GetRequiredCompanionResources();
 
-    //! Merges the transitive graphs of |requiredResources|, deduplicated by
-    //! resource instance id.
-    static std::vector<TCompanionResourcePtr> CollectCompanionResourceGraph(
+    //! Initializes changed resources and returns the exact references for job info.
+    std::vector<TCompanionResourceInstanceReference> EnsureRequiredCompanionResources(
+        bool forceInit,
+        bool refreshSubscriptions = true);
+
+    //! Updates subscriptions to match |requiredResources|.
+    void RefreshRequiredCompanionResourceSubscriptions(
         const std::vector<TRequiredCompanionResource>& requiredResources);
 
-    //! Exact direct and transitive references serialized into job info.
-    std::vector<TCompanionResourceInstanceReference> GetRequiredCompanionResourceReferences();
-
-    //! Full companion-resource graph required by this computation.
-    std::vector<TCompanionResourcePtr> GetRequiredCompanionResourceGraph();
-
-    //! Replaces subscriptions when resource-manager recreation changes any
-    //! object in the required transitive graph.
-    void RefreshRequiredCompanionResourceSubscriptions();
-
-    void OnRequiredCompanionResourceStateChanged(const TCompanionResourcePtr& resource);
+    void OnRequiredCompanionResourceStateChanged();
 
     //! Required companion resources outlive this adapter (they are shared across
     //! jobs), so their applied-state subscriptions must be removed explicitly

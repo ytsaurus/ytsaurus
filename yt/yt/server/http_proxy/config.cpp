@@ -380,6 +380,14 @@ void TProxyBootstrapConfig::Register(TRegistrar registrar)
     registrar.Parameter("dynamic_config_manager", &TThis::DynamicConfigManager)
         .DefaultNew();
 
+    registrar.Parameter("persistent_state_path", &TThis::PersistentStatePath)
+        .Optional();
+    registrar.Parameter("persistent_state_master_check_timeout", &TThis::PersistentStateMasterCheckTimeout)
+        .Default(TDuration::Seconds(5))
+        .GreaterThan(TDuration::Zero());
+    registrar.Parameter("versioned_blob_storage", &TThis::VersionedBlobStorage)
+        .DefaultNew();
+
     registrar.Parameter("dynamic_config_path", &TThis::DynamicConfigPath)
         .Default("//sys/http_proxies/@config");
     registrar.Parameter("use_tagged_dynamic_config", &TThis::UseTaggedDynamicConfig)

@@ -29,6 +29,8 @@ struct TJobManagerContext
     ITimeProviderPtr TimeProvider;
     IVersionProviderPtr VersionProvider;
     IStatusProfilerPtr StatusProfiler;
+    //! Absent for the empty job manager used during fast stop.
+    std::optional<TVersion> SpecVersion;
 };
 
 DEFINE_REFCOUNTED_TYPE(TJobManagerContext);
@@ -83,6 +85,10 @@ struct IJobManager
     virtual const THashMap<TComputationId, IComputationControllerPtr>& GetComputationControllers() const = 0;
 
     virtual void Reconfigure(TDynamicPipelineSpecPtr dynamicSpec) = 0;
+
+    //! Returns the loaded resources only for the static spec this manager was created with.
+    //! The default returns null. Job managers providing resources must override this method.
+    virtual IResourceManagerPtr FindResourceManager(TVersion specVersion) const;
 };
 
 DEFINE_REFCOUNTED_TYPE(IJobManager);

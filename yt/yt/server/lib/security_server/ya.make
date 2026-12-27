@@ -19,6 +19,7 @@ SRCS(
 PEERDIR(
     yt/yt/client
     yt/yt/server/lib/misc
+    yt/yt/server/lib/sequoia
 )
 
 END()

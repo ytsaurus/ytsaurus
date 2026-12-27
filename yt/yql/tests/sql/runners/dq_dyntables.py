@@ -26,14 +26,40 @@ def _create_tables(yql_api, yt_client, tables):
     yql_api.write_tables(tables)
 
 
+def _alter_tables_into_dynamic(yt_client, in_tables):
+    result_count = 0
+    for in_table in in_tables:
+        input_table = '//' + in_table.name
+        try:
+            if yt_client.get(input_table + '/@dynamic'):
+                continue
+            if not yt_client.get(input_table + '/@schema/@strict'):
+                log('"strict" cannot be "false" for a dynamic table')
+                continue
+            schema = yt_client.get(input_table + '/@schema')
+            schema.attributes['unique_keys'] = True
+            attributes = {'schema': schema}
+            if yt_client.exists(input_table + '/@user_attributes'):
+                ua = yt_client.get(input_table + '/@user_attributes')
+                attributes.update(ua)
+            dst = yt_client.TablePath(input_table, attributes=attributes)
+            yt_client.run_merge(input_table, dst, sync=True)
+            yt_client.alter_table(input_table, dynamic=True)
+            result_count += 1
+        except Exception as ex:
+            log(ex)
+            continue
+    return result_count
+
+
 def run_test(provider, prepare, suite, case, cfg, tmpdir, tmpdir_module, mongo, yt, yql_api):
     exclude_suites = [
         'action',
         'binding',
-        'insert',
         'select_yql',
         'stream_lookup_join',
         'table_range',
+        'ypath',  # YT-30925
     ]
     if suite in exclude_suites:
         pytest.skip('TODO: some suites are not supported yet')
@@ -48,7 +74,6 @@ def run_test(provider, prepare, suite, case, cfg, tmpdir, tmpdir_module, mongo, 
         'optimizers-yql-20556',  # Invalid type: expected "int64", actual "string"
         'schema-limit_directread',  # Fatal: An abnormal situation found
         'schema-user_schema_directread',  # Fatal: An abnormal situation found
-        'ypath-direct_read_from_dynamic',  # Fatal: An abnormal situation found
     ]
     testname = suite + '-' + case
     if testname in exclude_tests:
@@ -127,20 +152,8 @@ def run_test(provider, prepare, suite, case, cfg, tmpdir, tmpdir_module, mongo, 
 
     _create_tables(yql_api, yt.yt_client, in_tables + out_tables)
 
-    for in_table in in_tables:
-        input_table = '//' + in_table.name
-        if not yt.yt_client.exists(input_table):
-            continue
-        if not yt.yt_client.exists(input_table + "/@schema"):
-            continue
-        if not yt.yt_client.get(input_table + "/@schema/@strict"):
-            log('"strict" cannot be "false" for a dynamic table')
-            continue
-        if not yt.yt_client.get(input_table + "/@schema/@unique_keys"):
-            log('"unique_keys" cannot be "false" for a sorted dynamic table')
-            continue
-        yt.yt_client.alter_table(input_table, dynamic=True)
-        yt.yt_client.mount_table(input_table, sync=True)
+    if _alter_tables_into_dynamic(yt.yt_client, in_tables) == 0:
+        pytest.skip('No input tables altered to dynamic')
 
     dqd_res, dqd_tables_res = execute_sql(
         yqlrun,
@@ -154,7 +167,10 @@ def run_test(provider, prepare, suite, case, cfg, tmpdir, tmpdir_module, mongo, 
 
     dqs_norm = normalize_result(dqs_res.results, is_unordered_result_bytes(dqs_res.results))
     dqd_norm = normalize_result(dqd_res.results, is_unordered_result_bytes(dqd_res.results))
-    assert dqs_norm == dqd_norm, 'DQ over static != DQ over dynamic'
+    assert dqs_norm == dqd_norm, \
+        'RESULTS_DIFFER:\n' \
+        'DQ over static :\n%(dqs_norm)s\n' \
+        'DQ over dynamic:\n%(dqd_norm)s\n' % locals()
 
     assert len(dqs_tables_res) == len(dqd_tables_res)
     for table in dqs_tables_res:
@@ -163,5 +179,5 @@ def run_test(provider, prepare, suite, case, cfg, tmpdir, tmpdir_module, mongo, 
         dqd_table_yson = dump_table_yson(dqd_tables_res[table].content)
         assert dqs_table_yson == dqd_table_yson, \
             'OUT_TABLE_DIFFER: %(table)s\n' \
-            'DQ over static :\n %(dqs_table_yson)s\n\n' \
-            'DQ over dynamic:\n %(dqd_table_yson)s\n' % locals()
+            'DQ over static :\n%(dqs_table_yson)s\n' \
+            'DQ over dynamic:\n%(dqd_table_yson)s\n' % locals()

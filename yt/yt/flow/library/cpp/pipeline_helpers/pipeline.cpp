@@ -381,7 +381,7 @@ void RunPipeline(
     if (!graceful) {
         graceful = IsGracefulUpdateFromEnv();
     }
-    ValidatePipelineSpec(spec, client->GetConnection()->GetClusterName());
+    ValidatePipelineSpec(spec, TSpecValidationContext(client->GetConnection()->GetClusterName()));
     ValidateDynamicPipelineSpec(dynamicSpec);
 
     TLogReader controllerLogReader(client, NYPath::YPathJoin(root, ControllerLogsTableName));

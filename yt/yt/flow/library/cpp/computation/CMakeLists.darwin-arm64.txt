@@ -12,6 +12,7 @@
 # Please refer to the build instructions in the repository for more information about manual
 # changes in this file.
 
+add_subdirectory(stores)
 add_subdirectory(unittests)
 
 add_library(library-cpp-computation)
@@ -45,6 +46,7 @@ target_link_libraries(library-cpp-computation PUBLIC
   library-cpp-resources
   library-cpp-status_profiler
   library-cpp-tables
+  computation-stores-proto
   cpp-connectors-common
   library-cpp-misc
   library-profiling-sensors_owner
@@ -74,6 +76,7 @@ target_sources(library-cpp-computation PRIVATE
   ${PROJECT_SOURCE_DIR}/yt/yt/flow/library/cpp/computation/job_state/state_providers.cpp
   ${PROJECT_SOURCE_DIR}/yt/yt/flow/library/cpp/computation/job_state/state_manager.cpp
   ${PROJECT_SOURCE_DIR}/yt/yt/flow/library/cpp/computation/stores/compact_output_store.cpp
+  ${PROJECT_SOURCE_DIR}/yt/yt/flow/library/cpp/computation/stores/frontier_deduplication_store.cpp
   ${PROJECT_SOURCE_DIR}/yt/yt/flow/library/cpp/computation/stores/input_store.cpp
   ${PROJECT_SOURCE_DIR}/yt/yt/flow/library/cpp/computation/stores/paged_timer_store.cpp
   ${PROJECT_SOURCE_DIR}/yt/yt/flow/library/cpp/computation/stores/repair_reader.cpp
@@ -123,6 +126,7 @@ target_link_libraries(library-cpp-computation.global PUBLIC
   library-cpp-resources
   library-cpp-status_profiler
   library-cpp-tables
+  computation-stores-proto
   cpp-connectors-common
   library-cpp-misc
   library-profiling-sensors_owner

@@ -280,7 +280,7 @@ bool TMultiReaderManagerBase::OnEmptyRead(bool readerFinished)
 {
     if (readerFinished) {
         OnReaderFinished();
-        return !CompletionError_.IsSet() || !CompletionError_.GetOrCrash().IsOK();
+        return !CompletionError_.IsSetOK();
     } else {
         OnReaderBlocked();
         return true;

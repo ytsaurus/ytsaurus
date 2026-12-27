@@ -3,6 +3,7 @@
 import pytest
 
 from yt.yt.flow.library.python.companion.computation import (
+    BatchFunction,
     RowFunction,
 )
 from yt.yt.flow.library.python.companion.http_client import HttpClient
@@ -474,3 +475,103 @@ def test_coerce_internal_state_protobuf_like():
     assert isinstance(state, State)
     assert state.state == b"proto-bytes"
     assert state.reset is False
+
+
+# -- Swift-map hosting tests --
+
+
+class MergingBatchFunction(BatchFunction):
+    """Emits one message attributed to the whole batch."""
+
+    def on_messages(self, messages, output, ctx):
+        output.add_message(
+            Message(
+                message_id="merged",
+                stream_id=messages[0].stream_id,
+                payload=messages[0].payload,
+            )
+        )
+
+
+class ParentlessFunction(RowFunction):
+    """Emits a message into a group with no parents."""
+
+    def on_message(self, message, output, ctx):
+        output.set_parent_ids([]).add_message(Message(message_id="orphan", stream_id=message.stream_id))
+
+
+def _swift_map_harness(parameters=None):
+    return ComputationHarness(
+        MergingBatchFunction(),
+        streams={"input": schema(x="string")},
+        parameters=parameters,
+        swift_map=True,
+    )
+
+
+def test_swift_map_rejects_merged_group_without_the_flag():
+    h = _swift_map_harness()
+    msgs = [h.build_message("input", x="a"), h.build_message("input", x="b")]
+
+    with pytest.raises(ValueError, match="allow_batching_with_relaxed_guarantees"):
+        with h.processing(msgs):
+            pass
+
+
+def test_swift_map_allows_merged_group_when_batching_is_allowed():
+    h = _swift_map_harness({"allow_batching_with_relaxed_guarantees": True})
+    msgs = [h.build_message("input", x="a"), h.build_message("input", x="b")]
+
+    with h.processing(msgs) as r:
+        assert len(r.messages) == 1
+
+
+def test_swift_map_allows_single_parent_group():
+    h = _swift_map_harness()
+
+    with h.processing([h.build_message("input", x="a")]) as r:
+        assert len(r.messages) == 1
+
+
+def test_swift_map_rejects_input_timers():
+    h = _swift_map_harness()
+    timer = h.build_timer(key=h.build_key(), trigger_timestamp=1)
+
+    with pytest.raises(ValueError, match="only messages"):
+        with h.processing(timers=[timer]):
+            pass
+
+
+def test_swift_map_rejects_set_timers():
+    h = ComputationHarness(
+        TimerFunction(),
+        streams={"input": schema(x="string"), "out": schema(x="string")},
+        swift_map=True,
+    )
+
+    with pytest.raises(ValueError, match="timers are not supported"):
+        with h.processing([h.build_message("input", x="a")]):
+            pass
+
+
+def test_swift_map_rejects_parentless_group():
+    h = ComputationHarness(
+        ParentlessFunction(),
+        streams={"input": schema(x="string")},
+        swift_map=True,
+    )
+
+    with pytest.raises(ValueError, match="at least one parent"):
+        with h.processing([h.build_message("input", x="a")]):
+            pass
+
+
+def test_default_mode_exempts_merged_groups():
+    h = ComputationHarness(
+        MergingBatchFunction(),
+        streams={"input": schema(x="string")},
+    )
+    msgs = [h.build_message("input", x="a"), h.build_message("input", x="b")]
+
+    with h.processing(msgs) as r:
+        assert len(r.messages) == 1

@@ -1958,6 +1958,35 @@ class TestAstReturns(TestQueriesYqlSimpleBase):
             assert (re.fullmatch(r"([()]*)|(^\(.*\)$)|(^\(.*\(block '\($)", line.strip()))
 
 
+class TestIssues(TestQueriesYqlSimpleBase):
+    @authors("mpereskokova")
+    def test_warnings_are_reported_in_issues(self, query_tracker, yql_agent):
+        query = self.start_query("yql", "$unused = 1; select 2 as a;")
+        query.track()
+
+        query_info = query.get()
+        assert query_info["state"] == "completed"
+        assert query.read_result(0) == [{"a": 2}]
+
+        issues = YtError.from_dict(query_info["issues"])
+        warning = issues.find_matching_error(code=34527)
+        assert warning is not None
+        assert "Symbol $unused is not used" in warning.message
+        assert warning.attributes["severity"] == "Warning"
+
+    @authors("mpereskokova")
+    def test_no_issues_without_warnings(self, query_tracker, yql_agent):
+        query = self.start_query("yql", "pragma warning('disable', '4527'); $unused = 1; select 2 as a;")
+        query.track()
+
+        query_info = query.get()
+        assert query_info["state"] == "completed"
+        assert query.read_result(0) == [{"a": 2}]
+
+        issues = YtError.from_dict(query_info["issues"])
+        assert issues.code == 0
+
+
 class TestYqlVersionChanges(TestQueriesYqlSimpleBase):
     NUM_YQL_AGENTS = 2
 
@@ -2111,6 +2140,7 @@ class TestGetQueryTrackerInfoWithMaxYqlVersion(TestGetQueryTrackerInfoBase):
                 "supported_features": {
                     "declare_params": True,
                     "yql_runner": True,
+                    "issues": True,
                     "progress_v2": getattr(self, "YQL_QTWORKER", False),
                 },
             }
@@ -2172,6 +2202,7 @@ class TestGetQueryTrackerInfoWithVisibleYqlVersionBase(TestGetQueryTrackerInfoBa
                 "supported_features": {
                     "declare_params": True,
                     "yql_runner": True,
+                    "issues": True,
                     "progress_v2": getattr(self, "YQL_QTWORKER", False),
                 },
             }
@@ -2313,6 +2344,17 @@ class TestGetQueryTrackerInfoWithVisibleYqlVersionBothRpcProxy(TestGetQueryTrack
 class TestDeclareRpcProxy(TestDeclare):
     DRIVER_BACKEND = "rpc"
     ENABLE_MULTIDAEMON = True
+
+
+@authors("mpereskokova")
+class TestIssuesRpcProxy(TestIssues):
+    DRIVER_BACKEND = "rpc"
+    ENABLE_MULTIDAEMON = True
+
+
+@authors("mpereskokova")
+class TestIssuesWithProcesses(TestIssues):
+    YQL_SUBPROCESS_COUNT = 8
 
 
 class ProcessFileStorageTestMixin:

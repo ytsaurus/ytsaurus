@@ -5,6 +5,7 @@ process function through ``ctx.get_resource``; the scenario itself lives in
 ``CompanionResourceTestBase``.
 """
 
+import pytest
 import yatest.common
 
 from yt.yt.flow.library.python.integration_test_base.yt_flow_python_base import (
@@ -23,3 +24,16 @@ class TestCompanionResource(CompanionResourceTestBase, FlowTestPythonBase):
     COMPANION_CMDLINE_MARKER = COMPANION_BINARY
     # The Python companion pre-forks its serving processes behind one port.
     EXPECTED_COMPANION_PROCESSES = None
+
+    @pytest.mark.authors(["sergeypozdeev"])
+    def test_vanilla_controller_companion(self):
+        self.prepare_queues()
+        config = self.prepare_pipeline_config(load_greeting_on_controller=True)
+        with self.start_flow_process_federation(
+            pipeline_binary_args={"--config": config},
+            use_vanilla_jobs=True,
+        ):
+            # The controller must finish loading the greeting before it can schedule the mapper.
+            row = self.insert_until_output("vanilla-controller", lambda _: True, timeout=240)
+            assert row["greeting"] == "hello"
+            assert row["dependency_value"] == "dependency-v1"

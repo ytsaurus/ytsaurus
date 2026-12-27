@@ -1142,7 +1142,7 @@ TChunkLocation::TWriteThrottlingResult TChunkLocation::CheckWriteThrottling(
     } else if (i64 usedMemory = GetUsedMemory(EIODirection::Read) +
             GetUsedMemory(EIODirection::Write),
         memoryLimit = GetTotalMemoryLimit();
-        !withProbing && usedMemory > memoryLimit)
+        !withProbing && usedMemory > memoryLimit && blocksWindowShifted)
     {
         reason = ELocationWriteThrottlingReason::TotalMemoryLimitExceeded;
         error = TError(

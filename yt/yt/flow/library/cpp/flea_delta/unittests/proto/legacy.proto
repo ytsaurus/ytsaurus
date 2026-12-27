@@ -1,0 +1,33 @@
+syntax = "proto2";
+
+package NYT.NFleaDelta.NTest;
+
+enum ELegacyState {
+    LEGACY_UNKNOWN = 0;
+    LEGACY_READY = 1;
+}
+
+message TLegacyRow {
+    optional uint32 key = 1;
+    optional fixed32 stamp = 2 [default = 42];
+    repeated fixed32 values = 3 [packed = false];
+    optional bytes payload = 4;
+}
+
+message TLegacy {
+    optional int32 id = 1 [default = -1];
+    repeated TLegacyRow rows = 2;
+    optional ELegacyState state = 3;
+    repeated int32 samples = 4 [packed = false];
+    optional bytes name = 5;
+    optional group History = 6 {
+        optional fixed64 token = 1;
+        repeated TLegacyRow rows = 2;
+    }
+    extensions 100 to 199;
+}
+
+extend TLegacy {
+    optional sint32 extra = 100;
+    repeated TLegacyRow more = 101;
+}

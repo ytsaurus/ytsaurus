@@ -103,6 +103,18 @@ TEST(TJobThreadPoolSizeTest, FallsBackToDefaultWithoutVcpuInfo)
     EXPECT_EQ(GetJobThreadPoolSize(dynamicSpec, nodeInfo), TDynamicJobTrackerSpec::DefaultJobThreads);
 }
 
+TEST(TJobThreadPoolSizeTest, UsesResolvedCpuBudget)
+{
+    auto dynamicSpec = New<TDynamicPipelineSpec>();
+    auto nodeInfo = New<TNodeInfo>();
+    nodeInfo->VcpuFactor = 1.5;
+    nodeInfo->VcpuLimit = 6000;
+    EXPECT_EQ(GetJobThreadPoolSize(dynamicSpec, nodeInfo), 4);
+
+    nodeInfo->VcpuLimit = 1500;
+    EXPECT_EQ(GetJobThreadPoolSize(dynamicSpec, nodeInfo), 1);
+}
+
 ////////////////////////////////////////////////////////////////////////////////
 
 TEST(TPerformanceCountersSteadyTest, MarksSteadyAfterTheFirstIterationWithInput)

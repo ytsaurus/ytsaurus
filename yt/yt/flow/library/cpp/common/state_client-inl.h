@@ -19,6 +19,8 @@
 
 #include <util/generic/typetraits.h>
 
+#include <type_traits>
+
 namespace NYT::NFlow {
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -91,6 +93,18 @@ template <class T>
 T* TStateAccessor<T>::Get() const noexcept
 {
     return this->State_ ? &this->State_->Get() : nullptr;
+}
+
+template <class T>
+void TStateAccessor<T>::SetTimestamp(TSystemTimestamp timestamp)
+{
+    this->EnsureState()->SetTimestamp(timestamp);
+}
+
+template <class T>
+void TStateAccessor<T>::AdvanceTimestamp(TSystemTimestamp timestamp)
+{
+    this->EnsureState()->AdvanceTimestamp(timestamp);
 }
 
 template <class T>
@@ -186,7 +200,9 @@ TIntrusivePtr<TStateHolder<T>> TMutableStateClient<T>::ResolveState() const
 template <class T>
 TMutableStateKeyClient<T>::TMutableStateKeyClient(IMutableStateKeyProviderPtr provider)
     : Provider_(std::move(provider))
-{ }
+{
+    NDetail::ValidateExternalStateClass(Provider_.Get(), typeid(T));
+}
 
 template <class T>
 TStateAccessor<T> TMutableStateKeyClient<T>::GetState(const TKey& key) const
@@ -266,7 +282,11 @@ void TMutableStateKeyClient<T>::EnsureProvider() const
 template <class T>
 TJoinedStateKeyClient<T>::TJoinedStateKeyClient(IJoinedStateKeyProviderPtr provider)
     : Provider_(std::move(provider))
-{ }
+{
+    if constexpr (!std::is_void_v<T>) {
+        NDetail::ValidateExternalStateClass(Provider_.Get(), typeid(T));
+    }
+}
 
 template <class T>
 TConstStateAccessor<T> TJoinedStateKeyClient<T>::GetState(const TKey& key) const

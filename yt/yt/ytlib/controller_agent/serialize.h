@@ -143,6 +143,9 @@ DEFINE_ENUM(ESnapshotVersion,
     ((SlowStart)                             (302502))
     ((UseReadLimitInInputChunk)              (302503))
     ((AutoMergeRemainingInput)               (302504))
+    ((FixMissingFieldPersistence)            (302505))
+    ((InputChunkProbation)                   (302506))
+    ((StableChunkPoolOutputCookies)          (302507))
 );
 
 ////////////////////////////////////////////////////////////////////////////////

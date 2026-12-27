@@ -153,6 +153,8 @@ void TBundleControllerDynamicConfig::Register(TRegistrar registrar)
         .Default();
     registrar.Parameter("offline_instance_grace_period", &TThis::OfflineInstanceGracePeriod)
         .Default();
+    registrar.Parameter("decommissioned_node_drain_timeout", &TThis::DecommissionedNodeDrainTimeout)
+        .Default();
     registrar.Parameter("deallocate_offline_instance_after", &TThis::DeallocateOfflineInstanceAfter)
         .Default();
 

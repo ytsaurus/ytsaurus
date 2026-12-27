@@ -320,6 +320,9 @@ void TJobProxyInternalConfig::Register(TRegistrar registrar)
     registrar.Parameter("root_path", &TThis::RootPath)
         .Default();
 
+    registrar.Parameter("job_root_path_on_host", &TThis::JobRootPathOnHost)
+        .Default();
+
     registrar.Parameter("sidecar_root_paths", &TThis::SidecarRootPaths)
         .Default();
 
@@ -397,6 +400,10 @@ void TJobProxyInternalConfig::Register(TRegistrar registrar)
 
     registrar.Parameter("network_addresses", &TThis::NetworkAddresses)
         .Default();
+
+    registrar.Parameter("sidecar_network_addresses", &TThis::SidecarNetworkAddresses)
+        .Default()
+        .DontSerializeDefault();
 
     registrar.Parameter("abort_on_uncaught_exception", &TThis::AbortOnUncaughtException)
         .Default(false);

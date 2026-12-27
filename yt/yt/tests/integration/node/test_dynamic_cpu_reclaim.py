@@ -1,11 +1,12 @@
 from yt_env_setup import YTEnvSetup, wait
 
 from yt_helpers import profiler_factory, read_structured_log_single_entry, write_log_barrier
+from yt_scheduler_helpers import scheduler_orchid_operation_path
 
 from yt_commands import (
     authors, wait_breakpoint, release_breakpoint, with_breakpoint,
     exists, get, set, create, ls, write_table, sort,
-    run_sleeping_vanilla, run_test_vanilla)
+    run_sleeping_vanilla, run_test_vanilla, update_pool_tree_config)
 
 from flaky import flaky
 import pytest
@@ -214,34 +215,77 @@ class TestSchedulerAbortsJobOnLackOfCpu(YTEnvSetup):
     NUM_SCHEDULERS = 1
     NUM_NODES = 1
 
-    DELTA_NODE_CONFIG = {"job_resource_manager": {"resource_limits": {"cpu": 2.5, "user_slots": 3}}}
+    DELTA_NODE_CONFIG = {"job_resource_manager": {"resource_limits": {"cpu": 2.75, "user_slots": 3}}}
 
-    DELTA_SCHEDULER_CONFIG = {"scheduler": {"watchers_update_period": 100}}
+    DELTA_SCHEDULER_CONFIG = {
+        "scheduler": {
+            # Trigger scheduler preemption before the exec node's CPU overdraft timeout.
+            "allowed_node_resources_overcommit_duration": 1000,
+        },
+    }
 
     USE_PORTO = True
 
     @authors("renadeen")
     def test_scheduler_aborts_job_on_lack_of_cpu(self):
-        set("//sys/pool_trees/default/@config/non_preemptible_resource_usage_threshold", {"user_slots": 0})
-        set("//sys/pool_trees/default/@config/preemptive_scheduling_backoff", 0)
-        set("//sys/pool_trees/default/@config/aggressive_preemption_satisfaction_threshold", 0.1)
-        set("//sys/pool_trees/default/@config/preemption_satisfaction_threshold", 0.1)
-        time.sleep(0.2)
+        update_pool_tree_config("default", {
+            "non_preemptible_resource_usage_threshold": {"user_slots": 1},
+            "allocation_preemption_timeout": 1000,
+            "aggressive_preemption_satisfaction_threshold": 0.1,
+            "preemption_satisfaction_threshold": 0.1,
+        })
 
+        op1_spec = copy.deepcopy(SPEC_WITH_CPU_MONITOR)
+        op1_spec["job_cpu_monitor"].update({
+            # Porto refreshes its CPU statistics at most once per second.
+            "check_period": 1500,
+            "smoothing_factor": 0.5,
+            "relative_upper_bound": 0.75,
+            "vote_window_size": 3,
+            "vote_decision_threshold": 1,
+            # One decrease lets both Op2 jobs fit, and one increase restores 1 CPU.
+            "min_cpu_limit": 0.7,
+        })
         op1 = run_test_vanilla(
             with_breakpoint("BREAKPOINT; while true; do : ; done", "Op1"),
-            spec=SPEC_WITH_CPU_MONITOR,
+            spec=op1_spec,
+            task_patch={"cpu_limit": 1},
         )
-        wait_breakpoint(op1, "Op1")
+        op1_job_id, = wait_breakpoint(op1, "Op1")
+        op1_cpu_path = scheduler_orchid_operation_path(op1.id) + "/resource_usage/cpu"
+        wait(
+            lambda: get(op1_cpu_path, default=None) == 0.7,
+            error_message="Scheduler did not observe Op1 reclaiming CPU",
+        )
 
-        op2 = run_test_vanilla("while true; do : ; done", spec={"weight": 0.001}, job_count=2)
-        wait(lambda: len(op2.get_running_jobs()) == 2)
+        op2 = run_test_vanilla(
+            with_breakpoint("BREAKPOINT", "Op2"),
+            spec={"non_preemptible_resource_usage_threshold": {"user_slots": 0}},
+            task_patch={"cpu_limit": 1},
+            job_count=2,
+        )
+        op2_job_ids = frozenset(wait_breakpoint(op2, "Op2", job_count=2))
+        wait(lambda: op1_job_id in op1.get_running_jobs())
+        wait(lambda: op2_job_ids.issubset(op2.get_running_jobs()))
 
         release_breakpoint("Op1")
+        wait(
+            lambda: get(op1_cpu_path, default=None) == 1.0,
+            error_message="Scheduler did not observe Op1 restoring its CPU guarantee",
+        )
+        wait(lambda: len(op2_job_ids.intersection(op2.get_running_jobs())) == 1)
 
-        wait(lambda: len(op2.get_running_jobs()) == 1)
-        wait(lambda: get(op2.get_path() + "/@progress/jobs/aborted/scheduled/preemption") > 0)
-        wait(lambda: len(op1.get_running_jobs()) == 1)
+        controller_agent, = ls("//sys/controller_agents/instances")
+        event = read_structured_log_single_entry(
+            self.path_to_run + "/logs/controller-agent-0.json.log",
+            row_filter=lambda event: (
+                event.get("event_type") == "job_aborted" and event.get("job_id") in op2_job_ids
+            ),
+            to_barrier=write_log_barrier(controller_agent),
+        )
+        assert event["reason"] == "preemption"
+        assert frozenset(op2.get_running_jobs()) == op2_job_ids - {event["job_id"]}
+        assert op1_job_id in op1.get_running_jobs()
 
 
 class TestNodeAbortsJobOnLackOfMemory(YTEnvSetup):

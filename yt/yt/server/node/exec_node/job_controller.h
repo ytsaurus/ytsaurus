@@ -56,11 +56,13 @@ struct IJobController
     //! Set value of flag disabling all jobs.
     virtual void SetJobsDisabledByMaster(bool value) = 0;
 
-    virtual TFuture<void> GetAllJobsCleanupFinishedFuture() = 0;
+    //! Returns a future for all allocations on this node whose cleanup has not finished at the time of the call.
+    //! It succeeds when all of them finish cleanup, or fails on the first cleanup error.
+    virtual TFuture<void> GetAllAllocationCleanupFinishedFuture() = 0;
 
     virtual TFuture<void> GetJobCleanupDelayReleasedFuture() const = 0;
 
-    virtual TFuture<void> AbortAllJobs(const TError& error) = 0;
+    virtual TFuture<void> AbortAllAllocations(const TError& error) = 0;
 
     virtual bool AreJobsDisabled() const noexcept = 0;
 

@@ -46,6 +46,8 @@ struct TSourceObservation
     THashMap<TKey, std::string> Groups;
     THashSet<TKey> WaitingForOtherPartitions;
     TErrorOr<std::optional<TFutureStreamInflight>> FutureInflight = std::optional<TFutureStreamInflight>{};
+    //! Each timestamp records when the source last confirmed that the group was unavailable.
+    THashMap<std::string, TSystemTimestamp> UnavailableGroups;
 };
 
 using TGetSourceGroupProfiler = TCallback<IStatusProfilerPtr(const std::string& group)>;

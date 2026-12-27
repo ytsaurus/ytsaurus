@@ -730,22 +730,24 @@ void TNodeShard::DoProcessHeartbeat(const TScheduler::TCtxNodeHeartbeatPtr& cont
             &hasWaitingAllocations);
     }
 
-    bool skipScheduleAllocations = false;
+    std::optional<ESchedulingSkipReason> schedulingSkipReason;
     if (hasWaitingAllocations) {
         YT_TLOG_DEBUG("Waiting allocations found")
             .With("NodeAddress", node->GetDefaultAddress())
             .With("SuppressingScheduling", Config_->DisableSchedulingOnNodeWithWaitingAllocations);
         if (Config_->DisableSchedulingOnNodeWithWaitingAllocations) {
-            skipScheduleAllocations = true;
+            schedulingSkipReason = ESchedulingSkipReason::WaitingAllocations;
         }
     }
     if (isThrottlingActive) {
         YT_TLOG_DEBUG("Throttling is active, suppressing new allocations scheduling")
             .With("NodeAddress", node->GetDefaultAddress());
-        skipScheduleAllocations = true;
+        schedulingSkipReason = ESchedulingSkipReason::Throttling;
     }
 
+    bool skipScheduleAllocations = schedulingSkipReason.has_value();
     response->set_scheduling_skipped(skipScheduleAllocations);
+    YT_OPTIONAL_SET_PROTO(response, scheduling_skipped_reason, schedulingSkipReason);
 
     if (Config_->EnableAllocationAbortOnZeroUserSlots && node->ResourceLimits().GetUserSlots() == 0) {
         // Abort all allocations on node immediately, if it has no user slots.

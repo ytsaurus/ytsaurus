@@ -625,7 +625,7 @@ public:
             }));
         } else {
             YT_TLOG_INFO("Artifact is either found in cache or is being downloaded");
-            cacheEventState->CacheEventType = cookieValue.IsSet() && cookieValue.GetOrCrash().IsOK()
+            cacheEventState->CacheEventType = cookieValue.IsSetOK()
                 ? ECacheEventType::Hit
                 : ECacheEventType::AsyncHit;
         }

@@ -43,7 +43,7 @@ void TBlockedStreamComputer::AddInterruptingPartition(const TPartitionId& partit
         if (pipelineSpec->ExperimentalProgressMode == EProgressMode::InflightWindows) {
             const auto& status = (*feedback)->CurrentJobStatus;
             if (partition->CurrentJobId && (*feedback)->CurrentJobId == partition->CurrentJobId &&
-                status && status->Epoch == executionSpec->GetEpoch())
+                status && status->epoch() == executionSpec->GetEpoch())
             {
                 for (const auto& streamId : (*feedback)->LastCompletedOutputStreamIds) {
                     blockingStreams.erase(streamId);
@@ -51,8 +51,8 @@ void TBlockedStreamComputer::AddInterruptingPartition(const TPartitionId& partit
             }
         } else if (const auto& traverse = (*feedback)->LastTraverseData) {
             for (const auto& streamId : computationSpec->OutputStreamIds) {
-                const auto* stream = traverse->Node->Streams.FindPtr(streamId);
-                if (stream && (*stream)->State == EStreamState::Completed) {
+                const auto* stream = FindJobStream(traverse->streams(), streamId.Underlying());
+                if (stream && stream->state() == TJobStatus::TStream::COMPLETED) {
                     blockingStreams.erase(streamId);
                 }
             }

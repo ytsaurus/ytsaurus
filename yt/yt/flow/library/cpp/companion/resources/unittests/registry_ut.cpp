@@ -30,7 +30,7 @@ TEST(TCompanionResourceRegistryTest, SkipStaticCompanionParameters)
     })"));
 
     EXPECT_TRUE(TRegistry::Get()->ValidatePipelineSpecParseability(spec).empty());
-    EXPECT_NO_THROW(ValidatePipelineSpec(ConvertTo<TPipelineSpecPtr>(spec)));
+    EXPECT_NO_THROW(ValidatePipelineSpec(ConvertTo<TPipelineSpecPtr>(spec), {}));
 }
 
 ////////////////////////////////////////////////////////////////////////////////

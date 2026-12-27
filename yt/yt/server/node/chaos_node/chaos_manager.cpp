@@ -3127,10 +3127,23 @@ private:
             EReplicationCardState::Normal);
     }
 
+    static void ValidateSecondaryIndexCorrespondence(
+        ESecondaryIndexKind kind,
+        ETableToIndexCorrespondence correspondence)
+    {
+        THROW_ERROR_EXCEPTION_IF(
+            correspondence == ETableToIndexCorrespondence::Injective &&
+            (kind == ESecondaryIndexKind::Unique || kind == ESecondaryIndexKind::Projection),
+            "Secondary index of %Qlv kind cannot have injective correspondence",
+            kind);
+    }
+
     void CreateSecondaryIndex(
         TReplicationCard* replicationCard,
         NApi::TCreateSecondaryIndex* alteration)
     {
+        ValidateSecondaryIndexCorrespondence(alteration->Kind, alteration->Correspondence);
+
         THROW_ERROR_EXCEPTION_IF(alteration->IndexReplicationCardId == replicationCard->GetId(),
             "Cannot create index to itself");
 
@@ -3202,6 +3215,8 @@ private:
             "Replication card %v has no secondary index to %v",
             replicationCard->GetId(),
             alteration->IndexReplicationCardId);
+
+        ValidateSecondaryIndexCorrespondence(secondaryIndexIt->Kind, alteration->NewCorrespondence);
 
         YT_TLOG_DEBUG("Staging secondary index correspondence progress, to be applied once the new era commences")
             .With("ReplicationCardId", replicationCard->GetId())

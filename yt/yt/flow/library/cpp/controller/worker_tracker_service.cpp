@@ -9,6 +9,7 @@
 #include <yt/yt/flow/library/cpp/common/controller/worker_tracker_service_proxy.h>
 
 #include <yt/yt/flow/library/cpp/common/flow_view.h>
+#include <yt/yt/flow/library/cpp/common/job_status.h>
 
 #include <yt/yt/core/rpc/service_detail.h>
 
@@ -148,12 +149,12 @@ private:
         THashMap<TJobId, TJobStatusPtr> statuses;
         TWorkerStatusPtr workerStatus;
         if (flowWorker) {
-            for (const auto& job : request->running_jobs()) {
+            for (auto& job : *request->mutable_running_jobs()) {
                 TJobId jobId;
                 FromProto(&jobId, job.job_id());
                 try {
-                    auto jobStatus = ConvertTo<TJobStatusPtr>(TYsonStringBuf(job.job_status()));
-                    statuses[jobId] = jobStatus;
+                    ValidateJobStatus(job);
+                    statuses[jobId] = New<TJobStatus>(std::move(job));
                 } catch (const std::exception& ex) {
                     // Job would be dropped anyway after LostJobTimeout.
                     YT_TLOG_EVENT(PublicControllerLogger, NLogging::ELogLevel::Error, "Job sent invalid status, ignored")

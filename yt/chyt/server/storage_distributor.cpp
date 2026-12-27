@@ -30,8 +30,12 @@
 
 #include <yt/yt/ytlib/table_client/table_columnar_statistics_cache.h>
 
+#include <yt/yt/client/object_client/helpers.h>
+
 #include <yt/yt/client/table_client/logical_type.h>
 #include <yt/yt/client/table_client/name_table.h>
+
+#include <yt/yt/client/tablet_client/table_mount_cache.h>
 
 #include <yt/yt/client/ypath/rich.h>
 
@@ -68,6 +72,7 @@
 #include <Parsers/ASTSampleRatio.h>
 #include <Parsers/ASTSelectQuery.h>
 #include <Parsers/ASTSelectWithUnionQuery.h>
+#include <Parsers/ASTSetQuery.h>
 
 #include <Processors/Sinks/NullSink.h>
 
@@ -87,6 +92,8 @@
 #include <library/cpp/iterator/functools.h>
 
 #include <library/cpp/yt/misc/numeric_helpers.h>
+
+#include <algorithm>
 
 namespace DB::Setting {
 
@@ -350,6 +357,39 @@ TTableSchemaPtr BuildLowCardinalitySchema(TStorageContext* storageContext, TTabl
         schema->DeletedColumns());
 }
 
+//! Wraps columns containing tz types into a `TzAsTupleTag` tagged type, so they are represented in CH as tuples.
+//! NB: The tagged schema is also sent to secondary queries as a read schema, so they use the same representation.
+TTableSchemaPtr BuildTzAsTupleSchema(TTableSchemaPtr schema)
+{
+    std::vector<TColumnSchema> modifiedColumns = schema->Columns();
+    bool modified = false;
+    for (auto& column : modifiedColumns) {
+        auto logicalType = column.LogicalType();
+
+        if (HasTzType(logicalType)) {
+            if (logicalType->GetMetatype() == ELogicalMetatype::Tagged && logicalType->AsTaggedTypeRef().GetTag() == LowCardinalityTag) {
+                THROW_ERROR_EXCEPTION(
+                    "\"tz_types_as_tuples\" and \"low_cardinality\" cannot be used simultaneously on a column %Qv",
+                    column.Name());
+            }
+
+            column.SetLogicalType(TaggedLogicalType(TzAsTupleTag, logicalType));
+            modified = true;
+        }
+    }
+
+    if (!modified) {
+        return schema;
+    }
+
+    return New<TTableSchema>(
+        std::move(modifiedColumns),
+        schema->IsStrict(),
+        schema->IsUniqueKeys(),
+        schema->GetSchemaModification(),
+        schema->DeletedColumns());
+}
+
 ////////////////////////////////////////////////////////////////////////////////
 
 //! This class is extracted for better encapsulation of distributed query call context.
@@ -501,9 +541,10 @@ private:
     bool SuitableForPullInputSpecsMode() const
     {
         YT_VERIFY(QueryAnalyzer_);
-        // In the case of a right or full join, we need to filter the joined query by the sort key,
-        // which is not possible when pulling input specs.
-        return StorageContext_->Settings->Execution->EnableInputSpecsPulling && !QueryAnalyzer_->HasRightOrFullJoin();
+        // Join sort-key bounds require the complete input specification.
+        return StorageContext_->Settings->Execution->EnableInputSpecsPulling &&
+            !QueryAnalyzer_->HasRightOrFullJoin() &&
+            !QueryAnalyzer_->ShouldFilterJoinedSubqueryBySortKey();
     }
 
     void PrepareInput()
@@ -512,13 +553,23 @@ private:
         QueryAnalyzer_->Prepare();
         QueryAnalysisResult_.emplace(QueryAnalyzer_->Analyze());
 
+        bool needTableStatistics = QueryAnalysisResult_->EnableMinMaxOptimization;
+        if (needTableStatistics) {
+            // Statistics omit YT nulls, but a tuple with null elements participates in min and max.
+            const auto& schema = QueryAnalysisResult_->TableSchemas.front();
+            needTableStatistics = std::none_of(RealColumnNames_.begin(), RealColumnNames_.end(), [&] (const auto& name) {
+                const auto* column = schema->FindColumn(name);
+                return column && IsOptionalTzTypeReadAsTuple(column->LogicalType());
+            });
+        }
+
         QueryInput_ = FetchInput(
             StorageContext_,
             QueryAnalysisResult_->TableSchemas,
             QueryAnalysisResult_->Tables,
             QueryAnalysisResult_->KeyConditions,
             QueryAnalysisResult_->KeyReadRanges,
-            QueryAnalysisResult_->EnableMinMaxOptimization,
+            needTableStatistics,
             RealColumnNames_,
             VirtualColumnNames_,
             TClickHouseIndexBuilder(&QueryInfo_, Context_),
@@ -535,7 +586,7 @@ private:
         SpecTemplate_.QuerySettings->Execution->EnableInputSpecsPulling = SuitableForPullInputSpecsMode();
         SpecTemplate_.SubqueryOptions.UseDistinctReadOptimization = QueryAnalyzer_->NeedOnlyDistinct();
         SpecTemplate_.SubqueryOptions.UseMinMaxOptimization =
-            QueryAnalysisResult_->EnableMinMaxOptimization && SpecTemplate_.TableStatistics.has_value();
+            needTableStatistics && SpecTemplate_.TableStatistics.has_value();
         SpecTemplate_.SubqueryOptions.SortDescription = QueryAnalysisResult_->SubquerySortDescription;
         CoordinatorSortDescription_ = QueryAnalysisResult_->CoordinatorSortDescription;
 
@@ -886,6 +937,10 @@ public:
             Schema_ = BuildLowCardinalitySchema(storageContext, Schema_, Tables_);
         }
 
+        if (settings->TzTypesAsTuples) {
+            Schema_ = BuildTzAsTupleSchema(Schema_);
+        }
+
         storageMetadata.setColumns(DB::ColumnsDescription(ToNamesAndTypesList(*Schema_, settings)));
         setInMemoryMetadata(storageMetadata);
     }
@@ -1160,8 +1215,15 @@ public:
 
         auto* storageContext = queryContext->GetOrRegisterStorageContext(this, context);
         const auto& dynamicTableSettings = storageContext->Settings->DynamicTable;
-        ITransactionPtr dynamicTableWriteTransaction;
-        if (queryContext->QueryKind == EQueryKind::InitialQuery) {
+        auto dynamicTablePath = path;
+        auto dynamicTableWriteTransaction = queryContext->FindExternalDynamicTableWriteTransaction();
+        if (dynamicTableWriteTransaction) {
+            THROW_ERROR_EXCEPTION_UNLESS(
+                table->Dynamic,
+                "A dynamic table write transaction requires a dynamic output table");
+
+            dynamicTablePath.SetPath(NObjectClient::FromObjectId(table->TableMountInfo->TableId));
+        } else if (queryContext->QueryKind == EQueryKind::InitialQuery) {
             if (table->Dynamic && dynamicTableSettings->UseSingleTransaction) {
                 THROW_ERROR_EXCEPTION_IF(
                     dynamicTableSettings->TransactionAtomicity != EAtomicity::Full,
@@ -1227,7 +1289,7 @@ public:
 
         if (table->Dynamic) {
             outputSink = CreateSinkToDynamicTable(
-                path,
+                std::move(dynamicTablePath),
                 Schema_,
                 dataTypes,
                 dynamicTableSettings,
@@ -1281,7 +1343,9 @@ public:
         }
 
         const auto& table = Tables_.back();
-        if (table->Dynamic && storageContext->Settings->DynamicTable->UseSingleTransaction) {
+        if (queryContext->FindExternalDynamicTableWriteTransaction() ||
+            (table->Dynamic && storageContext->Settings->DynamicTable->UseSingleTransaction))
+        {
             return std::nullopt;
         }
 
@@ -1374,8 +1438,30 @@ public:
 
         executor.ModifySecondaryQueries([&] (DB::ASTPtr& secondaryQueryAst) {
             auto queryClone = query.clone();
-            queryClone->as<DB::ASTInsertQuery>()->table_id.table_name = ToString(table->Path);
-            auto insertAst = queryClone->as<DB::ASTInsertQuery>();
+            auto* insertAst = queryClone->as<DB::ASTInsertQuery>();
+            insertAst->table_id.table_name = ToString(table->Path);
+
+            // ClickHouse ignores SELECT defaults when INSERT has its own SETTINGS.
+            auto& secondarySelect = secondaryQueryAst->as<DB::ASTSelectQuery&>();
+            auto selectSettings = secondarySelect.settings();
+            secondarySelect.setExpression(DB::ASTSelectQuery::Expression::SETTINGS, nullptr);
+
+            if (insertAst->settings_ast) {
+                auto& settings = insertAst->settings_ast->as<DB::ASTSetQuery&>();
+                const auto& defaults = selectSettings->as<DB::ASTSetQuery&>().default_settings;
+                std::erase_if(settings.changes, [&] (const DB::SettingChange& change) {
+                    return std::ranges::find(defaults, change.name) != defaults.end();
+                });
+                for (const auto& name : defaults) {
+                    if (std::ranges::find(settings.default_settings, name) == settings.default_settings.end()) {
+                        settings.default_settings.push_back(name);
+                    }
+                }
+            } else {
+                insertAst->settings_ast = std::move(selectSettings);
+                insertAst->children.push_back(insertAst->settings_ast);
+            }
+
             insertAst->select = secondaryQueryAst;
             secondaryQueryAst = queryClone;
         });

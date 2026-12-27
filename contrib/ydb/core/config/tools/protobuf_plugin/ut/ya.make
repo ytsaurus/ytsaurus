@@ -1,0 +1,16 @@
+UNITTEST_FOR(contrib/ydb/core/config/tools/protobuf_plugin)
+
+IF (SANITIZER_TYPE)
+    SIZE(MEDIUM)
+ENDIF()
+
+PEERDIR(
+    library/cpp/testing/unittest
+    contrib/ydb/core/config/tools/protobuf_plugin/ut/protos
+)
+
+SRCS(
+    ut.cpp
+)
+
+END()

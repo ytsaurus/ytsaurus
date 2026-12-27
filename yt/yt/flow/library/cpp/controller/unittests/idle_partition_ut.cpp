@@ -109,11 +109,11 @@ TEST(TApplyEventWatermarkComputeRuleTest, Simple)
     ASSERT_FALSE(GetPartitionLastIdleTimestamp(otherNode, spec, sourceStreamId));
     TSourceWatermarkPolicyResult policy;
     auto preparedNodes = ApplyEventWatermarkComputeRule(
-        {{sourceStreamId, {{"default", {node, otherNode}}}}},
+        {{sourceStreamId, {{"default", {TTraverseSnapshot::FromNode(*node), TTraverseSnapshot::FromNode(*otherNode)}}}}},
         spec,
         &policy);
-    ASSERT_EQ(preparedNodes[0]->Streams["bigb_profile_hit"]->EventWatermark.Underlying(), 1729497503ull);
-    ASSERT_EQ(preparedNodes[1]->Streams["bigb_profile_hit"]->EventWatermark.Underlying(), 1729243989ull);
+    ASSERT_EQ(preparedNodes[0].GetStream("bigb_profile_hit").event_watermark(), 1729497503ull);
+    ASSERT_EQ(preparedNodes[1].GetStream("bigb_profile_hit").event_watermark(), 1729243989ull);
 }
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -222,20 +222,18 @@ TEST(TApplyEventWatermarkComputeRuleTest, PartialIdleStall)
         ->ErrorState("/idle_partitions_watermark_stall");
     const TSourceWatermarkDiagnostics diagnostics{.Logger = NLogging::TLogger("Test"), .IdleStall = errorState};
 
+    const TNodesByAvailabilityGroupBySource groups = {
+        {sourceStreamId, {{"default", {TTraverseSnapshot::FromNode(*idleNode), TTraverseSnapshot::FromNode(*activeNode)}}}},
+    };
+
     // 1 of 2 partitions idle: IgnoreLimit = floor(0.4 * 2) = 0 < 1 idle < 2 total, so the stall is raised.
-    ApplyEventWatermarkComputeRule(
-        {{sourceStreamId, {{"default", {idleNode, activeNode}}}}},
-        spec,
-        &policy);
+    ApplyEventWatermarkComputeRule(groups, spec, &policy);
     diagnostics.Publish(policy, spec);
     ASSERT_TRUE(errorState->GetStatus().IsOK == false);
 
     // Raising MaxRatio to 1.0 lets the idle partition be ignored, so the stall clears.
     spec->WatermarkStrategy->WatermarkGenerator->IdlePartitions->MaxRatio = 1.0;
-    ApplyEventWatermarkComputeRule(
-        {{sourceStreamId, {{"default", {idleNode, activeNode}}}}},
-        spec,
-        &policy);
+    ApplyEventWatermarkComputeRule(groups, spec, &policy);
     diagnostics.Publish(policy, spec);
     ASSERT_TRUE(errorState->GetStatus().IsOK == true);
 }
@@ -294,7 +292,7 @@ TEST(TApplyEventWatermarkComputeRuleTest, MultipleSourcesAreProcessedIndependent
         outputStream->EventWatermark = idle ? outdated : now;
         outputStream->InflightMetrics = New<TInflightMetrics>();
         node->Streams["output_stream"] = std::move(outputStream);
-        return node;
+        return TTraverseSnapshot::FromNode(*node);
     };
 
     auto idleFirst = makeNode("first", true);
@@ -317,7 +315,7 @@ TEST(TApplyEventWatermarkComputeRuleTest, MultipleSourcesAreProcessedIndependent
 
     int outdatedNodes = 0;
     for (const auto& node : preparedNodes) {
-        outdatedNodes += node->Streams["output_stream"]->EventWatermark == outdated;
+        outdatedNodes += node.GetStream("output_stream").event_watermark() == outdated.Underlying();
     }
     EXPECT_EQ(outdatedNodes, 1);
     EXPECT_TRUE(errorState->GetStatus().IsOK == false);
@@ -333,8 +331,11 @@ TEST(TApplyEventWatermarkComputeRuleTest, MultipleSourcesAreProcessedIndependent
     diagnostics.Publish(policy, spec);
 
     // A fully idle source still gates the merged watermark, but is not a partial-idle stall.
-    auto mergedTraverseData = MergeNodeTraverseData(preparedNodes);
-    EXPECT_EQ(mergedTraverseData->Streams["output_stream"]->EventWatermark, outdated);
+    auto minWatermark = InfinitySystemTimestamp;
+    for (const auto& node : preparedNodes) {
+        minWatermark = std::min(minWatermark, TSystemTimestamp(node.GetStream("output_stream").event_watermark()));
+    }
+    EXPECT_EQ(minWatermark, outdated);
     EXPECT_TRUE(errorState->GetStatus().IsOK);
 }
 

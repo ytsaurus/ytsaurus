@@ -1,6 +1,7 @@
 package rpcclient
 
 import (
+	"cmp"
 	"context"
 	"crypto/tls"
 	"errors"
@@ -17,6 +18,8 @@ import (
 	"go.ytsaurus.tech/library/go/core/log/ctxlog"
 	"go.ytsaurus.tech/library/go/core/xerrors"
 	"go.ytsaurus.tech/yt/go/bus"
+	"go.ytsaurus.tech/yt/go/compression"
+	"go.ytsaurus.tech/yt/go/guid"
 	"go.ytsaurus.tech/yt/go/proto/client/api/rpc_proxy"
 	"go.ytsaurus.tech/yt/go/proto/core/misc"
 	"go.ytsaurus.tech/yt/go/ypath"
@@ -30,9 +33,10 @@ var _ yt.Client = (*client)(nil)
 type client struct {
 	Encoder
 
-	conf        *yt.Config
-	clusterURL  yt.ClusterURL
-	credentials yt.Credentials
+	conf          *yt.Config
+	clusterURL    yt.ClusterURL
+	targetCluster string
+	credentials   yt.Credentials
 
 	log    log.Structured
 	tracer opentracing.Tracer
@@ -87,7 +91,20 @@ func NewClient(conf *yt.Config) (*client, error) {
 }
 
 func newClient(conf *yt.Config, getLocalHostName func() (string, error)) (*client, error) {
-	clusterURL, err := conf.GetClusterURL()
+	var clusterURL yt.ClusterURL
+	var targetCluster string
+	var err error
+	if conf.RPCProxyUnixSocket != "" {
+		if conf.RPCProxy != "" || conf.UseTLS {
+			return nil, xerrors.New("RPCProxyUnixSocket is incompatible with RPCProxy and UseTLS")
+		}
+		targetCluster = cmp.Or(conf.Proxy, os.Getenv("YT_PROXY"))
+		if targetCluster == "" {
+			return nil, xerrors.New("RPCProxyUnixSocket requires a cluster name in Config.Proxy or YT_PROXY")
+		}
+	} else {
+		clusterURL, err = conf.GetClusterURL()
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -117,11 +134,12 @@ func newClient(conf *yt.Config, getLocalHostName func() (string, error)) (*clien
 	}
 
 	c := &client{
-		conf:       conf,
-		clusterURL: clusterURL,
-		log:        conf.GetLogger(),
-		tracer:     conf.GetTracer(),
-		stop:       internal.NewStopGroup(),
+		conf:          conf,
+		clusterURL:    clusterURL,
+		targetCluster: targetCluster,
+		log:           conf.GetLogger(),
+		tracer:        conf.GetTracer(),
+		stop:          internal.NewStopGroup(),
 	}
 
 	c.httpClient, err = BuildHTTPClient(conf)
@@ -148,13 +166,17 @@ func newClient(conf *yt.Config, getLocalHostName func() (string, error)) (*clien
 	}
 
 	c.connPool = NewConnPool(func(ctx context.Context, addr string) BusConn {
+		network := conf.GetIPVersion().Network()
+		if conf.RPCProxyUnixSocket != "" {
+			network = "unix"
+		}
 		clientOpts := []bus.ClientOption{
 			bus.WithLogger(c.log.Logger()),
 			bus.WithDefaultProtocolVersionMajor(ProtocolVersionMajor),
 			bus.WithFeatureIDFormatter(func(featureID int32) string {
 				return rpcProxyFeature(featureID).String()
 			}),
-			bus.WithNetwork(conf.GetIPVersion().Network()),
+			bus.WithNetwork(network),
 		}
 		if conf.UseTLS && transport.TLSClientConfig != nil {
 			busTLSConfig := transport.TLSClientConfig.Clone()
@@ -199,7 +221,7 @@ func newClient(conf *yt.Config, getLocalHostName func() (string, error)) (*clien
 		Wrap(readRetrier.InterceptInTx)
 
 	// A stream is neither retried nor limited by the light request timeout.
-	c.Encoder.InvokeStream = CallInvoker(c.invoke).
+	c.Encoder.InvokeStream = CallInvoker(c.invokeStream).
 		Wrap(proxyBouncer.Intercept).
 		Wrap(requestLogger.Intercept).
 		Wrap(requestTracer.Intercept).
@@ -287,6 +309,40 @@ func (c *client) doMultiLookup(
 	return readers, nil
 }
 
+func (c *client) invokeStream(
+	ctx context.Context,
+	call *Call,
+	rsp proto.Message,
+	opts ...bus.SendOption,
+) error {
+	codec, err := toRPCCodec(c.conf.GetClientCompressionCodec())
+	if err != nil {
+		return err
+	}
+	return c.invoke(ctx, call, rsp, append(opts, bus.WithResponseCodec(codec))...)
+}
+
+func toRPCCodec(codec yt.ClientCompressionCodec) (compression.CodecID, error) {
+	switch codec {
+	case yt.ClientCodecGZIP, yt.ClientCodecNone:
+		return compression.CodecIDNone, nil
+	case yt.ClientCodecSnappy:
+		return compression.CodecIDSnappy, nil
+	case yt.ClientCodecZSTDFastest:
+		return compression.CodecIDZstd1, nil
+	case yt.ClientCodecZSTDDefault:
+		return compression.CodecIDZstd3, nil
+	case yt.ClientCodecZSTDBetterCompression:
+		return compression.CodecIDZstd7, nil
+	case yt.ClientCodecBrotliFastest:
+		return compression.CodecIDBrotli1, nil
+	case yt.ClientCodecBrotliDefault:
+		return compression.CodecIDBrotli6, nil
+	default:
+		return compression.CodecIDNone, xerrors.Errorf("codec %d is not supported", codec)
+	}
+}
+
 func (c *client) invoke(
 	ctx context.Context,
 	call *Call,
@@ -313,6 +369,10 @@ func (c *client) invoke(
 	}
 	if credentials != nil {
 		opts = append(opts, bus.WithCredentials(credentials))
+	}
+
+	if c.targetCluster != "" {
+		opts = append(opts, bus.WithMultiproxyTarget(c.targetCluster))
 	}
 
 	if call.Attachments != nil {
@@ -355,6 +415,7 @@ func (c *client) invoke(
 }
 
 type requestWithTransactionalOptions interface {
+	TransactionalRequest
 	GetTransactionalOptions() *rpc_proxy.TTransactionalOptions
 }
 
@@ -381,6 +442,8 @@ func (c *client) invokeInTx(
 		txOpts.SuppressTransactionCoordinatorSync = protoTxOpts.GetSuppressTransactionCoordinatorSync()
 		txOpts.SuppressUpstreamSync = protoTxOpts.GetSuppressUpstreamSync()
 	}
+	// The command puts its own transaction into the request, but a retry must start from the same parent.
+	defer req.SetTxOptions(&TransactionOptions{TransactionOptions: txOpts})
 
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
@@ -391,8 +454,11 @@ func (c *client) invokeInTx(
 	}
 
 	commandCall := *call
+	// Otherwise a late response to a failed attempt is taken for the response to the next one.
+	commandCall.CallID = guid.New()
 	commandCall.DisableRetries = true
 	if err := tx.(*TxInterceptor).Invoke(ctx, &commandCall, rsp, opts...); err != nil {
+		_ = tx.Abort()
 		return err
 	}
 

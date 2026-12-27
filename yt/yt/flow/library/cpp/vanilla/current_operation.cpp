@@ -168,6 +168,7 @@ std::string ReanimateVanillaOperation(
         // cannot reference them, so re-stage them through its file cache and point the spec there.
         RebaseVanillaSpecFiles(spec, pipelineClient, operationClient, TString(VanillaFileCachePath));
     }
+    spec = WithFlowPipelineUiLink(spec, pipelineCluster, pipelinePath);
 
     InjectSecureVaultFromEnv(spec);
 

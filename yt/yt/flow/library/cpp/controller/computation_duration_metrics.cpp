@@ -31,13 +31,13 @@ THashMap<TComputationId, TEpochDurationAggregate> CollectEpochDurations(
         }
 
         const auto& status = flowView->Feedback->GetFreshCurrentJobStatus(partitionId, minJobStatusUpdateTime);
-        if (!status || !status->ProcessingObservation) {
+        if (!status || !status->has_processing_observation()) {
             continue;
         }
 
-        const auto& observation = status->ProcessingObservation;
-        if (observation->NonemptyEpochCount.value_or(0) > 0 && observation->NonemptyEpochDuration) {
-            auto duration = *observation->NonemptyEpochDuration / *observation->NonemptyEpochCount;
+        const auto& observation = status->processing_observation();
+        if (observation.nonempty_epoch_count() > 0 && observation.has_nonempty_epoch_duration()) {
+            auto duration = TDuration::MicroSeconds(observation.nonempty_epoch_duration()) / observation.nonempty_epoch_count();
             auto& aggregate = result[partition->ComputationId];
             aggregate.Total += duration;
             aggregate.Max = std::max(aggregate.Max, duration);

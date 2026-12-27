@@ -4,6 +4,7 @@
 #include "spec.h"
 
 #include <yt/yt/flow/library/cpp/connectors/common/ordered_async_sink_base.h>
+#include <yt/yt/flow/library/cpp/connectors/common/ordered_delivery_queue.h>
 #include <yt/yt/flow/library/cpp/connectors/common/sink_controller_base.h>
 
 #include <yt/yt/flow/library/cpp/status_profiler/public.h>
@@ -19,8 +20,6 @@
 #include <map>
 
 namespace NYT::NFlow {
-
-DECLARE_REFCOUNTED_CLASS(TOrderedDeliveryQueue);
 
 using TAsyncHttpDelayExecutor = TCallback<TFuture<void>(TDuration)>;
 using TAsyncHttpRandomGenerator = TCallback<double()>;

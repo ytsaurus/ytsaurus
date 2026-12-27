@@ -87,8 +87,8 @@ public:
                 i64 connectionCount = 0;
                 {
                     auto guard = Guard(connection->SentTasksLock_);
-                    for (const auto& tasks : connection->SentTasks_) {
-                        connectionCount += std::ssize(tasks);
+                    for (const auto& batch : connection->SentTasks_) {
+                        connectionCount += std::ssize(batch.Tasks);
                     }
                 }
 
@@ -223,6 +223,8 @@ struct TFixture
 
             auto computationSpec = New<TComputationSpec>();
             computationSpec->GroupBySchema = groupBySchema;
+            computationSpec->InputStreamIds.insert(StreamId);
+            routing.InputStreamOrder = BuildInputStreamOrder(computationSpec->InputStreamIds);
             PipelineSpec->Computations[computationId] = std::move(computationSpec);
         }
 

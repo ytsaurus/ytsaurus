@@ -149,6 +149,42 @@ TEST(TStateJoinerFunctionTest, JoinerEmitsAccumulatedTotal)
     EXPECT_EQ(GetColumnValue<i64>(joiner.GetMessages()[0].Message, "Total"), 40);
 }
 
+TEST(TStateJoinerFunctionTest, ActiveProfileExportsAcrossEpochs)
+{
+    TTestStateEnvironment stateEnv;
+    stateEnv.RegisterStateJoiner("profile", "/profile");
+    auto key = MakeKey<ui64>(1);
+    auto activitySchema = ConvertTo<TTableSchemaPtr>(TYsonString(TStringBuf(
+        R"([{name=profile_id;type=int64};{name=is_active;type=boolean}])")));
+    auto makeActivity = [&] (bool active) {
+        return MakeTestMessage("activity", key, activitySchema, [&] (TMessageBuilder& builder) {
+            builder.Payload().Set<i64>(1, "profile_id");
+            builder.Payload().Set(active, "is_active");
+        });
+    };
+
+    auto outputSchema = ConvertTo<TTableSchemaPtr>(TYsonString(TStringBuf(
+        R"([{name=profile_id;type=int64};{name=display_name;type=string};{name=export_count;type=int64}])")));
+    auto context = TTestRuntimeContextBuilder()
+        .RegisterStream("active_profiles", outputSchema)
+        .Build();
+    auto joiner = TProcessFunctionTestHarness::Create<TActiveProfileJoinerFunction>(stateEnv, context);
+
+    joiner.RunEpoch({makeActivity(false)});
+    EXPECT_TRUE(joiner.GetMessages().empty());
+    EXPECT_FALSE(stateEnv.GetStateManager()->HasPreloadCallbacks());
+
+    // An inactive event must not be exported even if its key was loaded for another event.
+    joiner.RunEpoch({makeActivity(true), makeActivity(false), makeActivity(true)});
+    ASSERT_EQ(std::ssize(joiner.GetMessages()), 2);
+    EXPECT_EQ(GetColumnValue<i64>(joiner.GetMessages()[0].Message, "export_count"), 1);
+    EXPECT_EQ(GetColumnValue<i64>(joiner.GetMessages()[1].Message, "export_count"), 2);
+
+    joiner.RunEpoch({makeActivity(true)});
+    ASSERT_EQ(std::ssize(joiner.GetMessages()), 1);
+    EXPECT_EQ(GetColumnValue<i64>(joiner.GetMessages()[0].Message, "export_count"), 3);
+}
+
 ////////////////////////////////////////////////////////////////////////////////
 
 } // namespace

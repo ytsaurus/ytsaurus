@@ -241,7 +241,9 @@ DEFINE_RPC_SERVICE_METHOD(TDistributedThrottlerService, AdaptiveHeartbeat)
     auto reply = AdaptiveController_->Request(std::move(exchange))
         .ValueOrThrow();
     response->set_handshake_required(reply.HandshakeRequired);
-    response->set_rate(reply.Rate);
+    if (reply.Rate) {
+        response->set_rate(*reply.Rate);
+    }
     response->set_lease_timeout(ToProto(reply.LeaseTimeout));
     for (const auto& [classId, weight] : reply.ClassWeights) {
         (*response->mutable_class_weights())[classId] = weight;

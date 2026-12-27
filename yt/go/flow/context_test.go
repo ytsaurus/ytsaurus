@@ -117,6 +117,11 @@ func TestRuntimeWatermarks(t *testing.T) {
 	require.False(t, ok)
 
 	require.Equal(t, uint64(100), r.MinWatermark())
+
+	r.SetWatermark("shows", 0)
+	watermark, ok = r.Watermark("shows")
+	require.True(t, ok)
+	require.Zero(t, watermark)
 }
 
 func TestRuntimeSystemWatermarks(t *testing.T) {
@@ -137,6 +142,11 @@ func TestRuntimeSystemWatermarks(t *testing.T) {
 
 	_, ok = r.SystemWatermark("absent")
 	require.False(t, ok)
+
+	r.SetSystemWatermark("clicks", 0)
+	watermark, ok = r.SystemWatermark("clicks")
+	require.True(t, ok)
+	require.Zero(t, watermark)
 }
 
 func TestRuntimeMinWatermarkIsZeroWithoutWatermarks(t *testing.T) {
@@ -932,9 +942,9 @@ func TestExternalStateAccessorConvertsTypedValue(t *testing.T) {
 	require.NoError(t, err)
 
 	var value externalStateValue
-	exists, err := state.ConvertTo(&value)
+	decoded, err := state.ConvertTo(&value)
 	require.NoError(t, err)
-	require.True(t, exists)
+	require.True(t, decoded)
 	require.Equal(t, externalStateValue{Count: 10, Label: "loaded"}, value)
 
 	value.Count++
@@ -945,6 +955,29 @@ func TestExternalStateAccessorConvertsTypedValue(t *testing.T) {
 	var updated externalStateValue
 	require.NoError(t, values[0].Value.ConvertTo(&updated))
 	require.Equal(t, externalStateValue{Count: 11, Label: "loaded"}, updated)
+}
+
+func TestExternalStateAccessorConvertToDistinguishesMissingRowFromDecodeError(t *testing.T) {
+	r := testRuntime(t)
+	input := keyedInput(t, "ru")
+	require.NoError(t, r.LoadExternalState(
+		"/state", externalStateSchema(), input.Key,
+		ExternalState{Value: externalStateRow(t, 10, "loaded")}))
+
+	state, err := OpenExternalState(r, "/state", input)
+	require.NoError(t, err)
+	var dst struct {
+		Count string `yson:"count"`
+	}
+	decoded, err := state.ConvertTo(&dst)
+	require.ErrorIs(t, err, ErrTypeMismatch)
+	require.False(t, decoded)
+
+	missing, err := OpenExternalState(r, "/state", keyedInput(t, "tr"))
+	require.NoError(t, err)
+	decoded, err = missing.ConvertTo(&dst)
+	require.NoError(t, err)
+	require.False(t, decoded)
 }
 
 func TestExternalStateAccessorSetOfMissingRowClearsTheRow(t *testing.T) {
@@ -1025,6 +1058,48 @@ func TestExternalStateAccessorBuildsRowForUnseenKey(t *testing.T) {
 	require.Equal(t, int64(1), count)
 }
 
+func TestExternalStateAccessorReportsAllNullRowAsAbsent(t *testing.T) {
+	r := testRuntime(t)
+	input := keyedInput(t, "ru")
+	nullRow, err := NewPayloadBuilder(externalStateSchema()).Finish()
+	require.NoError(t, err)
+	require.NoError(t, r.LoadExternalState(
+		"/state", externalStateSchema(), input.Key,
+		ExternalState{Value: nullRow}))
+
+	state, err := OpenExternalState(r, "/state", input)
+	require.NoError(t, err)
+
+	_, ok := state.Get()
+	require.False(t, ok)
+	require.Empty(t, modifiedStateNames(r.ModifiedExternalStates()))
+
+	seeded, err := state.Builder().Set("count", int64(1)).Finish()
+	require.NoError(t, err)
+	require.NoError(t, state.Set(seeded))
+
+	row, ok := state.Get()
+	require.True(t, ok)
+	count, err := row.Int64("count")
+	require.NoError(t, err)
+	require.Equal(t, int64(1), count)
+}
+
+func TestJoinedExternalStateAccessorReportsAllNullRowAsAbsent(t *testing.T) {
+	r := testRuntime(t)
+	input := keyedInput(t, "ru")
+	nullRow, err := NewPayloadBuilder(externalStateSchema()).Finish()
+	require.NoError(t, err)
+	require.NoError(t, r.LoadJoinedExternalState(
+		"/joined", externalStateSchema(), input.Key,
+		ExternalState{Value: nullRow}))
+
+	state, err := OpenJoinedExternalState(r, "/joined", input)
+	require.NoError(t, err)
+	_, ok := state.Get()
+	require.False(t, ok)
+}
+
 func TestExternalStateAccessorClearRequestsDeletion(t *testing.T) {
 	r := testRuntime(t)
 	input := keyedInput(t, "ru")
@@ -1081,9 +1156,9 @@ func TestJoinedExternalStateAccessorReads(t *testing.T) {
 	require.Equal(t, "profile", label)
 
 	var value externalStateValue
-	exists, err := state.ConvertTo(&value)
+	decoded, err := state.ConvertTo(&value)
 	require.NoError(t, err)
-	require.True(t, exists)
+	require.True(t, decoded)
 	require.Equal(t, externalStateValue{Count: 5, Label: "profile"}, value)
 
 	missing, err := OpenJoinedExternalState(r, "/joined", keyedInput(t, "tr"))

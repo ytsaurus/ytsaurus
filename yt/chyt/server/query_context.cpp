@@ -646,9 +646,21 @@ ITransactionPtr TQueryContext::GetOrStartDynamicTableWriteTransaction()
     return DynamicTableWriteTransaction_;
 }
 
+void TQueryContext::SetExternalDynamicTableWriteTransaction(ITransactionPtr transaction)
+{
+    YT_VERIFY(transaction && !DynamicTableWriteTransaction_);
+    DynamicTableWriteTransaction_ = std::move(transaction);
+    HasExternalDynamicTableWriteTransaction_ = true;
+}
+
+ITransactionPtr TQueryContext::FindExternalDynamicTableWriteTransaction() const
+{
+    return HasExternalDynamicTableWriteTransaction_ ? DynamicTableWriteTransaction_ : nullptr;
+}
+
 void TQueryContext::CommitWriteTransaction()
 {
-    if (DynamicTableWriteTransaction_) {
+    if (DynamicTableWriteTransaction_ && !HasExternalDynamicTableWriteTransaction_) {
         auto timerGuard = CreateStatisticsTimerGuard("/sink_to_storage/commit_time"_SP);
         WaitFor(DynamicTableWriteTransaction_->Commit())
             .ThrowOnError();

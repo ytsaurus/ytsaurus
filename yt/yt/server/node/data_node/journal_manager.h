@@ -6,11 +6,21 @@
 
 #include <yt/yt/server/lib/hydra/public.h>
 
+#include <yt/yt/client/misc/workload.h>
+
 #include <yt/yt/core/actions/future.h>
 
 #include <library/cpp/yt/memory/ref.h>
 
 namespace NYT::NDataNode {
+
+////////////////////////////////////////////////////////////////////////////////
+
+struct TCreateJournalOptions
+{
+    TWorkloadDescriptor WorkloadDescriptor;
+    bool EnableMultiplexing = false;
+};
 
 ////////////////////////////////////////////////////////////////////////////////
 
@@ -28,8 +38,7 @@ struct IJournalManager
 
     virtual TFuture<NHydra::IFileChangelogPtr> CreateChangelog(
         TChunkId chunkId,
-        bool enableMultiplexing,
-        const TWorkloadDescriptor& workloadDescriptor)  = 0;
+        const TCreateJournalOptions& options = {}) = 0;
 
     virtual TFuture<void> RemoveChangelog(
         const TJournalChunkPtr& chunk,

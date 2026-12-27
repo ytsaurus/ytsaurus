@@ -144,6 +144,48 @@ class TestChunkMerger(YTEnvSetup):
             write_table("<append=true>//tmp/t", YsonMap({"a": YsonMap({"a": "aba", "b": "caba"}), "b": "caba"}))
         _wait_for_merge("//tmp/t", "auto")
 
+    @authors("aleksandra-zh")
+    @pytest.mark.parametrize("optimize_for", ["scan", "lookup"])
+    def test_shallow_merge_preserves_max_uncompressed_block_size(self, optimize_for):
+        sync_create_cells(1)
+        set("//sys/@config/tablet_manager/enable_unversioned_chunk_constraint_validation", True)
+        schema = make_schema([
+            {"name": "key", "type": "int64", "sort_order": "ascending"},
+            {"name": "value", "type": "string"},
+        ], unique_keys=True)
+        create("table", "//tmp/t", attributes={
+            "schema": schema,
+            "optimize_for": optimize_for,
+            "compression_codec": "lz4",
+        })
+        self._remove_merge_quotas("//tmp/t")
+        for key in range(2):
+            write_table("<append=true>//tmp/t", [{"key": key, "value": "a" * (32 * 1024)}])
+
+        mount_limit = 1024
+        chunk_ids = get("//tmp/t/@chunk_ids")
+        max_block_size = max(get(f"#{chunk_id}/@max_block_size") for chunk_id in chunk_ids)
+        for chunk_id in chunk_ids:
+            assert get(f"#{chunk_id}/@compressed_data_size") < mount_limit
+            assert get(f"#{chunk_id}/@max_block_size") > mount_limit
+
+        def check_mount(table):
+            alter_table(table, dynamic=True)
+            set(f"{table}/@max_unversioned_block_size", mount_limit)
+            with raises_yt_error("chunks with too large block size"):
+                sync_mount_table(table)
+            set(f"{table}/@max_unversioned_block_size", max_block_size)
+            sync_mount_table(table)
+            sync_unmount_table(table)
+
+        copy("//tmp/t", "//tmp/before_merge")
+        check_mount("//tmp/before_merge")
+
+        _wait_for_merge("//tmp/t", "shallow")
+        merged_chunk_id = get_singular_chunk_id("//tmp/t")
+        assert get(f"#{merged_chunk_id}/@max_block_size") == max_block_size
+        check_mount("//tmp/t")
+
     @authors("aleksandra-zh", "danilalexeev")
     def test_merge_attributes(self):
         create("table", "//tmp/t")
@@ -1253,6 +1295,40 @@ class TestChunkMerger(YTEnvSetup):
         wait(lambda: get("//tmp/t/@chunk_merger_status") == "not_in_merge_pipeline")
         merged_rows = read_table("//tmp/t")
         assert _schematize_rows(rows, schema2) == _schematize_rows(merged_rows, schema2)
+
+    @authors("vvshlyaga")
+    @pytest.mark.parametrize("optimize_for", ["scan", "lookup"])
+    @pytest.mark.parametrize("merge_mode", ["deep", "auto"])
+    def test_renamed_column(self, optimize_for: str, merge_mode: str) -> None:
+        """Check that merging preserves values written before and after a column rename."""
+        schema1 = make_schema([
+            {"name": "key", "type": "int64"},
+            {"name": "value", "type": "string"},
+        ])
+        schema2 = make_schema([
+            {"name": "key", "type": "int64"},
+            {"name": "value_new", "stable_name": "value", "type": "string"},
+        ])
+
+        create("table", "//tmp/t", attributes={"schema": schema1, "optimize_for": optimize_for})
+        self._remove_merge_quotas("//tmp/t")
+
+        write_table("<append=true>//tmp/t", {"key": 1, "value": "a"})
+        alter_table("//tmp/t", schema=schema2)
+        write_table("<append=true>//tmp/t", {"key": 2, "value_new": "b"})
+        write_table("<append=true>//tmp/t", {"key": 3, "value_new": "c"})
+        assert read_table("//tmp/t") == [
+            {"key": 1, "value_new": "a"},
+            {"key": 2, "value_new": "b"},
+            {"key": 3, "value_new": "c"},
+        ]
+
+        _wait_for_merge("//tmp/t", merge_mode)
+
+        if merge_mode == "auto":
+            set("//tmp/t/@chunk_merger_mode", "none")
+            write_table("<append=true>//tmp/t", {"key": 4, "value_new": "d"})
+            _wait_for_merge("//tmp/t", "shallow")
 
     @authors("aleksandra-zh")
     def test_different_key_column_count(self):

@@ -811,10 +811,8 @@ private:
             id,
             GetMultiplexedChangelogPath(id),
             /*meta*/ {},
-            // TODO(krock21): Propagate the actual multiplexed changelog workload
-            // descriptor instead of using the legacy UserBatch fallback.
-            TWorkloadDescriptor(EWorkloadCategory::UserBatch),
-            config))
+            config,
+            {.WorkloadDescriptor = TWorkloadDescriptor(EWorkloadCategory::SystemTabletLogging)}))
             .ValueOrThrow();
 
         YT_TLOG_INFO("Finished creating new multiplexed changelog")
@@ -1021,20 +1019,18 @@ public:
 
     TFuture<IFileChangelogPtr> CreateChangelog(
         TChunkId chunkId,
-        bool enableMultiplexing,
-        const TWorkloadDescriptor& workloadDescriptor) override
+        const TCreateJournalOptions& options) override
     {
         auto creator = BIND(Location_->DisableOnError(
             BIND(
                 &TJournalManager::DoCreateChangelog,
                 MakeStrong(this),
                 chunkId,
-                enableMultiplexing,
-                workloadDescriptor)))
+                options)))
             .AsyncVia(SplitChangelogDispatcher_->GetInvoker());
 
         TFuture<IFileChangelogPtr> changelogFuture;
-        if (enableMultiplexing) {
+        if (options.EnableMultiplexing) {
             auto barrier = MultiplexedWriter_->RegisterBarrier();
             changelogFuture = MultiplexedWriter_->WriteCreateRecord(chunkId)
                 .Apply(creator)
@@ -1138,8 +1134,7 @@ private:
 
     IFileChangelogPtr DoCreateChangelog(
         TChunkId chunkId,
-        bool enableMultiplexing,
-        const TWorkloadDescriptor& workloadDescriptor)
+        const TCreateJournalOptions& options)
     {
         IFileChangelogPtr changelog;
 
@@ -1153,8 +1148,8 @@ private:
                 /*id*/ -1,
                 fileName,
                 /*meta*/ {},
-                workloadDescriptor,
-                GetSplitChangelogConfig(enableMultiplexing)))
+                GetSplitChangelogConfig(options.EnableMultiplexing),
+                {.WorkloadDescriptor = options.WorkloadDescriptor}))
                 .ValueOrThrow();
         }
 
@@ -1256,8 +1251,7 @@ private:
             auto changelogFuture = dispatcher->CreateJournal(
                 chunk->GetStoreLocation(),
                 chunkId,
-                false,
-                TWorkloadDescriptor(EWorkloadCategory::SystemRepair));
+                {.WorkloadDescriptor = TWorkloadDescriptor(EWorkloadCategory::SystemRepair)});
             auto changelog = WaitFor(changelogFuture)
                 .ValueOrThrow();
 

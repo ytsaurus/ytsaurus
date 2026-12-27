@@ -13,6 +13,8 @@
 
 #include <library/cpp/threading/task_scheduler/task_scheduler.h>
 
+#include <library/cpp/yt/system/handle_eintr.h>
+
 #include <library/cpp/yson/node/node.h>
 #include <library/cpp/yson/node/node_io.h>
 
@@ -52,6 +54,7 @@
 #include <util/system/shellcommand.h>
 #include <util/system/thread.h>
 
+#include <atomic>
 #include <optional>
 
 namespace NYql::NTaskRunnerProxy {
@@ -196,6 +199,47 @@ private:
     const IFileCache::TPtr FileCache;
 };
 
+namespace NPrivate {
+
+constexpr auto RunResponseBufferSize = 8_KBs;
+
+TChildOutput::TChildOutput(PIPEHANDLE fd)
+    : Pipe_(fd)
+    , RunInput_(RunResponseBufferSize, this)
+{ }
+
+void TChildOutput::InterruptRun()
+{
+    Wakeup_.Raise();
+}
+
+IInputStream& TChildOutput::GetRunResponseStream()
+{
+    // RUN has no trailing payload, so it is safe to read ahead.
+    return RunInput_;
+}
+
+TChildOutput::TRunInput::TRunInput(TChildOutput* output)
+    : Output_(output)
+{ }
+
+size_t TChildOutput::TRunInput::DoRead(void* buf, size_t len)
+{
+    Y_ENSURE(WaitForRunResponseData(Output_->Pipe_, Output_->Wakeup_.GetFD()), "Pipe Run cancelled");
+    return Output_->Read(buf, len);
+}
+
+size_t TChildOutput::DoRead(void* buf, size_t len)
+{
+    const auto size = NYT::HandleEintr([&] { return Pipe_.Read(buf, len); });
+    if (size < 0) {
+        ythrow TSystemError() << "Cannot read from pipe";
+    }
+    return size;
+}
+
+} // namespace NPrivate
+
 class TChildProcess: private TNonCopyable {
 public:
     TChildProcess(const TString& exeName, const TVector<TString>& args, const THashMap<TString, TString>& env, const TString& workDir)
@@ -322,7 +366,7 @@ public:
         return *Stdin;
     }
 
-    IInputStream& GetStdout() {
+    NPrivate::TChildOutput& GetStdout() {
         return *Stdout;
     }
 
@@ -341,7 +385,7 @@ protected:
     const TString WorkDir;
 
     std::optional<TPipedOutput> Stdin;
-    std::optional<TPipedInput> Stdout;
+    std::optional<NPrivate::TChildOutput> Stdout;
     std::optional<TPipedInput> Stderr;
     TVector<TString> EnvElems;
     TVector<char*> ExecArgs;
@@ -1737,14 +1781,18 @@ public:
     }
 
     NYql::NDqProto::TRunResponse Run() override {
+        Y_ENSURE(!IsRunCancelled(), "Pipe Run cancelled before initialization");
         NDqProto::TCommandHeader header;
         header.SetVersion(GetProtocolVersion() >= 6 ? 6 : 1);
         header.SetCommand(NDqProto::TCommandHeader::RUN);
         header.SetTaskId(Task.GetId());
+        // The first GetProtocolVersion() can block waiting for the child.
+        Y_ENSURE(!IsRunCancelled(), "Pipe Run cancelled before sending");
         header.Save(&Output);
 
         NDqProto::TRunResponse response;
-        response.Load(&Input);
+        response.Load(&Input.GetRunResponseStream());
+        Y_ENSURE(!IsRunCancelled(), "Pipe Run cancelled after receiving response");
         if (GetProtocolVersion() >= 6) {
             for (auto& space : response.GetChannelFreeSpace()) {
                 auto channel = InputChannels.find(space.GetId()); YQL_ENSURE(channel != InputChannels.end());
@@ -1756,6 +1804,16 @@ public:
             }
         }
         return response;
+    }
+
+    void InterruptRun() {
+        if (!RunCancelled.exchange(true, std::memory_order::relaxed)) {
+            Input.InterruptRun();
+        }
+    }
+
+    bool IsRunCancelled() const {
+        return RunCancelled.load(std::memory_order::relaxed);
     }
 
     IInputChannel::TPtr GetInputChannel(ui64 channelId) override {
@@ -1978,13 +2036,14 @@ private:
 
     std::optional<TAllocatedHolder> AllocatedHolder;
 
+    std::atomic<bool> RunCancelled = false;
     std::atomic<bool> Running;
     int Code = -1;
     TString Stderr;
     THolder<TChildProcess> Command;
     THolder<TThread> StderrReader;
     IOutputStream& Output;
-    IInputStream& Input;
+    NPrivate::TChildOutput& Input;
 
     i32 ProtocolVersion = -1;
     const ui64 TaskId;
@@ -2605,6 +2664,19 @@ IProxyFactory::TPtr CreatePipeFactory(
     const TPipeFactoryOptions& options)
 {
     return new TPipeFactory(options);
+}
+
+void InterruptPipeRun(ITaskRunner* taskRunner)
+{
+    if (auto* pipeRunner = dynamic_cast<TTaskRunner*>(taskRunner)) {
+        pipeRunner->InterruptRun();
+    }
+}
+
+bool IsPipeRunCancelled(const ITaskRunner* taskRunner)
+{
+    const auto* pipeRunner = dynamic_cast<const TTaskRunner*>(taskRunner);
+    return pipeRunner && pipeRunner->IsRunCancelled();
 }
 
 } // namespace NYql::NTaskRunnerProxy

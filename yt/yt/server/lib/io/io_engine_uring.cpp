@@ -89,6 +89,7 @@ struct TUringIOEngineConfig
 
     double UserInteractiveRequestWeight;
     double UserRealtimeRequestWeight;
+    double SystemTabletLoggingRequestWeight;
     bool EnableIOUringLogging;
 
     REGISTER_YSON_STRUCT(TUringIOEngineConfig);
@@ -124,6 +125,10 @@ struct TUringIOEngineConfig
             .Default(100);
 
         registrar.Parameter("user_realtime_request_weight", &TThis::UserRealtimeRequestWeight)
+            .GreaterThanOrEqual(1)
+            .Default(200);
+
+        registrar.Parameter("system_tablet_logging_request_weight", &TThis::SystemTabletLoggingRequestWeight)
             .GreaterThanOrEqual(1)
             .Default(200);
 
@@ -477,6 +482,7 @@ struct TUringConfigProvider final
     YT_DECLARE_ATOMIC_FIELD(bool, EnableSlicing)
     YT_DECLARE_ATOMIC_FIELD(double, UserInteractiveRequestWeight)
     YT_DECLARE_ATOMIC_FIELD(double, UserRealtimeRequestWeight)
+    YT_DECLARE_ATOMIC_FIELD(double, SystemTabletLoggingRequestWeight)
 
     explicit TUringConfigProvider(const TUringIOEngineConfigPtr& config)
         : SimulatedMaxBytesPerRead(config->SimulatedMaxBytesPerRead)
@@ -500,6 +506,7 @@ struct TUringConfigProvider final
         YT_STORE_ATOMIC_FIELD(newConfig, EnableSlicing)
         YT_STORE_ATOMIC_FIELD(newConfig, UserInteractiveRequestWeight)
         YT_STORE_ATOMIC_FIELD(newConfig, UserRealtimeRequestWeight)
+        YT_STORE_ATOMIC_FIELD(newConfig, SystemTabletLoggingRequestWeight)
     }
 };
 
@@ -1518,6 +1525,9 @@ private:
 
             case EWorkloadCategory::UserRealtime:
                 return Config_->GetUserRealtimeRequestWeight();
+
+            case EWorkloadCategory::SystemTabletLogging:
+                return Config_->GetSystemTabletLoggingRequestWeight();
 
             default:
                 return DefaultWeight;

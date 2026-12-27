@@ -205,6 +205,17 @@ protected:
     virtual bool CanCommittedOffsetExceedNextReadOffset() const = 0;
     virtual i64 DoGetEstimatedRowsAtOffset(TOffset offset) = 0;
 
+    //! Optional connector state for replay. Publications can arrive out of offset order.
+    virtual void DoInitReplayState(const IInitContextPtr& /*initContext*/)
+    { }
+
+    virtual void DoMarkPublished(const TOffset& /*offset*/)
+    { }
+
+    //! Drop the persisted prefix before the epoch state is saved.
+    virtual void DoSyncReplayState(const TOffset& /*persistedOffsetExclusive*/)
+    { }
+
     virtual void DoInit()
     { }
 

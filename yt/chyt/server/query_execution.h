@@ -2,6 +2,8 @@
 
 #include "private.h"
 
+#include <yt/yt/client/api/public.h>
+
 #include <yt/yt/client/transaction_client/public.h>
 
 #include <yt/yt/core/misc/error.h>
@@ -21,6 +23,9 @@ struct TQueryExecutionOptions
     std::optional<i64> RowCountLimit;
     std::optional<NTransactionClient::TTransactionId> ParentTransactionId;
     bool AnnotateResultSchemaWithNativeTypes = false;
+    //! The caller must verify the query user's write access and supply a transaction on the target cluster.
+    NApi::ITransactionPtr WriteTransaction;
+    std::optional<TDuration> Timeout;
 };
 
 struct TQueryRowset

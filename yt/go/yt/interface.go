@@ -263,6 +263,10 @@ type LinkNodeOptions struct {
 	*PrerequisiteOptions
 }
 
+type ConcatenateOptions struct {
+	*TransactionOptions
+}
+
 type CypressClient interface {
 	// http:verb:"create"
 	// http:params:"path","type"
@@ -363,6 +367,21 @@ type CypressClient interface {
 		link ypath.YPath,
 		options *LinkNodeOptions,
 	) (id NodeID, err error)
+
+	// Concatenate concatenates tables or files into destination, which is created if it does not exist.
+	//
+	// Destination is overwritten, unless it has the append attribute.
+	//
+	// Many sources are concatenated in several batches, so for a sorted destination they must go in key order.
+	//
+	// http:verb:"concatenate"
+	// http:params:"source_paths","destination_path"
+	Concatenate(
+		ctx context.Context,
+		sources []ypath.YPath,
+		destination ypath.YPath,
+		options *ConcatenateOptions,
+	) (err error)
 }
 
 type StartTxOptions struct {
@@ -551,6 +570,7 @@ type ReadTableOptions struct {
 }
 
 type PartitionTablesOptions struct {
+	// DataWeightPerPartition is the desired data weight of a partition, it must be positive.
 	DataWeightPerPartition int64          `http:"data_weight_per_partition"`
 	MaxPartitionCount      *int           `http:"max_partition_count,omitnil"`
 	PartitionMode          *PartitionMode `http:"partition_mode,omitnil"`
@@ -560,6 +580,9 @@ type PartitionTablesOptions struct {
 	*AccessTrackingOptions
 }
 
+// PartitionStatistics are aggregate statistics of a partition.
+//
+// The RPC client does not fill ValueCount and CompressedDataSize.
 type PartitionStatistics struct {
 	ChunkCount         int64 `yson:"chunk_count"`
 	DataWeight         int64 `yson:"data_weight"`
@@ -585,6 +608,13 @@ type ReadTablePartitionOptions struct {
 	// TableSchema is used by the client-side Skiff decoder for strongly typed
 	// complex values. It is not sent to the server.
 	TableSchema *schema.Schema
+
+	// TableReader is YSON-serializable table reader config.
+	//
+	// Only the RPC client supports it, the HTTP command has no such parameter.
+	TableReader any
+
+	ControlAttributes any `http:"control_attributes,omitnil"`
 
 	*TransactionOptions
 	*AccessTrackingOptions

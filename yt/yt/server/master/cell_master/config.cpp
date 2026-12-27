@@ -64,6 +64,8 @@
 
 #include <yt/yt/core/misc/fs.h>
 
+#include <yt/yt/core/net/config.h>
+
 #include <yt/yt/core/ytree/fluent.h>
 
 #include <yt/yt/core/bus/tcp/config.h>
@@ -362,6 +364,11 @@ void TweakConfigForDryRun(TCellMasterProgramConfigPtr config, bool skipTvmServic
     config->EnablePortoResourceTracker = false;
     config->DryRun->EnableDryRun = true;
     config->DryRun->EnableHostNameValidation = false;
+
+    auto addressResolverConfig = config->GetSingletonConfig<NNet::TAddressResolverConfig>();
+    if (!addressResolverConfig->LocalHostNameOverride) {
+        addressResolverConfig->LocalHostNameOverride = config->ExpectedLocalHostName;
+    }
 
     auto loggingConfig = config->GetSingletonConfig<NLogging::TLogManagerConfig>();
     loggingConfig->ShutdownGraceTimeout = TDuration::Seconds(10);

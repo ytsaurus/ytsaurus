@@ -148,6 +148,9 @@ size_t GetWireByteSize(const TCompactUnversionedOwningRow& row);
 //! Returns the pointer past the written bytes.
 char* SerializeToBuffer(char* dst, const TCompactUnversionedOwningRow& row);
 
+//! Validates the wire encoding of exactly one row with |expectedColumnCount| values.
+void ValidateSerializedRow(const char* begin, const char* end, int expectedColumnCount);
+
 //! Parses a row serialized by |SerializeToBuffer| from |[begin, end)| into |row|.
 //! String data is copied into the row's own allocation, so the source buffer may be released
 //! afterwards. Returns the pointer past the consumed bytes.

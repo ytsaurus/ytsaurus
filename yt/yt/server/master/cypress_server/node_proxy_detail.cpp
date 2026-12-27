@@ -1366,7 +1366,7 @@ void TNontemplateCypressNodeProxyBase::DoRemoveSelf(bool recursive, bool force)
 {
     auto* node = GetThisImpl();
 
-    if (node->GetType() == EObjectType::PortalExit || node->GetType() == EObjectType::Scion) {
+    if (node->GetType() == EObjectType::PortalExit) {
         // TODO(babenko, gritukan)
         if (Transaction_) {
             THROW_ERROR_EXCEPTION("Removing %v in transaction is not supported",
@@ -3003,6 +3003,11 @@ void TNontemplateCypressNodeProxyBase::CopyCore(
     }
 
     auto* clonedNode = clonedTreeBuilder(factory.get(), inheritedAttributes.Get());
+
+    // Validate before attaching the clone, since factory rollback does not
+    // undo changes to the destination parent.
+    factory->ValidateCloneIndices();
+
     auto* clonedTrunkNode = clonedNode->GetTrunkNode();
     if (!inplace) {
         auto clonedProxy = GetProxy(clonedTrunkNode);
@@ -3026,8 +3031,6 @@ void TNontemplateCypressNodeProxyBase::CopyCore(
         YT_TLOG_WARNING("Copy inplace target node is unreachable")
             .With("NodeId", clonedTrunkNode->GetVersionedId());
     }
-
-    factory->ValidateCloneIndices();
 
     factory->Commit();
 
@@ -3607,13 +3610,12 @@ void TCypressMapNodeProxy::Clear()
     auto keyToChildList = SortHashMapByKeys(keyToChildMap);
 
     // Take exclusive locks for the removed subtrees.
-    auto recursive = GetDynamicCypressManagerConfig()->EnableRecursiveNodeRemovalLocking;
     using TChild = std::pair<TKey, TCypressNode*>;
     std::vector<TChild> children;
     children.reserve(keyToChildList.size());
     for (const auto& [key, child] : keyToChildList) {
         LockThisImpl(TLockRequest::MakeSharedChild(key));
-        auto* childImpl = LockImpl(child, ELockMode::Exclusive, recursive);
+        auto* childImpl = LockImpl(child, ELockMode::Exclusive, true);
         children.emplace_back(key, childImpl);
     }
 

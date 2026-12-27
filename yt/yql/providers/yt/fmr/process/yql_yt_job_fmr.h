@@ -1,5 +1,7 @@
 #pragma once
 
+#include <yt/cpp/mapreduce/interface/raw_io_interface/reader_impl_base.h>
+
 #include <util/thread/pool.h>
 #include <yt/yql/providers/yt/fmr/request_options/yql_yt_request_options.h>
 #include <yt/yql/providers/yt/fmr/job/impl/yql_yt_raw_table_queue_reader.h>

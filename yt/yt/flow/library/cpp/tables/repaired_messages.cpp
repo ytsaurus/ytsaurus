@@ -286,7 +286,10 @@ TUnversionedRow TRepairedMessagesStore::TConfirmation::BuildUpdate(
     builder.AddValue(MakeUnversionedUint64Value(replayAt.MilliSeconds(), Names->GetIdOrThrow("replay_at")));
     if (failure) {
         builder.AddValue(MakeUnversionedStringValue(failure->Payload, Names->GetIdOrThrow("payload")));
-        builder.AddValue(MakeUnversionedInt64Value(failure->StreamSpecId.Underlying(), Names->GetIdOrThrow("stream_spec_id")));
+
+        YT_VERIFY(failure->StreamSpecId);
+
+        builder.AddValue(MakeUnversionedInt64Value(failure->StreamSpecId->Underlying(), Names->GetIdOrThrow("stream_spec_id")));
         builder.AddValue(MakeUnversionedUint64Value(failure->Message->EventTimestamp.Underlying(), Names->GetIdOrThrow("event_timestamp")));
         builder.AddValue(MakeUnversionedUint64Value(failure->FailedAt.MilliSeconds(), Names->GetIdOrThrow("failed_at")));
         builder.AddValue(MakeUnversionedAnyValue(failure->Diagnostic.AsStringBuf(), Names->GetIdOrThrow("diagnostic")));

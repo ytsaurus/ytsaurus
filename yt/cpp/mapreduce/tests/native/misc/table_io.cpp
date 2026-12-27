@@ -2135,6 +2135,51 @@ INSTANTIATE_TEST_SUITE_P(
         TNodeReaderParam(ENodeReaderFormat::Yson, /*StrictSchema*/ true),
         TNodeReaderParam(ENodeReaderFormat::Skiff, /*StrictSchema*/ true)));
 
+TEST(TTablePartitionTest, RowRangeCookies)
+{
+    TTestFixture fixture;
+    auto client = fixture.GetClient();
+    TRichYPath path(fixture.GetWorkingDir() + "/table");
+    {
+        auto writer = client->CreateTableWriter<TNode>(path);
+        for (int index = 0; index < 6; ++index) {
+            writer->AddRow(TNode()("value", index));
+        }
+        writer->Finish();
+    }
+
+    // The ranges overlap and are out of order. The empty range also gets a cookie.
+    path.AddRange(TReadRange::FromRowIndices(2, 5))
+        .AddRange(TReadRange::FromRowIndices(1, 1))
+        .AddRange(TReadRange::FromRowIndices(0, 3));
+    const auto options = TGetTablePartitionsOptions()
+        .PartitionMode(ETablePartitionMode::Ordered)
+        .EnableCookies(true)
+        .FetchCookieNodeDescriptors(true);
+    const auto result = client->GetTablePartitions({path}, options);
+
+    ASSERT_EQ(result.Partitions.size(), path.GetRangesView().size());
+    for (int index = 0; index < std::ssize(result.Partitions); ++index) {
+        const auto& partition = result.Partitions[index];
+        const auto& range = path.GetRange(index);
+        ASSERT_EQ(partition.TableRanges.size(), 1u);
+        ASSERT_EQ(partition.TableRanges.front().GetRangesView().size(), 1u);
+        EXPECT_EQ(partition.TableRanges.front().GetRange(0), range);
+
+        const auto start = *range.LowerLimit_.RowIndex_;
+        const auto end = *range.UpperLimit_.RowIndex_;
+        EXPECT_EQ(partition.AggregateStatistics.RowCount, end - start);
+        ASSERT_TRUE(partition.Cookie);
+        auto reader = client->CreateTablePartitionReader<TNode>(*partition.Cookie);
+        for (auto rowIndex = start; rowIndex < end; ++rowIndex) {
+            ASSERT_TRUE(reader->IsValid());
+            EXPECT_EQ(reader->GetRow()["value"].AsInt64(), rowIndex);
+            reader->Next();
+        }
+        EXPECT_FALSE(reader->IsValid());
+    }
+}
+
 TEST(TTablePartitionFetchDescriptorsTest, ReadPartition)
 {
     static const auto partitionCount = 1;

@@ -31,6 +31,9 @@
 | `spark.yt.read.compositeBroadcastMaxBytes` | `0` | Задать верхнюю границу оценочного размера в байтах для рассылки отфильтрованной стороны внутреннего соединения по нескольким целочисленным ключам. Укажите значение больше неотрицательного `spark.sql.autoBroadcastJoinThreshold` и задайте фиксированное число экзекьюторов. Нужны оценки числа строк обеих сторон. Для их получения можно включить `spark.sql.cbo.enabled=true`. `0` выключает это правило | 2.12.0 |
 | `spark.yt.read.keyColumnsFilterPushdown.mergeAdjacent.enabled` | `false` | Объединять диапазоны по соседним целочисленным значениям ключа в один диапазон | 2.12.0 |
 | `spark.yt.read.keyColumnsFilterPushdown.ytPathCount.limit` | `100` | Максимальное количество диапазонов таблицы при выборочном чтении | - |
+| `spark.yt.read.hashBucketing.enabled` | `false` | Распознавать статические таблицы с hash-бакетами при чтении через каталог `ytsaurus` | 2.12.0 |
+| `spark.yt.read.hashBucketing.maxBuckets` | `4096` | Максимальное поддерживаемое число бакетов. При превышении используется обычное чтение | 2.12.0 |
+| `spark.yt.read.hashBucketing.clipRangesByStatistics` | `true` | Использовать статистики ключевых колонок для оптимизации диапазонов чтения | 2.12.0 |
 | `spark.yt.transaction.timeout` | `5 minutes` | Таймаут на транзакцию записывающей операции | - |
 | `spark.yt.transaction.pingInterval` | `30 seconds` | Периодичность пингования транзакции записывающей операции | - |
 | `spark.yt.globalTransaction.enabled` | `false` | Использовать [глобальную транзакцию](../../../../../user-guide/data-processing/spyt/read-transaction.md) | - |

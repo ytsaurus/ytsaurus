@@ -55,7 +55,11 @@ DB::MutableColumnPtr ConvertFloatYTColumnToCHColumn(
 DB::MutableColumnPtr ConvertIntegerYTColumnToCHColumn(
     const NTableClient::IUnversionedColumnarRowBatch::TColumn& ytColumn,
     NTableClient::ESimpleLogicalValueType type);
-DB::MutableColumnPtr ConvertTzYTColumnToCHColumn(
+DB::MutableColumnPtr ConvertTzYTColumnToCHPlainColumn(
+    const NTableClient::IUnversionedColumnarRowBatch::TColumn& ytColumn,
+    TRange<DB::UInt8> filterHint,
+    NTableClient::ESimpleLogicalValueType type);
+std::pair<DB::MutableColumnPtr, DB::MutableColumnPtr> ConvertTzYTColumnToCHTupleColumn(
     const NTableClient::IUnversionedColumnarRowBatch::TColumn& ytColumn,
     TRange<DB::UInt8> filterHint,
     NTableClient::ESimpleLogicalValueType type);

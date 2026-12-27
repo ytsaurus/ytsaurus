@@ -3,6 +3,8 @@
 
 #include <yt/yt/flow/library/cpp/common/spec.h>
 
+#include <yt/yt/flow/library/cpp/misc/retryable_transaction.h>
+
 #include <yt/yt/client/unittests/mock/client.h>
 #include <yt/yt/client/unittests/mock/timestamp_provider.h>
 #include <yt/yt/client/unittests/mock/transaction.h>
@@ -188,6 +190,78 @@ TEST_W(TTransactionManagerMetricsTest, CommitTimerExportsSubsecondDuration)
 
     metrics = CollectMetrics();
     EXPECT_DOUBLE_EQ(GetOrCrash(metrics, std::string(CommitTimeSensor)), 0.0);
+}
+
+TEST_W(TTransactionManagerMetricsTest, UnknownCommitErrorIsRetried)
+{
+    EXPECT_CALL(*Transaction_, Commit(_))
+        .WillOnce(Return(MakeFuture<TTransactionCommitResult>(TError(TErrorCode(1234567), "Unknown YT error"))))
+        .WillOnce(Return(MakeFuture(TTransactionCommitResult{})))
+        .WillOnce(Return(MakeFuture(TTransactionCommitResult{})));
+
+    WaitFor(Manager_->CommitTransaction(Manager_->CreateTransaction()))
+        .ThrowOnError();
+}
+
+TEST_W(TTransactionManagerMetricsTest, UnknownCommitErrorIsNotRetriedWhenDisabled)
+{
+    auto spec = New<TDynamicRetryableRequestSpec>();
+    spec->RetryUnknownErrors = false;
+    Manager_->Reconfigure(spec);
+
+    EXPECT_CALL(*Transaction_, Commit(_))
+        .Times(1)
+        .WillOnce(Return(MakeFuture<TTransactionCommitResult>(TError("Unknown commit error"))));
+
+    EXPECT_FALSE(WaitFor(Manager_->CommitTransaction(Manager_->CreateTransaction())).IsOK());
+}
+
+TEST_W(TTransactionManagerMetricsTest, RevokedLeaseIsNotRetried)
+{
+    EXPECT_CALL(*Transaction_, Commit(_))
+        .Times(1)
+        .WillOnce(Return(MakeFuture<TTransactionCommitResult>(
+            TError(NYT::EErrorCode::Timeout, "Commit failed")
+                .With(TError(EErrorCode::JobLeaseExpired, "Lease revoked").With(FlowNonRetriableAttribute, true)))));
+
+    auto error = WaitFor(Manager_->CommitTransaction(Manager_->CreateTransaction()));
+    EXPECT_TRUE(error.FindMatching(EErrorCode::JobLeaseExpired));
+}
+
+TEST_W(TTransactionManagerMetricsTest, TerminalWriterErrorIsNotRetried)
+{
+    EXPECT_CALL(*Transaction_, Commit(_)).Times(1); // Initial empty transaction only.
+    auto attempts = std::make_shared<int>(0);
+    auto transaction = Manager_->CreateTransaction();
+    transaction->Apply(BIND([attempts] (const ITransactionPtr&) {
+        ++*attempts;
+
+        THROW_ERROR_EXCEPTION("Profile revision changed concurrently")
+            .With(FlowNonRetriableAttribute, true);
+    }));
+
+    EXPECT_FALSE(WaitFor(Manager_->CommitTransaction(transaction)).IsOK());
+    EXPECT_EQ(*attempts, 1);
+}
+
+TEST_W(TTransactionManagerMetricsTest, CleanupTimeoutInterruptsBackoff)
+{
+    auto spec = New<TDynamicRetryableRequestSpec>();
+    spec->Timeout = TDuration::Seconds(1);
+    spec->MinInnerTimeout = TDuration::Minutes(1);
+    spec->Backoff.MinBackoff = TDuration::Seconds(30);
+    spec->Backoff.MaxBackoff = TDuration::Seconds(30);
+    Manager_->Reconfigure(spec);
+
+    EXPECT_CALL(*Transaction_, Commit(_))
+        .Times(1)
+        .WillOnce(Return(MakeFuture<TTransactionCommitResult>(TError("Cleanup commit failed"))));
+
+    auto error = WaitFor(Manager_->Cleanup().WithTimeout(
+        TDuration::Seconds(10),
+        TFutureTimeoutOptions{.Error = TError("Cleanup test guard expired")}));
+    EXPECT_EQ(error.GetCode(), NYT::EErrorCode::Canceled);
+    EXPECT_TRUE(error.FindMatching(NYT::EErrorCode::Timeout));
 }
 
 TEST_W(TTransactionManagerMetricsTest, FailedCommitDoesNotReportProgress)

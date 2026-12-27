@@ -364,6 +364,11 @@ class TestMetricsWithQtWorker(test_simple.TestMetrics):
 
 
 @authors("mpereskokova")
+class TestIssuesWithQtWorker(test_simple.TestIssues):
+    YQL_QTWORKER = True
+
+
+@authors("mpereskokova")
 @pytest.mark.skip(reason="TODO@mpereskokova")
 class TestLibsWithQtWorker(test_simple.TestLibs):
     YQL_QTWORKER = True

@@ -855,7 +855,7 @@ void TJobProxy::EnableRpcProxyInJobProxy(int rpcProxyWorkerThreadPoolSize, bool 
     ApiServiceThreadPool_ = CreateThreadPool(rpcProxyWorkerThreadPoolSize, "RpcProxy");
     auto apiInvoker = ApiServiceThreadPool_->GetInvoker();
 
-    auto signatureGenerator = New<TProxySignatureGenerator>(*SupervisorProxy_, JobId_);
+    auto signatureGenerator = CreateProxySignatureGenerator(*SupervisorProxy_, JobId_);
     connection->SetSignatureGenerator(std::move(signatureGenerator));
 
     auto rootClient = connection->CreateNativeClient(NNative::TClientOptions::FromUser(NSecurityClient::RootUserName));
@@ -894,7 +894,7 @@ void TJobProxy::EnableRpcProxyInJobProxy(int rpcProxyWorkerThreadPoolSize, bool 
         NYT::NBus::NTcp::TDispatcher::Get()->GetXferPoller(),
         rootClient);
 
-    auto signatureValidator = New<TProxySignatureValidator>(*SupervisorProxy_, JobId_);
+    auto signatureValidator = CreateProxySignatureValidator(*SupervisorProxy_, JobId_);
 
     auto apiService = CreateApiService(
         Config_->JobProxyApiServiceStatic,
@@ -1132,10 +1132,6 @@ TJobResult TJobProxy::RunJob()
             }
         }
 
-        JobProxyMemoryOvercommitLimit_ = jobSpecExt.has_job_proxy_memory_overcommit_limit()
-            ? std::make_optional(jobSpecExt.job_proxy_memory_overcommit_limit())
-            : std::nullopt;
-
         RefCountedTrackerLogPeriod_ = FromProto<TDuration>(jobSpecExt.job_proxy_ref_counted_tracker_log_period());
 
         if (environment) {
@@ -1216,7 +1212,7 @@ TJobResult TJobProxy::RunJob()
 
     bool accountTmpfsDuringPreparation =
         GetJobSpecHelper()->GetJobSpecExt().has_user_job_spec() &&
-        GetJobSpecHelper()->GetJobSpecExt().user_job_spec().enable_tmpfs_reservation_overcommit() &&
+        GetJobSpecHelper()->GetJobSpecExt().user_job_spec().enable_adaptive_tmpfs_memory_reserve() &&
         !Config_->TmpfsManager->TmpfsPaths.empty();
     if (accountTmpfsDuringPreparation) {
         HeartbeatExecutor_->Start();
@@ -1253,9 +1249,7 @@ TJobResult TJobProxy::RunJob()
 
     CpuMonitor_->Start();
 
-    if (GetJobSpecHelper()->HasSidecars()) {
-        environment->StartSidecars(GetJobSpecHelper()->GetJobSpecExt());
-    }
+    job->PrepareExecution(environment);
 
     if (auto eventsOnFsConfig = Config_->JobTestingOptions->EventsOnFs) {
         WaitFor(
@@ -1829,14 +1823,11 @@ IUserJobEnvironmentPtr TJobProxy::CreateUserJobEnvironment(const TJobSpecEnviron
         .EnablePorto = options.EnablePorto,
         .TargetUserId = options.TargetUserId,
         .ThreadLimit = options.ThreadLimit,
+        .Places = {NFS::CombinePaths(Config_->SlotPath, GetSandboxRelPath(ESandboxKind::PortoPlace))},
     };
 
-    if (Config_->RestrictPortoPlace) {
-        environmentOptions.Places.push_back(NFS::CombinePaths(Config_->SlotPath, GetSandboxRelPath(ESandboxKind::PortoPlace)));
-    } else {
-        environmentOptions.Places.push_back(NFS::CombinePaths(Config_->SlotPath, GetSandboxRelPath(ESandboxKind::PortoPlace)));
-        // COMPAT(yuryalekseev): Remove this after tasklets move to using default place.
-        environmentOptions.Places.push_back(AnyTarget);
+    if (!Config_->RestrictPortoPlace && Config_->JobRootPathOnHost) {
+        environmentOptions.Places.push_back(NFS::CombinePaths(*Config_->JobRootPathOnHost, AnyTarget));
     }
 
     if (options.EnableCoreDumps) {
@@ -1890,8 +1881,8 @@ TFuture<void> TJobProxy::UpdateResourceUsage()
     resourceUsage->set_network(NetworkUsage_);
     resourceUsage->set_memory(memoryReserve);
     // TODO(pogorelov): Looks like reordering could happen here. Fix it.
-    return req->Invoke().AsVoid().Apply(
-        BIND(&TJobProxy::OnResourcesUpdated, MakeWeak(this), memoryReserve));
+    return req->Invoke().AsVoid()
+        .Apply(BIND(&TJobProxy::OnResourcesUpdated, MakeWeak(this), memoryReserve));
 }
 
 void TJobProxy::OnSpawned()
@@ -2071,14 +2062,6 @@ void TJobProxy::CheckMemoryUsage()
 
     if (usage > JobProxyEstimatedMemory_) {
         OnMemoryEstimationExceeded(usage);
-    }
-
-    if (JobProxyMemoryOvercommitLimit_ && jobProxyMemoryUsage > JobProxyMemoryReserve_ + *JobProxyMemoryOvercommitLimit_) {
-        YT_TLOG_FATAL("Job proxy exceeded the memory overcommit limit")
-            .With("JobProxyMemoryUsage", jobProxyMemoryUsage)
-            .With("JobProxyMemoryReserve", JobProxyMemoryReserve_)
-            .With("MemoryOvercommitLimit", JobProxyMemoryOvercommitLimit_)
-            .With("RefCountedTracker", TRefCountedTracker::Get()->GetDebugInfo(2 /*sortByColumn*/));
     }
 
     i64 totalMemoryUsage = UserJobCurrentMemoryUsage_ + jobProxyMemoryUsage;

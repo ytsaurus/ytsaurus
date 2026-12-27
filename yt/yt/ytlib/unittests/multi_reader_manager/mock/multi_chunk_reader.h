@@ -31,7 +31,7 @@ public:
 
     NTableClient::IUnversionedRowBatchPtr Read(const NTableClient::TRowBatchReadOptions& options) override
     {
-        if (!MultiReaderManager_->GetReadyEvent().IsSet() || !MultiReaderManager_->GetReadyEvent().GetOrCrash().IsOK()) {
+        if (!MultiReaderManager_->GetReadyEvent().IsSetOK()) {
             return NTableClient::CreateEmptyUnversionedRowBatch();
         }
 

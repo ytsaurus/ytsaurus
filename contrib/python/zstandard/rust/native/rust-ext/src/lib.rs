@@ -32,7 +32,7 @@ use exceptions::ZstdError;
 
 // Remember to change the string in c-ext/python-zstandard.h, zstandard/__init__.py,
 // and debian/changelog as well.
-const VERSION: &'static str = "0.25.0";
+const VERSION: &'static str = "0.26.0";
 
 #[pymodule(gil_used = false)]
 fn backend_rust(py: Python, module: &Bound<'_, PyModule>) -> PyResult<()> {

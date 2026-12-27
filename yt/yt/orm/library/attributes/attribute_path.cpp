@@ -1,5 +1,7 @@
 #include "attribute_path.h"
 
+#include "helpers.h"
+
 #include <yt/yt/core/ypath/tokenizer.h>
 
 #include <yt/yt/core/yson/tokenizer.h>
@@ -103,7 +105,7 @@ bool IsAttributePath(TStringBuf path)
         }
     }
 
-    TTokenizer tokenizer(
+    TTokenizerWithoutDecoding tokenizer(
         maxAttributeDepth == 0
         ? path
         : ysonTokenizer.GetCurrentSuffix());
@@ -124,9 +126,26 @@ bool IsAttributePath(TStringBuf path)
     return true;
 }
 
+bool IsSingleSegmentAttributePath(TYPathBuf path)
+{
+    if (path.empty()) {
+        return false;
+    }
+    TTokenizerWithoutDecoding tokenizer(path);
+    tokenizer.Advance();
+    tokenizer.Expect(ETokenType::Slash);
+    tokenizer.Advance();
+    if (tokenizer.GetType() != ETokenType::Literal &&
+        tokenizer.GetType() != ETokenType::Asterisk)
+    {
+        return false;
+    }
+    return tokenizer.Advance() == ETokenType::EndOfStream;
+}
+
 void ValidateAttributePath(TYPathBuf path)
 {
-    TTokenizer tokenizer(path);
+    TTokenizerWithoutDecoding tokenizer(path);
     while (tokenizer.Advance() != ETokenType::EndOfStream) {
         tokenizer.Expect(ETokenType::Slash);
         tokenizer.Advance();
@@ -164,8 +183,8 @@ EAttributePathMatchResult MatchAttributePathToPattern(TYPathBuf pattern, TYPathB
 TSplitResult TryConsumePrefix(TYPathBuf pattern, TYPathBuf path)
 {
     auto notFound = TSplitResult(std::nullopt, "");
-    TTokenizer patternTokenizer(pattern);
-    TTokenizer pathTokenizer(path);
+    TTokenizerWithoutDecoding patternTokenizer(pattern);
+    TTokenizerWithoutDecoding pathTokenizer(path);
 
     auto patternToken = patternTokenizer.Advance();
     auto pathToken = pathTokenizer.Advance();
@@ -211,7 +230,7 @@ TSplitResult TryConsumePrefix(TYPathBuf pattern, TYPathBuf path)
 TSplitResult GetAttributePathRoot(TYPathBuf path, int length)
 {
     int partsFound = 0;
-    TTokenizer tokenizer(path);
+    TTokenizerWithoutDecoding tokenizer(path);
     while (tokenizer.GetType() != ETokenType::EndOfStream) {
         auto prev = tokenizer.GetType();
         auto next = tokenizer.Advance();
@@ -229,9 +248,20 @@ TSplitResult GetAttributePathRoot(TYPathBuf path, int length)
     return TSplitResult{std::nullopt, ""};
 }
 
+TIndexParseResult ParseListIndexFromPath(TTokenizer* tokenizer, int count)
+{
+    tokenizer->Advance();
+    tokenizer->Expect(ETokenType::Slash);
+    tokenizer->Advance();
+    tokenizer->ExpectListIndex();
+    auto index = ParseListIndex(tokenizer->GetToken(), count);
+    index.EnsureIndexIsWithinBounds(count, tokenizer->GetPath());
+    return index;
+}
+
 bool PathContainsAsterisk(TYPathBuf path)
 {
-    TTokenizer tokenizer(path);
+    TTokenizerWithoutDecoding tokenizer(path);
     while (tokenizer.Advance() != ETokenType::EndOfStream) {
         if (tokenizer.GetType() == ETokenType::Asterisk) {
             return true;
@@ -240,19 +270,26 @@ bool PathContainsAsterisk(TYPathBuf path)
     return false;
 }
 
-// Split pattern by asterisk.
-std::pair<TYPath, std::optional<TYPath>> SplitPatternByAsterisk(TYPathBuf path)
+std::optional<std::pair<TYPathBuf, TYPathBuf>> TrySplitPatternByAsterisk(TYPathBuf path Y_LIFETIME_BOUND)
 {
-    TTokenizer tokenizer(path);
+    TTokenizerWithoutDecoding tokenizer(path);
     while (tokenizer.GetType() != ETokenType::EndOfStream) {
         auto prev = tokenizer.GetType();
-        auto prevText = tokenizer.GetPrefix();
+        auto prefix = tokenizer.GetPrefix();
         auto next = tokenizer.Advance();
         if (prev == ETokenType::Slash && next == ETokenType::Asterisk) {
-            return std::pair(TYPath(prevText), std::optional(TYPath(tokenizer.GetSuffix())));
+            return std::pair(prefix, tokenizer.GetSuffix());
         }
     }
-    return std::pair(TYPath(path), std::nullopt);
+    return std::nullopt;
+}
+
+std::pair<TYPath, std::optional<TYPath>> SplitPatternByAsterisk(TYPathBuf path)
+{
+    if (auto split = TrySplitPatternByAsterisk(path)) {
+        return {TYPath(split->first), TYPath(split->second)};
+    }
+    return {TYPath(path), std::nullopt};
 }
 
 ////////////////////////////////////////////////////////////////////////////////

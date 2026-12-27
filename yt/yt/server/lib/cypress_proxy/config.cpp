@@ -1,5 +1,7 @@
 #include "config.h"
 
+#include <yt/yt/ytlib/api/internal_proxy/config.h>
+
 #include <yt/yt/ytlib/api/native/config.h>
 
 namespace NYT::NCypressProxy {
@@ -133,6 +135,8 @@ void TCypressProxyDynamicConfig::Register(TRegistrar registrar)
     registrar.Parameter("ban_service", &TThis::BanService)
         .DefaultNew();
     registrar.Parameter("api_service", &TThis::ApiService)
+        .DefaultNew();
+    registrar.Parameter("queue_export", &TThis::QueueExport)
         .DefaultNew();
     registrar.Parameter("thread_pool_size", &TThis::ThreadPoolSize)
         .Default(DefaultThreadPoolSize);

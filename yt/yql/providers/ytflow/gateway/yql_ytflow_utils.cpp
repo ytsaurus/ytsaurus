@@ -1,6 +1,8 @@
 #include "yql_ytflow_utils.h"
 #include "yql_ytflow_config_clusters.h"
 
+#include <contrib/ydb/library/yql/providers/pq/provider/yql_pq_helpers.h>
+
 #include <library/cpp/yt/string/format.h>
 
 #include <yql/essentials/core/expr_nodes/yql_expr_nodes.h>
@@ -12,11 +14,51 @@
 #include <yt/yt/core/ytree/node.h>
 
 #include <utility>
+#include <vector>
 
 
 namespace NYql::NYtflow::NPrivate {
 
 using namespace NNodes;
+
+std::pair<TString, TString> GetLogbrokerRuntimePaths(
+    const TString& database,
+    const TString& topicPath)
+{
+    auto physicalDatabase = database;
+    if (physicalDatabase == "/logbroker-federation/") {
+        // YT Flow topic clients require the physical database prefix, including /Root.
+        physicalDatabase = "/Root" + physicalDatabase;
+    }
+    return AdjustDatabaseAndTopicPaths(physicalDatabase, topicPath, {physicalDatabase});
+}
+
+void ThrowIfCanceled(const NYT::TCancelableContextPtr& context)
+{
+    if (context->IsCanceled()) {
+        THROW_ERROR_EXCEPTION(NYT::EErrorCode::Canceled, "Preparation canceled")
+            .With(context->GetCancelationError());
+    }
+}
+
+NYT::TFuture<void> AwaitCompletion(
+    TVector<NYT::TFuture<void>> futures,
+    NYT::TCancelableContextPtr context)
+{
+    auto succeeded = NYT::AllSucceeded(futures, {.CancelInputOnShortcut = false});
+    return succeeded.Apply(BIND([
+        futures = std::move(futures),
+        context = std::move(context)
+    ] (const NYT::TError& error) mutable -> NYT::TFuture<void> {
+        if (error.IsOK()) {
+            return NYT::OKFuture;
+        }
+        context->Cancel(error);
+        return NYT::AllSet(std::move(futures)).Apply(BIND([error] (const std::vector<NYT::TError>&) {
+            return NYT::MakeFuture<void>(error);
+        }));
+    })).ToUncancelable();
+}
 
 void VisitExprCurrentEpoch(
     const TExprNode::TPtr& root, const TExprVisitPtrFunc& func)
@@ -72,6 +114,17 @@ NYT::NYPath::TRichYPath CanonizeYtRichPath(
 TString GetCanonicalPipelinePath(const TYtflowSettings& config)
 {
     return CanonizeYtPath(config.GetPipelinePath(), config);
+}
+
+TString ResolveLogbrokerConsumerPath(const TYtflowSettings& config, TString path)
+{
+    if (!path.empty()) {
+        return path;
+    }
+
+    auto consumerPath = config.LogbrokerConsumerPath.Get();
+    YQL_ENSURE(consumerPath, "Ytflow.LogbrokerConsumerPath pragma is not set and CONSUMER hint is not specified");
+    return *consumerPath;
 }
 
 NYT::NYPath::TRichYPath MakeYtProducerRichPath(
@@ -180,10 +233,14 @@ TString MakeOperationTitle(const TYqlOperationOptions& operationOptions)
 NYT::TNode MakeOperationDescription(
     const TYqlOperationOptions& operationOptions,
     const TYtflowSettings& config,
-    const TConfigClusters& configClusters)
+    const TConfigClusters& configClusters,
+    TMaybe<TString> pipelinePath,
+    bool isResultRun)
 {
     auto clusterRealName = ResolvePipelineClusterName(config, configClusters);
-    auto absolutePipelinePath = GetCanonicalPipelinePath(config);
+    auto absolutePipelinePath = pipelinePath
+        ? CanonizeYtPath(*pipelinePath, config)
+        : GetCanonicalPipelinePath(config);
 
     NYT::TNode description = NYT::TNode::CreateMap();
 
@@ -195,14 +252,6 @@ NYT::TNode MakeOperationDescription(
 
     description["yql_pipeline_path"] = absolutePipelinePath;
     description["yql_pipeline_cluster"] = clusterRealName;
-
-    NYT::TNode& pipelineUrlNode = description["yql_pipeline_url"];
-    pipelineUrlNode = NYT::Format(
-        "/%v/flows/graph?path=%v",
-        clusterRealName,
-        config.GetPipelinePath());
-
-    pipelineUrlNode.Attributes()["_type_tag"] = "url";
 
     // TODO(ngc224): rewrite into pure Url option, for now it's not supported by UI
     if (auto url = operationOptions.Url;
@@ -246,6 +295,10 @@ NYT::TNode MakeOperationDescription(
                 description[TString("yql_") + keyBuf] = value;
             }
         }
+    }
+
+    if (isResultRun) {
+        description["yql_is_result_run"] = true;
     }
 
     return description;

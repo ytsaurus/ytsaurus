@@ -22,6 +22,10 @@
 
 #include <yt/yt/client/queue_client/public.h>
 
+#include <yt/yt/library/profiling/sensor.h>
+
+#include <map>
+
 namespace NYT::NFlow::NStaticTableConnector {
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -37,6 +41,35 @@ struct TPartitionStatus
 };
 
 DEFINE_REFCOUNTED_TYPE(TPartitionStatus);
+
+////////////////////////////////////////////////////////////////////////////////
+
+struct TPlannedRead
+    : public NYTree::TYsonStructLite
+{
+    i64 EndOffset{};
+    TReadRange Plan;
+
+    REGISTER_YSON_STRUCT_LITE(TPlannedRead);
+
+    static void Register(TRegistrar registrar);
+};
+
+struct TPlannedReads
+    : public NYTree::TYsonStructLite
+{
+    // Filtering can publish a later row first, leaving gaps between intervals.
+    std::map<i64, TPlannedRead> ByBeginOffset;
+
+    const TPlannedRead* Find(i64 offset) const;
+    i64 SkipPublished(i64 offset) const;
+    void Add(i64 begin, i64 end, const TReadRange& plan);
+    void Trim(i64 offset);
+
+    REGISTER_YSON_STRUCT_LITE(TPlannedReads);
+
+    static void Register(TRegistrar registrar);
+};
 
 ////////////////////////////////////////////////////////////////////////////////
 
@@ -79,7 +112,8 @@ public:
         const TSharedRange<NTableClient::TUnversionedRow>& unversionedRowRange,
         const NTableClient::TNameTablePtr& nameTable,
         const std::vector<NTableClient::EValueType>& wireTypes,
-        const THashMap<int, NComplexTypes::TYsonServerToClientConverter>& anyConverters);
+        const THashMap<int, NComplexTypes::TYsonServerToClientConverter>& anyConverters,
+        const std::optional<std::string>& tableMetaColumn = std::nullopt);
 
     // Converts a cell to an Any cell using the provided converter.
     // If |converter| is non-null: calls the |converter| to produce named-format YSON in |ysonBuffer|.
@@ -107,8 +141,14 @@ public:
 private:
     void AdjustInflight(const TInflightStreamTraverseDataPtr& inflight) final;
 
+    void DoInitReplayState(const IInitContextPtr& initContext) final;
+    void DoMarkPublished(const TOffset& offset) final;
+    void DoSyncReplayState(const TOffset& persistedOffsetExclusive) final;
+
     void DoInit() final;
     void DoTerminate() final;
+
+    void ReconfigureThrottler();
 
     // Reports |error| and discards the reader so that the next read recreates it.
     void DropReader(const TError& error);
@@ -131,19 +171,16 @@ protected:
     const NLogging::TLogger Logger;
 
 private:
-    struct TPendingPlannedRead
-    {
-        i64 BeginOffset{};
-        i64 EndOffset{};
-        TDynamicTableSourcePartitionSpecPtr Spec;
-    };
+    const NProfiling::TCounter ReadRowsCounter_;
+    const NProfiling::TGauge ReadRateLimitGauge_;
 
     IStatusErrorStatePtr ReadErrorState_;
     NApi::IClientPtr Client_;
     NConcurrency::IReconfigurableThroughputThrottlerPtr Throttler_;
 
     std::atomic<i64> PersistedOffsetExclusive_ = -1;
-    std::vector<TPendingPlannedRead> PendingPlannedReads_;
+    TPlannedReads PendingPlannedReads_;
+    TMutableStateClient<TPlannedReads> PublishedReads_;
     TFuture<NApi::ITableReaderPtr> ReaderFuture_;
     i64 CurrentOffset_ = 0;
 
@@ -189,7 +226,6 @@ struct TSourceControllerTable
     std::string GetName() const;
 
     std::tuple<i64, TSystemTimestamp, i64> GetOrderingKey() const; // Era, EventTimestamp, EventOrdinal
-    std::tuple<i64, TSystemTimestamp, TSystemTimestamp, std::string> GetV1OrderingKey() const;
 
     REGISTER_YSON_STRUCT(TSourceControllerTable);
 
@@ -276,7 +312,6 @@ struct TSourceControllerState
 
     TInstant ActiveClusterUnavailableSince;
 
-    std::optional<EMigrationMode> Mode;
     std::optional<i64> CutoverEra;
     std::optional<TSystemTimestamp> CutoverEventTimestamp;
     std::vector<std::string> CutoverProcessedTableNames;
@@ -343,21 +378,18 @@ public:
         const THashMap<TRangeId, i64>& committedOffsetsExclusive,
         const TSourceControllerTablePtr& distributingTable,
         std::function<TRangeId()> rangeIdGenerator,
-        bool usePlannedTimestamps,
         TSystemTimestamp now);
 
     static THashMap<TRangeId, NYTree::IMapNodePtr> BuildPartitionSpecs(
         const TSourceControllerTablePtr& table,
         double totalRowsPerSecond,
-        double rangeRowsPerSecond,
-        bool usePlannedTimestamps);
+        double rangeRowsPerSecond);
 
     static void FilterTables(
         std::vector<TSourceControllerTablePtr>& tables,
         const TDynamicTableSourceParametersPtr& dynamicSourceParameters,
         const TSourceControllerTablePtr& lastProcessingTable,
         const TEventNameOrderPtr& nameOrder = {},
-        EMigrationMode mode = EMigrationMode::V2,
         std::optional<i64> cutoverEra = {},
         std::optional<TSystemTimestamp> cutoverEventTimestamp = {},
         const std::vector<std::string>& cutoverProcessedTableNames = {});
@@ -379,34 +411,20 @@ public:
         const TSourceControllerTablePtr& lastProcessingTable,
         i64 era,
         const TEventNameOrderPtr& nameOrder = {},
-        EMigrationMode mode = EMigrationMode::V2,
         std::optional<i64> cutoverEra = {},
         std::optional<TSystemTimestamp> cutoverEventTimestamp = {},
         const std::vector<std::string>& cutoverProcessedTableNames = {});
 
-    static void InitializeMigrationState(
-        TSourceControllerState* state,
-        bool isNativeV2Source);
-
-    static void UpdateMigrationState(
-        TSourceControllerState* state,
-        bool allowV1Migration,
-        const std::vector<TSourceControllerTablePtr>& tables,
-        const NLogging::TLogger& publicLogger);
-
     static bool IsTableLess(
         const TSourceControllerTablePtr& lhs,
-        const TSourceControllerTablePtr& rhs,
-        EMigrationMode mode);
+        const TSourceControllerTablePtr& rhs);
 
     static bool IsSameTableKey(
         const TSourceControllerTablePtr& lhs,
-        const TSourceControllerTablePtr& rhs,
-        EMigrationMode mode);
+        const TSourceControllerTablePtr& rhs);
 
     static void SortTables(
-        std::vector<TSourceControllerTablePtr>& tables,
-        EMigrationMode mode);
+        std::vector<TSourceControllerTablePtr>& tables);
 
     static std::pair<NYPath::TRichYPath, NYTree::INodePtr> ResolveTable(
         const NApi::IClientPtr& client,
@@ -420,8 +438,7 @@ public:
     static void UpdateControllerState(
         TSourceControllerState* state,
         const std::vector<TSourceControllerTablePtr>& tables,
-        const NLogging::TLogger& publicLogger,
-        EMigrationMode mode = EMigrationMode::V2);
+        const NLogging::TLogger& publicLogger);
 
     static bool ApplyRestartInstantLogic(
         TSourceControllerState* state,
@@ -439,7 +456,6 @@ public:
         i64 era,
         const TSourceControllerTablePtr& lastProcessingTable,
         const TEventNameOrderPtr& nameOrder,
-        EMigrationMode mode,
         std::optional<i64> cutoverEra,
         std::optional<TSystemTimestamp> cutoverEventTimestamp,
         std::vector<std::string> cutoverProcessedTableNames);
@@ -497,7 +513,6 @@ private:
         i64 era,
         const TSourceControllerTablePtr& lastProcessingTable,
         const TEventNameOrderPtr& nameOrder,
-        EMigrationMode mode,
         std::optional<i64> cutoverEra,
         std::optional<TSystemTimestamp> cutoverEventTimestamp,
         const std::vector<std::string>& cutoverProcessedTableNames);
@@ -508,7 +523,6 @@ private:
         i64 era,
         const TSourceControllerTablePtr& lastProcessingTable,
         const TEventNameOrderPtr& nameOrder,
-        EMigrationMode mode,
         std::optional<i64> cutoverEra,
         std::optional<TSystemTimestamp> cutoverEventTimestamp,
         const std::vector<std::string>& cutoverProcessedTableNames);
@@ -519,7 +533,6 @@ private:
         i64 era,
         const TSourceControllerTablePtr& lastProcessingTable,
         const TEventNameOrderPtr& nameOrder,
-        EMigrationMode mode,
         std::optional<i64> cutoverEra,
         std::optional<TSystemTimestamp> cutoverEventTimestamp,
         const std::vector<std::string>& cutoverProcessedTableNames);

@@ -156,8 +156,10 @@ void TJobStateManager::Reconfigure(TDynamicJobStateManagerContextPtr dynamicCont
 
 bool TJobStateManager::HasPreloadCallbacks() const
 {
-    if (!MutableStateKeyProviders_.empty()) {
-        return true;
+    for (const auto& [_, weakProvider] : MutableStateKeyProviders_) {
+        if (auto provider = weakProvider.Lock(); provider && provider->GetAutoPreload()) {
+            return true;
+        }
     }
     for (const auto& [name, _] : ExternalStateManagers_) {
         if (GetOrCrash(Context_->ExternalStateManagers, name)->AutoPreload) {
@@ -181,9 +183,9 @@ TFuture<void> TJobStateManager::PreloadKeyStates(const IInputContextPtr& inputCo
 {
     std::vector<TFuture<void>> futures;
     auto defaultKeys = ExtractKeys(inputContext);
-    for (const auto& [name, provider] : MutableStateKeyProviders_) {
-        if (auto strongProvider = provider.Lock()) {
-            futures.push_back(strongProvider->PreloadKeyStates(defaultKeys));
+    for (const auto& [_, weakProvider] : MutableStateKeyProviders_) {
+        if (auto provider = weakProvider.Lock(); provider && provider->GetAutoPreload()) {
+            futures.push_back(provider->PreloadKeyStates(defaultKeys));
         }
     }
     for (const auto& [name, manager] : ExternalStateManagers_) {
@@ -415,13 +417,17 @@ TFuture<IMutableStateProviderPtr> TJobStateManager::CreateKeyMutableStateProvide
         }));
 }
 
-TFuture<IMutableStateKeyProviderPtr> TJobStateManager::CreateMutableStateKeyProvider(TStateName path, std::function<IStateHolderPtr()> ctor)
+TFuture<IMutableStateKeyProviderPtr> TJobStateManager::CreateMutableStateKeyProvider(
+    TStateName path,
+    std::function<IStateHolderPtr()> ctor,
+    TMutableStateKeyClientOptions options)
 {
     YT_VERIFY(!MutableStateKeyProviders_.contains(path));
     auto provider = New<TJobMutableStateKeyProvider>(
         CreateStateClientContext(path),
         path,
-        std::move(ctor));
+        std::move(ctor),
+        options.AutoPreload);
     provider->Reconfigure(GetDynamicSpec(path));
     MutableStateKeyProviders_[path] = MakeWeak(provider);
     return provider->Init()
@@ -524,6 +530,13 @@ TJobInitContext::TJobInitContext(
 TFuture<IMutableStateKeyProviderPtr> TJobInitContext::CreateMutableStateKeyProvider(std::function<IStateHolderPtr()> ctor) const
 {
     return StateManager_->CreateMutableStateKeyProvider(GetPrefix(), std::move(ctor));
+}
+
+TFuture<IMutableStateKeyProviderPtr> TJobInitContext::CreateMutableStateKeyProviderWithOptions(
+    std::function<IStateHolderPtr()> ctor,
+    TMutableStateKeyClientOptions options) const
+{
+    return StateManager_->CreateMutableStateKeyProvider(GetPrefix(), std::move(ctor), options);
 }
 
 TFuture<IJoinedStateKeyProviderPtr> TJobInitContext::CreateJoinedStateKeyProvider(std::function<IStateHolderPtr()> ctor) const

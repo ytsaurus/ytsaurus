@@ -1,0 +1,18 @@
+UNITTEST_FOR(contrib/ydb/core/fq/libs/result_formatter)
+
+IF (SANITIZER_TYPE)
+    SIZE(MEDIUM)
+ENDIF()
+
+SRCS(
+    result_formatter_ut.cpp
+)
+
+PEERDIR(
+    yql/essentials/sql/pg_dummy
+    contrib/ydb/core/testlib
+)
+
+YQL_LAST_ABI_VERSION()
+
+END()

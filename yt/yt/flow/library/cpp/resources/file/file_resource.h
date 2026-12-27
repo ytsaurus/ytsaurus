@@ -26,7 +26,7 @@ class TFileResourceBase;
 
 struct TFileResourceValidator
 {
-    static void Validate(const TResourceSpec& spec);
+    static void Validate(const TResourceSpec& spec, const TSpecValidationContext& context);
 };
 
 ////////////////////////////////////////////////////////////////////////////////

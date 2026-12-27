@@ -18,6 +18,8 @@
 
 #include <yt/yt/core/actions/current_invoker.h>
 
+#include <yt/yt/core/misc/finally.h>
+
 #include <yt/yt/core/ytree/convert.h>
 
 #include <util/generic/map.h>
@@ -323,15 +325,7 @@ bool TJob::EnsureInitialized()
         Spec_->GroupBySchema,
         std::move(joinedStateConfigs));
 
-    RuntimeContext_ = New<TCompanionRuntimeContext>(
-        Spec_,
-        New<TComputationStreamSpecStorage>(
-            StreamSpecs_,
-            Spec_->GroupBySchema,
-            ConverterCache_),
-        Spec_->GroupBySchema,
-        ConverterCache_,
-        /*throttlerFactory*/ nullptr);
+    RuntimeContext_ = CreateRuntimeContext(StreamSpecs_);
 
     auto initContext = New<TCompanionRuntimeInitContext>(
         StateStore_,
@@ -366,6 +360,24 @@ bool TJob::EnsureInitialized()
     return true;
 }
 
+TCompanionRuntimeContextPtr TJob::CreateRuntimeContext(
+    const TStreamSpecsPtr& streamSpecs,
+    TYsonStructPtr parameters) const
+{
+    auto runtimeContext = New<TCompanionRuntimeContext>(
+        Spec_,
+        New<TComputationStreamSpecStorage>(
+            streamSpecs,
+            Spec_->GroupBySchema,
+            ConverterCache_),
+        Spec_->GroupBySchema,
+        ConverterCache_,
+        /*throttlerFactory*/ nullptr,
+        std::move(parameters));
+    runtimeContext->SetThrottlerBinding(ThrottlerBinding_);
+    return runtimeContext;
+}
+
 std::optional<THashMap<TResourceId, IResourcePtr>> TJob::AcquireRequiredResources() const
 {
     THashMap<TResourceId, IResourcePtr> resources;
@@ -391,7 +403,8 @@ bool TJob::ProcessBatch(
     const TDynamicComputationSpecPtr& dynamicSpec,
     NProto::NCompanion::TResponseData* data,
     const std::vector<TSharedRef>& requestAttachments,
-    std::vector<TSharedRef>* responseAttachments)
+    std::vector<TSharedRef>* responseAttachments,
+    TBatchCallbacksPtr callbacks)
 {
     if (!EnsureInitialized()) {
         return false;
@@ -408,16 +421,7 @@ bool TJob::ProcessBatch(
     StateStore_->LoadBatch(input);
 
     auto runtimeContext = hasStreamOverride
-        ? New<TCompanionRuntimeContext>(
-            Spec_,
-            New<TComputationStreamSpecStorage>(
-                messageStreamSpecs,
-                Spec_->GroupBySchema,
-                ConverterCache_),
-            Spec_->GroupBySchema,
-            ConverterCache_,
-            /*throttlerFactory*/ nullptr,
-            RuntimeContext_->GetParametersObject())
+        ? CreateRuntimeContext(messageStreamSpecs, RuntimeContext_->GetParametersObject())
         : RuntimeContext_;
     runtimeContext->RefreshBatchState(input, dynamicSpec->ProcessingFunctionParameters);
 
@@ -427,7 +431,16 @@ bool TJob::ProcessBatch(
         input.Visits);
 
     auto inputContext = New<TInputContext>(input.Messages, input.Timers, input.Visits);
-    BatchFunction_->Process(inputContext, outputCollector, runtimeContext);
+    {
+        ThrottlerBinding_->Store(TThrottlerAttempt{
+            .Callbacks = std::move(callbacks),
+            .NoThrottlers = request.no_throttlers(),
+        });
+        auto guard = Finally([&] {
+            ThrottlerBinding_->Store(TThrottlerAttempt{});
+        });
+        BatchFunction_->Process(inputContext, outputCollector, runtimeContext);
+    }
 
     std::vector<NCompanion::TStateHolder<std::string>> internalStates;
     std::vector<NCompanion::TStateHolder<TPayload>> externalStates;

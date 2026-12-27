@@ -397,4 +397,5 @@ def _prepare_model_fields(
         field.type_ = concrete_type
         field.outer_type_ = concrete_type
         field.prepare()
-        created_model.__annotations__[key] = concrete_type
+        # Python 3.14 computes __annotations__ lazily; replace the whole mapping.
+        created_model.__annotations__ = {**created_model.__annotations__, key: concrete_type}

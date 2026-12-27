@@ -99,9 +99,30 @@ SELECT
     DateTime::GetDayOfWeekName($tm) as WeekDay; -- "Wednesday"
 ```
 
+## Init и Init64 {#init}
+
+Функции создают внутреннее представление даты и времени из отдельных компонентов. Для базовых типов дат используйте `DateTime::Init`, для расширенных — `DateTime::Init64`. Обе функции добавлены в версии языка [2026.03](../../changelog/2026.03.md#datetime-module).
+
+```yql
+DateTime::Init([ Year:Uint16?, Month:Uint8?, Day:Uint8?, Hour:Uint8?, Minute:Uint8?, Second:Uint8?, Microsecond:Uint32?, Timezone:String? ]) -> Resource<TM>?
+DateTime::Init64([ Year:Int32?, Month:Uint8?, Day:Uint8?, Hour:Uint8?, Minute:Uint8?, Second:Uint8?, Microsecond:Uint32?, Timezone:String? ]) -> Resource<TM64>?
+```
+
+По умолчанию функции создают дату 1 января 1970 года и время 00:00:00.000000 GMT. Если пропустить компонент или передать `NULL`, он сохранит значение по умолчанию.
+
+Название часового пояса передавайте только в именованном аргументе `Timezone`. Если функция не распознаёт название, она использует GMT.
+
+Если дата или время некорректны, функция возвращает `NULL`.
+
+```yql
+SELECT
+    DateTime::MakeTimestamp(DateTime::Init(2024 AS Year, 2 AS Month, 29 AS Day)), -- 2024-02-29T00:00:00.000000Z
+    DateTime::MakeDate32(DateTime::Init64(2023 AS Year, 2 AS Month, 29 AS Day)); -- NULL
+```
+
 ## Update {#update}
 
-Обновление одной или нескольких компонент во внутреннем представлении. Возвращает либо обновлённую копию, либо NULL, если после обновления получается некорректная дата или возникают другие противоречия.
+Обновляет один или несколько компонентов во внутреннем представлении. Название часового пояса передавайте только в именованном аргументе `Timezone`. Функция возвращает обновлённую копию. Если после обновления дата или время некорректны, результат — `NULL`.
 
 #### Список функций
 

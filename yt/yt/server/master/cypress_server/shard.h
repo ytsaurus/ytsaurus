@@ -63,7 +63,7 @@ public:
     std::string GetLowercaseObjectName() const override;
     std::string GetCapitalizedObjectName() const override;
 
-    NYPath::TYPath MaybeRewritePath(const NYPath::TYPath& path, bool useBetterCheckWhenRewritingPath);
+    NYPath::TYPath MaybeRewritePath(const NYPath::TYPath& path);
 
 private:
     PHOENIX_DECLARE_TYPE(TCypressShard, 0xe027abb2);

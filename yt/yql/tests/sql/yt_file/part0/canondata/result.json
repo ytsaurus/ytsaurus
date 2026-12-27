@@ -274,9 +274,9 @@
     ],
     "test.TestYtFile_aggregate-group_by_session_star-.test[Debug]": [
         {
-            "checksum": "87cc554101266b611170728e5e19aca8",
-            "size": 4813,
-            "uri": "https://{canondata_backend}/1936947/02b1456005a26233783c5ef35d3c13d847faf711/resource.tar.gz#test.test_aggregate-group_by_session_star--Debug_/opt.yql"
+            "checksum": "53433b15d0111e72885f5f2348c7729d",
+            "size": 4426,
+            "uri": "https://{canondata_backend}/1937027/0a519efa40e2edd1b98e292e311b6cb493a1e61c/resource.tar.gz#test.TestYtFile_aggregate-group_by_session_star-.test_Debug_/opt.yql"
         }
     ],
     "test.TestYtFile_aggregate-group_by_session_star-.test[Plan]": [
@@ -291,6 +291,27 @@
             "checksum": "797caec40beefa8403e9cc66a4461364",
             "size": 4999,
             "uri": "https://{canondata_backend}/1936947/02b1456005a26233783c5ef35d3c13d847faf711/resource.tar.gz#test.test_aggregate-group_by_session_star--Results_/results.txt"
+        }
+    ],
+    "test.TestYtFile_aggregate-group_by_with_where-.test[Debug]": [
+        {
+            "checksum": "1dbfc361d12a6c5e745340aeca46e41f",
+            "size": 3384,
+            "uri": "https://{canondata_backend}/1936947/683ba14cbe4d4a2a63ca75d5d824767b974ef087/resource.tar.gz#test.test_aggregate-group_by_with_where-default.txt-Debug_/opt.yql"
+        }
+    ],
+    "test.TestYtFile_aggregate-group_by_with_where-.test[Plan]": [
+        {
+            "checksum": "8ac48481f49af1c5ac663f5b816fb8d7",
+            "size": 5559,
+            "uri": "https://{canondata_backend}/1936947/683ba14cbe4d4a2a63ca75d5d824767b974ef087/resource.tar.gz#test.test_aggregate-group_by_with_where-default.txt-Plan_/plan.txt"
+        }
+    ],
+    "test.TestYtFile_aggregate-group_by_with_where-.test[Results]": [
+        {
+            "checksum": "4dc1e23b919aac705964615cb20be0d5",
+            "size": 1061,
+            "uri": "https://{canondata_backend}/1936947/683ba14cbe4d4a2a63ca75d5d824767b974ef087/resource.tar.gz#test.test_aggregate-group_by_with_where-default.txt-Results_/results.txt"
         }
     ],
     "test.TestYtFile_aggregate-group_compact_sorted_distinct-.test[Debug]": [
@@ -766,9 +787,9 @@
             "uri": "https://{canondata_backend}/1936947/02b1456005a26233783c5ef35d3c13d847faf711/resource.tar.gz#test.test_insert-merge_publish--Results_/Output2.txt"
         },
         {
-            "checksum": "cf9754e9aa05e494d50f8db640fbc777",
-            "size": 731,
-            "uri": "https://{canondata_backend}/1936947/02b1456005a26233783c5ef35d3c13d847faf711/resource.tar.gz#test.test_insert-merge_publish--Results_/Output2.yqlrun.txt.attr"
+            "checksum": "148e19004fa8b68d370057a3c43dfe57",
+            "size": 597,
+            "uri": "https://{canondata_backend}/1936947/8a80dba991d455e995da2163733545fbd60ab8bd/resource.tar.gz#test.TestYtFile_insert-merge_publish-.test_Results_/Output2.yqlrun.txt.attr"
         }
     ],
     "test.TestYtFile_insert-select_after_replace-default.txt.test[Debug]": [
@@ -1703,18 +1724,32 @@
             "uri": "https://{canondata_backend}/1936947/02b1456005a26233783c5ef35d3c13d847faf711/resource.tar.gz#test.test_sampling-bind_expr_udf--Results_/results.txt"
         }
     ],
-    "test.TestYtFile_sampling-sort-default.txt.test[Debug]": [
+    "test.TestYtFile_sampling-join_left_sample-.test[Debug]": [
         {
-            "checksum": "ccb7d003ac03f0291e906144d10f13d9",
-            "size": 1715,
-            "uri": "https://{canondata_backend}/1936947/02b1456005a26233783c5ef35d3c13d847faf711/resource.tar.gz#test.test_sampling-sort-default.txt-Debug_/opt.yql"
+            "checksum": "3dbc95913bbfa79fe8bd039c514fe0ce",
+            "size": 4111,
+            "uri": "https://{canondata_backend}/1600758/f356d1bce9178339f024f9b8daa223882f8f1c93/resource.tar.gz#test.TestYtFile_sampling-join_left_sample-.test_Debug_/opt.yql"
         }
     ],
-    "test.TestYtFile_sampling-sort-default.txt.test[Plan]": [
+    "test.TestYtFile_sampling-join_left_sample-.test[Plan]": [
         {
-            "checksum": "28ec031ac6d6ef056032f0b39330ffd6",
-            "size": 4616,
-            "uri": "https://{canondata_backend}/1936947/02b1456005a26233783c5ef35d3c13d847faf711/resource.tar.gz#test.test_sampling-sort-default.txt-Plan_/plan.txt"
+            "checksum": "e5f434c2bc5bd7215dd36626145cbc19",
+            "size": 6148,
+            "uri": "https://{canondata_backend}/1600758/f356d1bce9178339f024f9b8daa223882f8f1c93/resource.tar.gz#test.TestYtFile_sampling-join_left_sample-.test_Plan_/plan.txt"
+        }
+    ],
+    "test.TestYtFile_sampling-mapjoin_left_sample-.test[Debug]": [
+        {
+            "checksum": "42462f8d244c5aa023d6b5aff5786739",
+            "size": 2594,
+            "uri": "https://{canondata_backend}/1600758/f356d1bce9178339f024f9b8daa223882f8f1c93/resource.tar.gz#test.TestYtFile_sampling-mapjoin_left_sample-.test_Debug_/opt.yql"
+        }
+    ],
+    "test.TestYtFile_sampling-mapjoin_left_sample-.test[Plan]": [
+        {
+            "checksum": "23f88f6b619447aec7ddd837cc0a9767",
+            "size": 7642,
+            "uri": "https://{canondata_backend}/1600758/f356d1bce9178339f024f9b8daa223882f8f1c93/resource.tar.gz#test.TestYtFile_sampling-mapjoin_left_sample-.test_Plan_/plan.txt"
         }
     ],
     "test.TestYtFile_sampling-system_sampling-io_block_size.test[Debug]": [
@@ -1729,20 +1764,6 @@
             "checksum": "112e8d7188fa4c0fe64ca2a571e5085f",
             "size": 33580,
             "uri": "https://{canondata_backend}/1936947/02b1456005a26233783c5ef35d3c13d847faf711/resource.tar.gz#test.test_sampling-system_sampling-io_block_size-Plan_/plan.txt"
-        }
-    ],
-    "test.TestYtFile_sampling-topsort-default.txt.test[Debug]": [
-        {
-            "checksum": "cd40df3c22d009d1d6836cf5429d128c",
-            "size": 1728,
-            "uri": "https://{canondata_backend}/1936947/02b1456005a26233783c5ef35d3c13d847faf711/resource.tar.gz#test.test_sampling-topsort-default.txt-Debug_/opt.yql"
-        }
-    ],
-    "test.TestYtFile_sampling-topsort-default.txt.test[Plan]": [
-        {
-            "checksum": "28ec031ac6d6ef056032f0b39330ffd6",
-            "size": 4616,
-            "uri": "https://{canondata_backend}/1936947/02b1456005a26233783c5ef35d3c13d847faf711/resource.tar.gz#test.test_sampling-topsort-default.txt-Plan_/plan.txt"
         }
     ],
     "test.TestYtFile_schema-insert-row_spec.test[Debug]": [

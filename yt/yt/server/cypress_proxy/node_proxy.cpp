@@ -773,8 +773,8 @@ protected:
 
         if (IsSnapshot()) {
             THROW_ERROR_EXCEPTION("Cannot remove snapshot-locked node %v", Id_)
-                .With("NodeId", Id_)
-                .With("TransactionId", SequoiaSession_->GetCurrentCypressTransactionId());
+                .With("node_id", Id_)
+                .With("cypress_transaction_id", SequoiaSession_->GetCurrentCypressTransactionId());
         }
 
         ValidatePermissionForParent(

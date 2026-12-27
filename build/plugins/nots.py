@@ -364,7 +364,6 @@ def _SETUP_BUILD_ENV(unit: ymake.Unit) -> None:
 
     options = []
     names = set()
-    secret_names = set((unit.get("TS_BUILD_SECRET_ENV") or "").split(","))
     if build_env_var and _should_setup_build_env(unit):
         for name in build_env_var.split(","):
             value = unit.get(f"TS_ENV_{name}")
@@ -383,14 +382,6 @@ def _SETUP_BUILD_ENV(unit: ymake.Unit) -> None:
         double_quote_escaped_value = value.replace('"', '\\"')
         options.append("--env")
         options.append(f'"{name}={double_quote_escaped_value}"')
-
-    declared_secrets = names.intersection(secret_names)
-    if declared_secrets:
-        secret_env = ",".join(sorted(declared_secrets))
-        options.append(_build_directives(["env"], [f"NOTS_BUILD_SECRET_ENV={secret_env}"]))
-        if unit.get_subst("TS_LOCAL_CLI") == "yes" and unit.get("_TS_MOD_NAME") != "TS_PROGRAM":
-            unit.onpeerdir(["devtools/nodejs/ci/release/cinode-masker-bin"])
-            options.append("--masker-root ${NOTS_MASKER_RESOURCE_GLOBAL}")
 
     unit.set(["NOTS_TOOL_BUILD_ENV", " ".join(options)])
 
@@ -917,7 +908,10 @@ def _TS_CHECK_CONFIGURE(unit: ymake.Unit, validation_mode: str) -> None:
     # User recipes may consume node_modules and build outputs (e.g. container contexts).
     user_recipes = unit.get_subst("TEST_RECIPES_VALUE").strip()
     unit.set(["TEST_RECIPES_VALUE", ""])
-    peers = []
+    # Cached CI discovery needs workspace edges even when the layer already contains the peers.
+    peers = pm.get_local_peers(pj)
+    unit.ondepends(peers)
+    outputs_to_extract = [pm.module_path]
     if _use_hermetic_node_modules(unit):
         unit.on_setup_extract_node_modules_layer_recipe(pm.module_path)
     else:
@@ -926,9 +920,8 @@ def _TS_CHECK_CONFIGURE(unit: ymake.Unit, validation_mode: str) -> None:
         # The recipe installs from the isolated test source sandbox, not build inputs.
         unit.ondata(["arcadia/" + filename for filename in common_config_inputs(pj, pm.sources_root)])
         unit.on_setup_install_node_modules_recipe(pm.module_path)
-        peers = pm.get_local_peers(pj)
-        unit.ondepends(peers)
-    unit.on_setup_extract_output_tars_recipe([pm.module_path, *peers])
+        outputs_to_extract.extend(peers)
+    unit.on_setup_extract_output_tars_recipe(outputs_to_extract)
     __set_append(unit, "TEST_RECIPES_VALUE", user_recipes)
 
     test_env_value = None
@@ -1004,7 +997,8 @@ def _NODE_MODULES_CONFIGURE(unit: ymake.Unit) -> None:
                 bundle_args += " --nm-bundle-prod yes"
             unit.set(["_NODE_MODULES_BUNDLE_ARG", bundle_args])
 
-        if not use_hermetic_node_modules and (unit.get("_TS_PACKAGE") != "yes" or nm_bundle_needed):
+        # nots deploy needs built workspace peers even for TS_PACKAGE without a node_modules bundle.
+        if not use_hermetic_node_modules:
             unit.onpeerdir(pm.get_local_peers(pj, settings))
             __set_append(unit, "_NODE_MODULES_INOUTS", "${hide:PEERS_LATE_OUTS}")
 

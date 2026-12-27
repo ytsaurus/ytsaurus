@@ -3,6 +3,8 @@
 
 #include <yt/microservices/resource_usage_roren/lib/misc.h>
 
+#include <yt/cpp/mapreduce/interface/config.h>
+
 #include <yt/yt/core/misc/error.h>
 
 #include <library/cpp/getopt/last_getopt.h>

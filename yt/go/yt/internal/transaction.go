@@ -8,6 +8,7 @@ import (
 	"golang.org/x/xerrors"
 
 	"go.ytsaurus.tech/library/go/core/log"
+	"go.ytsaurus.tech/library/go/ptr"
 	"go.ytsaurus.tech/yt/go/ypath"
 	"go.ytsaurus.tech/yt/go/yson"
 	"go.ytsaurus.tech/yt/go/yt"
@@ -34,17 +35,13 @@ func BeginTx(
 	config *yt.Config,
 	options *yt.StartTxOptions,
 ) (yt.Tx, error) {
-	if options == nil {
-		options = &yt.StartTxOptions{}
-	}
-
-	updatedOptions := *options
+	options = CopyStartTxOptions(options)
 	if options.Timeout == nil {
 		txTimeout := yson.Duration(config.GetTxTimeout())
-		updatedOptions.Timeout = &txTimeout
+		options.Timeout = &txTimeout
 	}
 
-	txID, err := e.StartTx(ctx, &updatedOptions)
+	txID, err := e.StartTx(ctx, options)
 	if err != nil {
 		return nil, err
 	}
@@ -54,7 +51,7 @@ func BeginTx(
 		pingOpts.TransactionID = yt.TxID{}
 	}
 
-	tx, err := newTx(ctx, e, log, stop, config, txID, time.Duration(*updatedOptions.Timeout), pingOpts)
+	tx, err := newTx(ctx, e, log, stop, config, txID, time.Duration(*options.Timeout), pingOpts)
 	if err != nil {
 		return nil, err
 	}
@@ -98,6 +95,18 @@ func AttachTx(
 	return tx, nil
 }
 
+func CopyStartTxOptions(options *yt.StartTxOptions) *yt.StartTxOptions {
+	if options == nil {
+		return &yt.StartTxOptions{}
+	}
+
+	optionsCopy := *options
+	if options.TransactionOptions != nil {
+		optionsCopy.TransactionOptions = ptr.T(*options.TransactionOptions)
+	}
+	return &optionsCopy
+}
+
 func newTx(
 	ctx context.Context,
 	e Encoder,
@@ -139,9 +148,7 @@ func (t *TxInterceptor) BeginTx(ctx context.Context, options *yt.StartTxOptions)
 		return
 	}
 
-	if options == nil {
-		options = &yt.StartTxOptions{}
-	}
+	options = CopyStartTxOptions(options)
 	if options.TransactionOptions == nil {
 		options.TransactionOptions = &yt.TransactionOptions{}
 	}
@@ -216,6 +223,15 @@ func (t *TxInterceptor) WriteRow(ctx context.Context, call *Call, next WriteRowI
 	}
 
 	return next(ctx, call)
+}
+
+func (t *TxInterceptor) Concatenate(
+	ctx context.Context,
+	sources []ypath.YPath,
+	destination ypath.YPath,
+	options *yt.ConcatenateOptions,
+) (err error) {
+	return Concatenate(ctx, &t.Encoder, t.BeginTx, sources, destination, options)
 }
 
 func (t *TxInterceptor) ReadTable(

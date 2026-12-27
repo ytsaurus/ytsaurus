@@ -420,7 +420,7 @@ TEST_F(TChunkPoolOutputMergerTest, LostJob)
 
     // Can extract again after lost.
     auto cookie2 = Merger_->Extract();
-    EXPECT_NE(IChunkPoolOutput::NullCookie, cookie2);
+    EXPECT_EQ(cookie, cookie2);
     EXPECT_EQ(Merger_->Extract(), IChunkPoolOutput::NullCookie);
 
     CheckCounters({
@@ -571,6 +571,9 @@ TEST_F(TChunkPoolOutputMergerTest, Persistence)
         .RowCounter = {.Total = 2000, .Completed = 2000},
         .DataSliceCounter = {.Total = 2, .Completed = 2},
     });
+
+    Merger_->Lost(cookie);
+    EXPECT_EQ(cookie, Merger_->Extract());
 }
 
 TEST_PI(

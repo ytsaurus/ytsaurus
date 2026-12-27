@@ -160,7 +160,7 @@ func (s *Speclet) fileCacheDir() (string, error) {
 
 func (s *Speclet) needsRPCProxy() (bool, error) {
 	result := false
-	for _, key := range []string{"use_local_job_proxy_for_table_reads", "use_local_job_proxy_for_resource_downloads"} {
+	for _, key := range []string{"use_local_job_proxy_for_table_reads", "use_local_job_proxy_for_table_writes", "use_local_job_proxy_for_resource_downloads"} {
 		if value, ok := s.Backend[key]; ok {
 			flag, ok := value.(bool)
 			if !ok {

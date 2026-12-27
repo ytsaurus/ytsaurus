@@ -17,6 +17,7 @@ type File struct {
 	Executable          bool       `yson:"executable,attr,omitempty"`
 	BypassArtifactCache bool       `yson:"bypass_artifact_cache,attr,omitempty"`
 	OriginalPath        ypath.Path `yson:"original_path,attr,omitempty"`
+	TransactionID       *yt.TxID   `yson:"transaction_id,attr,omitempty"`
 
 	CypressPath ypath.Path `yson:",value"`
 }
@@ -64,11 +65,33 @@ type VolumeMount struct {
 	ReadOnly bool   `yson:"is_read_only,omitempty"`
 }
 
+// JobBinary is an executable: a local file or a Cypress node.
+type JobBinary struct {
+	// The file at LocalPath must stay unchanged until the call that starts the operation returns.
+	LocalPath string
+	// MD5CheckSum is the hexadecimal MD5 of the local file. A cache hit skips reading the file.
+	MD5CheckSum string
+
+	CypressPath ypath.Path
+	// TransactionID is the transaction in which CypressPath is visible.
+	TransactionID *yt.TxID
+}
+
 type UserScript struct {
 	// Command specifies shell command that would be executed inside job.
 	//
 	// mapreduce package uses command for it's own purpose. User should not set this field.
 	Command string `yson:"command"`
+
+	// JobBinary selects the executable that runs the job. If nil, the job runs the current executable.
+	//
+	// The binary must be built for the job platform and register the same jobs.
+	JobBinary *JobBinary `yson:"-"`
+
+	// DockerImage runs the job inside this image (requires a CRI job environment).
+	//
+	// Registry credentials, if needed, are passed in the operation's secure vault under the "docker_auth" key.
+	DockerImage string `yson:"docker_image,omitempty"`
 
 	Format             any               `yson:"format,omitempty"`
 	InputFormat        any               `yson:"input_format,omitempty"`
@@ -190,7 +213,7 @@ type Spec struct {
 
 	ResourceLimits *ResourceLimits `yson:"resource_limits,omitempty"`
 
-	SecureVault map[string]string `yson:"secure_vault,omitempty"`
+	SecureVault map[string]any `yson:"secure_vault,omitempty"`
 
 	InputTablePaths        []ypath.YPath `yson:"input_table_paths,omitempty"`
 	OutputTablePaths       []ypath.YPath `yson:"output_table_paths,omitempty"`
@@ -311,8 +334,15 @@ func (s *Spec) SetOutput(path ypath.YPath) *Spec {
 }
 
 func (s *Spec) AddSecureVaultVar(name, value string) *Spec {
+	return s.AddSecureVaultValue(name, value)
+}
+
+// AddSecureVaultValue puts a structured value into the secure vault.
+//
+// For example, the "docker_auth" entry read by a CRI job environment is a map with "username" and "password" keys.
+func (s *Spec) AddSecureVaultValue(name string, value any) *Spec {
 	if s.SecureVault == nil {
-		s.SecureVault = map[string]string{}
+		s.SecureVault = map[string]any{}
 	}
 
 	s.SecureVault[name] = value

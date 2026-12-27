@@ -7,12 +7,8 @@ import tech.ytsaurus.flow.config.FlowRunMode;
 
 /**
  * Matches when the process serves a pipeline as a companion, i.e. {@code YT_FLOW_MODE=Worker}.
- * <p>
- * The companion beans — the execution config, the gRPC server and its lifecycle — exist only in this
- * mode: their configuration comes from the worker through the environment and is absent anywhere
- * else.
  *
- * @see OnFlowRunnerModeCondition
+ * @see OnFlowCompanionModeCondition
  * @see FlowAutoConfiguration
  */
 public class OnFlowWorkerModeCondition implements Condition {

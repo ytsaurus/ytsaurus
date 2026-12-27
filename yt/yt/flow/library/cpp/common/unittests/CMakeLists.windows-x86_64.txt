@@ -15,6 +15,7 @@
 add_subdirectory(mock)
 add_subdirectory(binary_checksum_override)
 add_subdirectory(output_collector)
+add_subdirectory(spec_validation_no_engine)
 
 add_executable(yt-flow-library-cpp-common-unittests)
 
@@ -33,10 +34,12 @@ target_link_libraries(yt-flow-library-cpp-common-unittests PUBLIC
   library-cpp-common
   client-unittests-mock
   common-unittests-mock
+  cpp-misc-testing
   library-cpp-status_profiler
   library-profiling-solomon
   library-query-base
   library-query-engine
+  library-cpp-cgiparam
 )
 
 target_allocator(yt-flow-library-cpp-common-unittests
@@ -65,6 +68,7 @@ target_sources(yt-flow-library-cpp-common-unittests PRIVATE
   ${PROJECT_SOURCE_DIR}/yt/yt/flow/library/cpp/common/unittests/message_ut.cpp
   ${PROJECT_SOURCE_DIR}/yt/yt/flow/library/cpp/common/unittests/payload_ut.cpp
   ${PROJECT_SOURCE_DIR}/yt/yt/flow/library/cpp/common/unittests/persisted_state_ut.cpp
+  ${PROJECT_SOURCE_DIR}/yt/yt/flow/library/cpp/common/unittests/pipeline_ui_link_ut.cpp
   ${PROJECT_SOURCE_DIR}/yt/yt/flow/library/cpp/common/unittests/registry_ut.cpp
   ${PROJECT_SOURCE_DIR}/yt/yt/flow/library/cpp/common/unittests/resource_instance_manager_ut.cpp
   ${PROJECT_SOURCE_DIR}/yt/yt/flow/library/cpp/common/unittests/resource_manager_ut.cpp
@@ -72,6 +76,7 @@ target_sources(yt-flow-library-cpp-common-unittests PRIVATE
   ${PROJECT_SOURCE_DIR}/yt/yt/flow/library/cpp/common/unittests/schema_ut.cpp
   ${PROJECT_SOURCE_DIR}/yt/yt/flow/library/cpp/common/unittests/select_literals_ut.cpp
   ${PROJECT_SOURCE_DIR}/yt/yt/flow/library/cpp/common/unittests/spec_ut.cpp
+  ${PROJECT_SOURCE_DIR}/yt/yt/flow/library/cpp/common/unittests/spec_validation_ut.cpp
   ${PROJECT_SOURCE_DIR}/yt/yt/flow/library/cpp/common/unittests/state_ut.cpp
   ${PROJECT_SOURCE_DIR}/yt/yt/flow/library/cpp/common/unittests/state_cache_ut.cpp
   ${PROJECT_SOURCE_DIR}/yt/yt/flow/library/cpp/common/unittests/stream_buffer_duration_ut.cpp

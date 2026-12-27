@@ -156,6 +156,50 @@ struct TDiscoveredSecret
 
 ////////////////////////////////////////////////////////////////////////////////
 
+TYqlResponse BuildYqlProgress(const TQueryResult& result)
+{
+    TYqlResponse response;
+    if (result.Plan) {
+        response.set_plan(*result.Plan);
+    }
+
+    if (result.Statistics) {
+        response.set_statistics(*result.Statistics);
+    }
+
+    if (result.Progress) {
+        response.set_progress(*result.Progress);
+    }
+
+    if (result.ProgressTruncated) {
+        response.set_progress_truncated(*result.ProgressTruncated);
+    }
+
+    if (result.TaskInfo) {
+        response.set_task_info(*result.TaskInfo);
+    }
+
+    if (result.Ast) {
+        response.set_ast(*result.Ast);
+    }
+
+    if (result.MainRevision) {
+        response.set_main_revision(*result.MainRevision);
+    }
+
+    if (result.ProgressRevision) {
+        response.set_progress_revision(*result.ProgressRevision);
+    }
+
+    if (result.YsonIssues) {
+        response.set_issues(*result.YsonIssues);
+    }
+
+    return response;
+}
+
+////////////////////////////////////////////////////////////////////////////////
+
 namespace {
 
 void LogQueryFinished(
@@ -545,29 +589,18 @@ public:
 
         try {
             auto result = YqlPlugin_->GetProgress(queryId, progressOptions);
+
             if (result.YsonError) {
                 auto error = ConvertTo<TError>(TYsonString(*result.YsonError));
                 THROW_ERROR error;
             }
             YT_TLOG_DEBUG("Successfully got query progress from YQL plugin");
 
-            if (result.Plan || result.Statistics || result.Progress || result.ProgressTruncated || result.Ast || result.MainRevision || result.ProgressRevision) {
-                TYqlResponse yqlResponse;
-                ValidateAndFillYqlResponseField(yqlResponse, result.Plan, &TYqlResponse::mutable_plan);
-                ValidateAndFillYqlResponseField(yqlResponse, result.Statistics, &TYqlResponse::mutable_statistics);
-                ValidateAndFillYqlResponseField(yqlResponse, result.Progress, &TYqlResponse::mutable_progress);
-                if (result.ProgressTruncated) {
-                    yqlResponse.set_progress_truncated(*result.ProgressTruncated);
-                }
-                ValidateAndFillYqlResponseField(yqlResponse, result.Ast, &TYqlResponse::mutable_ast);
-                if (result.MainRevision) {
-                    yqlResponse.set_main_revision(*result.MainRevision);
-                }
-                if (result.ProgressRevision) {
-                    yqlResponse.set_progress_revision(*result.ProgressRevision);
-                }
-                response.mutable_yql_response()->Swap(&yqlResponse);
+            auto progress = BuildYqlProgress(result);
+            if (progress.ByteSizeLong() != 0) {
+                response.mutable_yql_response()->Swap(&progress);
             }
+
             return response;
         } catch (const std::exception& ex) {
             static constexpr auto Message = "Failed to get query progress"_sb;
@@ -612,6 +645,7 @@ public:
                 .Item("declare_params").Value(true)
                 .Item("yql_runner").Value(true)
                 .Item("progress_v2").Value(Config_->UseQtWorkerYqlPlugin)
+                .Item("issues").Value(true)
             .EndMap();
         response.set_supported_features(supportedFeatures.ToString());
 
@@ -890,22 +924,16 @@ private:
                 YT_TLOG_INFO("YQL plugin query run completed");
             }
 
-            TYqlResponse yqlResponse;
-            ValidateAndFillYqlResponseField(yqlResponse, result.Plan, &TYqlResponse::mutable_plan);
-            ValidateAndFillYqlResponseField(yqlResponse, result.Statistics, &TYqlResponse::mutable_statistics);
-            ValidateAndFillYqlResponseField(yqlResponse, result.Progress, &TYqlResponse::mutable_progress);
-            if (result.ProgressTruncated) {
-                yqlResponse.set_progress_truncated(*result.ProgressTruncated);
+            const auto issues = result.YsonIssues ? result.YsonIssues : result.YsonError;
+
+            auto yqlResponse = BuildYqlProgress(result);
+            if (result.YsonError) {
+                yqlResponse.set_error(*result.YsonError);
             }
-            ValidateAndFillYqlResponseField(yqlResponse, result.TaskInfo, &TYqlResponse::mutable_task_info);
-            ValidateAndFillYqlResponseField(yqlResponse, result.Ast, &TYqlResponse::mutable_ast);
-            ValidateAndFillYqlResponseField(yqlResponse, result.YsonError, &TYqlResponse::mutable_error);
-            if (result.MainRevision) {
-                yqlResponse.set_main_revision(*result.MainRevision);
+            if (issues) {
+                yqlResponse.set_issues(*issues);
             }
-            if (result.ProgressRevision) {
-                yqlResponse.set_progress_revision(*result.ProgressRevision);
-            }
+
             if (result.YsonResult && !result.YsonError) {
                 std::vector<TWireYqlRowset> rowsets;
                 switch (queryType) {
@@ -1099,15 +1127,6 @@ private:
                 .With("query_id", queryId)
                 .With(ex);
         }
-    }
-
-    void ValidateAndFillYqlResponseField(TYqlResponse& yqlResponse, const std::optional<TString>& rawField, TString* (TYqlResponse::*mutableProtoFieldAccessor)())
-    {
-        if (!rawField) {
-            return;
-        }
-        // TODO(max42): original YSON tends to unnecessary pretty.
-        *((&yqlResponse)->*mutableProtoFieldAccessor)() = *rawField;
     }
 
     TUserContext FetchUserContext(const TString& user)

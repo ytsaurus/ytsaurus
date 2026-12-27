@@ -1218,6 +1218,9 @@ struct TControllerAgentConfig
     //! We use the same config for input chunk scraper and intermediate chunk scraper.
     TIntermediateChunkScraperConfigPtr ChunkScraper;
 
+    //! With unavailable_chunk_tactics=fail, wait for the scraper to confirm a newly unavailable chunk.
+    bool EnableChunkProbationForFailTactics;
+
     //! Total number of data slices in operation, summed up over all jobs.
     i64 MaxTotalSliceCount;
 

@@ -3,9 +3,9 @@ from yt_env_setup import NODES_SERVICE, Restarter, YTEnvSetup
 from yt_commands import (
     authors, print_debug, update_nodes_dynamic_config, wait, release_breakpoint, wait_breakpoint, with_breakpoint, events_on_fs, create, create_tmpdir,
     ls, get, sorted_dicts, make_random_string,
-    set, remove, exists, create_user, make_ace, start_transaction, commit_transaction, write_file, read_table,
+    set, remove, exists, create_user, make_ace, write_file, read_table,
     write_table, map, reduce, map_reduce, sort, alter_table, start_op,
-    abandon_job, abort_job, get_operation,
+    abandon_job, abort_job, interrupt_job, get_job_spec, get_operation,
     raises_yt_error, list_jobs, sync_create_cells,
     set_node_banned, disable_write_sessions_on_node, enable_write_sessions_on_node,
     get_table_columnar_statistics, update_controller_agent_config)
@@ -235,23 +235,21 @@ for key, rows in groupby(read_table(), lambda row: row["word"]):
     print("word=%s\\tcount=%s" % (key, count))
 """
 
-        tx = start_transaction(timeout=60000)
-
-        create("table", "//tmp/t_in", tx=tx)
-        create("table", "//tmp/t_map_out", tx=tx)
-        create("table", "//tmp/t_reduce_in", tx=tx)
-        create("table", "//tmp/t_out", tx=tx)
+        create("table", "//tmp/t_in")
+        create("table", "//tmp/t_map_out")
+        create("table", "//tmp/t_reduce_in")
+        create("table", "//tmp/t_out")
 
         text = self.remove_punctiation(self.TEXT_EXAMPLE)
         for line in text.split("\n"):
-            write_table("<append=true>//tmp/t_in", {"line": line}, tx=tx)
+            write_table("<append=true>//tmp/t_in", {"line": line})
 
         create("file", "//tmp/yt_streaming.py")
         create("file", "//tmp/mapper.py")
         create("file", "//tmp/reducer.py")
 
-        write_file("//tmp/mapper.py", self.TEXT_MAPPER, tx=tx)
-        write_file("//tmp/reducer.py", reducer, tx=tx)
+        write_file("//tmp/mapper.py", self.TEXT_MAPPER)
+        write_file("//tmp/reducer.py", reducer)
 
         if method == "map_sort_reduce":
             map(
@@ -260,10 +258,9 @@ for key, rows in groupby(read_table(), lambda row: row["word"]):
                 command="python3 mapper.py",
                 file=["//tmp/mapper.py", "//tmp/yt_streaming.py"],
                 spec={"mapper": {"format": "dsv"}},
-                tx=tx,
             )
 
-            sort(in_="//tmp/t_map_out", out="//tmp/t_reduce_in", sort_by="word", tx=tx)
+            sort(in_="//tmp/t_map_out", out="//tmp/t_reduce_in", sort_by="word")
 
             reduce(
                 in_="//tmp/t_reduce_in",
@@ -272,7 +269,6 @@ for key, rows in groupby(read_table(), lambda row: row["word"]):
                 command="python3 reducer.py",
                 file=["//tmp/reducer.py", "//tmp/yt_streaming.py"],
                 spec={"reducer": {"format": "dsv"}},
-                tx=tx,
             )
         elif method == "map_reduce":
             map_reduce(
@@ -293,7 +289,6 @@ for key, rows in groupby(read_table(), lambda row: row["word"]):
                     "reducer": {"format": "dsv"},
                     "data_size_per_sort_job": 10,
                 },
-                tx=tx,
             )
         elif method == "map_reduce_1p":
             map_reduce(
@@ -309,7 +304,6 @@ for key, rows in groupby(read_table(), lambda row: row["word"]):
                     "mapper": {"format": "dsv"},
                     "reducer": {"format": "dsv"},
                 },
-                tx=tx,
             )
         elif method == "reduce_combiner_dev_null":
             map_reduce(
@@ -329,7 +323,6 @@ for key, rows in groupby(read_table(), lambda row: row["word"]):
                     "reducer": {"format": "dsv"},
                     "data_size_per_sort_job": 10,
                 },
-                tx=tx,
             )
         elif method == "force_reduce_combiners":
             map_reduce(
@@ -349,7 +342,6 @@ for key, rows in groupby(read_table(), lambda row: row["word"]):
                     "reducer": {"format": "dsv"},
                     "force_reduce_combiners": True,
                 },
-                tx=tx,
             )
         elif method == "ordered_map_reduce":
             map_reduce(
@@ -371,7 +363,6 @@ for key, rows in groupby(read_table(), lambda row: row["word"]):
                     "data_size_per_sort_job": 10,
                     "ordered": True,
                 },
-                tx=tx,
             )
         elif method == "map_reduce_with_hierarchical_partitions":
             map_reduce(
@@ -393,12 +384,9 @@ for key, rows in groupby(read_table(), lambda row: row["word"]):
                     "reducer": {"format": "dsv"},
                     "data_size_per_sort_job": 10,
                 },
-                tx=tx,
             )
         else:
             assert False
-
-        commit_transaction(tx)
 
         # count the desired output
         expected = defaultdict(int)
@@ -4118,6 +4106,115 @@ for line in sys.stdin:
         job_counter_path = op.get_path() + "/@progress/data_flow_graph/vertices/partition_map(0)/job_counter"
         assert get(job_counter_path + "/completed/total") <= max_map_job_count
 
+    @authors("pavook")
+    @pytest.mark.parametrize("ordered", [False, True])
+    def test_interrupt_partition_map_job(self, ordered):
+        skip_if_component_old(self.Env, (27, 1), "controller-agent")
+
+        create("table", "//tmp/t_in")
+        create("table", "//tmp/t_out")
+        rows = [{"key": i, "payload": "x" * (256 * 1024)} for i in range(10)]
+        for row in rows:
+            write_table("<append=%true>//tmp/t_in", row)
+
+        op = map_reduce(
+            track=False,
+            in_="//tmp/t_in",
+            out="//tmp/t_out",
+            sort_by="key",
+            reduce_by="key",
+            mapper_command=with_breakpoint('read ROW; echo "$ROW"; BREAKPOINT; cat'),
+            reducer_command="cat",
+            spec={
+                "mapper": {"format": "json"},
+                "reducer": {"format": "json"},
+                "ordered": ordered,
+                "enable_job_interrupts": True,
+                "enable_intermediate_output_recalculation": False,
+                "enable_job_splitting": False,
+                "max_speculative_job_count_per_task": 0,
+                "partition_count": 2,
+                "data_weight_per_map_job": 10**9,
+                "map_job_io": {"buffer_row_count": 1},
+            },
+        )
+
+        job_id, = wait_breakpoint(op)
+        try:
+            op.interrupt_job(job_id)
+        finally:
+            release_breakpoint()
+
+        op.track()
+        assert sorted_dicts(read_table("//tmp/t_out", verbose=False)) == sorted_dicts(rows)
+        completed = get(op.get_path() + "/@progress/partition_map/completed")
+        assert completed["interrupted"]["user_request"] == 1
+        assert completed["total"] >= 2
+
+    @authors("pavook")
+    @pytest.mark.parametrize(
+        "extra_spec",
+        [
+            {
+                "enable_intermediate_output_recalculation": False,
+                "data_weight_per_map_job": 10**9,
+            },
+            {
+                "enable_job_interrupts": True,
+                "enable_intermediate_output_recalculation": True,
+                "data_weight_per_map_job": 10**9,
+            },
+            {
+                "enable_job_interrupts": True,
+                "enable_intermediate_output_recalculation": False,
+                "map_job_count": 1,
+            },
+            {
+                "enable_job_interrupts": True,
+                "enable_intermediate_output_recalculation": False,
+                "enable_partitioned_data_balancing": True,
+                "data_weight_per_map_job": 10**9,
+            },
+        ],
+    )
+    def test_partition_map_interruption_disabled_by_guards(self, extra_spec):
+        skip_if_component_old(self.Env, (27, 1), "controller-agent")
+
+        create("table", "//tmp/t_in")
+        create("table", "//tmp/t_out")
+        rows = [{"key": i} for i in range(5)]
+        write_table("//tmp/t_in", rows)
+
+        op = map_reduce(
+            track=False,
+            in_="//tmp/t_in",
+            out="//tmp/t_out",
+            sort_by="key",
+            reduce_by="key",
+            mapper_command=with_breakpoint('read ROW; echo "$ROW"; BREAKPOINT; cat'),
+            reducer_command="cat",
+            spec={
+                "mapper": {"format": "json"},
+                "reducer": {"format": "json"},
+                "enable_job_splitting": False,
+                "max_speculative_job_count_per_task": 0,
+                "partition_count": 2,
+                "map_job_io": {"buffer_row_count": 1},
+                **extra_spec,
+            },
+        )
+
+        job_id, = wait_breakpoint(op)
+        try:
+            with raises_yt_error("Error interrupting job"):
+                interrupt_job(job_id)
+            assert job_id in op.get_running_jobs()
+        finally:
+            release_breakpoint()
+
+        op.track()
+        assert sorted_dicts(read_table("//tmp/t_out")) == sorted_dicts(rows)
+
 
 ##################################################################
 
@@ -4633,8 +4730,9 @@ fi
         assert get(op.get_path() + "/@progress/partition_reduce/total") == 2
         assert get(op.get_path() + "/@progress/partition_reduce/aborted/total") >= 1
 
-    @authors("apollo1321")
-    def test_map_job_lost_without_recalculation(self):
+    @authors("apollo1321", "dann239")
+    @pytest.mark.parametrize("enable_chunk_probation", [False, True])
+    def test_map_job_lost_without_recalculation(self, enable_chunk_probation):
         """
         Test that "partition_map" job output digest is not computed when
         recalculation is disabled.
@@ -4645,6 +4743,10 @@ fi
           [partition_reduce], partition 0 -> [{"x": 1, "y": 2}]
           [partition_reduce], partition 1 -> ERROR, CHUNK LOST
         """
+
+        if enable_chunk_probation:
+            skip_if_component_old(self.Env, (27, 1), "controller-agent")
+            update_controller_agent_config("enable_chunk_probation_for_fail_tactics", True)
 
         create("table", "//tmp/t_in")
         create("table", "//tmp/t_out")
@@ -4681,8 +4783,13 @@ fi
         )
 
         events_on_fs().wait_event("reducer_started", timeout=datetime.timedelta(1000))
+        update_controller_agent_config("chunk_location_throttler/limit", 0.0)
         self._ban_nodes_with_intermediate_chunks()
         events_on_fs().notify_event("continue_reducer")
+        if enable_chunk_probation:
+            count_path = op.get_path() + "/@progress/estimated_input_statistics/unavailable_chunk_count"
+            wait(lambda: get(count_path, default=0) > 0, timeout=60)
+            remove("//sys/controller_agents/config/chunk_location_throttler")
 
         with raises_yt_error("Intermediate chunk is unavailable"):
             op.track()
@@ -5366,6 +5473,46 @@ for line in sys.stdin:
 
         assert progress["partitions"]["completed"] == 2
         assert progress["partitions"]["total"] == 2
+
+    @authors("dann239")
+    def test_lost_combiner_output_in_merged_partitions(self):
+        create("table", "//tmp/t_in")
+        # The reducer must be able to write its output with two of the three nodes banned.
+        create("table", "//tmp/t_out", attributes={"replication_factor": 1})
+        rows = [{"x": i} for i in range(100)]
+        write_table("//tmp/t_in", rows)
+
+        op = map_reduce(
+            in_="//tmp/t_in",
+            out="//tmp/t_out",
+            reduce_by=["x"],
+            mapper_command="cat",
+            reduce_combiner_command=with_breakpoint("BREAKPOINT; cat"),
+            reducer_command="cat",
+            spec={
+                "map_job_count": 1,
+                "enable_final_partitions_merging": True,
+                "partition_data_weight": 100,
+                "partition_data_weight_for_merging": 10000,
+                "force_reduce_combiners": True,
+                "intermediate_data_replication_factor": 1,
+            },
+            track=False,
+        )
+
+        combiner, = wait_breakpoint(op)
+        assert len(yson.loads(get_job_spec(combiner))["job_spec_ext"]["partition_tags"]) > 1
+
+        # Keep the reducer from reading the combiner's output before we lose it.
+        op.suspend()
+        release_breakpoint()
+        wait(lambda: get(op.get_path() + "/@progress/reduce_combiner/completed/total", default=0) == 1)
+        self._ban_nodes_with_intermediate_chunks(ban_all=True)
+        op.resume()
+        op.track(timeout=datetime.timedelta(minutes=1))
+
+        assert get(op.get_path() + "/@progress/reduce_combiner/lost") > 0
+        assert_items_equal(read_table("//tmp/t_out"), rows)
 
     @authors("apollo1321")
     @pytest.mark.parametrize("data_weight_per_sort_job", [500, 2100, 30000])

@@ -207,6 +207,12 @@ TNodeId CopySubtree(
         clonedNodeIds->reserve(sourceNodes.size());
     }
 
+    // The live source may change before prepare, so count children in the selected subtree.
+    THashMap<TAbsolutePathBuf, int> childCountBySourcePath;
+    for (int index = 1; index < std::ssize(sourceNodes); ++index) {
+        ++childCountBySourcePath[sourceNodes[index].Path.GetDirPath()];
+    }
+
     THashMap<TAbsolutePath, TNodeId> createdNodePathToId;
     createdNodePathToId.reserve(sourceNodes.size());
 
@@ -247,6 +253,7 @@ TNodeId CopySubtree(
             sourceRecord,
             destinationPath,
             destinationParentId,
+            GetOrDefault(childCountBySourcePath, sourceNode.Path),
             cypressTransactionId,
             options,
             attributeCalculator.GetParentInheritedAttributes().Get(),

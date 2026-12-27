@@ -118,6 +118,13 @@
             "uri": "https://{canondata_backend}/1781765/89c52689cffb4d11de0edf0419716bafe187fa46/resource.tar.gz#test.test_blocks-exists--Plan_/plan.txt"
         }
     ],
+    "test.TestDqFile_blocks-group_by_complex_key-dq_sort_processing.test[Plan]": [
+        {
+            "checksum": "24e2518e78ed2e97e081c6f7a27fc31b",
+            "size": 5291,
+            "uri": "https://{canondata_backend}/1931696/cffa8efb409a1aa018d95a340b198b71ee23e975/resource.tar.gz#test.TestDqFile_blocks-group_by_complex_key-dq_sort_processing.test_Plan_/plan.txt"
+        }
+    ],
     "test.TestDqFile_blocks-interval_mul-.test[Plan]": [
         {
             "checksum": "9fb6e6d534e311dda75ecdb76e5f5e58",
@@ -426,6 +433,13 @@
             "uri": "https://{canondata_backend}/1781765/89c52689cffb4d11de0edf0419716bafe187fa46/resource.tar.gz#test.test_order_by-order_by_value_desc-default.txt-Plan_/plan.txt"
         }
     ],
+    "test.TestDqFile_order_by-yql-21763-.test[Plan]": [
+        {
+            "checksum": "aabb1f0c07b7f7033ca6aea9386745b3",
+            "size": 4408,
+            "uri": "https://{canondata_backend}/1937150/97476ba421f5b49a3ff7f544492d623291212864/resource.tar.gz#test.TestDqFile_order_by-yql-21763-.test_Plan_/plan.txt"
+        }
+    ],
     "test.TestDqFile_pg-aggregate_combine_all-.test[Plan]": [
         {
             "checksum": "85856185cec551740765293ea481de63",
@@ -529,6 +543,13 @@
             "checksum": "b913ead12af51bc046e1f3344ff5134c",
             "size": 3730,
             "uri": "https://{canondata_backend}/1781765/89c52689cffb4d11de0edf0419716bafe187fa46/resource.tar.gz#test.test_sampling-map-keyfilter-Plan_/plan.txt"
+        }
+    ],
+    "test.TestDqFile_sampling-yql-14664_deps-.test[Plan]": [
+        {
+            "checksum": "edac0f9ce7979a8141e460ce243eb4c5",
+            "size": 8775,
+            "uri": "https://{canondata_backend}/1130705/c48be17d313d44a9fddb13013a10e8d30faa2ec3/resource.tar.gz#test.TestDqFile_sampling-yql-14664_deps-.test_Plan_/plan.txt"
         }
     ],
     "test.TestDqFile_schema-fake_column-default.txt.test[Plan]": [

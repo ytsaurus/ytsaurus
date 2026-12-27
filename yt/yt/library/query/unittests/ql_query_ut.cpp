@@ -7412,6 +7412,27 @@ TEST_F(TQueryEvaluateTest, YPathGetAny)
     SUCCEED();
 }
 
+TEST_F(TQueryEvaluateTest, CompareOptionalLists)
+{
+    if (DefaultExpressionBuilderVersion != 1) {
+        GTEST_SKIP();
+    }
+
+    auto listType = OptionalLogicalType(ListLogicalType(SimpleLogicalType(ESimpleLogicalValueType::String)));
+    auto split = MakeSplit({
+        {"a", listType},
+        {"b", listType},
+    });
+    auto source = TSource{
+        "a=[x;y];b=[x;y]",
+        "a=[x;y];b=[x;z]",
+    };
+
+    auto resultSplit = MakeSplit({{"r", EValueType::Boolean}});
+    auto result = YsonToRows({"r=%false", "r=%true"}, resultSplit);
+    Evaluate("a != b as r FROM [//t]", split, source, ResultMatcher(result));
+}
+
 TEST_F(TQueryEvaluateTest, CompareAny)
 {
     auto split = MakeSplit({

@@ -111,14 +111,11 @@ private:
         const TTabletNodeDynamicConfigPtr& /*oldNodeConfig*/,
         const TTabletNodeDynamicConfigPtr& newNodeConfig)
     {
-        Config_.Store(Bootstrap_
-            ->GetTabletNodeConfig()
-            ->PartitionBalancer
-            ->ApplyDynamic(newNodeConfig->PartitionBalancer));
+        const auto& staticConfig = Bootstrap_->GetTabletNodeConfig()->PartitionBalancer;
+        auto config = staticConfig->ApplyDynamic(newNodeConfig->PartitionBalancer);
+        Config_.Store(config);
 
-        if (auto maxConcurrentSamplings = newNodeConfig->PartitionBalancer->MaxConcurrentSamplings) {
-            Semaphore_->SetTotal(*maxConcurrentSamplings);
-        }
+        Semaphore_->SetTotal(config->MaxConcurrentSamplings);
     }
 
     void ProcessLsmActionBatch(

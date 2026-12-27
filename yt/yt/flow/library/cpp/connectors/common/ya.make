@@ -6,6 +6,7 @@ SRCS(
     flow_queue_meta.cpp
     ordered_async_sink_base.cpp
     ordered_batching_async_sink_base.cpp
+    ordered_delivery_queue.cpp
     ordered_source_base.cpp
     ordered_source.cpp
     sink_base.cpp

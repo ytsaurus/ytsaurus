@@ -7,6 +7,8 @@ namespace NYT::NHttpProxy {
 ////////////////////////////////////////////////////////////////////////////////
 
 DECLARE_REFCOUNTED_CLASS(TBootstrap)
+DECLARE_REFCOUNTED_STRUCT(TProxyPersistentState)
+DECLARE_REFCOUNTED_CLASS(TPersistentStateManager)
 
 DECLARE_REFCOUNTED_STRUCT(TLiveness)
 DECLARE_REFCOUNTED_STRUCT(TProxyEntry)

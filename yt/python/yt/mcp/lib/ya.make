@@ -23,6 +23,7 @@ PY_SRCS(
     tools/query_tracker.py
     tools/table.py
     tools/cypress.py
+    tools/flow.py
 )
 
 PEERDIR(

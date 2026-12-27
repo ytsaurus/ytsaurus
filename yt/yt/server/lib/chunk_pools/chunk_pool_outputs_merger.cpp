@@ -91,10 +91,9 @@ public:
 
         VerifyCanExtract();
 
-        ExtractedCookie_ = static_cast<TCookie>(RandomNumber<ui32>(std::numeric_limits<TCookie>::max()));
-
-        YT_TLOG_DEBUG("Generated cookie")
-            .With("Cookie", ExtractedCookie_);
+        if (ExtractedCookie_ == NullCookie) {
+            ExtractedCookie_ = static_cast<TCookie>(RandomNumber<ui32>(std::numeric_limits<TCookie>::max()));
+        }
 
         UnderlyingChunkPoolCookies_.clear();
         UnderlyingChunkPoolCookies_.resize(ChunkPools_.size());
@@ -157,6 +156,7 @@ public:
     {
         YT_VERIFY(cookie == ExtractedCookie_);
         YT_VERIFY(ExtractedCookie_ != IChunkPoolOutput::NullCookie);
+        YT_VERIFY(IsRunning_ || IsCompleted_);
 
         int totalSlices = 0;
         for (int poolIndex : std::views::iota(0, std::ssize(ChunkPools_))) {
@@ -219,7 +219,6 @@ public:
         UpdateCounters();
 
         ExtractedChunkStripeList_.Reset();
-        ExtractedCookie_ = IChunkPoolOutput::NullCookie;
 
         YT_TLOG_DEBUG("Job failed")
             .With("Cookie", cookie);
@@ -241,7 +240,6 @@ public:
         UpdateCounters();
 
         ExtractedChunkStripeList_.Reset();
-        ExtractedCookie_ = IChunkPoolOutput::NullCookie;
 
         YT_TLOG_DEBUG("Job aborted")
             .With("Cookie", cookie);
@@ -258,8 +256,6 @@ public:
             "Lost");
 
         CallProgressCounterGuards(&TProgressCounterGuard::OnLost);
-
-        ExtractedCookie_ = IChunkPoolOutput::NullCookie;
 
         UpdateCounters();
 
@@ -327,7 +323,6 @@ private:
         YT_VERIFY(JobCounter_->GetPending() == 1);
         YT_VERIFY(!IsRunning_);
         YT_VERIFY(!IsCompleted_);
-        YT_VERIFY(ExtractedCookie_ == NullCookie);
         YT_VERIFY(!ExtractedChunkStripeList_);
     }
 

@@ -6,7 +6,8 @@ from yt_commands import (
     alter_table, authors, create, get, read_journal, wait, read_table, write_file, write_journal, create_account,
     write_table, update_nodes_dynamic_config, get_singular_chunk_id, set_node_banned, sort, get_operation,
     sync_create_cells, create_dynamic_table, sync_mount_table, insert_rows, sync_unmount_table, ls, print_debug,
-    reduce, map_reduce, merge, erase, read_file, sorted_dicts, get_driver, remote_copy, create_pool_tree, create_pool)
+    reduce, map_reduce, merge, erase, read_file, sorted_dicts, get_driver, remote_copy, create_pool_tree, create_pool,
+    extract_statistic_v2, release_breakpoint, wait_breakpoint, with_breakpoint)
 
 from yt_helpers import write_log_barrier
 from yt_driver_bindings import Driver
@@ -2413,17 +2414,36 @@ class TestUserJobIOTracking(TestJobIOTrackingBase):
         os.makedirs(self.default_disk_path)
         os.chmod(self.default_disk_path, 0o777)
 
+        disk_path = self.JOB_DISK_PATH
+        block_count = 400
+        block_size = 1024
+        file_size = block_count * block_size
+        dd_size_args = f"count={block_count} bs={block_size}"
         from_barrier = self.write_log_barrier(self.get_node_address(), "Barrier")
         op = yt_commands.map(
             in_="//tmp/table_in",
             out="//tmp/table_out",
-            command="""
-                dd if=/dev/urandom of={0}/myfile count=400 bs=1024 oflag=direct && \
-                dd if={0}/myfile of={0}/myfile2 count=400 bs=1024 iflag=direct oflag=direct && \
-                dd if=/dev/urandom of={0}/myfile3 count=400 bs=1024 oflag=direct && \
-                sync && \
-                cat""".format(self.JOB_DISK_PATH),
+            track=False,
+            command=with_breakpoint(
+                f"dd if=/dev/urandom of={disk_path}/myfile {dd_size_args} oflag=direct && "
+                f"dd if={disk_path}/myfile of={disk_path}/myfile2 {dd_size_args} iflag=direct oflag=direct && "
+                f"dd if=/dev/urandom of={disk_path}/myfile3 {dd_size_args} oflag=direct && "
+                "sync && cat && BREAKPOINT"
+            ),
         )
+
+        def has_workload_statistics():
+            statistics = get(op.get_path() + "/@progress/job_statistics_v2", default={})
+            minimums = {"bytes_read": file_size, "bytes_written": 3 * file_size, "io_total": 1}
+            return all(
+                (extract_statistic_v2(statistics, f"user_job.block_io.{name}", job_state="running") or 0) >= minimum
+                for name, minimum in minimums.items()
+            )
+
+        wait_breakpoint(op)
+        wait(has_workload_statistics, error_message="The running map job did not report the direct I/O workload")
+        release_breakpoint()
+        op.track()
 
         # If this test failed on your virtual machine, please check your local porto version.
         # You can call a request to porto. For example:

@@ -71,6 +71,8 @@ target_allocator(ytserver-all
 )
 
 target_link_options(ytserver-all PRIVATE
+  -Wl,-z,max-page-size=0x200000
+  -Wl,-z,common-page-size=0x200000
   -ldl
   -lrt
   -Wl,--no-as-needed

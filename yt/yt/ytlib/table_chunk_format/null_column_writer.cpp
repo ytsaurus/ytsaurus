@@ -28,6 +28,21 @@ public:
         RowCount_ += rows.size();
     }
 
+    void WriteColumnarValues(
+        const IUnversionedColumnarRowBatch::TColumn& column,
+        i64 startIndex,
+        i64 valueCount,
+        TFunctionRef<void(TUnversionedValue)> onValue) override
+    {
+        for (auto value : GetColumnValues(column, startIndex, valueCount)) {
+            onValue(value);
+
+            YT_VERIFY(value.Type == EValueType::Null);
+        }
+
+        RowCount_ += valueCount;
+    }
+
     i64 GetMemoryUsage() const
     {
         return sizeof(i64);

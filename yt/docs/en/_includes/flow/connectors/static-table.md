@@ -14,7 +14,36 @@ Because of this, the main challenge with this source lies in the [controller](..
 
 ### Planned read timestamps {#planned-timestamps}
 
-Set `use_planned_timestamps = %true` to use each row's planned read time for both message timestamps. Plans survive restarts and rate changes; switching replicas or rereading starts a new plan at the current time. Changing this option after stopping also affects the unfinished table. Planned timestamps may be in the future; timestamps below an already published watermark are late.
+The `planned_timestamp_override` parameter selects which input message timestamps and corresponding watermarks follow the row read schedule.
+
+- `disabled` (default) reads both timestamps from the table attributes specified by `system_timestamp_locator` and `event_timestamp_locator`.
+- `system` sets `SystemTimestamp` to the planned row read time and takes `EventTimestamp` from `event_timestamp_locator`. Use this mode to track lag against the schedule while preserving the original event time.
+- `both` sets both timestamps to the planned row read time.
+
+Table attributes determine the table order in every mode. The `idle_watermark_delay` setting applies in `disabled` and `system` modes.
+
+When the read rate changes, the controller recalculates the schedule for each active range from its original start time. If the rate decreases, the source may have to wait for the next unpublished row. If the rate increases, the lag may temporarily grow.
+
+After a restart, the source replays previously published rows on their original schedule and preserves their timestamps. Unpublished rows follow the updated schedule. The current rate limit applies to both. This behavior applies in all `planned_timestamp_override` modes.
+
+Switching replicas or rereading starts a new plan at the current time. Changing the mode after stopping also affects the unfinished table. Planned timestamps may be in the future. Messages with timestamps below an already published watermark are late.
+
+### Table metadata {#table-meta}
+
+To include table metadata in each row, set `table_meta_column = "table_meta"` in the static source spec. By default, the source omits this column. Choose a name that differs from all table column names, `$sequence_number`, and the value of `write_time_column`.
+
+In this example, the `table_meta` column of type `any` contains a YSON map with the cluster name, table path, and two timestamps.
+
+```yson
+{
+    cluster = "primary";
+    table_path = "//home/data/snapshot";
+    system_timestamp = 1704067500u;
+    event_timestamp = 1704067200u;
+}
+```
+
+The source reads `system_timestamp` and `event_timestamp` from the table attributes specified by `system_timestamp_locator` and `event_timestamp_locator`. Both values are Unix timestamps in seconds (`uint64`). The `planned_timestamp_override` setting has no effect on them.
 
 ### Source settings
 

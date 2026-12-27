@@ -221,6 +221,38 @@ class TestPullDistributionMode(ClickHouseTestBase):
             assert pulling_stats["secondary_queries_count"] == 2 * instance_count
             assert pulling_stats["pull_mode_queries_count"] == 2 * instance_count
 
+    @authors("buyval01")
+    def test_join_key_filtering_disables_pull(self):
+        path = f"{self.tmp_path}/t"
+        create("table", path, attributes={
+            "schema": [{"name": "a", "type": "int64", "required": True, "sort_order": "ascending"}],
+        })
+        write_table(path, [{"a": 0}])
+
+        with Clique(1, export_query_log=True, config_patch=self._get_config_patch()) as clique:
+            result = clique.make_query(
+                f"""
+                    select lhs.a as a from `{path}` as lhs
+                    inner join (select toInt64(number) as a from numbers(1)) as rhs on lhs.a = rhs.a
+                """,
+                settings={
+                    "chyt.execution.distribute_only_global_and_sorted_join": 0,
+                    "chyt.execution.filter_joined_subquery_by_sort_key": 1,
+                },
+                full_response=True,
+            )
+            assert result.json()["data"] == [{"a": 0}]
+
+            query_id = result.headers["X-ClickHouse-Query-Id"]
+            initial_row, secondary_row = clique.wait_and_get_query_log_rows(query_id)
+            runtime_variables = initial_row["chyt_query_runtime_variables"]
+            assert runtime_variables["joined_by_key_columns"]
+            # With one input slice this variable records pull eligibility.
+            assert not runtime_variables["use_input_specs_pulling"]
+            statistics = secondary_row["chyt_query_statistics"]
+            assert "secondary_query_source" in statistics
+            assert "secondary_query_read_task_puller" not in statistics
+
     @authors("ivanzhukov", "buyval01")
     def test_subquery_with_url(self):
         create("table", f"{self.tmp_path}/t", attributes={"schema": [{"name": "id", "type": "int64"}]})

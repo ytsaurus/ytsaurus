@@ -15,6 +15,8 @@
 
 #include <yt/yt/ytlib/object_client/object_service_proxy.h>
 
+#include <yt/yt/client/chunk_client/config.h>
+
 namespace NYT::NNbd::NImage {
 
 using namespace NApi;
@@ -42,13 +44,19 @@ public:
         std::string path,
         TChunkReaderHostPtr readerHost,
         IInvokerPtr invoker,
-        TLogger logger)
+        TLogger logger,
+        const TReplicationReaderConfigPtr& readerConfig)
         : ChunkSpecs_(std::move(chunkSpecs))
         , Path_(std::move(path))
         , ChunkReaderHost_(std::move(readerHost))
+        , ReaderConfig_(readerConfig ? NYTree::CloneYsonStruct(readerConfig) : New<TReplicationReaderConfig>())
         , Invoker_(std::move(invoker))
         , Logger(std::move(logger.WithTag("Path", Path_)))
-    { }
+    {
+        // Concurrent reads of the same block must share the in-flight fetch.
+        ReaderConfig_->UseBlockCache = true;
+        ReaderConfig_->UseAsyncBlockCache = true;
+    }
 
     void Initialize() override
     {
@@ -140,6 +148,7 @@ private:
     std::vector<NChunkClient::NProto::TChunkSpec> ChunkSpecs_;
     const std::string Path_;
     const TChunkReaderHostPtr ChunkReaderHost_;
+    const TReplicationReaderConfigPtr ReaderConfig_;
     const IInvokerPtr Invoker_;
     const TLogger Logger;
     std::vector<TChunk> Chunks_;
@@ -391,11 +400,8 @@ private:
     void InitializeChunks()
     {
         YT_TLOG_INFO("Initializing chunks")
-            .With("Count", ChunkSpecs_.size());
-
-        auto readerConfig = New<TReplicationReaderConfig>();
-        readerConfig->UseBlockCache = true;
-        readerConfig->UseAsyncBlockCache = true;
+            .With("Count", ChunkSpecs_.size())
+            .With("BlockRpcTimeout", ReaderConfig_->BlockRpcTimeout);
 
         auto readerOptions = New<TRemoteReaderOptions>();
 
@@ -423,7 +429,7 @@ private:
                 .Size = miscExt.uncompressed_data_size(),
                 .Offset = offset,
                 .Reader = CreateReplicationReader(
-                    readerConfig,
+                    ReaderConfig_,
                     readerOptions,
                     ChunkReaderHost_,
                     chunkId,
@@ -462,14 +468,16 @@ IRandomAccessFileReaderPtr CreateRandomAccessFileReader(
     std::string path,
     TChunkReaderHostPtr readerHost,
     IInvokerPtr invoker,
-    TLogger logger)
+    TLogger logger,
+    const TReplicationReaderConfigPtr& readerConfig)
 {
     return New<TRandomAccessFileReader>(
         std::move(chunkSpecs),
         std::move(path),
         std::move(readerHost),
         std::move(invoker),
-        std::move(logger));
+        std::move(logger),
+        readerConfig);
 }
 
 ////////////////////////////////////////////////////////////////////////////////

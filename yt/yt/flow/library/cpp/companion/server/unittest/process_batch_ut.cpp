@@ -4,6 +4,7 @@
 
 #include <yt/yt/flow/library/cpp/common/external_metrics_reporter.h>
 #include <yt/yt/flow/library/cpp/common/flow_view.h>
+#include <yt/yt/flow/library/cpp/common/job_throttler_factory.h>
 #include <yt/yt/flow/library/cpp/common/key.h>
 #include <yt/yt/flow/library/cpp/common/process_function.h>
 #include <yt/yt/flow/library/cpp/common/process_function_graph.h>
@@ -14,6 +15,7 @@
 #include <yt/yt/flow/library/cpp/common/state_client.h>
 #include <yt/yt/flow/library/cpp/common/stream_spec_storage.h>
 
+#include <yt/yt/flow/library/cpp/companion/client/batch_callbacks.h>
 #include <yt/yt/flow/library/cpp/companion/client/batch_codec.h>
 #include <yt/yt/flow/library/cpp/companion/client/companion_client_detail.h>
 #include <yt/yt/flow/library/cpp/companion/client/companion_proxy.h>
@@ -22,11 +24,18 @@
 
 #include <yt/yt/flow/library/cpp/status_profiler/status_profiler.h>
 
+#include <yt/yt/core/actions/cancelable_context.h>
 #include <yt/yt/core/actions/current_invoker.h>
 #include <yt/yt/core/actions/invoker.h>
 
+#include <yt/yt/core/bus/tcp/client.h>
+#include <yt/yt/core/bus/tcp/config.h>
+#include <yt/yt/core/bus/tcp/server.h>
+
+#include <yt/yt/core/concurrency/action_queue.h>
 #include <yt/yt/core/concurrency/scheduler_api.h>
 #include <yt/yt/core/concurrency/thread_pool_poller.h>
+#include <yt/yt/core/concurrency/throughput_throttler.h>
 
 #include <yt/yt/core/http/client.h>
 #include <yt/yt/core/http/config.h>
@@ -34,6 +43,14 @@
 #include <yt/yt/core/http/server.h>
 
 #include <yt/yt/core/misc/finally.h>
+#include <yt/yt/core/misc/protobuf_helpers.h>
+
+#include <yt/yt/core/rpc/channel.h>
+#include <yt/yt/core/rpc/server.h>
+#include <yt/yt/core/rpc/service_detail.h>
+
+#include <yt/yt/core/rpc/bus/channel.h>
+#include <yt/yt/core/rpc/bus/server.h>
 
 #include <yt/yt/core/yson/protobuf_helpers.h>
 
@@ -42,6 +59,7 @@
 #include <library/cpp/testing/common/network.h>
 
 #include <atomic>
+#include <limits>
 
 #include <util/folder/tempdir.h>
 
@@ -381,6 +399,106 @@ private:
     std::string Url_;
 };
 
+class TUnittestThrottlerFunction
+    : public IProcessFunction
+{
+public:
+    void ProcessMessage(
+        const TInputMessageConstPtr& message,
+        const IOutputCollectorPtr& output,
+        const IRuntimeContextPtr& context) override
+    {
+        const auto throttlerId = TThrottlerId("api");
+        const auto key = GetColumnValue<ui64>(*message, 0);
+        if (key == 1) {
+            Handle_ = context->GetThrottlerOrThrow(throttlerId);
+            EXPECT_FALSE(Handle_->TryAcquire(8));
+            EXPECT_EQ(Handle_->TryAcquireAvailable(8), 3);
+            Handle_->Acquire(5);
+            Handle_->Release(1);
+            EXPECT_TRUE(Handle_->IsOverdraft());
+            EXPECT_EQ(Handle_->GetAvailable(), -4);
+            EXPECT_EQ(Handle_->GetEstimatedOverdraftDuration(), TDuration::Max());
+
+            constexpr i64 MaxAmount = std::numeric_limits<ui32>::max();
+            for (auto amount : {i64{-1}, MaxAmount + 1, std::numeric_limits<i64>::max()}) {
+                EXPECT_THROW_WITH_SUBSTRING(Handle_->TryAcquire(amount), "Quota amount");
+                EXPECT_THROW_WITH_SUBSTRING(Handle_->TryAcquireAvailable(amount), "Quota amount");
+                EXPECT_THROW_WITH_SUBSTRING(Handle_->Acquire(amount), "Quota amount");
+                EXPECT_THROW_WITH_SUBSTRING(Handle_->Release(amount), "Quota amount");
+                auto rejected = Handle_->Throttle(amount);
+                EXPECT_TRUE(rejected.IsSet());
+                EXPECT_THAT(ToString(NConcurrency::WaitFor(rejected)), testing::HasSubstr("Quota amount"));
+            }
+            for (auto amount : {i64{0}, MaxAmount}) {
+                EXPECT_TRUE(Handle_->TryAcquire(amount));
+                EXPECT_EQ(Handle_->TryAcquireAvailable(amount), amount);
+                Handle_->Acquire(amount);
+                Handle_->Release(amount);
+                NConcurrency::WaitFor(Handle_->Throttle(amount))
+                    .ThrowOnError();
+            }
+            EXPECT_THROW_WITH_SUBSTRING(Handle_->Release(99), "lost response");
+            EXPECT_THROW_WITH_SUBSTRING(context->TryGetThrottler("error"), "lookup failed");
+            EXPECT_THROW_WITH_SUBSTRING(context->TryGetThrottler(TThrottlerId(std::string(4097, 'x'))), "too long");
+
+            auto futureAdmitted = Handle_->Throttle(7);
+            auto futurePending = Handle_->Throttle(9);
+            EXPECT_FALSE(futureAdmitted.IsSet());
+            // The worker handles this query before admitting either request.
+            EXPECT_EQ(Handle_->GetQueueTotalAmount(), 16);
+            EXPECT_TRUE(futurePending.Cancel(TError("Caller canceled")));
+            auto canceled = NConcurrency::WaitFor(futurePending);
+            EXPECT_TRUE(canceled.FindMatching(NYT::EErrorCode::Canceled)) << ToString(canceled);
+            NConcurrency::WaitFor(futureAdmitted)
+                .ThrowOnError();
+        } else if (key == 6) {
+            Handle_ = context->GetThrottlerOrThrow(throttlerId);
+            std::vector<TFuture<void>> calls;
+            constexpr int CallCount = NCompanion::MaxCallbackCount;
+            for (int index = 0; index < CallCount; ++index) {
+                calls.push_back(Handle_->Throttle(7));
+                EXPECT_FALSE(calls.back().IsSet());
+            }
+            auto futureExtra = Handle_->Throttle(7);
+            ASSERT_TRUE(futureExtra.IsSet());
+            EXPECT_THROW_WITH_SUBSTRING(
+                NConcurrency::WaitFor(futureExtra)
+                    .ThrowOnError(),
+                "Too many active callbacks");
+        } else if (key == 4 || key == 5 || key == 7 || key == 8) {
+            Handle_ = context->GetThrottlerOrThrow(throttlerId);
+            auto future = Handle_->Throttle(7);
+            if (key == 4) {
+                NConcurrency::WaitFor(future)
+                    .ThrowOnError();
+            } else if (key == 7) {
+                // Only this case waits for the worker to see the throttle before throwing.
+                EXPECT_EQ(Handle_->GetQueueTotalAmount(), 16);
+            }
+            if (key == 7 || key == 8) {
+                THROW_ERROR_EXCEPTION("User failure with pending throttle");
+            }
+        } else if (key == 2) {
+            ASSERT_TRUE(Handle_);
+            EXPECT_FALSE(context->TryGetThrottler(throttlerId));
+            EXPECT_THROW_WITH_SUBSTRING(context->GetThrottlerOrThrow(throttlerId), "not configured");
+            EXPECT_THROW(Handle_->GetAvailable(), TErrorException);
+            EXPECT_FALSE(NConcurrency::WaitFor(Handle_->Throttle(1)).IsOK());
+        } else {
+            ASSERT_TRUE(Handle_);
+            EXPECT_TRUE(context->TryGetThrottler(throttlerId));
+            EXPECT_EQ(Handle_->GetAvailable(), 42);
+        }
+        output->AddMessage(context->ConvertToOutputMessage(*message));
+    }
+
+private:
+    NConcurrency::IThroughputThrottlerPtr Handle_;
+};
+
+YT_FLOW_DEFINE_PROCESS_FUNCTION(TUnittestThrottlerFunction);
+
 // The passthrough function is registered through the typed pipeline API in the
 // fixture; the extra spec-selectable functions keep using the macro.
 YT_FLOW_DEFINE_PROCESS_FUNCTION(TUnittestCountingFunction);
@@ -567,6 +685,34 @@ TEST_F(TProcessBatchSizeLimitTest, ServiceRejectsOversizedResponse)
     EXPECT_TRUE(result.FindMatching(EErrorCode::CompanionBatchTooLarge)) << Format("%v", result);
 }
 
+TEST_F(TProcessBatchTest, UnusedCallbackStream)
+{
+    for (bool restore : {false, true}) {
+        auto request = Proxy_->ProcessBatchWithCallbacks();
+        ASSERT_TRUE(request->IsStreamingEnabled());
+        ASSERT_FALSE(Proxy_->ProcessBatch()->IsStreamingEnabled());
+        request->SetTimeout(TDuration::Seconds(5));
+        ToProto(request->mutable_request_id(), TGuid::Create());
+        ToProto(request->mutable_job_id(), JobId_);
+        request->set_computation_id("my_computation");
+        if (restore) {
+            FillJobInfo(request->mutable_job_info(), TypeName<TUnittestPassthroughFunction>(), "{}");
+        }
+        AddMessage(request, 42, "msg");
+        auto futureReply = request->Invoke();
+        auto futureCommand = request->GetResponseAttachmentsStream()->Read();
+        NConcurrency::WaitFor(AnySet(std::vector{futureCommand.AsVoid(), futureReply.AsVoid()}, {.CancelInputOnShortcut = false}))
+            .ThrowOnError();
+        auto response = NConcurrency::WaitFor(futureReply)
+            .ValueOrThrow();
+        EXPECT_FALSE(futureCommand.IsSet());
+        EXPECT_EQ(response->status(), restore ? NProto::NCompanion::RS_OK : NProto::NCompanion::RS_JOB_NOT_FOUND);
+        if (restore) {
+            EXPECT_EQ(GetColumnValue<ui64>(DecodeOutputMessage(response, StreamSpecs_), 0), 42u);
+        }
+    }
+}
+
 TEST_F(TProcessBatchTest, JobNotFoundThenHealed)
 {
     {
@@ -600,6 +746,439 @@ TEST_F(TProcessBatchTest, JobNotFoundThenHealed)
         EXPECT_EQ(rsp->status(), NProto::NCompanion::RS_OK);
         EXPECT_EQ(rsp->data().output_size(), 1);
     }
+}
+
+class TTestThrottler
+    : public NConcurrency::IThroughputThrottler
+{
+public:
+    const TPromise<void> Requested = NewPromise<void>();
+    std::vector<TPromise<void>> Admissions;
+    const TPromise<void> CancelableAdmission = NewPromise<void>();
+    std::atomic<int> Releases = 0;
+    std::atomic<int> AmbiguousReleases = 0;
+    std::atomic<int> BoundaryCalls = 0;
+    i64 Available = -4;
+
+    TFuture<void> Throttle(i64 amount) override
+    {
+        if (IsBoundary(amount)) {
+            return MakeFuture(TError());
+        }
+        if (amount == 9) {
+            return CancelableAdmission.ToFuture();
+        }
+        EXPECT_EQ(amount, 7);
+        Admissions.push_back(NewPromise<void>());
+        Requested.TrySet();
+        return Admissions.back().ToFuture();
+    }
+
+    bool TryAcquire(i64 amount) override
+    {
+        return IsBoundary(amount);
+    }
+
+    i64 TryAcquireAvailable(i64 amount) override
+    {
+        return IsBoundary(amount) ? amount : 3;
+    }
+
+    void Acquire(i64 amount) override
+    {
+        if (!IsBoundary(amount)) {
+            EXPECT_EQ(amount, 5);
+        }
+    }
+
+    void Release(i64 amount) override
+    {
+        ++Releases;
+        if (amount == 99) {
+            ++AmbiguousReleases;
+            THROW_ERROR_EXCEPTION(NRpc::EErrorCode::Unavailable, "lost response");
+        }
+        if (!IsBoundary(amount)) {
+            EXPECT_EQ(amount, 1);
+        }
+    }
+
+    bool IsOverdraft() override
+    {
+        return true;
+    }
+
+    i64 GetQueueTotalAmount() const override
+    {
+        EXPECT_TRUE(Requested.IsSet());
+        return 16;
+    }
+
+    TDuration GetEstimatedOverdraftDuration() const override
+    {
+        return TDuration::Max();
+    }
+
+    i64 GetAvailable() const override
+    {
+        return Available;
+    }
+
+private:
+    bool IsBoundary(i64 amount)
+    {
+        if (amount == 0 || amount == std::numeric_limits<ui32>::max()) {
+            ++BoundaryCalls;
+            return true;
+        }
+        return false;
+    }
+};
+
+class TTestJobFactory
+    : public NDistributedThrottler::IJobThrottlerFactory
+{
+public:
+    const TIntrusivePtr<TTestThrottler> Handle = New<TTestThrottler>();
+    bool Removed = false;
+
+    NConcurrency::IThroughputThrottlerPtr TryGetClient(std::string_view name) override
+    {
+        THROW_ERROR_EXCEPTION_IF(name == "error", "lookup failed");
+        EXPECT_EQ(name, "api");
+        return Removed ? nullptr : Handle;
+    }
+
+    NConcurrency::IThroughputThrottlerPtr GetClientOrThrow(std::string_view name) override
+    {
+        THROW_ERROR_EXCEPTION_IF(Removed, "Throttler removed");
+        return TryGetClient(name);
+    }
+
+    void SetPriority(NDistributedThrottler::TPriority /*priority*/) override
+    { }
+
+    void SetQuotaClasses(THashMap<NDistributedThrottler::TThrottlerId, NDistributedThrottler::TQuotaClassId> /*classes*/) override
+    { }
+};
+
+class TBatchCallbacksTest
+    : public TProcessBatchTest
+{
+protected:
+    const TIntrusivePtr<TTestJobFactory> Factory_ = New<TTestJobFactory>();
+    const NConcurrency::TActionQueuePtr Queue_ = New<NConcurrency::TActionQueue>("Worker");
+    const TPromise<void> Exit_ = NewPromise<void>();
+
+    auto Execute(ui64 key, bool restore = false, TDuration timeout = TDuration::Seconds(10))
+    {
+        auto request = Proxy_->ProcessBatchWithCallbacks();
+        request->SetTimeout(timeout);
+        auto batch = BuildRequest(restore ? std::optional(TypeName<TUnittestThrottlerFunction>()) : std::nullopt);
+        request->Swap(batch.Get());
+        if (!restore) {
+            NProto::NCompanion::TJobInfo info;
+            FillJobInfo(&info, TypeName<TUnittestThrottlerFunction>(), "{}");
+            *request->mutable_streams() = info.streams();
+        }
+        AddMessage(request, key, "m");
+        NCompanion::TCompanionThrottlerAttempt attempt{
+            .Factory = Factory_,
+            .Deadline = TInstant::Now() + timeout,
+            .SessionExit = Exit_.ToFuture(),
+            .Cancellation = New<TCancelableContext>(),
+        };
+        return BIND([request, attempt] {
+            auto guard = Finally([&] {
+                attempt.Cancellation->Cancel(TError("Attempt ended"));
+            });
+            return NCompanion::InvokeBatchWithCallbacks(request, attempt)
+                .ValueOrThrow();
+        }).AsyncVia(Queue_->GetInvoker())
+            .Run();
+    }
+};
+
+TEST_F(TBatchCallbacksTest, ThrottlerHandleFollowsBatchAndSourceStreamOverride)
+{
+    auto service = Factory_->Handle;
+    auto first = Execute(1, true);
+    // Observe cancellation on the worker while the other request still holds the batch open.
+    auto canceled = NConcurrency::WaitFor(service->CancelableAdmission.ToFuture()
+            .ToUncancelable()
+            .WithTimeout(TDuration::Seconds(5)));
+    ASSERT_TRUE(canceled.FindMatching(NYT::EErrorCode::Canceled)) << ToString(canceled);
+    ASSERT_FALSE(canceled.FindMatching(NYT::EErrorCode::Timeout)) << ToString(canceled);
+    ASSERT_EQ(service->Admissions.size(), 1u);
+    EXPECT_FALSE(service->Admissions.front().IsSet());
+    EXPECT_FALSE(first.IsSet());
+    auto info = Proxy_->CompanionInfo();
+    info->SetTimeout(TDuration::Seconds(3));
+    auto infoResponse = NConcurrency::WaitFor(info->Invoke())
+        .ValueOrThrow();
+    EXPECT_EQ(infoResponse->status(), NProto::NCompanion::RS_OK);
+    ASSERT_TRUE(service->Admissions.front().TrySet());
+    auto firstResponse = NConcurrency::WaitFor(first)
+        .ValueOrThrow();
+    EXPECT_EQ(firstResponse->data().output_size(), 1);
+    EXPECT_EQ(service->AmbiguousReleases.load(), 1);
+    EXPECT_EQ(service->BoundaryCalls.load(), 10);
+
+    Factory_->Removed = true;
+    auto removed = NConcurrency::WaitFor(Execute(2))
+        .ValueOrThrow();
+    EXPECT_EQ(removed->status(), NProto::NCompanion::RS_OK);
+
+    auto empty = BuildRequest(std::nullopt);
+    empty->SetTimeout(TDuration::Seconds(5));
+    empty->set_no_throttlers(true);
+    AddMessage(empty, 2, "empty");
+    EXPECT_EQ(
+        NConcurrency::WaitFor(empty->Invoke())
+            .ValueOrThrow()
+            ->status(),
+        NProto::NCompanion::RS_OK);
+
+    Factory_->Removed = false;
+    service->Available = 42;
+    auto restored = NConcurrency::WaitFor(Execute(3))
+        .ValueOrThrow();
+    EXPECT_EQ(restored->status(), NProto::NCompanion::RS_OK);
+
+    auto legacy = BuildRequest(std::nullopt);
+    legacy->SetTimeout(TDuration::Seconds(5));
+    AddMessage(legacy, 3, "legacy");
+    EXPECT_THROW_WITH_SUBSTRING(
+        NConcurrency::WaitFor(legacy->Invoke())
+            .ThrowOnError(),
+        "does not support throttlers");
+}
+
+TSharedRef MakeTruncatedCallbackFrame()
+{
+    return TSharedRef::FromString(std::string("\x80"));
+}
+
+class TInvalidCommandService
+    : public NRpc::TServiceBase
+{
+public:
+    explicit TInvalidCommandService(IInvokerPtr invoker)
+        : TServiceBase(std::move(invoker), NCompanion::TCompanionProxy::GetDescriptor(), NLogging::TLogger("RepeatedCall"))
+    {
+        RegisterMethod(RPC_SERVICE_METHOD_DESC(ProcessBatchWithCallbacks)
+                .SetStreamingEnabled(true)
+                .SetCancelable(true));
+    }
+
+private:
+    DECLARE_RPC_SERVICE_METHOD_VIA_MESSAGES(
+        NProto::NCompanion::TReqProcessBatch,
+        NProto::NCompanion::TRspProcessBatch,
+        ProcessBatchWithCallbacks)
+    {
+        using namespace NProto::NCompanion;
+        TCallbackCommand command;
+        command.set_call_id(1);
+        auto* call = command.mutable_call()->mutable_throttler();
+        call->set_throttler_id("api");
+        call->set_operation(TO_RELEASE);
+        call->set_amount(1);
+        auto output = context->GetResponseAttachmentsStream();
+        auto input = context->GetRequestAttachmentsStream();
+        if (request->has_job_info()) {
+            NConcurrency::WaitFor(output->Write(MakeTruncatedCallbackFrame()))
+                .ThrowOnError();
+            NConcurrency::WaitFor(input->Read())
+                .ThrowOnError();
+            context->Reply(TError("Worker accepted a truncated command"));
+            return;
+        }
+        auto data = SerializeProtoToRef(command);
+        NConcurrency::WaitFor(output->Write(data))
+            .ThrowOnError();
+        NConcurrency::WaitFor(input->Read())
+            .ThrowOnError();
+        // Replaying a completed id must not release another unit.
+        NConcurrency::WaitFor(output->Write(data))
+            .ThrowOnError();
+        NConcurrency::WaitFor(input->Read())
+            .ThrowOnError();
+        context->Reply(TError("Worker accepted a duplicate"));
+    }
+};
+
+TEST_F(TBatchCallbacksTest, RejectsRepeatedCallBeforeMutation)
+{
+    auto path = (SocketDirectory_.Path() / "repeat.sock").GetPath();
+    auto server = NRpc::NBus::CreateBusServer(
+        NBus::NTcp::CreateBusServer(NBus::NTcp::TBusServerConfig::CreateUds(path)));
+    server->RegisterService(New<TInvalidCommandService>(Queue_->GetInvoker()));
+    server->Start();
+    Proxy_.emplace(NCompanion::CreateUnixSocketCompanionProxy(path));
+    EXPECT_THROW_WITH_SUBSTRING(
+        NConcurrency::WaitFor(Execute(1, true))
+            .ThrowOnError(),
+        "Invalid callback command");
+    EXPECT_EQ(Factory_->Handle->Releases.load(), 0);
+    EXPECT_THROW_WITH_SUBSTRING(
+        NConcurrency::WaitFor(Execute(1))
+            .ThrowOnError(),
+        "repeated callback");
+    EXPECT_EQ(Factory_->Handle->Releases.load(), 1);
+    NConcurrency::WaitFor(server->Stop())
+        .ThrowOnError();
+    Proxy_.emplace(NCompanion::CreateUnixSocketCompanionProxy(SocketPath_));
+    EXPECT_EQ(
+        NConcurrency::WaitFor(Execute(5, true))
+            .ValueOrThrow()
+            ->status(),
+        NProto::NCompanion::RS_OK);
+}
+
+TEST_F(TBatchCallbacksTest, InvalidResultFailsPendingLookup)
+{
+    using namespace NProto::NCompanion;
+    for (int index = 0; index < 4; ++index) {
+        auto request = Proxy_->ProcessBatchWithCallbacks();
+        request->SetTimeout(TDuration::Seconds(5));
+        auto batch = BuildRequest(TypeName<TUnittestThrottlerFunction>());
+        request->Swap(batch.Get());
+        AddMessage(request, 4, "lookup");
+        auto futureReply = request->Invoke();
+        auto frame = NConcurrency::WaitFor(request->GetResponseAttachmentsStream()->Read())
+            .ValueOrThrow();
+        TCallbackCommand command;
+        ASSERT_TRUE(command.ParseFromArray(frame.Begin(), frame.Size()));
+        ASSERT_EQ(command.call().throttler().operation(), TO_LOOKUP);
+        TCallbackResult result;
+        result.set_call_id(command.call_id());
+        if (index == 0) {
+            result.mutable_throttler();
+        } else if (index == 1) {
+            result.set_call_id(command.call_id() + 1);
+            result.mutable_throttler()->set_bool_result(true);
+        } else {
+            NYT::ToProto(result.mutable_error(), TError());
+        }
+        auto payload = index == 3 ? MakeTruncatedCallbackFrame() : SerializeProtoToRef(result);
+        NConcurrency::WaitFor(request->GetRequestAttachmentsStream()->Write(payload))
+            .ThrowOnError();
+        auto error = NConcurrency::WaitFor(futureReply);
+        EXPECT_FALSE(error.IsOK());
+        EXPECT_FALSE(error.FindMatching(NYT::EErrorCode::Timeout));
+        if (index == 3) {
+            EXPECT_THROW_WITH_SUBSTRING(error.ThrowOnError(), "Invalid callback result");
+        }
+    }
+    EXPECT_EQ(
+        NConcurrency::WaitFor(Execute(5))
+            .ValueOrThrow()
+            ->status(),
+        RS_OK);
+}
+
+TEST_F(TBatchCallbacksTest, BatchEndCancelsAbandonedThrottle)
+{
+    EXPECT_EQ(
+        NConcurrency::WaitFor(Execute(5, true))
+            .ValueOrThrow()
+            ->status(),
+        NProto::NCompanion::RS_OK);
+    ASSERT_EQ(Factory_->Handle->Admissions.size(), 1u);
+    auto admission = Factory_->Handle->Admissions.front().ToFuture();
+    auto error = NConcurrency::WaitFor(admission.ToUncancelable().WithTimeout(TDuration::Seconds(2)));
+    EXPECT_TRUE(error.FindMatching(NYT::EErrorCode::Canceled));
+    EXPECT_FALSE(error.FindMatching(NYT::EErrorCode::Timeout));
+}
+
+TEST_F(TBatchCallbacksTest, BoundsActiveCallsAndDrainsAtBatchEnd)
+{
+    EXPECT_EQ(
+        NConcurrency::WaitFor(Execute(6, true))
+            .ValueOrThrow()
+            ->status(),
+        NProto::NCompanion::RS_OK);
+    const auto& admissions = Factory_->Handle->Admissions;
+    ASSERT_EQ(admissions.size(), NCompanion::MaxCallbackCount);
+    for (const auto& admission : admissions) {
+        ASSERT_TRUE(admission.IsSet());
+        const auto& error = admission.GetOrCrash();
+        EXPECT_TRUE(error.FindMatching(NYT::EErrorCode::Canceled)) << ToString(error);
+        EXPECT_FALSE(error.FindMatching(NYT::EErrorCode::Timeout)) << ToString(error);
+    }
+}
+
+TEST_F(TBatchCallbacksTest, UserExceptionWithCallbackInFlight)
+{
+    auto error = NConcurrency::WaitFor(Execute(8, true));
+    EXPECT_THROW_WITH_SUBSTRING(error.ThrowOnError(), "User failure with pending throttle");
+}
+
+TEST_F(TBatchCallbacksTest, UserExceptionCancelsPendingThrottle)
+{
+    EXPECT_THROW_WITH_SUBSTRING(
+        NConcurrency::WaitFor(Execute(7, true))
+            .ThrowOnError(),
+        "User failure with pending throttle");
+    ASSERT_EQ(Factory_->Handle->Admissions.size(), 1u);
+    auto admission = Factory_->Handle->Admissions.front().ToFuture();
+    auto error = NConcurrency::WaitFor(admission.ToUncancelable().WithTimeout(TDuration::Seconds(2)));
+    EXPECT_FALSE(error.IsOK());
+    EXPECT_FALSE(error.FindMatching(NYT::EErrorCode::Timeout));
+    Factory_->Handle->Available = 42;
+    EXPECT_EQ(
+        NConcurrency::WaitFor(Execute(3))
+            .ValueOrThrow()
+            ->status(),
+        NProto::NCompanion::RS_OK);
+}
+
+TEST_F(TBatchCallbacksTest, DeadlineThenNextBatch)
+{
+    auto result = NConcurrency::WaitFor(Execute(4, true, TDuration::Seconds(1)));
+    EXPECT_TRUE(result.FindMatching(NYT::EErrorCode::Timeout)) << ToString(static_cast<const TError&>(result));
+    ASSERT_TRUE(Factory_->Handle->Requested.IsSet());
+    Factory_->Handle->Available = 42;
+    EXPECT_EQ(
+        NConcurrency::WaitFor(Execute(3))
+            .ValueOrThrow()
+            ->status(),
+        NProto::NCompanion::RS_OK);
+}
+
+TEST_F(TBatchCallbacksTest, TcpDisconnectThenNextBatch)
+{
+    Server_->Stop();
+    auto port = ::NTesting::GetFreePort();
+    auto config = New<NCompanion::TCompanionExecutionConfig>();
+    config->Port = port;
+    TPipeline pipeline;
+    pipeline.AddTransform<TUnittestPassthroughFunction>("my_computation");
+    Server_ = New<TCompanionServer>(config, pipeline, nullptr, MaxBatchRpcSize_);
+    Server_->Start();
+    auto connect = [&] {
+        auto client = NBus::NTcp::TBusClientConfig::CreateTcp(Format("[::1]:%v", static_cast<int>(port)));
+        client->EnableLocalBypass = false;
+        auto channel = NRpc::NBus::CreateBusChannel(NBus::NTcp::CreateBusClient(client));
+        Proxy_.emplace(channel);
+        return channel;
+    };
+    auto channel = connect();
+    auto first = Execute(4, true);
+    NConcurrency::WaitFor(Factory_->Handle->Requested.ToFuture().WithTimeout(TDuration::Seconds(3)))
+        .ThrowOnError();
+    channel->Terminate(TError("Disconnect with pending callback"));
+    auto error = NConcurrency::WaitFor(first.WithTimeout(TDuration::Seconds(2)));
+    EXPECT_FALSE(error.IsOK());
+    EXPECT_FALSE(error.FindMatching(NYT::EErrorCode::Timeout));
+    connect();
+    Factory_->Handle->Available = 42;
+    EXPECT_EQ(
+        NConcurrency::WaitFor(Execute(3, false, TDuration::Seconds(3)))
+            .ValueOrThrow()
+            ->status(),
+        NProto::NCompanion::RS_OK);
 }
 
 TEST_F(TProcessBatchTest, RemoveJob)

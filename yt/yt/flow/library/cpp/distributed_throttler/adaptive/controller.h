@@ -8,12 +8,15 @@
 
 #include <yt/yt/core/misc/error.h>
 
+#include <yt/yt/library/profiling/sensor.h>
+
 #include <util/datetime/uptime.h>
 
 #include <util/generic/hash.h>
 
 #include <functional>
 #include <mutex>
+#include <optional>
 
 namespace NYT::NFlow::NDistributedThrottler {
 
@@ -31,7 +34,7 @@ struct TRateExchangeRequest
 struct TRateExchangeResponse
 {
     bool HandshakeRequired = false;
-    double Rate = 0;
+    std::optional<double> Rate = 0;
     TDuration LeaseTimeout;
     THashMap<TQuotaClassId, double> ClassWeights;
     THashMap<std::string, double> ClientWeights;
@@ -43,6 +46,7 @@ class TAdaptiveThrottlerController
 public:
     explicit TAdaptiveThrottlerController(
         IInvokerPtr invoker,
+        NProfiling::TProfiler profiler = {},
         std::function<TDuration()> clock = Uptime);
     ~TAdaptiveThrottlerController() override;
 
@@ -70,10 +74,12 @@ private:
     struct TThrottler
     {
         TDynamicThrottlerSpecPtr Spec;
+        NProfiling::TGauge LimitGauge;
         THashMap<std::string, TWorker> Workers;
     };
 
     const IInvokerPtr Invoker_;
+    const NProfiling::TProfiler Profiler_;
     const std::function<TDuration()> Clock_;
 
     std::mutex Mutex_;

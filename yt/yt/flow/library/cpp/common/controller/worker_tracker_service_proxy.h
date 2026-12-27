@@ -6,7 +6,29 @@
 
 #include <yt/yt/core/rpc/client.h>
 
+#include <google/protobuf/arena.h>
+
 namespace NYT::NFlow::NController {
+
+////////////////////////////////////////////////////////////////////////////////
+
+struct THeartbeatRequestArena
+{
+    const TProtobufArenaPtr Arena = std::make_shared<google::protobuf::Arena>();
+};
+
+// The arena must outlive the protobuf base, including during asynchronous serialization.
+class THeartbeatRequest
+    : private THeartbeatRequestArena
+    , public NProto::TReqHeartbeat
+{
+public:
+    THeartbeatRequest();
+    THeartbeatRequest(const THeartbeatRequest& other);
+
+    const TProtobufArenaPtr& GetSharedArena() const;
+    void AddRunningJob(const TWorkerJobStatusPtr& status);
+};
 
 ////////////////////////////////////////////////////////////////////////////////
 
@@ -18,7 +40,7 @@ public:
         .SetProtocolVersion(1));
 
     DEFINE_RPC_PROXY_METHOD(NProto, Handshake);
-    DEFINE_RPC_PROXY_METHOD(NProto, Heartbeat);
+    DEFINE_RPC_PROXY_METHOD_GENERIC(Heartbeat, THeartbeatRequest, NProto::TRspHeartbeat);
 };
 
 ////////////////////////////////////////////////////////////////////////////////

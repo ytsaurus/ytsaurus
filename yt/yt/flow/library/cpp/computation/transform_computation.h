@@ -12,7 +12,7 @@ class TTransformComputation
     : public TUniversalComputationBase
 {
 private:
-    static void ValidateSpec(const TComputationSpec& spec);
+    static void ValidateSpec(const TComputationSpec& spec, const TSpecValidationContext& context);
 
     struct TExtendedParameters
         : public virtual TUniversalComputationBase::TParameters
@@ -40,6 +40,8 @@ public:
 
 public:
     static constexpr auto InputAcknowledgementPolicy = EInputAcknowledgementPolicy::PersistAfterEpoch;
+    static constexpr bool EmitsOriginOrderedOutput = true;
+    static constexpr bool SupportsFrontierDeduplication = true;
 
     TTransformComputation(
         TComputationContextPtr context,
@@ -62,6 +64,10 @@ protected:
     void DoPrepare(const IComputationRunContextPtr& context) override;
 
 private:
+    const NTables::TFailedMessagesStorePtr FailedMessagesStore_;
+
+    NTables::TFailedMessagesStore* GetFailedMessagesStore() const final;
+
     void DoExecute(const IComputationRunContextPtr& context, NTracing::TTraceContextGuard&& initTraceContextGuard) override;
 
     void ProcessDistributedMessages(const IComputationRunContextPtr& context, std::deque<TOutputMessageConstPtr>&& messages) override;

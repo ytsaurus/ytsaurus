@@ -14,6 +14,7 @@ PEERDIR(
     library/cpp/logger/global
     library/cpp/messagebus
     library/cpp/messagebus/protobuf
+    yql/essentials/providers/common/metrics
     yql/tools/yqlworker/config
     yql/tools/yqlworker/misc
     yql/tools/yqlworker/proto

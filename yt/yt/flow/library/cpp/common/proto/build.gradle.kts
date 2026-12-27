@@ -47,6 +47,7 @@ protobuf {
 val prepareProto = tasks.register<Copy>("prepareProto") {
     from(rootDir) {
         include("yt/yt/flow/library/cpp/common/proto/admin_service.proto")
+        include("yt/yt/flow/library/cpp/common/proto/job_status.proto")
         include("yt/yt/flow/library/cpp/common/proto/message.proto")
         include("yt/yt/flow/library/cpp/common/proto/timer.proto")
         include("yt/yt/flow/library/cpp/common/proto/visit.proto")

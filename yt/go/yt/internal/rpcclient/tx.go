@@ -31,6 +31,15 @@ func (c *client) AttachTx(
 	return AttachTx(ctx, c.Encoder, c.log, c.stop, c.conf, txID, opts)
 }
 
+func (c *client) Concatenate(
+	ctx context.Context,
+	sources []ypath.YPath,
+	destination ypath.YPath,
+	opts *yt.ConcatenateOptions,
+) (err error) {
+	return internal.Concatenate(ctx, &c.Encoder, c.BeginTx, sources, destination, opts)
+}
+
 var _ yt.Tx = (*TxInterceptor)(nil)
 
 type TxInterceptor struct {
@@ -51,17 +60,13 @@ func BeginTx(
 	config *yt.Config,
 	opts *yt.StartTxOptions,
 ) (yt.Tx, error) {
-	if opts == nil {
-		opts = &yt.StartTxOptions{}
-	}
-
-	updatedOptions := *opts
+	opts = internal.CopyStartTxOptions(opts)
 	if opts.Timeout == nil {
 		txTimeout := yson.Duration(config.GetTxTimeout())
-		updatedOptions.Timeout = &txTimeout
+		opts.Timeout = &txTimeout
 	}
 
-	txID, err := e.StartTx(ctx, &updatedOptions)
+	txID, err := e.StartTx(ctx, opts)
 	if err != nil {
 		return nil, err
 	}
@@ -71,7 +76,7 @@ func BeginTx(
 		pingOpts.TransactionID = yt.TxID{}
 	}
 
-	tx, err := newTx(ctx, e, log, stop, config, txID, time.Duration(*updatedOptions.Timeout), pingOpts)
+	tx, err := newTx(ctx, e, log, stop, config, txID, time.Duration(*opts.Timeout), pingOpts)
 	if err != nil {
 		return nil, err
 	}
@@ -158,9 +163,7 @@ func (t *TxInterceptor) BeginTx(
 		return
 	}
 
-	if opts == nil {
-		opts = &yt.StartTxOptions{}
-	}
+	opts = internal.CopyStartTxOptions(opts)
 	if opts.TransactionOptions == nil {
 		opts.TransactionOptions = &yt.TransactionOptions{}
 	}
@@ -179,6 +182,15 @@ func (t *TxInterceptor) Commit() (err error) {
 	return t.pinger.TryAbort(func() error {
 		return t.Client.CommitTx(t.pinger.Ctx(), t.pinger.ID(), nil)
 	})
+}
+
+func (t *TxInterceptor) Concatenate(
+	ctx context.Context,
+	sources []ypath.YPath,
+	destination ypath.YPath,
+	opts *yt.ConcatenateOptions,
+) (err error) {
+	return internal.Concatenate(ctx, &t.Encoder, t.BeginTx, sources, destination, opts)
 }
 
 func (t *TxInterceptor) ReadTable(

@@ -467,6 +467,7 @@ TFuture<IExternalStateJoiner::TListResult> TStaticTableKeyVisitorJoiner::List(
             if (!listed.Keys.empty() && std::ssize(listed.Keys) == limit) {
                 coveredUpper = listed.Keys.back();
                 result.OffsetExclusive = ConcatenateKeys(coveredUpper, MakeKey(listed.NextRowIndex));
+                result.LastScannedKey = coveredUpper;
             }
             AddListedRange(TKeyRange{.Lower = lower, .Upper = std::move(coveredUpper)});
             YT_TLOG_DEBUG("Listed states")
@@ -476,8 +477,9 @@ TFuture<IExternalStateJoiner::TListResult> TStaticTableKeyVisitorJoiner::List(
                 result.Keys = std::move(listed.Keys);
             } else {
                 for (int rowIndex = 0; rowIndex < std::ssize(listed.Keys); ++rowIndex) {
-                    auto& keys = listed.MatchesTimeFilter[rowIndex] ? result.Keys : result.NonMatchingKeys;
-                    keys.push_back(std::move(listed.Keys[rowIndex]));
+                    if (listed.MatchesTimeFilter[rowIndex]) {
+                        result.Keys.push_back(std::move(listed.Keys[rowIndex]));
+                    }
                 }
             }
             return result;
@@ -524,7 +526,7 @@ IExternalStateJoiner::TListResult TStaticTableKeyVisitorJoiner::HandleFailedList
     ListedRanges_ = SubtractRanges(
         std::move(ListedRanges_),
         {TKeyRange{.Lower = lower, .Upper = upper}});
-    return {.Unreadable = true};
+    return {};
 }
 
 void TStaticTableKeyVisitorJoiner::RetainListed(const TKeyRange& range, const std::set<TKey>& visitKeys)

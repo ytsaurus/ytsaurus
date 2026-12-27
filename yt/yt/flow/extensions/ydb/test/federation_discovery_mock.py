@@ -1,4 +1,5 @@
 import threading
+import time
 
 from concurrent import futures
 
@@ -30,7 +31,10 @@ class FederationDiscoveryMock(ydb_federation_discovery_v1_pb2_grpc.FederationDis
     def __init__(self, databases, port):
         # databases: list of {"name", "endpoint", "path", "status"} where status is one of _STATUS_BY_NAME.
         self._databases = [dict(database) for database in databases]
-        self._lock = threading.Lock()
+        self._condition = threading.Condition()
+        self._delay_reply = False
+        self._paused = False
+        self.last_request_at = 0
         self._port = port
         self.endpoint = f"127.0.0.1:{port}"
         self._server = None
@@ -44,20 +48,36 @@ class FederationDiscoveryMock(ydb_federation_discovery_v1_pb2_grpc.FederationDis
         return self
 
     def __exit__(self, *_):
+        self.stop()
+
+    def stop(self):
+        with self._condition:
+            self._resume(delay_reply=False)
         self._server.stop(grace=None)
 
-    def set_status(self, name, status):
-        with self._lock:
+    def _resume(self, delay_reply):
+        self._delay_reply = delay_reply
+        self._paused = False
+        self._condition.notify_all()
+
+    def set_status(self, name, status, *, delay_reply=False):
+        """Optionally delay one reply across a second boundary and hold subsequent requests until the next call."""
+        with self._condition:
             for database in self._databases:
                 if database["name"] == name:
                     database["status"] = status
+                    self._resume(delay_reply)
                     return
         raise KeyError(name)
 
     def ListFederationDatabases(self, request, context):
         result = ydb_federation_discovery_pb2.ListFederationDatabasesResult()
         result.self_location = self._databases[0]["name"]
-        with self._lock:
+        with self._condition:
+            self._condition.wait_for(lambda: not self._paused)
+            self.last_request_at = int(time.time())
+            delay_reply = self._delay_reply
+            self._paused = delay_reply
             for database in self._databases:
                 info = result.federation_databases.add()
                 info.name = database["name"]
@@ -69,6 +89,9 @@ class FederationDiscoveryMock(ydb_federation_discovery_v1_pb2_grpc.FederationDis
                 # connector never asks the SDK to choose a cluster.
                 info.weight = 100
                 info.status = _STATUS_BY_NAME[database["status"]]
+
+        if delay_reply:
+            time.sleep(1)
 
         response = ydb_federation_discovery_pb2.ListFederationDatabasesResponse()
         response.operation.ready = True

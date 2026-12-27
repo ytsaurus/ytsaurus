@@ -972,7 +972,7 @@ class TestTableRowRangePartitionBudget(YTEnvSetup):
 
         partitions = partition_tables([f"{table}[#0:#2,#0:#3,#3:#3]"], enable_cookies=True)
         partition_rows = [read_table_partition(part["cookie"]) for part in partitions]
-        assert partition_rows == [rows[:2], rows[:3], []]
+        assert [sorted_dicts(part_rows) for part_rows in partition_rows] == [rows[:2], rows[:3], []]
 
 
 class OrderedPartitionSmallChunksBase(TestPartitionTablesBase):

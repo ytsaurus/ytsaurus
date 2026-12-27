@@ -19,7 +19,7 @@ type stubRuntime struct {
 func (r *stubRuntime) getTrackedState(
 	key trackedStateKey,
 	create func() (trackedState, error),
-) (trackedState, error) {
+) (state trackedState, err error) {
 	return create()
 }
 

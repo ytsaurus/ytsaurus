@@ -57,26 +57,46 @@ def test_buffer_details_reach_dot_tooltip_without_highlighting():
     from yt.yt.flow.tools.draw_pipeline_graph.lib.dot_graph import make_dot_edge_attributes
     from yt.yt.flow.tools.draw_pipeline_graph.lib.graph_model import _build_from_describe
 
-    text = "buffers: Buffer sizing window: 6s (automatic); Cumulative batch duration: 5s"
-    describe = {
-        "streams": {"stream": {"id": "stm-stream"}},
-        "computations": {
-            "producer": {
-                "output_streams": ["stm-stream"],
-                "extended_output_streams": [
-                    {"stream_graph_entity_id": "stm-stream", "messages": [{"text": text, "level": "info"}]}
-                ],
-            }
-        },
-    }
+    legacy = "buffers: Buffer sizing window: 6s (automatic); Cumulative batch duration: 5s"
+    cases = [
+        (legacy, "**" + legacy + "**", legacy),
+        (
+            "Buffers: stream",
+            "Buffer sizing window: 6s (automatic); Cumulative batch duration: 5s",
+            "Buffers: stream\nBuffer sizing window: 6s (automatic); Cumulative batch duration: 5s",
+        ),
+        (
+            "Buffers: _orders_",
+            "input_buffer_bytes{limit=5.0MB, used=**71%**, pending=4%, backpressured_partition=1-2-3-4}, "
+            "max_read_window_seconds{limit=2m, used=**100%**}, writer{blocked_share=**0.96**}",
+            "Buffers: _orders_\ninput_buffer_bytes{limit=5.0MB, used=71%, pending=4%, backpressured_partition=1-2-3-4}, "
+            "max_read_window_seconds{limit=2m, used=100%}, writer{blocked_share=0.96}",
+        ),
+        ("Buffers: stream", None, "Buffers: stream"),
+    ]
     flow_view = {
         "current_spec": {"value": {"computations": {"producer": {"source_streams": {}, "sinks": {}}}}},
         "state": {"execution_spec": {"layout": {"partitions": {}}}},
         "feedback": {},
     }
-    graph, _ = _build_from_describe(describe, flow_view)
-    attributes = make_dot_edge_attributes(graph.output_edges[("producer", "stream")])
-    assert attributes["tooltip"] == text
-    assert attributes["label"] == ""
-    assert attributes["color"] == "black"
-    assert "style" not in attributes
+    for text, markdown, tooltip in cases:
+        describe = {
+            "streams": {"stream": {"id": "stm-stream"}},
+            "computations": {
+                "producer": {
+                    "output_streams": ["stm-stream"],
+                    "extended_output_streams": [
+                        {
+                            "stream_graph_entity_id": "stm-stream",
+                            "messages": [{"text": text, "markdown_text": markdown, "level": "info"}],
+                        }
+                    ],
+                }
+            },
+        }
+        graph, _ = _build_from_describe(describe, flow_view)
+        attributes = make_dot_edge_attributes(graph.output_edges[("producer", "stream")])
+        assert attributes["tooltip"] == tooltip
+        assert attributes["label"] == ""
+        assert attributes["color"] == "black"
+        assert "style" not in attributes

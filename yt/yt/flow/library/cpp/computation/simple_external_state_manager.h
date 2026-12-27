@@ -24,16 +24,15 @@ class TSimpleExternalState
     , public ICustomYsonView
 {
 public:
-    TPayload Payload;
-    NTableClient::TTableSchemaPtr Schema;
-
     TSimpleExternalState() = default;
     TSimpleExternalState(
         TPayload payload,
         NTableClient::TTableSchemaPtr schema,
         const TExternalStateTimestampSpecPtr& timestampSpec);
 
+    const NTableClient::TTableSchemaPtr& GetSchema() const;
     TSystemTimestamp GetTimestamp() const;
+    void SetTimestamp(TSystemTimestamp timestamp);
 
     template <class T>
     T GetColumnValue(TStringBuf columnName) const;
@@ -43,14 +42,40 @@ public:
     NTableClient::TUnversionedValue GetColumn(TStringBuf columnName) const;
     NTableClient::TUnversionedValue GetColumn(int columnId) const;
 
+    template <class T>
+    void SetColumnValue(TStringBuf columnName, const T& value);
+    template <class T>
+    void SetColumnValue(int columnId, const T& value);
+
+    //! Replaces a single column. Subsequent reads see the new value immediately.
+    void SetColumn(TStringBuf columnName, NTableClient::TUnversionedValue value);
+    void SetColumn(int columnId, NTableClient::TUnversionedValue value);
+
+    //! Returns the stored row. Throws if there are pending column updates.
+    const TPayload& GetPayload() const;
+    //! Applies pending column updates and reuses the row when there are none.
+    const TPayload& ConstructPayload();
+    //! Replaces the entire row and discards pending column updates.
+    void SetPayload(TPayload&& payload);
+
     void Clear() override;
     bool IsEmpty() const override;
 
     NYson::TYsonString ToYsonView() const override;
 
 private:
+    TPayload Payload_;
+    NTableClient::TTableSchemaPtr Schema_;
+
     std::optional<ETimestampFormat> TimestampFormat_;
     int TimestampColumnIndex_ = -1;
+
+    // A default-constructed value is TheBottom. Null is an explicit update.
+    std::vector<NTableClient::TUnversionedOwningValue> Overrides_;
+
+    int GetColumnCount() const;
+    int GetColumnIndex(TStringBuf columnName) const;
+    void ValidateColumnId(int columnId) const;
 };
 
 ////////////////////////////////////////////////////////////////////////////////

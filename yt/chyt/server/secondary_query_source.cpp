@@ -523,7 +523,7 @@ protected:
         const IUnversionedRowBatchPtr& batch,
         TRange<DB::UInt8> filterHint)
     {
-        auto statisticsPrefix = SlashedStatisticPath(Format("/secondary_query_source/steps/%v", stepIndex)).ValueOrThrow();
+        auto statisticsPrefix = ParseSlashedStatisticPath(Format("/secondary_query_source/steps/%v", stepIndex));
 
         DB::Block block;
         if (Settings_->ConvertRowBatchesInWorkerThreadPool) {

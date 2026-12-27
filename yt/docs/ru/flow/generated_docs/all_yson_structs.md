@@ -68,11 +68,11 @@
 
 {% include [_](./NYT_NFlow_EFramingFormat.md) %}
 
+{% include [_](./NYT_NFlow_EInputDeduplication.md) %}
+
 {% include [_](./NYT_NFlow_EJobBalancerType.md) %}
 
 {% include [_](./NYT_NFlow_EKafkaDeliveryGuarantee.md) %}
-
-{% include [_](./NYT_NFlow_EKeyVisitorMatchMode.md) %}
 
 {% include [_](./NYT_NFlow_EMalformedKafkaMessagePolicy.md) %}
 
@@ -113,6 +113,8 @@
 {% include [_](./NYT_NFlow_NDeltaCodecs_ECodec.md) %}
 
 {% include [_](./NYT_NFlow_NFileStorage_TFileStorageConfig.md) %}
+
+{% include [_](./NYT_NFlow_NStaticTableConnector_EPlannedTimestampOverride.md) %}
 
 {% include [_](./NYT_NFlow_NStaticTableConnector_TTableTimestampLocatorSpec.md) %}
 
@@ -326,8 +328,6 @@
 
 {% include [_](./NYT_NFlow_TKeyVisitorStreamSpec.md) %}
 
-{% include [_](./NYT_NFlow_TKeyVisitorTimeFilterSpec.md) %}
-
 {% include [_](./NYT_NFlow_TLateDataPartitionsSpec.md) %}
 
 {% include [_](./NYT_NFlow_TLoadThroughputThrottlerSpec.md) %}
@@ -403,6 +403,8 @@
 {% include [_](./NYT_NFlow_TThrottlerId.md) %}
 
 {% include [_](./NYT_NFlow_TThroughputSpec.md) %}
+
+{% include [_](./NYT_NFlow_TTimerCondition.md) %}
 
 {% include [_](./NYT_NFlow_TTimerSerializer.md) %}
 

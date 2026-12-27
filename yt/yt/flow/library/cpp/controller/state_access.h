@@ -1,5 +1,7 @@
 #pragma once
 
+#include "public.h"
+
 #include <yt/yt/flow/library/cpp/common/external_state_manager.h>
 #include <yt/yt/flow/library/cpp/common/flow_view.h>
 #include <yt/yt/flow/library/cpp/common/key.h>
@@ -175,8 +177,8 @@ struct TControllerExternalStateJoinerEntry
 };
 
 //! One-shot bundle of external state managers/joiners instantiated on the controller for
-//! a single read-states / delete-states call. Owns the throwaway StateCache and resource
-//! manager — destroying the bundle tears everything down.
+//! a single read-states / delete-states call. Keeps the per-request state cache and
+//! the resource manager alive while the managers and joiners use them.
 struct TControllerExternalStateBundle
 {
     NTableClient::TTableSchemaPtr ComputationKeySchema;
@@ -186,11 +188,13 @@ struct TControllerExternalStateBundle
     // Anchors: keep the underlying caches and resources alive while entries are in use.
     TStateCachePtr StateCache;
     IResourceManagerPtr ResourceManager;
+    // Set only for borrowed resources. Stops with their computation controller.
+    TCancelableContextPtr ResourceLifetime;
 };
 
-//! Instantiates external state managers and joiners for |computationId| and loads its
-//! controller-side static resources. Throws on any failure (unknown computation, missing
-//! spec, failed resource load).
+//! Instantiates request-local external state managers and joiners for |computationId|.
+//! Reuses resources from |controller| for this static spec version, or loads them
+//! for the request if |controller| is null.
 TControllerExternalStateBundle BuildControllerExternalStateBundle(
     const TFlowViewPtr& flowView,
     const TComputationId& computationId,
@@ -200,7 +204,8 @@ TControllerExternalStateBundle BuildControllerExternalStateBundle(
     const IStatusProfilerPtr& statusProfiler,
     const NProfiling::TProfiler& profiler,
     const IPayloadConverterCachePtr& converterCache,
-    const NLogging::TLogger& logger);
+    const NLogging::TLogger& logger,
+    const NController::IControllerPtr& controller);
 
 ////////////////////////////////////////////////////////////////////////////////
 

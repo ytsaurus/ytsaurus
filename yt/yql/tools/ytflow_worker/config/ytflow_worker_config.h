@@ -1,5 +1,7 @@
 #pragma once
 
+#include <yt/yt/client/transaction_client/public.h>
+
 #include <yt/yt/core/ytree/public.h>
 #include <yt/yt/core/ytree/yson_struct.h>
 #include <yt/yt/flow/library/cpp/common/spec.h>
@@ -37,6 +39,7 @@ struct TWorkerConfig
 
     bool GracefulUpdate;
     bool RunVanilla;
+    NYT::NTransactionClient::TTransactionId OperationTransactionId;
     bool SetFlowCoreTarget;
 
     uint64_t ControllerCount;

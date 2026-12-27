@@ -39,7 +39,7 @@ DEFINE_REFCOUNTED_TYPE(TMemoryChunkCollector)
 
 ////////////////////////////////////////////////////////////////////////////////
 
-//! Columnar input is materialized by the production multi-writer before row validation.
+//! Uses production row/columnar normalization, validation and scan encoding.
 //! Retains production chunk/range thresholds; desiredChunkSize is common to all formats.
 NTableClient::ISchemalessMultiChunkWriterPtr CreateMemoryMultiChunkWriter(
     const NTableClient::TTableSchemaPtr& schema,

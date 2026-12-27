@@ -74,7 +74,7 @@ public:
     std::optional<NGpu::TNetworkPriority> GetNetworkPriority() const noexcept;
 
     void Start();
-    void Cleanup();
+    TFuture<void> GetCleanupFinishedFuture() const;
 
     TJobPtr EvictJob() noexcept;
     const TJobPtr& GetJob() const;
@@ -142,6 +142,7 @@ private:
 
     bool Preempted_ = false;
     TError FinishError_;
+    TPromise<void> CleanupFinished_ = NewPromise<void>();
 
     TEvent SettlementNewJobOnAbortRequested_;
 
@@ -163,11 +164,10 @@ private:
     void OnAllocationFinished(
         EAllocationFinishReason finishReason,
         TJobPtr lastJob);
+    void Cleanup(const TFuture<void>& lastJobCleanupFinished);
 
     void OnJobPrepared(TJobPtr job);
     void OnJobFinished(TJobPtr job);
-
-    void TransferResourcesToJob();
 
     void PrepareAllocation();
 

@@ -4,6 +4,7 @@ SRCS(
     batch_request.go
     batch.go
     client.go
+    compression.go
     http_reader.go
     http_writer.go
     table_reader.go

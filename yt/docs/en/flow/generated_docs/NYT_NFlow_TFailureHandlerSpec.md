@@ -7,6 +7,6 @@ Source: [yt/yt/flow/library/cpp/common/spec.h]({{source-root}}/yt/yt/flow/librar
 || **Parameter** | **Description** ||
 || `enabled` | **Type**: `bool`
 **Default value**: `false`
-Allows AddFailedMessage only in native C++ TTransformComputation nodes and their process-function hosts. Disabled by default. Swift, Source, process-function graphs, and companions are not supported. Capture commits atomically with the epoch; repair and automatic exception handling are not enabled. ||
+Allows AddFailedMessage in native C++ TTransformComputation and TTransformOrderedSourceComputation nodes and their process-function hosts. Disabled by default. Swift, process-function graphs, and companions are not supported. Capture commits atomically with the epoch. Source repair and replay are not supported yet. Exceptions are not captured automatically. ||
 |#
 

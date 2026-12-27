@@ -35,9 +35,12 @@ from copy import deepcopy
 from datetime import datetime, timedelta
 from typing import Any
 import collections
+import hashlib
+import hmac
 import json
 import os
 import random
+import re
 import socket
 import string
 import struct
@@ -141,6 +144,38 @@ class HttpProxyTestBase(YTEnvSetup):
 
         try_parse_yt_error_headers(rsp)
         return rsp
+
+
+class TestFileBackedCsrfSecret(YTEnvSetup):
+    NUM_MASTERS = 1
+    NUM_NODES = 0
+    ENABLE_HTTP_PROXY = True
+
+    @classmethod
+    def modify_http_proxy_config(cls, config, cluster_index, multidaemon_config, proxy_index):
+        cls.key_path = os.path.join(cls.path_to_run, "test-csrf-key")
+        cls.fixture_key = "csrf-signing-key"
+        with open(cls.key_path, "w") as stream:
+            stream.write(cls.fixture_key + "\n")
+        cookie_config = config["auth"]["blackbox_cookie_authenticator"]
+        cookie_config["csrf_secret"] = cls.fixture_key
+        cookie_config["csrf_secret_path"] = cls.key_path
+
+    @authors("verytable")
+    def test_key_stays_out_of_orchid(self):
+        proxy, = ls("//sys/http_proxies")
+        config_path = f"//sys/http_proxies/{proxy}/orchid/config"
+        config = get(config_path)
+        assert not exists(f"{config_path}/auth/blackbox_cookie_authenticator/csrf_secret")
+        assert config["auth"]["blackbox_cookie_authenticator"]["csrf_secret_path"] == self.key_path
+        assert self.fixture_key.encode() not in yson.dumps(config)
+
+        response = requests.get(f"http://{self.Env.get_proxy_address()}/auth/whoami")
+        response.raise_for_status()
+        identity = response.json()
+        signature, timestamp = identity["csrf_token"].split(":")
+        message = f"{identity['login']}:{timestamp}".encode()
+        assert signature == hmac.new(self.fixture_key.encode(), message, hashlib.sha256).hexdigest()
 
 
 class TestHttpProxy(HttpProxyTestBase):
@@ -2694,6 +2729,69 @@ class TestHttpsProxy(HttpProxyTestBase):
 
         rsp = requests.get(self._get_https_proxy_url() + "/ping", verify=self._get_https_ca_cert())
         rsp.raise_for_status()
+
+
+VERSIONED_BLOB_HEADER_SIZE = 28
+
+
+class TestHttpProxyPersistentState(YTEnvSetup):
+    ENABLE_HTTP_PROXY = True
+    ENABLE_RPC_PROXY = True
+    NUM_HTTP_PROXIES = 1
+    NUM_RPC_PROXIES = 1
+
+    ENABLE_MULTIDAEMON = True
+
+    @classmethod
+    def modify_http_proxy_config(cls, config, cluster_index, multidaemon_config, proxy_index):
+        config["persistent_state_path"] = cls.path_to_run
+
+    @authors("shamteev")
+    def test_snapshot_survives_restart(self):
+        state_path = os.path.join(self.path_to_run, "versioned_blobs")
+        monitoring_address = self.Env.get_http_proxy_monitoring_addresses()[0]
+        sensor_url = f"http://{monitoring_address}/orchid/sensors"
+
+        def read_snapshot():
+            if not os.path.isdir(state_path):
+                return None
+            snapshots = []
+            for name in os.listdir(state_path):
+                match = re.fullmatch(r"blob-(\d+)\.snapshot", name)
+                if match:
+                    snapshots.append((int(match.group(1)), name))
+            if not snapshots:
+                return None
+            with open(os.path.join(state_path, max(snapshots)[1]), "rb") as file:
+                return yson.loads(file.read()[VERSIONED_BLOB_HEADER_SIZE:])
+
+        def loaded_generation():
+            rsp = requests.get(
+                sensor_url,
+                params={"name": json.dumps("yt/http_proxy/persistent_state/loaded_generation")},
+                timeout=1,
+            )
+            rsp.raise_for_status()
+            return rsp.json()
+
+        wait(lambda: read_snapshot() and read_snapshot()["proxy_directory"]["http"])
+        snapshot = read_snapshot()
+        assert snapshot["proxy_directory_version"] > 0
+        assert snapshot["dynamic_config"] is not None
+        assert snapshot["cluster_connection"] is not None
+
+        with Restarter(self.Env, HTTP_PROXIES_SERVICE):
+            pass
+
+        wait(lambda: loaded_generation() == 0, ignore_exceptions=True)
+
+        with Restarter(self.Env, MASTERS_SERVICE):
+            with Restarter(self.Env, HTTP_PROXIES_SERVICE, sync=False):
+                pass
+
+            wait(lambda: loaded_generation() > 0, ignore_exceptions=True)
+
+        assert read_snapshot() is not None
 
 
 class TestHttpProxyDiscovery(YTEnvSetup):

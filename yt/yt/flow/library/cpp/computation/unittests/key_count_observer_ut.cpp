@@ -80,9 +80,11 @@ TEST(TKeyCountObserverTest, JobStatusMapRoundTripsArbitraryCompositeKeys)
         {MakeKey(17u, std::string("a\0b", 3)), TInstant::Seconds(200)},
     };
     auto job = New<TJobStatus>();
-    job->ObservedKeys = keys;
+    ToProto(job->mutable_observed_keys(), keys);
     auto jobCopy = NYTree::ConvertTo<TJobStatusPtr>(NYson::ConvertToYsonString(job));
-    EXPECT_EQ(jobCopy->ObservedKeys, keys);
+    THashMap<TKey, TInstant> decoded;
+    FromProto(&decoded, jobCopy->observed_keys());
+    EXPECT_EQ(decoded, keys);
 }
 
 ////////////////////////////////////////////////////////////////////////////////

@@ -25,6 +25,7 @@
 
 #include <yt/yt/client/table_client/name_table.h>
 
+#include <yt/yt/client/tablet_client/public.h>
 #include <yt/yt/client/tablet_client/watermark_runtime_data.h>
 
 namespace NYT::NFlow::NController {
@@ -89,8 +90,19 @@ std::vector<std::optional<TYsonString>> ReadObsoleteStateRowsAsYson(
     lookupRowsOptions.Timeout = timeout;
     lookupRowsOptions.Timestamp = NTransactionClient::SyncLastCommittedTimestamp;
 
-    auto future = client->LookupRows(path, nameTable, range, lookupRowsOptions);
-    auto result = WaitFor(std::move(future)).ValueOrThrow();
+    auto resultOrError = WaitFor(client->LookupRows(path, nameTable, range, lookupRowsOptions));
+    if (!resultOrError.IsOK()) {
+        auto tabletError = resultOrError.FindMatching(NTabletClient::EErrorCode::TabletNotMounted);
+        if (tabletError && tabletError->Attributes().Get<bool>("is_tablet_unmounted", false)) {
+            THROW_ERROR_EXCEPTION("Mount pipeline table %v to read the pipeline state", path)
+                .With(resultOrError);
+        }
+
+        THROW_ERROR_EXCEPTION("Failed to read pipeline table %v", path)
+            .With(resultOrError);
+    }
+
+    auto result = std::move(resultOrError).Value();
     const auto& rowset = result.Rowset;
     const auto& rows = rowset->GetRows();
     auto schema = rowset->GetSchema();

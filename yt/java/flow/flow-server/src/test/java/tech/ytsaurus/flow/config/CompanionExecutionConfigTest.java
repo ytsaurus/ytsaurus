@@ -14,11 +14,11 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class CompanionExecutionConfigTest {
 
-    private static EnvironmentReader workerEnv(String companionConfigYson) {
+    private static EnvironmentReader companionEnv(FlowRunMode mode, String companionConfigYson) {
         EnvironmentReader reader = Mockito.mock(EnvironmentReader.class);
         Mockito.when(reader.getVarOptional(Mockito.anyString())).thenReturn(Optional.empty());
         Mockito.when(reader.getVarOptional(EnvironmentReader.ENV_VAR_FLOW_MODE))
-                .thenReturn(Optional.of("Worker"));
+                .thenReturn(Optional.of(mode.name()));
         Mockito.when(reader.getVarOptional(CompanionExecutionConfig.ENV_VAR_COMPANION_CONFIG))
                 .thenReturn(Optional.of(companionConfigYson));
         return reader;
@@ -79,13 +79,20 @@ class CompanionExecutionConfigTest {
     @Test
     public void fromEnvironmentExposesAllCompanionConfigFields() throws IOException {
         String yson = loadResource("/companion_config.yson");
-        EnvironmentReader reader = workerEnv(yson);
+        EnvironmentReader reader = companionEnv(FlowRunMode.Worker, yson);
 
         CompanionExecutionConfig config = CompanionExecutionConfig.fromEnvironment(reader);
 
         assertEquals(8080, config.port());
         assertEquals("test_cluster", config.clusterUrl());
         assertEquals("//some/yt/path/pipeline", config.pipelinePath());
+    }
+
+    @Test
+    public void fromEnvironmentAcceptsControllerMode() throws IOException {
+        String yson = loadResource("/companion_config.yson");
+        assertEquals(CompanionExecutionConfig.fromYTreeText(yson),
+                CompanionExecutionConfig.fromEnvironment(companionEnv(FlowRunMode.Controller, yson)));
     }
 
     @Test
@@ -103,16 +110,16 @@ class CompanionExecutionConfigTest {
     }
 
     @Test
-    public void exceptionOnWrongFlowMode() {
+    public void exceptionOnUnknownFlowMode() {
         EnvironmentReader reader = Mockito.mock(EnvironmentReader.class);
         Mockito.when(reader.getVarOptional(Mockito.anyString())).thenReturn(Optional.empty());
         Mockito.when(reader.getVarOptional(EnvironmentReader.ENV_VAR_FLOW_MODE))
-                .thenReturn(Optional.of("Controller"));
+                .thenReturn(Optional.of("runner"));
 
         IllegalArgumentException ex = assertThrows(IllegalArgumentException.class,
                 () -> CompanionExecutionConfig.fromEnvironment(reader));
         assertTrue(
-                ex.getMessage().contains("non-worker"),
+                ex.getMessage().contains("unknown value"),
                 "Exception message should mention the wrong-mode reason, got: " + ex.getMessage());
     }
 

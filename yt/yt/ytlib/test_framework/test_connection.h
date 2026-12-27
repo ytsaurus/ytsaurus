@@ -285,6 +285,7 @@ private:
     const NHiveClient::ICellDirectoryPtr CellDirectory_;
     const NHiveClient::TDownedCellTrackerPtr DownedCellTracker_;
     const NChunkClient::TMediumDirectoryPtr MediumDirectory_;
+    const NSequoiaClient::ISequoiaConnectionPtr SequoiaConnection_;
 };
 
 DECLARE_REFCOUNTED_CLASS(TTestConnection)

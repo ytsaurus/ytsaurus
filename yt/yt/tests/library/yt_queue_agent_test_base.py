@@ -1232,6 +1232,9 @@ class TestQueueAgentBase(QueueObjectHelpers, QueueConsumerRegistrationManagerBas
 
     USE_OLD_QUEUE_EXPORTER_IMPL = False
 
+    # If true, queue exports are performed by cypress proxy via its internal API service.
+    USE_CYPRESS_PROXY_QUEUE_EXPORT = False
+
     BASE_QUEUE_AGENT_CONFIG = {
         "election_manager": {
             "transaction_timeout": 5000,
@@ -1344,10 +1347,18 @@ class TestQueueAgentBase(QueueObjectHelpers, QueueConsumerRegistrationManagerBas
             getattr(cls, "DELTA_QUEUE_AGENT_DYNAMIC_CONFIG", dict()),
             cls._get_queue_exporter_implementation_patch(queue_exporter_implementation)
         )
+        export_via_cypress_proxy_clusters = cls.get_cluster_names() if cls.USE_CYPRESS_PROXY_QUEUE_EXPORT else []
+        delta_queue_agent_dynamic_config = update(
+            delta_queue_agent_dynamic_config,
+            cls._get_queue_export_via_cypress_proxy_patch(export_via_cypress_proxy_clusters),
+        )
         cls._apply_dynamic_config_patch(delta_queue_agent_dynamic_config)
         assert get(
             f"{cls.config_path}/queue_agent/controller/queue_exporter/implementation"
         ) == queue_exporter_implementation
+        assert get(
+            f"{cls.config_path}/queue_agent/controller/queue_exporter/export_via_cypress_proxy_clusters"
+        ) == export_via_cypress_proxy_clusters
 
         cls.INSTANCES = cls._wait_for_instances()
         cls._wait_for_elections()
@@ -1710,6 +1721,18 @@ class TestQueueAgentBase(QueueObjectHelpers, QueueConsumerRegistrationManagerBas
                 "controller": {
                     "queue_exporter": {
                         "implementation": queue_exporter_implementation,
+                    },
+                },
+            },
+        }
+
+    @staticmethod
+    def _get_queue_export_via_cypress_proxy_patch(export_via_cypress_proxy_clusters):
+        return {
+            "queue_agent": {
+                "controller": {
+                    "queue_exporter": {
+                        "export_via_cypress_proxy_clusters": export_via_cypress_proxy_clusters,
                     },
                 },
             },

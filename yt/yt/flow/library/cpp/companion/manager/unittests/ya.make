@@ -19,6 +19,7 @@ PEERDIR(
     library/cpp/testing/common
     yt/yt/core/test_framework
     yt/yt/flow/library/cpp/companion/manager
+    yt/yt/flow/library/cpp/distributed_throttler
     yt/yt/flow/library/cpp/misc/testing
     yt/yt/flow/library/cpp/status_profiler
     yt/yt/library/profiling/solomon

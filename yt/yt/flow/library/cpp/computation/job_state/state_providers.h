@@ -171,7 +171,10 @@ public:
     TJobMutableStateKeyProvider(
         TJobStateClientContextPtr context,
         TStateName name,
-        std::function<IStateHolderPtr()> ctor);
+        std::function<IStateHolderPtr()> ctor,
+        bool autoPreload);
+
+    bool GetAutoPreload() const;
 
     void Reconfigure(TDynamicStateSpecPtr dynamicSpec);
 
@@ -190,6 +193,7 @@ private:
     TDynamicStateSpecPtr DynamicSpec_;
     const NTables::IKeyStatesPtr Table_;
     const std::function<IStateHolderPtr()> Ctor_;
+    const bool AutoPreload_;
 
     THashMap<TKey, IStateHolderPtr> States_;
     THashMap<TKey, TRemoteStatePtr> RemoteStates_;

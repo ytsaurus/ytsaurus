@@ -217,6 +217,9 @@ message TTaskData {
     optional bool StrictConfigValidation = 34 [default = false];
 
     optional ETaskProducer TaskProducer = 35 [default = YQLSERVICE];
+
+    optional bool UserIsAgent = 36;
+    optional string AgentOwner = 37;
 }
 
 message TTaskError {

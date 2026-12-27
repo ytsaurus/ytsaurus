@@ -1,9 +1,24 @@
 #include "runtime_init_context.h"
 
+#include "private.h"
+
 #include <yt/yt/core/ytree/ephemeral_node_factory.h>
 #include <yt/yt/core/ytree/node.h>
 
 namespace NYT::NFlow {
+
+////////////////////////////////////////////////////////////////////////////////
+
+namespace NDetail {
+
+NTracing::TTraceContextGuard CreateUserCodeTraceContextGuard()
+{
+    auto context = NTracing::CreateTraceContextFromCurrent("UserProcessing");
+    context->SetSampled(false);
+    return NTracing::TTraceContextGuard(std::move(context));
+}
+
+} // namespace NDetail
 
 ////////////////////////////////////////////////////////////////////////////////
 
@@ -37,6 +52,13 @@ TRuntimeInitContext::TRuntimeInitContext(
 TFuture<IMutableStateKeyProviderPtr> TRuntimeInitContext::CreateMutableStateKeyProvider(std::function<IStateHolderPtr()> ctor) const
 {
     return Underlying_->CreateMutableStateKeyProvider(std::move(ctor));
+}
+
+TFuture<IMutableStateKeyProviderPtr> TRuntimeInitContext::CreateMutableStateKeyProviderWithOptions(
+    std::function<IStateHolderPtr()> ctor,
+    TMutableStateKeyClientOptions options) const
+{
+    return Underlying_->CreateMutableStateKeyProviderWithOptions(std::move(ctor), options);
 }
 
 TFuture<IJoinedStateKeyProviderPtr> TRuntimeInitContext::CreateJoinedStateKeyProvider(std::function<IStateHolderPtr()> ctor) const
@@ -138,6 +160,16 @@ void TRuntimeInitContext::RegisterAsyncProcessor(TAsyncProcessorDescriptorPtr de
         IRuntimeInitContext::RegisterAsyncProcessor(std::move(descriptor));
         return;
     }
+    descriptor->Start = BIND_NO_PROPAGATE([start = std::move(descriptor->Start)] (TYsonMessagePtr task) {
+        auto guard = NDetail::CreateUserCodeTraceContextGuard();
+        return start(std::move(task));
+    });
+    descriptor->ResultHandler = BIND_NO_PROPAGATE([
+        resultHandler = std::move(descriptor->ResultHandler)
+    ] (const TUntypedCompletedAsyncTaskPtr& task, IOutputCollectorPtr output) {
+        auto guard = NDetail::CreateUserCodeTraceContextGuard();
+        resultHandler(task, std::move(output));
+    });
     Underlying_->RegisterAsyncProcessor(std::move(descriptor));
 }
 

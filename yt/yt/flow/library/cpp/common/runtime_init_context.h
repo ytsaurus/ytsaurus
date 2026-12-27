@@ -29,6 +29,11 @@ public:
     TFuture<TMutableStateKeyClient<TStateHolder>> CreateMutableStateKeyClient(const TStateName& name) const;
 
     template <class TStateHolder>
+    TFuture<TMutableStateKeyClient<TStateHolder>> CreateMutableStateKeyClient(
+        const TStateName& name,
+        TMutableStateKeyClientOptions options) const;
+
+    template <class TStateHolder>
     TFuture<TMutableStateKeyClient<TStateHolder>> CreateMutableStateKeyClient() const;
 
     template <class TStateHolder>
@@ -36,6 +41,12 @@ public:
 
     template <class TStateHolder>
     void InitClient(TMutableStateKeyClient<TStateHolder>& client, const TStateName& name) const;
+
+    template <class TStateHolder>
+    void InitClient(
+        TMutableStateKeyClient<TStateHolder>& client,
+        const TStateName& name,
+        TMutableStateKeyClientOptions options) const;
 
     //! Read-only join over another computation's internal state, declared in
     //! ``TComputationSpec::StateJoiners[GetPrefix()]``. ``TStateHolder`` must match the target
@@ -114,6 +125,11 @@ public:
     virtual TPartitionId GetPartitionId() const = 0;
 
     virtual TFuture<IMutableStateKeyProviderPtr> CreateMutableStateKeyProvider(std::function<IStateHolderPtr()> ctor) const = 0;
+
+    //! The default implementation supports automatic preload only.
+    virtual TFuture<IMutableStateKeyProviderPtr> CreateMutableStateKeyProviderWithOptions(
+        std::function<IStateHolderPtr()> ctor,
+        TMutableStateKeyClientOptions options) const;
     virtual TFuture<IJoinedStateKeyProviderPtr> CreateJoinedStateKeyProvider(std::function<IStateHolderPtr()> ctor) const = 0;
 
     virtual IInitContextPtr AsPartition() const = 0;
@@ -137,6 +153,10 @@ protected:
     static IExternalStateJoinerPtr ForwardExternalStateJoiner(
         const IRuntimeInitContextPtr& context,
         const TStateName& name);
+
+private:
+    template <class TStateHolder>
+    TFuture<TMutableStateKeyClient<TStateHolder>> DoCreateMutableStateKeyClient(TMutableStateKeyClientOptions options) const;
 };
 
 DEFINE_REFCOUNTED_TYPE(IRuntimeInitContext)

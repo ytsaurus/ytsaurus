@@ -288,6 +288,13 @@ private:
     //! Fetch input tables. Result goes to ResultStripeList_.
     void DoFetch()
     {
+        if (QueryContext_->SessionSettings->DynamicTable->EnableDynamicStoreRead) {
+            for (const auto& table : InputTables_) {
+                table->CheckDynamicStoreRead()
+                    .ThrowOnError();
+            }
+        }
+
         DoFetchTablesAndStatistics();
 
         i64 totalFilteredRowCount = 0;
@@ -711,6 +718,8 @@ private:
             return;
         }
 
+        auto ranges = table->Path.GetNewRanges(table->Comparator, table->Schema->GetKeyColumnTypes());
+
         // TODO(achulkov2): Support ordered tables in tablet chunk spec fetcher?
         if (table->IsSortedDynamic() && QueryContext_->SessionSettings->DynamicTable->FetchFromTablets &&
             QueryContext_->SessionSettings->Execution->TableReadLockMode == ETableReadLockMode::None &&
@@ -720,7 +729,7 @@ private:
                 FromObjectId(table->ObjectId),
                 table->ChunkCount,
                 tableIndex,
-                table->Path.GetNewRanges(table->Comparator));
+                ranges);
         } else {
             MasterChunkSpecFetcher_->Add(
                 table->ObjectId,
@@ -728,7 +737,7 @@ private:
                 // XXX(achulkov2, babenko): YT-11825
                 table->IsOrderedDynamic() ? -1 : table->ChunkCount,
                 tableIndex,
-                table->Path.GetNewRanges(table->Comparator));
+                ranges);
         }
     }
 

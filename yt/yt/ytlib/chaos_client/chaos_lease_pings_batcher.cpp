@@ -23,9 +23,11 @@ using namespace NApi::NNative;
 using namespace NConcurrency;
 using namespace NLogging;
 using namespace NObjectClient;
-using namespace NProfiling;
 using namespace NRpc;
 using namespace NThreading;
+
+using NProfiling::TProfiler;
+using NProfiling::TSummary;
 
 using NYT::FromProto;
 using NYT::ToProto;
@@ -93,7 +95,8 @@ public:
         Executor_->ScheduleOutOfBand();
         auto stopResult = WaitFor(Executor_->Stop());
         if (!stopResult.IsOK()) {
-            YT_LOG_WARNING(stopResult, "Failed to stop chaos lease pings batcher");
+            YT_TLOG_WARNING("Failed to stop chaos lease pings batcher")
+                .With(stopResult);
         }
 
         Flush();
@@ -122,7 +125,7 @@ private:
 
     const TWeakPtr<IConnection> Connection_;
     const TPeriodicExecutorPtr Executor_;
-    const NProfiling::TSummary PingsPerBatch_;
+    const TSummary PingsPerBatch_;
     const TLogger Logger;
 
     YT_DECLARE_SPIN_LOCK(TSpinLock, Lock_);
@@ -249,7 +252,7 @@ private:
         TErrorOr<TChaosNodeServiceProxy::TRspPingMultipleChaosLeasesPtr>&& responseOrError)
     {
         if (!responseOrError.IsOK()) {
-            if (responseOrError.FindMatching(NChaosClient::EErrorCode::ChaosCellIsNotEnabled)) {
+            if (responseOrError.FindMatching(EErrorCode::ChaosCellIsNotEnabled)) {
                 const auto& residencyCache = connection->GetChaosResidencyCache();
                 for (const auto& [chaosLeaseId, _] : pendingPings) {
                     residencyCache->ForceRefresh(chaosLeaseId, cellTag);
@@ -271,7 +274,7 @@ private:
             auto error = subresponse.has_error()
                 ? FromProto<TError>(subresponse.error())
                 : TError();
-            if (error.FindMatching(NChaosClient::EErrorCode::ChaosCellIsNotEnabled)) {
+            if (error.FindMatching(EErrorCode::ChaosCellIsNotEnabled)) {
                 connection->GetChaosResidencyCache()->ForceRefresh(chaosLeaseId, cellTag);
             }
 

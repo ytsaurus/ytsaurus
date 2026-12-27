@@ -45,6 +45,7 @@ TQueryResult ToQueryResult(const TYqlResponse& yqlResponse)
     SetQueryResultField(result.YsonError, yqlResponse, &TYqlResponse::has_error, &TYqlResponse::error);
     SetQueryResultField(result.TaskInfo, yqlResponse, &TYqlResponse::has_task_info, &TYqlResponse::task_info);
     SetQueryResultField(result.Ast, yqlResponse, &TYqlResponse::has_ast, &TYqlResponse::ast);
+    SetQueryResultField(result.YsonIssues, yqlResponse, &TYqlResponse::has_issues, &TYqlResponse::issues);
 
     return result;
 }

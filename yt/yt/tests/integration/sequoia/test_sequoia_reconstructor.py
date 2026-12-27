@@ -1,7 +1,7 @@
 from yt_env_setup import YTEnvSetup
 
 from yt_commands import (
-    authors, create, create_user, make_ace, remove, write_table,
+    authors, copy, create, create_user, make_ace, remove, write_table,
     start_transaction, abort_transaction, abort_all_user_transactions,
     commit_transaction, get, lock, link, set)
 
@@ -76,6 +76,34 @@ class TestSingleCellSequoiaReconstructor(YTEnvSetup):
         check_single_cell_sequoia_reconstructor(self)
         commit_transaction(tx)
         check_single_cell_sequoia_reconstructor(self)
+
+    @authors("danilalexeev")
+    def test_recursive_removal(self):
+        create("map_node", "//tmp/dir/child", recursive=True)
+
+        outer = start_transaction(timeout=100000)
+        copy("//tmp/dir", "//tmp/clone", tx=outer)
+
+        inner = start_transaction(tx=outer, timeout=100000)
+        remove("//tmp/dir", recursive=True, tx=inner)
+        remove("//tmp/clone", recursive=True, tx=inner)
+        check_single_cell_sequoia_reconstructor(self)
+
+        # Only the original subtree needs child tombstones in the outer transaction.
+        commit_transaction(inner)
+        check_single_cell_sequoia_reconstructor(self)
+        abort_transaction(outer)
+
+    @authors("danilalexeev")
+    def test_snapshot_lock_does_not_fork_children(self):
+        create("map_node", "//tmp/dir/child", recursive=True)
+        tx = start_transaction(timeout=100000)
+        lock("//tmp/dir", tx=tx, mode="snapshot")
+
+        # The snapshot still has the child after it disappears from the trunk.
+        remove("//tmp/dir/child")
+        check_single_cell_sequoia_reconstructor(self)
+        abort_transaction(tx)
 
     @authors("grphil")
     def test_complex_transactions(self):

@@ -47,6 +47,7 @@ private:
     TBootstrap* Bootstrap_;
 
     const NAuth::TAuthenticationManagerConfigPtr Config_;
+    const std::string CsrfSecret_;
     const NAuth::IAuthenticationManagerPtr AuthenticationManager_;
     const NAuth::ITokenAuthenticatorPtr TokenAuthenticator_;
     const NAuth::ICookieAuthenticatorPtr CookieAuthenticator_;

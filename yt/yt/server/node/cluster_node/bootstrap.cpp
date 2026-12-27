@@ -714,6 +714,8 @@ private:
     IReconfigurableThroughputThrottlerPtr LegacyRawTotalInThrottler_;
     IThroughputThrottlerPtr LegacyTotalInThrottler_;
 
+    TActionQueuePtr FairThrottlerQueue_;
+
     IFairThrottlerPtr InThrottler_;
     IThroughputThrottlerPtr DefaultInThrottler_;
     THashSet<std::string> EnabledInThrottlers_;
@@ -874,18 +876,23 @@ private:
             "StorageLight");
 
         if (Config_->EnableFairThrottler) {
+            FairThrottlerQueue_ = New<TActionQueue>("FairThrottler");
+            const auto& fairThrottlerInvoker = FairThrottlerQueue_->GetInvoker();
+
             Config_->InThrottler->TotalLimit = GetNetworkThrottlerLimit(nullptr, {});
             InThrottler_ = CreateFairThrottler(
                 Config_->InThrottler,
                 ClusterNodeLogger().WithTag("Direction", "In"),
-                ClusterNodeProfiler().WithPrefix("/in_throttler"));
+                ClusterNodeProfiler().WithPrefix("/in_throttler"),
+                fairThrottlerInvoker);
             DefaultInThrottler_ = CreateInThrottler("default");
 
             Config_->OutThrottler->TotalLimit = GetNetworkThrottlerLimit(nullptr, {});
             OutThrottler_ = CreateFairThrottler(
                 Config_->OutThrottler,
                 ClusterNodeLogger().WithTag("Direction", "Out"),
-                ClusterNodeProfiler().WithPrefix("/out_throttler"));
+                ClusterNodeProfiler().WithPrefix("/out_throttler"),
+                fairThrottlerInvoker);
             DefaultOutThrottler_ = CreateOutThrottler("default");
         } else {
             auto getThrottlerConfig = [&] (EDataNodeThrottlerKind kind) {

@@ -6,11 +6,7 @@
 
 #include <yt/yt/client/ypath/public.h>
 
-#include <yt/yt/core/logging/public.h>
-
 #include <yt/yt/core/ytree/yson_struct.h>
-
-#include <yt/yt/library/query/engine_api/public.h>
 
 namespace NYT::NFlow::NTables {
 
@@ -23,7 +19,7 @@ struct TFailedMessageActionArg
     std::optional<TStreamId> StreamId;
     std::optional<TKey> Key;
     TMessageId MessageId;
-    std::optional<NYson::TYsonString> Payload;
+    std::optional<std::string> Payload;
     std::optional<ui64> EventTimestamp;
 
     REGISTER_YSON_STRUCT_LITE(TFailedMessageActionArg);
@@ -45,9 +41,7 @@ std::string ApplyFailedMessageAction(
     const NYPath::TYPath& pipelinePath,
     const TFailedMessageActionArg& argument,
     bool repair,
-    const TComputationStreamSpecStoragePtr& streamSpecs,
-    const NQueryClient::IColumnEvaluatorCachePtr& evaluatorCache,
-    const NLogging::TLogger& logger);
+    const TComputationStreamSpecStoragePtr& streamSpecs);
 
 ////////////////////////////////////////////////////////////////////////////////
 

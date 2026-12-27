@@ -1,5 +1,6 @@
 #include "api_service_impl.h"
 
+#include <yt/yt/ytlib/query_tracker_client/helpers.h>
 #include <yt/yt/ytlib/query_tracker_client/query_tracker_service_proxy.h>
 
 #include <yt/yt/client/api/query_tracker_client.h>
@@ -40,11 +41,16 @@ void TApiService::RegisterQueryMethods()
 template <class TRequest>
 TQueryTrackerServiceProxy TApiService::GetQueryTrackerProxy(
     const IServiceContextPtr& context,
-    const TRequest* request)
+    const TRequest* request,
+    std::optional<std::string>* clusterName)
 {
     auto client = GetAuthenticatedClientOrThrow(context, request);
+    auto connection = client->GetNativeConnection();
+    if (clusterName) {
+        *clusterName = connection->GetClusterName();
+    }
     return TQueryTrackerServiceProxy(
-        client->GetNativeConnection()->GetQueryTrackerChannelOrThrow(request->query_tracker_stage()));
+        connection->GetQueryTrackerChannelOrThrow(request->query_tracker_stage()));
 }
 
 template <class TProxyRequest, class TQTRequestPtr>
@@ -60,10 +66,17 @@ void FillQueryTrackerRequest(
 
 DEFINE_RPC_SERVICE_METHOD(TApiService, StartQuery)
 {
-    auto proxy = GetQueryTrackerProxy(context, request);
+    std::optional<std::string> clusterName;
+    auto proxy = GetQueryTrackerProxy(context, request, &clusterName);
 
     auto req = proxy.StartQuery();
     FillQueryTrackerRequest(context, request, req);
+    auto settings = AddDefaultClusterToQuerySettings(
+        request->has_settings() ? ConvertToNode(TYsonStringBuf(request->settings())) : nullptr,
+        clusterName);
+    if (settings) {
+        req->mutable_rpc_proxy_request()->set_settings(ToProto(ConvertToYsonString(settings)));
+    }
     if (context->RequestHeader().retry() && request->has_mutating_options()) {
         req->mutable_rpc_proxy_request()->mutable_mutating_options()->set_retry(true);
     }

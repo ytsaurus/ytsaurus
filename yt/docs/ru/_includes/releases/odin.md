@@ -8,6 +8,44 @@
 
 **Релизы:**
 
+{% cut "**0.0.11**" %}
+
+**Дата релиза:** 2026-12-04
+
+
+**Страница релиза:** [0.0.11](https://github.com/ytsaurus/ytsaurus/releases/tag/docker/odin/0.0.11)
+
+
+**Docker-образ:** [0.0.11](https://github.com/orgs/ytsaurus/packages/container/odin-chart/1698914477?tag=0.0.11)
+
+
+#### Новые возможности
+- Новая проверка `gpu_sre_alerts` включена по умолчанию. Она сообщает об оповещениях планировщика `nodes_with_insufficient_resource_limits` и `manage_scheduling_segments`. Проверка `scheduler_alerts` больше не сообщает о `manage_scheduling_segments`. [86e18c6c8bdc1097b52136e4656f486b62f5560e]
+- Для оповещения планировщика `nodes_without_pool_tree` добавлена отдельная проверка `scheduler_alerts_nodes_without_pool_tree`. Она включена по умолчанию. [f7c81422d1709fcf40eed2017bef512e233e378c]
+- Проверки `proxy` и `oauth_health` отправляют запросы к HTTP-прокси по HTTPS, если адрес кластера в `config.odin.clusters[].proxy` начинается с `https://`. [cea0945f559f85f04f94157849c2ab2af4660469, 98717b1d8e6d1d5ea557bede290e174776cac6a6]
+- В проверках `quorum_health` и `clock_quorum_health` появилась опция `monitoring_scheme` со значением по умолчанию `http`. Если порт мониторинга использует TLS, укажите `https`. [fe008c955af6d044f13c40675cb7b298065a3d86]
+- Проверку `controller_agent_uptime` можно временно приглушить с помощью атрибута `mute_until` у узла `//sys/admin/odin/controller_agent_uptime`. До указанного времени при переподключении агента контроллера проверка показывает частичную доступность вместо полной недоступности. [08f6a7cadf85b03f07bcb2424882efbf68ee216c]
+- Проверка `dynamic_table_replication` показывает недоступность, если список `preferred_sync_replica_clusters` в подсказке для репликатора кластера остаётся непустым в течение 24 часов. [778cb0986a94bacecee2ae00673893a0f997c397]
+
+#### Исправления
+- Проверка `query_tracker_alerts` пропускает заблокированные экземпляры Query Tracker. [e6387c2d7dcd22503028e60118e2e039ddd6a9ea]
+- Если экземпляр агента очередей не успевает вернуть оповещения, проверка `queue_agent_alerts` показывает частичную доступность вместо того, чтобы завершиться с ошибкой. Новая опция `get_alerts_timeout` задаёт таймаут в миллисекундах. Значение по умолчанию — 15 000. [7a881b3723b3e5b676284e3f22bc04211ea1f198]
+- Проверка `queue_agent_alerts` пропускает экземпляры с атрибутом `maintenance`. Она сообщает о недоступности агентов очередей, только если каждый экземпляр вышел из строя, заблокирован или находится на обслуживании. Раньше для этого было достаточно более половины экземпляров. [e5545dec7a881474225194178704c4442f6e3a09, f229005072dbaa37a3e2089a2331c800b5849161, bdface9bdfa5119a5ed79faa709549cbdb0092f1]
+- Таймаут подключения в проверках `quorum_health` и `clock_quorum_health` увеличен с 5 до 15 секунд. [5aebcaa4baeb3a51bef037be7abb232f7cea87d2]
+- Проверка `dynamic_table_replication` продолжает создавать реплицированные таблицы на метакластере, даже когда репликация отключена вручную. [661672e54fc50f37fba25af6c002ec52ac7a3a9c]
+
+#### Безопасность
+- Flask обновлён до версии 3.1.3, Werkzeug — до 3.1.9. [b130d9e4a6185b762016320d4ec88931a8cbf70a]
+- Обновлённый `pprof` собран с помощью Go 1.27. [db33bd05db5c557b9415b4b2c122cd18f4c9a528]
+- Из виртуального окружения Odin удалён `pip`. [08484906c03fd01477112fe3a8abeb820ae95746]
+
+#### Несовместимые изменения
+- Вместо проверки `scheduler_alerts_nodes_with_insufficient_resource_limits` теперь используется `gpu_sre_alerts`. Если в `values.yaml` переопределены настройки старой проверки, перенесите их в `gpu_sre_alerts`. В дашбордах и оповещениях замените метрику `yt_odin_scheduler_alerts_nodes_with_insufficient_resource_limits` на `yt_odin_gpu_sre_alerts`. [86e18c6c8bdc1097b52136e4656f486b62f5560e]
+- Опция `choas_metaclusters` проверки `dynamic_table_replication` переименована в `chaos_metaclusters`. Если проверка включена, переименуйте опцию в `values.yaml`. [eafb5d0b71b5acf4639bc99a734bd694d65315a3]
+
+{% endcut %}
+
+
 {% cut "**0.0.10**" %}
 
 **Дата релиза:** 2026-06-01

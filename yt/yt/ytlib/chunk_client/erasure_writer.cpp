@@ -277,7 +277,7 @@ public:
         for (const auto& block : blocks) {
             WriteBlock(options, workloadDescriptor, block);
         }
-        return ReadyEvent_.IsSet() && ReadyEvent_.GetOrCrash().IsOK();
+        return ReadyEvent_.IsSetOK();
     }
 
     TFuture<void> GetReadyEvent() override
@@ -432,7 +432,7 @@ bool TErasureWriter::WriteBlock(
         Blocks_.clear();
     }
 
-    return ReadyEvent_.IsSet() && ReadyEvent_.GetOrCrash().IsOK();
+    return ReadyEvent_.IsSetOK();
 }
 
 TFuture<void> TErasureWriter::WriteDataBlocks(

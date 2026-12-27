@@ -76,6 +76,7 @@ TEST(TStrategyTreeConfigPolicyKindTest, ClassicPolicyKindAllowsAnyMode)
 TEST(TGpuSchedulingPolicyConfigTest, FullHostAllocationGpuDemand)
 {
     EXPECT_EQ(ParseTreeConfig("{}")->GpuSchedulingPolicy->FullHostAllocationGpuDemand, 8);
+
     auto treeConfig = ParseTreeConfig("{gpu_scheduling_policy={full_host_allocation_gpu_demand=4}}");
     EXPECT_EQ(treeConfig->GpuSchedulingPolicy->Mode, EGpuSchedulingPolicyMode::Noop);
     EXPECT_EQ(treeConfig->GpuSchedulingPolicy->FullHostAllocationGpuDemand, 4);

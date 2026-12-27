@@ -10,6 +10,7 @@
 #include <yt/yt/flow/library/cpp/common/payload_converter.h>
 #include <yt/yt/flow/library/cpp/common/registry.h>
 #include <yt/yt/flow/library/cpp/common/schema.h>
+#include <yt/yt/flow/library/cpp/common/spec.h>
 
 #include <yt/yt/flow/library/cpp/process_function/testing/entity_builders.h>
 
@@ -350,16 +351,8 @@ TEST(TCompanionStateStoreTest, ExternalStateLifecycle)
     EXPECT_EQ(client.GetState(key1)->template GetColumnValue<ui64>("key"), ui64{5});
 
     // Overwrite key1, create key2.
-    {
-        TPayloadBuilder update(stateSchema);
-        update.Set(ui64{6}, "key");
-        client.GetState(key1)->Payload = update.Finish();
-    }
-    {
-        TPayloadBuilder update(stateSchema);
-        update.Set(ui64{7}, "key");
-        client.GetState(key2)->Payload = update.Finish();
-    }
+    client.GetState(key1)->SetColumnValue("key", ui64{6});
+    client.GetState(key2)->SetColumn(0, NTableClient::MakeUnversionedUint64Value(7));
 
     std::vector<NCompanion::TStateHolder<std::string>> internalStates;
     std::vector<NCompanion::TStateHolder<TPayload>> externalStates;
@@ -374,6 +367,25 @@ TEST(TCompanionStateStoreTest, ExternalStateLifecycle)
         modified[item.Key] = GetColumnValue<ui64>(item.State, 0);
     }
     EXPECT_EQ(modified, (THashMap<TKey, ui64>{{key1, 6}, {key2, 7}}));
+}
+
+TEST(TCompanionStateStoreTest, ExternalStateTimestamp)
+{
+    auto store = MakeStore();
+    TMutableStateKeyClient<TSimpleExternalState> client(store->GetExternalStateManager("profile"));
+    auto input = MakeBatchInputWithKeys({1});
+    auto& holder = input.ExternalStates["profile"];
+    holder.Schema = JoinedStateSchema();
+    holder.Timestamp.Spec = New<TExternalStateTimestampSpec>();
+    holder.Timestamp.Spec->Column = "count";
+    holder.Timestamp.Spec->Format = ETimestampFormat::MilliSeconds;
+    store->LoadBatch(input);
+
+    auto state = client.GetState(MakeKey(ui64{1}));
+    EXPECT_EQ(state.GetTimestamp(), ZeroSystemTimestamp);
+    state.SetTimestamp(TSystemTimestamp(42));
+    EXPECT_EQ(state->GetColumnValue<ui64>("count"), 42'000u);
+    EXPECT_EQ(state.GetTimestamp(), TSystemTimestamp(42));
 }
 
 TEST(TCompanionStateStoreTest, ExternalStateResetAndUnchanged)

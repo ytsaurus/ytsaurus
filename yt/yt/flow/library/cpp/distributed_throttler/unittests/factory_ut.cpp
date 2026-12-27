@@ -19,6 +19,11 @@
 
 #include <yt/yt/core/test_framework/framework.h>
 
+#include <yt/yt/core/ytree/convert.h>
+#include <yt/yt/core/ytree/fluent.h>
+
+#include <yt/yt/library/profiling/solomon/registry.h>
+
 namespace NYT::NFlow::NDistributedThrottler {
 namespace {
 
@@ -30,6 +35,7 @@ class TDistributedThrottlerFactoryTest
     : public ::testing::Test
 {
 protected:
+    const NProfiling::TSolomonRegistryPtr Registry_ = New<NProfiling::TSolomonRegistry>();
     TActionQueuePtr Queue_;
     ISuspendableInvokerPtr ServerInvoker_;
     NRpc::IServerPtr Server_;
@@ -43,7 +49,8 @@ protected:
         Queue_ = New<TActionQueue>("Test");
         ServerInvoker_ = CreateSuspendableInvoker(Queue_->GetInvoker());
         Server_ = NRpc::CreateLocalServer();
-        AdaptiveController_ = New<TAdaptiveThrottlerController>(ServerInvoker_);
+        Registry_->SetWindowSize(12);
+        AdaptiveController_ = New<TAdaptiveThrottlerController>(ServerInvoker_, NProfiling::TProfiler(Registry_, "/controller/adaptive"));
         Service_ = CreateDistributedThrottlerServiceWithAdaptiveController(
             New<TDistributedThrottlerServiceConfig>(),
             ServerInvoker_,
@@ -52,7 +59,7 @@ protected:
             AdaptiveController_);
         Server_->RegisterService(Service_->GetRpcService());
         Server_->Start();
-        WorkerFactory_ = CreateWorkerThrottlerFactory({}, NRpc::CreateLocalChannel(Server_));
+        WorkerFactory_ = CreateWorkerThrottlerFactory({}, NRpc::CreateLocalChannel(Server_), NProfiling::TProfiler(Registry_, "/worker").WithMemOnly());
     }
 
     void TearDown() override
@@ -89,7 +96,7 @@ protected:
         return WorkerFactory_->CreateFactory(ToString(++NextClientId_),
             CreateSyncStatusProfiler(),
             NLogging::TLogger("TestClient"),
-            {});
+            NProfiling::TProfiler(Registry_, "/worker/computation/throttlers").WithTag("computation_id", "stage"));
     }
 
     static TDynamicThrottlerSpecPtr MakeSpec(double limit, EThrottlerMode mode = EThrottlerMode::Prefetching)
@@ -177,6 +184,63 @@ TEST_F(TDistributedThrottlerFactoryTest, AdaptiveHelpersExposeCreditAndJobQueue)
     EXPECT_EQ(20, client->GetQueueTotalAmount());
     EXPECT_EQ(TDuration::Seconds(2), client->GetEstimatedOverdraftDuration());
     pending.Cancel(TError("Test finished"));
+}
+
+TEST_F(TDistributedThrottlerFactoryTest, AdaptiveMetricsFollowGrantsAndReconfiguration)
+{
+    auto readSensor = [&] (TStringBuf name, const std::string& classId = {}) {
+        return NYTree::ConvertTo<double>(NYTree::BuildYsonStringFluently().Do([&] (NYTree::TFluentAny fluent) {
+            NProfiling::TTagList tags{{"throttler_id", "api"}};
+            if (!classId.empty()) {
+                tags.emplace_back("quota_class", classId);
+            }
+            Registry_->ReadRecentSensorValues(Format("yt/%v", name), tags, {}, fluent);
+        }));
+    };
+    auto zero = MakeSpec(0, EThrottlerMode::Adaptive);
+    zero->Adaptive->HeartbeatPeriod = TDuration::MilliSeconds(50);
+    ReconfigureServer({{"api", zero}});
+    Registry_->Collect();
+    EXPECT_EQ(0, readSensor("controller/adaptive/limit"));
+
+    auto factory = MakeFactory({{"api", zero}});
+    auto handle = factory->GetClientOrThrow("api");
+    auto pending = handle->Throttle(11);
+    Registry_->Collect();
+    EXPECT_EQ(11, readSensor("worker/computation/throttlers/queue_size"));
+
+    auto unlimited = CloneYsonStruct(zero);
+    unlimited->Limit.reset();
+    auto& vip = unlimited->Classes[NFlow::TQuotaClassId("vip")];
+    vip = New<TDynamicThrottlerClassSpec>();
+    vip->Weight = 100;
+    ReconfigureServer({{"api", unlimited}});
+    WorkerFactory_->Reconfigure(MakeSpecs({{"api", unlimited}}));
+    WaitFor(pending.WithTimeout(TDuration::Seconds(5))).ThrowOnError();
+    EXPECT_TRUE(handle->TryAcquire(50));
+    EXPECT_EQ(10, handle->TryAcquireAvailable(10));
+    Registry_->Collect();
+    EXPECT_EQ(-1, readSensor("controller/adaptive/limit"));
+    EXPECT_EQ(0, readSensor("worker/computation/throttlers/queue_size"));
+    EXPECT_EQ(71, readSensor("worker/quota_class/granted", "default"));
+
+    auto weighted = CloneYsonStruct(unlimited);
+    weighted->UseClassWeightsAsLimit = true;
+    factory->SetQuotaClasses({{"api", "vip"}});
+    WaitFor(handle->Throttle(3).WithTimeout(TDuration::Seconds(5))).ThrowOnError();
+    Registry_->Collect();
+    EXPECT_EQ(3, readSensor("worker/quota_class/granted", "vip"));
+    EXPECT_EQ(71, readSensor("worker/quota_class/granted", "default"));
+
+    ReconfigureServer({{"api", weighted}});
+    WorkerFactory_->Reconfigure(MakeSpecs({{"api", weighted}}));
+    EXPECT_EQ(handle, factory->GetClientOrThrow("api"));
+    WaitFor(handle->Throttle(1).WithTimeout(TDuration::Seconds(5))).ThrowOnError();
+    handle->Acquire(15);
+    Registry_->Collect();
+    EXPECT_EQ(100, readSensor("controller/adaptive/limit"));
+    EXPECT_EQ(100, readSensor("worker/allocated_rate"));
+    EXPECT_EQ(19, readSensor("worker/quota_class/granted", "vip"));
 }
 
 TEST_F(TDistributedThrottlerFactoryTest, ModeChangesRebindExistingHandle)

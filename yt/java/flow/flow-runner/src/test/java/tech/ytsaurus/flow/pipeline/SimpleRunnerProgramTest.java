@@ -71,6 +71,18 @@ class SimpleRunnerProgramTest {
     }
 
     @Test
+    void dumpConfigReachesFlowServer(@TempDir Path tempDir) throws Exception {
+        Path argsFile = tempDir.resolve("args");
+        int exitCode = SimpleRunnerProgram.runPipeline(new String[]{
+                "--config", pipelineConfig(tempDir).toString(),
+                "--flow-bin", recordingFlowServer(tempDir, argsFile).toString(),
+                "--dump-config",
+        }, Map.of());
+        assertEquals(0, exitCode);
+        assertTrue(Files.readString(argsFile).contains("--dump-config"));
+    }
+
+    @Test
     void noFlagsMeansNoExtras(@TempDir Path tempDir) throws Exception {
         Path argsFile = tempDir.resolve("flow_server_args.txt");
         Path fakeFlowServer = recordingFlowServer(tempDir, argsFile);

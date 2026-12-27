@@ -506,10 +506,20 @@ void DecodeInlineHunkInUnversionedValue(TUnversionedValue* value);
 
 std::vector<TRef> ExtractHunks(
     TUnversionedRow row,
-    TTableSchemaPtr schema);
+    const TTableSchemaPtr& schema);
+
+std::vector<TRef> ExtractHunks(
+    TVersionedRow row,
+    const TTableSchemaPtr& schema);
 
 void ReplaceHunks(
     TMutableUnversionedRow row,
+    const TTableSchemaPtr& schema,
+    const std::vector<NApi::THunkDescriptor>& descriptors,
+    TChunkedMemoryPool* pool);
+
+void ReplaceHunks(
+    TMutableVersionedRow row,
     const TTableSchemaPtr& schema,
     const std::vector<NApi::THunkDescriptor>& descriptors,
     TChunkedMemoryPool* pool);

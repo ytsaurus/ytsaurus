@@ -5,6 +5,7 @@ import yt.wrapper as yt
 import yt.logger as logger
 
 from getpass import getpass
+import time
 
 
 def _set_attribute(path, name, value, recursive, client=None):
@@ -30,6 +31,39 @@ def _set_attribute(path, name, value, recursive, client=None):
                 logger.info("Attribute '%s' is set to '%s' on path '%s'", name, value, str(obj))
     else:
         yt.set_attribute(path, name, value)
+
+
+def _remove(path, recursive=False, force=False, to_trash=False, trash_account=None, client=None):
+    """Removes a Cypress node or moves it to Trash."""
+    TRASH_PATH = "//tmp/trash/by-account"
+
+    if not to_trash:
+        return yt.remove(path, recursive=recursive, force=force, client=client)
+
+    if trash_account is not None and not trash_account.strip():
+        raise YtError("--trash-account must be non-empty")
+
+    source = str(yt.YPath(path, client=client))
+    source_node = source if source.endswith("&") and not source.endswith("\\&") else source + "&"
+    with yt.Transaction(attributes={"title": "Move to trash"}, client=client):
+        if force and not yt.exists(source_node, client=client):
+            return
+        account = trash_account if trash_account is not None else yt.get_attribute(source_node, "account", client=client)
+        owner = yt.get_attribute(source_node, "owner", client=client)
+        name = yt.get_attribute(source_node, "key", client=client)
+        if not (account and owner and name):
+            raise YtError("Can't move to tras (bad attributes)")
+        destination = "{}/{}/{}/{}_{}".format(
+            TRASH_PATH,
+            yt.escape_ypath_literal(account),
+            yt.escape_ypath_literal(owner),
+            yt.escape_ypath_literal(name),
+            int(time.time()),
+        )
+
+        yt.move(source, destination, recursive=True, force=False, preserve_account=True, client=client)
+        yt.set_attribute(destination + "&", "_restore_path", source, client=client)
+        logger.debug("Moved to trash (from '%s' to '%s')", source, destination)
 
 
 def _remove_attribute(path, name, recursive, client=None):

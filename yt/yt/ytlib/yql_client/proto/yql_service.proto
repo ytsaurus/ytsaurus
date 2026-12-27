@@ -60,6 +60,7 @@ message TYqlResponse
     optional uint32 main_revision = 9;
     optional uint32 progress_revision = 10;
     optional bool progress_truncated = 11;
+    optional bytes issues = 12; // YSON
 }
 
 ////////////////////////////////////////////////////////////////////////////////

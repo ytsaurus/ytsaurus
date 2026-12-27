@@ -151,51 +151,6 @@
             "uri": "https://{canondata_backend}/1871002/93156cce630a13d42dbc95b204156f4db6121388/resource.tar.gz#test.test_aggregate-dedup_state_keys--Results_/results.txt"
         }
     ],
-    "test.TestYtFile_aggregate-group_by_column_alias_reuse-default.txt.test[Debug]": [
-        {
-            "checksum": "3d40799f8e4e7395e69c050d1fe4d2f3",
-            "size": 3410,
-            "uri": "https://{canondata_backend}/1871002/93156cce630a13d42dbc95b204156f4db6121388/resource.tar.gz#test.test_aggregate-group_by_column_alias_reuse-default.txt-Debug_/opt.yql"
-        }
-    ],
-    "test.TestYtFile_aggregate-group_by_column_alias_reuse-default.txt.test[Plan]": [
-        {
-            "checksum": "d22b23f8326e9f9d854a232b51cc579a",
-            "size": 5883,
-            "uri": "https://{canondata_backend}/1871002/93156cce630a13d42dbc95b204156f4db6121388/resource.tar.gz#test.test_aggregate-group_by_column_alias_reuse-default.txt-Plan_/plan.txt"
-        }
-    ],
-    "test.TestYtFile_aggregate-group_by_column_alias_reuse-default.txt.test[Results]": [
-        {
-            "checksum": "fdea57cdcb600c76ba44a26f8da9023e",
-            "size": 1666,
-            "uri": "https://{canondata_backend}/1871002/93156cce630a13d42dbc95b204156f4db6121388/resource.tar.gz#test.test_aggregate-group_by_column_alias_reuse-default.txt-Results_/results.txt"
-        }
-    ],
-    "test.TestYtFile_aggregate-group_by_expr_with_where-default.txt.test[Debug]": [
-        {
-            "checksum": "de9b53a87595c97be04b73c88764eaf2",
-            "size": 3469,
-            "uri": "https://{canondata_backend}/1871002/93156cce630a13d42dbc95b204156f4db6121388/resource.tar.gz#test.test_aggregate-group_by_expr_with_where-default.txt-Debug_/opt.yql"
-        }
-    ],
-    "test.TestYtFile_aggregate-group_by_expr_with_where-default.txt.test[Plan]": [
-        {
-            "checksum": "8ac48481f49af1c5ac663f5b816fb8d7",
-            "size": 5559,
-            "uri": "https://{canondata_backend}/1871002/93156cce630a13d42dbc95b204156f4db6121388/resource.tar.gz#test.test_aggregate-group_by_expr_with_where-default.txt-Plan_/plan.txt"
-        }
-    ],
-    "test.TestYtFile_aggregate-group_by_expr_with_where-default.txt.test[Results]": [
-        {
-            "checksum": "0684b54eed42fe32619d0348710d4821",
-            "size": 1307,
-            "uri": "https://{canondata_backend}/1871002/93156cce630a13d42dbc95b204156f4db6121388/resource.tar.gz#test.test_aggregate-group_by_expr_with_where-default.txt-Results_/results.txt"
-        },
-        {
-            "uri": "file://test.TestYtFile_aggregate-group_by_expr_with_where-default.txt.test_Results_/extracted"
-        }
-    ],
     "test.TestYtFile_aggregate-group_by_gs_with_rollup-.test[Debug]": [
         {
             "checksum": "acd2b221f36c3d9091153ac5436c5bfb",
@@ -1491,9 +1446,9 @@
     ],
     "test.TestYtFile_order_by-order_by_udf-.test[Debug]": [
         {
-            "checksum": "f0d907e1860c05228d9c63ff1dd3be43",
+            "checksum": "ead0606286bdbaa3d72e218ea7280ce5",
             "size": 2450,
-            "uri": "https://{canondata_backend}/1871002/93156cce630a13d42dbc95b204156f4db6121388/resource.tar.gz#test.test_order_by-order_by_udf--Debug_/opt.yql"
+            "uri": "https://{canondata_backend}/1916746/d5e529af8f688c4ba99c532236333c2af01c272a/resource.tar.gz#test.TestYtFile_order_by-order_by_udf-.test_Debug_/opt.yql"
         }
     ],
     "test.TestYtFile_order_by-order_by_udf-.test[Plan]": [
@@ -1505,9 +1460,9 @@
     ],
     "test.TestYtFile_order_by-order_by_udf-.test[Results]": [
         {
-            "checksum": "7cfdf66043ef52f397581f29683ca0d8",
-            "size": 2322,
-            "uri": "https://{canondata_backend}/1871002/93156cce630a13d42dbc95b204156f4db6121388/resource.tar.gz#test.test_order_by-order_by_udf--Results_/results.txt"
+            "checksum": "920dfc9fa9ddca7015f7232a2b9debaf",
+            "size": 2326,
+            "uri": "https://{canondata_backend}/1916746/d5e529af8f688c4ba99c532236333c2af01c272a/resource.tar.gz#test.TestYtFile_order_by-order_by_udf-.test_Results_/results.txt"
         }
     ],
     "test.TestYtFile_pg-tpcds-q06-default.txt.test[Debug]": [

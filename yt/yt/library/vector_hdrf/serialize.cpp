@@ -13,6 +13,7 @@ void Serialize(const TDetailedFairShare& detailedFairShare, NYson::IYsonConsumer
             .Item("strong_guarantee").Value(detailedFairShare.StrongGuarantee)
             .Item("integral_guarantee").Value(detailedFairShare.IntegralGuarantee)
             .Item("weight_proportional").Value(detailedFairShare.WeightProportional)
+            .OptionalItem("redistributed", detailedFairShare.Redistributed)
             .Item("total").Value(detailedFairShare.Total)
         .EndMap();
 }
@@ -24,6 +25,9 @@ void SerializeDominant(const TDetailedFairShare& detailedFairShare, NYTree::TFlu
             .Item("strong_guarantee").Value(MaxComponent(detailedFairShare.StrongGuarantee))
             .Item("integral_guarantee").Value(MaxComponent(detailedFairShare.IntegralGuarantee))
             .Item("weight_proportional").Value(MaxComponent(detailedFairShare.WeightProportional))
+            .DoIf(detailedFairShare.Redistributed.has_value(), [&] (NYTree::TFluentMap map) {
+                map.Item("redistributed").Value(MaxComponent(*detailedFairShare.Redistributed));
+            })
             .Item("total").Value(MaxComponent(detailedFairShare.Total))
         .EndMap();
 }

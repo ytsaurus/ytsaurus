@@ -1,5 +1,6 @@
 from base import (ClickHouseTestBase, ClickHouseTestBaseWithSharedClique, Clique,
                   enable_sequoia, with_tablet_cell)
+from helpers import get_disabled_cache_config
 
 from yt_commands import (create_dynamic_table, set, get, read_table, write_table, authors,
                          sync_mount_table, insert_rows, create, sync_unmount_table, raises_yt_error,
@@ -512,20 +513,27 @@ class TestClickHouseDynamicTablesDedicated(DynamicTablesTestBase, ClickHouseTest
             dynamic_store_auto_flush_period=yson.YsonEntity(),
         )
         sync_mount_table(f"{self.tmp_path}/dyn_off")
-        insert_rows(f"{self.tmp_path}/dyn_off", rows)
 
         settings = {"chyt.dynamic_table.enable_dynamic_store_read": 0}
 
-        with Clique(2) as clique:
+        with Clique(2, config_patch=get_disabled_cache_config()) as clique:
             assert clique.make_query(f"select * from `{self.tmp_path}/t` order by key") == rows
             assert clique.make_query(f"select * from `{self.tmp_path}/t` order by key", settings=settings) == rows
 
             assert clique.make_query(f"select * from `{self.tmp_path}/dyn_on` order by key") == rows
             assert clique.make_query(f"select * from `{self.tmp_path}/dyn_on` order by key", settings=settings) == []
 
-            with pytest.raises(YtError):
-                clique.make_query(f"select * from `{self.tmp_path}/dyn_off` order by key")
-            assert clique.make_query(f"select * from `{self.tmp_path}/dyn_off` order by key", settings=settings) == []
+            clique.make_query(
+                f"insert into `{self.tmp_path}/dyn_off` select * from `{self.tmp_path}/dyn_on`",
+                settings={"chyt.conversion.low_cardinality.mode": "from_statistics"},
+            )
+            query = f"select * from `{self.tmp_path}/dyn_off` order by key"
+            with raises_yt_error("Dynamic store read for table"):
+                clique.make_query(query)
+            assert clique.make_query(query, settings=settings) == []
+
+            sync_flush_table(f"{self.tmp_path}/dyn_off")
+            assert clique.make_query(query, settings=settings) == rows
 
 
 class TestClickHouseDynamicTablesFetchFromTablets(TestClickHouseDynamicTables):

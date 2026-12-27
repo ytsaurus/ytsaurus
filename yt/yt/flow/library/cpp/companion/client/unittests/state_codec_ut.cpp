@@ -137,9 +137,76 @@ TEST(TCompanionBatchCodecTest, ChecksTotalSizeAndSlice)
         "attachment index 1 is out of range");
 }
 
-TEST(TCompanionBatchCodecTest, SharesPreEncodedStateAndPreservesEmptyValue)
+TEST(TCompanionBatchCodecTest, PacksAcrossHoldersAndPreservesLargeRefs)
 {
-    auto payload = TSharedRef::FromString(std::string("value"));
+    auto large = TSharedRef::FromString(std::string(2_KB, 'x'));
+    TStateHolder<TSharedRef> external{
+        .StateName = "external",
+        .StateItems = {
+            {.Key = MakeKey(ui64{1}), .State = TSharedRef::FromString(std::string("first"))},
+            {.Key = MakeKey(ui64{2}), .State = large},
+            {.Key = MakeKey(ui64{3}), .State = TSharedRef::MakeEmpty()},
+        },
+        .Format = EStateFormat::Proto,
+    };
+    TStateHolder<std::string> internal{
+        .StateName = "internal",
+        .StateItems = {{.Key = MakeKey(ui64{1}), .State = "last"}},
+    };
+
+    NProto::NCompanion::TState first;
+    NProto::NCompanion::TState second;
+    std::vector<TSharedRef> attachments;
+    TBatchAttachmentBuilder builder(&attachments);
+    SerializeStateHolder(&first, &builder, external, EStateDirection::Response);
+    SerializeStateHolder(&second, &builder, internal, EStateDirection::Response);
+    builder.Finish();
+
+    ASSERT_EQ(attachments.size(), 2u);
+    EXPECT_EQ(attachments[0].ToStringBuf(), "firstlast");
+    EXPECT_EQ(attachments[1].Begin(), large.Begin());
+    auto decoded = ParseStateHolder<TSharedRef>(first, EStateDirection::Response, &attachments);
+    ASSERT_EQ(decoded.StateItems.size(), 3u);
+    EXPECT_EQ(decoded.StateItems[0].State.ToStringBuf(), "first");
+    EXPECT_EQ(decoded.StateItems[1].State.Begin(), large.Begin());
+    EXPECT_TRUE(decoded.StateItems[2].State.Empty());
+    EXPECT_FALSE(decoded.StateItems[2].Reset);
+    auto tail = ParseStateHolder<std::string>(second, EStateDirection::Response, &attachments);
+    ASSERT_EQ(tail.StateItems.size(), 1u);
+    EXPECT_EQ(tail.StateItems[0].State, "last");
+}
+
+TEST(TCompanionBatchCodecTest, SplitsAtPayloadBoundaries)
+{
+    TStateHolder<std::string> state{.StateName = "counter"};
+    for (int index = 0; index < 257; ++index) {
+        auto value = std::to_string(index);
+        value.resize(1_KB, 'x');
+        state.StateItems.push_back({.Key = MakeKey(static_cast<ui64>(index)), .State = std::move(value)});
+    }
+
+    NProto::NCompanion::TState protoState;
+    std::vector<TSharedRef> attachments;
+    SerializeStateHolder(&protoState, state, EStateDirection::Request, &attachments);
+
+    ASSERT_EQ(attachments.size(), 2u);
+    EXPECT_EQ(attachments.front().Size(), 256_KB);
+    EXPECT_EQ(attachments.back().Size(), 1_KB);
+    ASSERT_EQ(protoState.stateitems_size(), 257);
+    const auto& lastSlice = protoState.stateitems(256).state_attachment();
+    EXPECT_EQ(lastSlice.attachment_index(), 1u);
+    EXPECT_EQ(lastSlice.offset(), 0u);
+
+    auto decoded = ParseStateHolder<std::string>(protoState, EStateDirection::Request, &attachments);
+    ASSERT_EQ(decoded.StateItems.size(), state.StateItems.size());
+    for (int index = 0; index < std::ssize(state.StateItems); ++index) {
+        EXPECT_EQ(decoded.StateItems[index].State, state.StateItems[index].State);
+    }
+}
+
+TEST(TCompanionBatchCodecTest, SharesLargePreEncodedStateAndPreservesEmptyValue)
+{
+    auto payload = TSharedRef::FromString(std::string(2_KB, 'x'));
     auto state = TStateHolder<TSharedRef>{
         .StateName = "external",
         .StateItems = {

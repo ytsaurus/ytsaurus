@@ -4862,6 +4862,99 @@ class TestPriorityStrongGuaranteeAdjustment(YTEnvSetup):
 ##################################################################
 
 
+class TestDiscreteFairShare(YTEnvSetup):
+    ENABLE_MULTIDAEMON = True
+    NUM_MASTERS = 1
+    NUM_NODES = 1
+    NUM_SCHEDULERS = 1
+
+    DELTA_NODE_CONFIG = {
+        "job_resource_manager": {"resource_limits": {"cpu": 10, "user_slots": 10}},
+    }
+
+    def _configure_fair_share(self, discrete):
+        config = {
+            "enable_step_function_for_gang_operations": not discrete,
+            "enable_discrete_fair_share_redistribution": discrete,
+        }
+        update_pool_tree_config("default", config, wait_for_orchid=False)
+        # Read the config used by the published fair share update.
+        path = scheduler_new_orchid_pool_tree_path("default") + "/config"
+        for option, value in config.items():
+            wait(lambda: get(f"{path}/{option}", default=None) == value)
+
+    @authors("yaishenka")
+    def test_redistributes_to_gang_behind_blocked_fifo_head(self) -> None:
+        """Redistribution funds a 3-CPU gang behind a 7-CPU FIFO head in a pool limited to 6 CPU."""
+        self._configure_fair_share(discrete=False)
+        create_pool("fifo", attributes={"mode": "fifo", "resource_limits": {"cpu": 6}})
+
+        def start_gang(job_count):
+            return run_sleeping_vanilla(
+                job_count=job_count,
+                task_patch={"cpu_limit": 1.0},
+                spec={"pool": "fifo", "is_gang": True},
+            )
+
+        head = start_gang(7)
+        head_path = scheduler_orchid_operation_path(head.id)
+        wait(lambda: get(head_path + "/resource_demand/cpu", default=None) == 7.0)
+        fitting = start_gang(3)
+        fitting_path = scheduler_orchid_operation_path(fitting.id)
+        wait(lambda: get(fitting_path + "/resource_demand/cpu", default=None) == 3.0)
+
+        def check_shares(fitting_cpu_share):
+            assert get(head_path + "/detailed_fair_share/total/cpu") == 0.0
+            if fitting_cpu_share == 0.0:
+                assert not exists(head_path + "/continuous_fair_share")
+            else:
+                assert get(head_path + "/continuous_fair_share/cpu") == pytest.approx(0.6)
+            for path in (
+                fitting_path,
+                scheduler_orchid_pool_path("fifo"),
+                scheduler_orchid_pool_path("<Root>"),
+            ):
+                share = get(path + "/detailed_fair_share")
+                assert share["total"]["cpu"] == pytest.approx(fitting_cpu_share)
+                if fitting_cpu_share == 0.0:
+                    assert "redistributed" not in share
+                else:
+                    assert share["redistributed"]["cpu"] == pytest.approx(fitting_cpu_share)
+
+        wait_no_assert(lambda: check_shares(0.0))
+        self._configure_fair_share(discrete=True)
+        wait_no_assert(lambda: check_shares(0.3))
+        self._configure_fair_share(discrete=False)
+        wait_no_assert(lambda: check_shares(0.0))
+
+    @authors("yaishenka")
+    def test_regular_operations_keep_fractional_fair_share(self) -> None:
+        """Each regular operation keeps its 5-CPU share for two 3-CPU jobs in both modes."""
+        create_pool("regular")
+        operations = [
+            run_sleeping_vanilla(
+                job_count=2, task_patch={"cpu_limit": 3.0}, spec={"pool": "regular"},
+            )
+            for _ in range(2)
+        ]
+        paths = [scheduler_orchid_operation_path(op.id) for op in operations]
+        for path in paths:
+            wait(lambda: get(path + "/resource_demand/cpu", default=None) == 6.0)
+
+        def check_shares():
+            for path in paths:
+                share = get(path + "/detailed_fair_share")
+                assert share["total"]["cpu"] == pytest.approx(0.5)
+                assert "redistributed" not in share
+
+        for discrete in (False, True):
+            self._configure_fair_share(discrete=discrete)
+            wait_no_assert(check_shares)
+
+
+##################################################################
+
+
 class TestFifoPools(YTEnvSetup):
     ENABLE_MULTIDAEMON = True
     NUM_MASTERS = 1

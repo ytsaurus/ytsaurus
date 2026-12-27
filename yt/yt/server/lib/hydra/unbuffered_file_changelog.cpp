@@ -56,15 +56,14 @@ class TUnbufferedFileChangelog
 public:
     TUnbufferedFileChangelog(
         IIOEnginePtr ioEngine,
-        IMemoryUsageTrackerPtr memoryUsageTracker,
         std::string fileName,
-        const TWorkloadDescriptor& workloadDescriptor,
-        TFileChangelogConfigPtr config)
+        TFileChangelogConfigPtr config,
+        TUnbufferedFileChangelogOptions options)
         : IOEngine_(std::move(ioEngine))
-        , MemoryUsageTracker_(std::move(memoryUsageTracker))
+        , MemoryUsageTracker_(std::move(options.MemoryUsageTracker))
         , FileName_(std::move(fileName))
         , Config_(std::move(config))
-        , WorkloadDescriptor_(workloadDescriptor)
+        , WorkloadDescriptor_(std::move(options.WorkloadDescriptor))
         , Logger(HydraLogger().WithTag("Path", FileName_))
         , Index_(MakeIndex(MakeIndexFileName()))
     { }
@@ -369,7 +368,9 @@ public:
             .With("WithIndex", withIndex);
 
         try {
-            WaitFor(IOEngine_->FlushFile({.Handle = DataFileHandle_, .Mode = EFlushFileMode::Data}))
+            WaitFor(IOEngine_->FlushFile(
+                {.Handle = DataFileHandle_, .Mode = EFlushFileMode::Data},
+                WorkloadDescriptor_.Category))
                 .ThrowOnError();
 
             Index_->SetFlushedDataRecordCount(GetRecordCount());
@@ -781,7 +782,9 @@ private:
             // Preallocate file if needed.
             if (Config_->PreallocateSize && currentFileOffset > CurrentFileSize_) {
                 auto newFileSize = std::max(CurrentFileSize_ + *Config_->PreallocateSize, currentFileOffset);
-                WaitFor(IOEngine_->Allocate({.Handle = DataFileHandle_, .Size = newFileSize}))
+                WaitFor(IOEngine_->Allocate(
+                    {.Handle = DataFileHandle_, .Size = newFileSize},
+                    WorkloadDescriptor_.Category))
                     .ThrowOnError();
                 CurrentFileSize_ = newFileSize;
             }
@@ -1147,17 +1150,15 @@ private:
 
 IUnbufferedFileChangelogPtr CreateUnbufferedFileChangelog(
     IIOEnginePtr ioEngine,
-    IMemoryUsageTrackerPtr memoryUsageTracker,
     std::string fileName,
-    const TWorkloadDescriptor& workloadDescriptor,
-    TFileChangelogConfigPtr config)
+    TFileChangelogConfigPtr config,
+    TUnbufferedFileChangelogOptions options)
 {
     return New<TUnbufferedFileChangelog>(
         std::move(ioEngine),
-        std::move(memoryUsageTracker),
         std::move(fileName),
-        workloadDescriptor,
-        std::move(config));
+        std::move(config),
+        std::move(options));
 }
 
 ////////////////////////////////////////////////////////////////////////////////

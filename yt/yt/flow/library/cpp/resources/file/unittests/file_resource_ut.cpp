@@ -1074,8 +1074,7 @@ std::optional<TFileSnapshotId> GetActiveSnapshotId(const IResourceControllerPtr&
 
 bool HasDiscovered(const IResourceControllerPtr& controller)
 {
-    auto result = controller->GetPreparingFuture().TryGet();
-    return result && result->IsOK();
+    return controller->GetPreparingFuture().IsSetOK();
 }
 
 class TFileResourceTest
@@ -1201,7 +1200,7 @@ TEST_F(TFileResourceTest, RegistryValidatesNamedProviders)
     auto invalidPipelineSpec = New<TPipelineSpec>();
     invalidPipelineSpec->Resources[TResourceId("resource")] = invalidName;
     EXPECT_THROW_WITH_SUBSTRING(
-        ValidatePipelineSpec(invalidPipelineSpec),
+        ValidatePipelineSpec(invalidPipelineSpec, {}),
         "Invalid file provider ID");
 
     EXPECT_THROW_WITH_SUBSTRING(

@@ -879,10 +879,6 @@ void TOperationSpecBase::Register(TRegistrar registrar)
         .GreaterThanOrEqual(0)
         .LessThanOrEqual(150);
 
-    registrar.Parameter("job_proxy_memory_overcommit_limit", &TThis::JobProxyMemoryOvercommitLimit)
-        .Default()
-        .GreaterThanOrEqual(0);
-
     registrar.Parameter("job_proxy_ref_counted_tracker_log_period", &TThis::JobProxyRefCountedTrackerLogPeriod)
         .Default(TDuration::Seconds(5));
 
@@ -944,6 +940,9 @@ void TOperationSpecBase::Register(TRegistrar registrar)
     registrar.Parameter("job_proxy_resource_overdraft_memory_multiplier", &TThis::JobProxyResourceOverdraftMemoryMultiplier)
         .InRange(1.0, 10.0)
         .Default(std::nullopt);
+
+    registrar.Parameter("enable_adaptive_tmpfs_memory_reserve", &TThis::EnableAdaptiveTmpfsMemoryReserve)
+        .Default(false);
 
     registrar.Parameter("fail_on_job_restart", &TThis::FailOnJobRestart)
         .Default(false);
@@ -2020,6 +2019,10 @@ void TSortOperationSpecBase::Register(TRegistrar registrar)
 
     registrar.Parameter("use_push_based_shuffle", &TThis::UsePushBasedShuffle)
         .Default(false);
+
+    registrar.Preprocessor([] (TSortOperationSpecBase* spec) {
+        spec->EnableJobInterrupts = false;
+    });
 
     registrar.Postprocessor([] (TSortOperationSpecBase* spec) {
         if (spec->UsePushBasedShuffle) {

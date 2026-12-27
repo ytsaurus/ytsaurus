@@ -51,7 +51,7 @@ void TSwiftMapComputation::TExtendedDynamicParameters::Register(TRegistrar /*reg
 
 ////////////////////////////////////////////////////////////////////////////////
 
-void TSwiftMapComputation::ValidateSpec(const TComputationSpec& spec)
+void TSwiftMapComputation::ValidateSpec(const TComputationSpec& spec, const TSpecValidationContext& /*context*/)
 {
     if (spec.InputStreamIds.empty()) {
         THROW_ERROR_EXCEPTION("TSwiftMapComputation requires input streams");

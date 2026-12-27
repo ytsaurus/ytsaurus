@@ -28,11 +28,11 @@ The batch is formed without regard to [keys](../../../flow/concepts/glossary.md#
 
 The companion returns its output in groups; each group carries [lineage](../../../flow/concepts/lineage.md) — the list of ids of the input messages of the batch its output was derived from (lineage is unrelated to keys). For when lineage must be set explicitly and what exactly to pass, see [When to set lineage explicitly](../../../flow/concepts/lineage.md#explicit-lineage).
 
-In Unix-socket mode, the worker creates the socket in a directory with permissions `0700` inside the job sandbox. The socket isolates jobs that run under different UIDs or have separate filesystem views. Jobs that share a UID and can see the same filesystem can access each other’s sockets.
+In Unix-socket mode, the worker or controller creates the socket in a directory with permissions `0700` inside the job sandbox. The socket isolates jobs that run under different UIDs or have separate filesystem views. Jobs that share a UID and can see the same filesystem can access each other’s sockets.
 
 ![](../../../flow/_images/companion_v1.svg)
 
-You manage the companion process through the [resource](../../../flow/concepts/glossary.md#resource) `CompanionManager`.
+Flow starts a companion when a standalone worker or controller loads its `CompanionManager` resource. Flow sends computation batches to worker companions. The Python, Java/Kotlin, and C++ SDKs can host [resources](../../../flow/concepts/glossary.md#resource) in either role. Go companions run only on workers.
 
 ### Configuration
 
@@ -122,11 +122,12 @@ The function is selected by the name from the `processing_function` field of the
 
 A process function in a companion can take the HTTP clients from `IRuntimeInitContext` in `Init` (`GetHttpClient()`, `GetHttpsClient()`). The clients are configured by the `http_client_config`, `https_client_config` and `http_poller_threads` fields of the `companion` block of the worker node config ([TCompanionConfig](../../../flow/generated_docs/all_yson_structs.md#NYT_NFlow_NCompanion_TCompanionConfig)).
 
+During batch processing, a C++ process function can [request quota from a distributed throttler](../../../flow/cpp/companion.md#throttlers) through `IRuntimeContext`. Updating `dynamic_spec/throttlers` alone preserves the running job and its cached throttler handles.
+
 Limitations of the C++ companion:
 
 - sync process functions aren’t supported (the companion protocol has no Sync phase): a function that overrides `Sync` is rejected during initialization;
 - process function graphs aren’t supported;
-- distributed throttlers (`GetThrottlerOrThrow`, `TryGetThrottler`) aren’t available;
 - `AsPartition()` and `AsKey()` of the init context, as well as joins by internal state (`CreateJoinedStateKeyProvider`), aren’t supported and throw an exception;
 - `AddFailedMessage` isn’t supported;
 - `TProcessFunctionContext` has `InitContext`, `ComputationSpec`, `Logger`, `StatusProfiler` and `Invoker` set. A function can schedule callbacks on the serialized job invoker and wait for them with `WaitFor`. `ClientsCache` and `RetryableClient` are `nullptr`.
@@ -135,10 +136,9 @@ Limitations of the C++ companion:
 - `GetStreamSpecs()->ComputeKey()` can’t compute a key when `group_by_schema` has computed columns: a companion doesn’t evaluate expressions. The key arrives with the message — use `message->Key`;
 - external states are supported only as `TSimpleExternalState`;
 - output timers can only reference the key of one of the parent entities of the batch;
-- when the dynamic spec changes, the companion creates the process function anew and calls `Init` again, so data held in the function's memory isn't preserved;
 - the companion runs as a single multithreaded process.
 
-For `ProcessBatch` over YT RPC, the request and response each have a 1 GiB limit for the protobuf body and attachments combined. The companion checks the response size after processing the batch. If the response exceeds the limit, the worker’s companion client reports `CompanionBatchTooLarge` without retrying the RPC.
+For `ProcessBatch` and `ProcessBatchWithCallbacks` over YT RPC, the request and response each have a 1 GiB limit for the protobuf body and static attachments combined. The companion checks the response size after processing the batch. If the response exceeds the limit, the worker’s companion client reports `CompanionBatchTooLarge` without retrying the RPC.
 
 For an example, see `yt/yt/flow/examples/cpp/companion_word_count`.
 
@@ -150,7 +150,7 @@ To move an existing computation into a C++ companion, follow the [step-by-step g
 
 ### Companion resource wiring {#companion-resources}
 
-A companion-hosted resource is an object created inside the companion and shared by the jobs served by that process. The worker holds a proxy and sends lifecycle commands to it. Resource APIs are documented for [Python](../../../flow/python/resources.md), [Java and Kotlin](../../../flow/java/resources.md), and [C++](../../../flow/cpp/companion.md#resources-and-http).
+A companion-hosted resource is created inside the companion process. The worker or controller holds a proxy and sends lifecycle commands to it. Resource APIs are documented for [Go](../../../flow/go/computation.md#companion-resources), [Python](../../../flow/python/resources.md), [Java and Kotlin](../../../flow/java/resources.md), and [C++](../../../flow/cpp/companion.md#resources-and-http).
 
 Three names serve different purposes:
 
@@ -165,16 +165,16 @@ After registering the implementation in your language SDK, connect it in the spe
 
 1. Configure the companion manager according to the language's getting-started guide.
 1. Add the resource to `spec.resources` with `resource_class_name = "NYT::NFlow::NCompanion::TCompanionResource"`. Set `parameters.companion_resource_class` to the registered implementation name, and put your static parameters in the same `parameters` map.
-1. In the resource's `dependencies`, require the manager on the worker under alias `CompanionManager`. Set `worker = %true` and `controller = %false`. If its resource id is already `CompanionManager`, no explicit alias is needed.
-1. Declare any other companion-hosted dependencies in that map, also with worker-only requirements. Their aliases are local to the resource's dependency context. Flow initializes dependencies before dependents.
-1. In the computation's `required_resource_ids`, require both the manager and the hosted resource on the worker (`worker = %true`, `controller = %false`). The manager must be exposed as `CompanionManager`; the hosted resource's alias is the name used by user code.
+1. In the resource's `dependencies`, require the manager under the alias `CompanionManager`. You can omit the alias if its resource ID is `CompanionManager`.
+1. Declare any other companion-hosted dependencies in that map. Their aliases are local to the resource's dependency context. Flow initializes dependencies before dependents on the same node.
+1. In the computation's `required_resource_ids`, set the hosted resource's `worker` and `controller` flags to select where it loads. Both flags default to `%true`. For a computation that runs in the worker's companion, also require the manager on the worker under the alias `CompanionManager`. User code looks up the hosted resource by its alias.
 1. Put dynamic resource parameters in `dynamic_spec.resources.<resource_id>.parameters`. Flow delivers updates to the resource lifecycle; changing static configuration follows the [pipeline configuration rules](../../../flow/devops/vanilla/releases.md#release-and-configure-basic-rules).
 
-See the maintained [Python]({{source-root}}/yt/yt/flow/tests/companion/resource/python/pipeline.yson), [JVM]({{source-root}}/yt/yt/flow/tests/companion/resource/java/companion/src/main/resources/pipeline.yson) and [C++]({{source-root}}/yt/yt/flow/tests/companion/resource/cpp/pipeline.yson) specs. They distinguish the resource id `greeting`, computation alias `greeting_view`, and dependency-local alias `dependency`.
+See the maintained [Go]({{source-root}}/yt/yt/flow/tests/companion/resource/go/pipeline/pipeline.yson), [Python]({{source-root}}/yt/yt/flow/tests/companion/resource/python/pipeline.yson), [JVM]({{source-root}}/yt/yt/flow/tests/companion/resource/java/companion/src/main/resources/pipeline.yson) and [C++]({{source-root}}/yt/yt/flow/tests/companion/resource/cpp/pipeline.yson) specs. They distinguish the resource id `greeting`, computation alias `greeting_view`, and dependency-local alias `dependency`.
 
 #### Initialization and recovery {#companion-resource-failures}
 
-The worker proxy's `parameters.init_backoff` controls retries during initial loading. An unregistered resource class, an unsupported resource command or a stale resource incarnation fails that loading attempt without the transient-error retry loop. For an unknown class, compare `companion_resource_class` with the registration in the actual companion executable.
+The proxy's `parameters.init_backoff` controls retries during initial loading. An unregistered resource class, an unsupported resource command or a stale resource incarnation fails that loading attempt without the transient-error retry loop. For an unknown class, compare `companion_resource_class` with the registration in the actual companion executable.
 
 `parameters.keep_alive_interval` controls periodic idempotent initialization. It must be positive. Repeated initialization of an unchanged live instance does not call its factory or `load` again. Periodic initialization can retry a failed reconfiguration and rebuild resources after a companion process restart. If a dependency instance changes, a dependent resource can be recreated with the updated binding.
 

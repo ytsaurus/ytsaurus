@@ -16,6 +16,10 @@ type Meta struct {
 	StreamSpecID int64
 }
 
+func (m Meta) inputStreamID() string {
+	return m.StreamID
+}
+
 // Message is an input or output message of a computation.
 type Message struct {
 	Meta
@@ -168,12 +172,12 @@ func NewYSONMessage[T any, PT ysonMessagePointer[T]](streamID string) PT {
 	return message
 }
 
-// ConvertTo decodes a message into a typed YSON value.
-func (m Message) ConvertTo(value YSONMessageValue) error {
-	if err := m.Payload.ConvertTo(value); err != nil {
+// ConvertTo decodes the payload into dst and copies the message metadata.
+func (m Message) ConvertTo(dst YSONMessageValue) error {
+	if err := m.Payload.ConvertTo(dst); err != nil {
 		return xerrors.Errorf("flow: convert message: %w", err)
 	}
-	*value.ysonMessageMeta() = m.Meta
+	*dst.ysonMessageMeta() = m.Meta
 	return nil
 }
 
@@ -194,6 +198,11 @@ func ConvertFrom(rt Runtime, value YSONMessageValue) (Message, error) {
 }
 
 // YSONMessageSchema infers a stream schema from a typed message.
+//
+// Every inferred column is optional and Go strings become YT strings, so any
+// payload the worker delivers can be decoded. A stream whose schema needs
+// required columns must be declared with NewStream and an explicit schema, or
+// described directly in the pipeline config without being registered.
 func YSONMessageSchema[T any, PT ysonMessagePointer[T]]() Schema {
 	table := schema.MustInfer(PT(new(T)))
 	for i := range table.Columns {
@@ -206,6 +215,7 @@ func YSONMessageSchema[T any, PT ysonMessagePointer[T]]() Schema {
 }
 
 // NewYSONStream declares a stream whose schema is inferred from a typed message.
+// The inferred columns are optional; see YSONMessageSchema.
 func NewYSONStream[T any, PT ysonMessagePointer[T]](id string) Stream {
 	return NewStream(id, YSONMessageSchema[T, PT]())
 }

@@ -275,6 +275,7 @@ public:
     UNIT_TEST(RejectsNegativeWorkerCapacity)
     UNIT_TEST(RejectsTargetCapacityOverflow)
     UNIT_TEST(ReportsLeaderBeforeReadiness)
+    UNIT_TEST(CalculatesTargetCapacityInSlots)
     UNIT_TEST_SUITE_END();
 
     void SetUp() override {
@@ -282,6 +283,10 @@ public:
     }
 
     void SetUp(bool useRealThreads) {
+        Initialize(GetTargetCapacity(), GetSchedulerConfig(), useRealThreads);
+    }
+
+    void Initialize(TMaybe<size_t> targetCapacity, const NProto::TDqConfig::TScheduler& config = {}, bool useRealThreads = true) {
         InitTestLogger();
         UseDirectGwmActorId_ = !useRealThreads;
 
@@ -303,7 +308,10 @@ public:
             coordinator,
             uploadResourcesOptions,
             CreateMetricsRegistry(Sensors_),
-            GetSchedulerConfig());
+            config,
+            TDuration::MilliSeconds(100),
+            {},
+            {.TargetCapacity = targetCapacity});
         ActorRuntime_->AddLocalService(MakeWorkerManagerActorID(NodeId()),
             TActorSetupCmd{gwmActor, TMailboxType::Simple, 0});
 
@@ -499,37 +507,30 @@ public:
     }
 
     void RejectsNegativeWorkerCapacity() {
-        const auto coordinator = MakeIntrusive<TTestCoordinationHelper>(NodeId());
-        const auto sensors = MakeIntrusive<TSensorsGroup>();
         auto option = MakeTargetCapacityOption(1U, -1);
         option.YtBackend.SetClusterName("bad-cluster");
-        const TVector<TResourceManagerOptions> options = {option};
-
         UNIT_ASSERT_EXCEPTION_CONTAINS(
-            CreateGlobalWorkerManager(
-                coordinator,
-                options,
-                CreateMetricsRegistry(sensors),
-                MakeRunningLimiterConfig()),
+            ComputeTargetCapacity({option}),
             yexception,
             "Negative DQ worker capacity -1 configured for cluster bad-cluster");
     }
 
     void RejectsTargetCapacityOverflow() {
-        const auto coordinator = MakeIntrusive<TTestCoordinationHelper>(NodeId());
-        const auto sensors = MakeIntrusive<TSensorsGroup>();
         auto option = MakeTargetCapacityOption(Max<ui32>(), Max<i32>());
         option.YtBackend.SetClusterName("overflow-cluster");
-        const TVector<TResourceManagerOptions> options = {option, option, option};
-
         UNIT_ASSERT_EXCEPTION_CONTAINS(
-            CreateGlobalWorkerManager(
-                coordinator,
-                options,
-                CreateMetricsRegistry(sensors),
-                MakeRunningLimiterConfig()),
+            ComputeTargetCapacity({option, option, option}),
             yexception,
             "DQ target capacity overflow while adding cluster overflow-cluster");
+    }
+
+    void CalculatesTargetCapacityInSlots()
+    {
+        UNIT_ASSERT_VALUES_EQUAL(ComputeTargetCapacity({}), 0);
+        UNIT_ASSERT_VALUES_EQUAL(ComputeTargetCapacity({
+            MakeTargetCapacityOption(4U, 2),
+            MakeTargetCapacityOption(3U, 0),
+        }), 11);
     }
 
     void CheckTasksAllocation(
@@ -789,6 +790,11 @@ protected:
         return {};
     }
 
+    virtual TMaybe<size_t> GetTargetCapacity() const
+    {
+        return Nothing();
+    }
+
     virtual NProto::TDqConfig::TScheduler GetSchedulerConfig() const {
         return {};
     }
@@ -852,6 +858,178 @@ protected:
     }
 };
 
+class TGlobalWorkerManagerGraphLimitTest
+    : public TGlobalWorkerManagerTest
+{
+public:
+    UNIT_TEST_SUITE(TGlobalWorkerManagerGraphLimitTest);
+    UNIT_TEST(RejectsGraphAboveSchedulerMaximum);
+    UNIT_TEST(RejectsGraphWithLooserUserLimit);
+    UNIT_TEST(AllocatesGraphAtLimit);
+    UNIT_TEST(RejectsGraphWhenQueueFull);
+    UNIT_TEST(QueuesGraphAboveCurrentCapacity);
+    UNIT_TEST(RejectsPositiveRequestWithZeroTarget);
+    UNIT_TEST(RejectsPositiveRequestWithZeroWindow);
+    UNIT_TEST(AllocatesWithoutConfiguredTarget);
+    UNIT_TEST(QueuesWithoutConfiguredTarget);
+    UNIT_TEST_SUITE_END();
+
+    void SetUp() override
+    {
+        // Each case initializes GWM with its own target and scheduler configuration.
+    }
+
+    void RejectsGraphAboveSchedulerMaximum()
+    {
+        Initialize(4);
+        CheckSchedulerMaximum();
+    }
+
+    void RejectsGraphWithLooserUserLimit()
+    {
+        NProto::TDqConfig::TScheduler config;
+        config.SetLimitRunningTasksPerUserPercent(100);
+        Initialize(4, config);
+        CheckSchedulerMaximum();
+    }
+
+    void AllocatesGraphAtLimit()
+    {
+        Initialize(4);
+        SetupWorkerNodes({{}, {}, {}, {}, {}, {}});
+        CheckAllocation();
+    }
+
+    void RejectsGraphWhenQueueFull()
+    {
+        NProto::TDqConfig::TScheduler config;
+        config.SetMaxOperations(1);
+        Initialize(4, config);
+        SetupWorkerNodes({{}, {}, {}, {}, {}, {}});
+        const auto sender = ActorRuntime_->AllocateEdgeActor();
+        auto request = MakeHolder<TEvAllocateWorkersRequest>(2U, "QueuedUser");
+        for (int index = 0; index < 2; ++index) {
+            request->Record.AddWorkerFilterPerTask()->AddFile()->SetObjectId("missing-file");
+        }
+        ActorRuntime_->Send(new IEventHandle(
+            MakeWorkerManagerActorID(NodeId()), sender, request.Release()));
+        const auto counters = Sensors_->GetSubgroup("component", "scheduler");
+        ActorRuntime_->WaitFor("queue to fill", [&] {
+            return counters->GetCounter("QueueSizeForLarge")->Val() == 1;
+        }, TDuration::Seconds(5));
+
+        AssertRejected(/*count*/ 4, /*limit*/ 3, /*target*/ 4, "KeepReserveForLiteralRequests");
+        UNIT_ASSERT_VALUES_EQUAL(counters->GetCounter("QueueSizeForLarge")->Val(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(counters->GetCounter("KnownUsers")->Val(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(counters->GetCounter("RunningTotal")->Val(), 0);
+    }
+
+    void QueuesGraphAboveCurrentCapacity()
+    {
+        Initialize(4);
+        CheckQueueing();
+    }
+
+    void RejectsPositiveRequestWithZeroTarget()
+    {
+        Initialize(0);
+        AssertRejected(/*count*/ 1, /*limit*/ 0, /*target*/ 0, "target capacity");
+        SetupWorkerNodes({{}});
+        AssertRejected(/*count*/ 1, /*limit*/ 0, /*target*/ 0, "target capacity");
+    }
+
+    void RejectsPositiveRequestWithZeroWindow()
+    {
+        NProto::TDqConfig::TScheduler config;
+        config.SetLimitTasksPerWindow(true);
+        config.SetLimiterNumerator(0);
+        Initialize(4, config);
+        AssertRejected(/*count*/ 1, /*limit*/ 0, /*target*/ 4, "LimitTasksPerWindow");
+    }
+
+    void AllocatesWithoutConfiguredTarget()
+    {
+        Initialize(Nothing(), MakeRunningLimiterConfig());
+        SetupWorkerNodes({{}, {}, {}, {}});
+        CheckAllocation();
+    }
+
+    void QueuesWithoutConfiguredTarget()
+    {
+        Initialize(Nothing(), MakeRunningLimiterConfig());
+        CheckQueueing();
+    }
+
+private:
+    void CheckSchedulerMaximum()
+    {
+        AssertRejected(/*count*/ 4, /*limit*/ 3, /*target*/ 4, "KeepReserveForLiteralRequests");
+        SetupWorkerNodes({{}, {}, {}, {}, {}, {}});
+        AssertRejected(/*count*/ 4, /*limit*/ 3, /*target*/ 4, "KeepReserveForLiteralRequests");
+        const auto counters = Sensors_->GetSubgroup("component", "scheduler");
+        UNIT_ASSERT_VALUES_EQUAL(counters->GetCounter("QueueSizeForLarge")->Val(), 0);
+        UNIT_ASSERT_VALUES_EQUAL(counters->GetCounter("KnownUsers")->Val(), 0);
+        UNIT_ASSERT_VALUES_EQUAL(counters->GetCounter("RunningTotal")->Val(), 0);
+        UNIT_ASSERT_VALUES_EQUAL(Sensors_->GetSubgroup("counters", "gwm")
+            ->GetSubgroup("component", "requests")->GetCounter("RejectedGraphTaskLimit")->Val(), 2);
+    }
+
+    void CheckAllocation()
+    {
+        const auto executer = ActorRuntime_->AllocateEdgeActor();
+        const auto allocator = RegisterResourceAllocator(3U, executer);
+        auto request = MakeAllocationRequest(TVector<TVector<TString>>(3U));
+        ActorRuntime_->Send(new IEventHandle(
+            MakeWorkerManagerActorID(NodeId()), allocator, request.Release()));
+        const auto response = ActorRuntime_->GrabEdgeEvent<TEvAllocateWorkersResponse>(executer, TDuration::Seconds(5));
+        UNIT_ASSERT(response);
+        UNIT_ASSERT(!response->Get()->Record.HasError());
+        UNIT_ASSERT_VALUES_EQUAL(response->Get()->Record.GetWorkers().WorkerSize(), 3);
+        UNIT_ASSERT_VALUES_EQUAL(Sensors_->GetSubgroup("counters", "gwm")
+            ->GetSubgroup("component", "requests")->GetCounter("RejectedGraphTaskLimit")->Val(), 0);
+    }
+
+    void CheckQueueing()
+    {
+        SetupWorkerNodes({{}});
+        const auto sender = ActorRuntime_->AllocateEdgeActor();
+        ActorRuntime_->Send(new IEventHandle(
+            MakeWorkerManagerActorID(NodeId()), sender,
+            new TEvAllocateWorkersRequest(3U, "QueuedUser")));
+        const auto counters = Sensors_->GetSubgroup("component", "scheduler");
+        ActorRuntime_->WaitFor("graph to queue", [&] {
+            return counters->GetCounter("QueueSizeForLarge")->Val() == 1;
+        }, TDuration::Seconds(5));
+        UNIT_ASSERT_VALUES_EQUAL(Sensors_->GetSubgroup("counters", "gwm")
+            ->GetSubgroup("component", "requests")->GetCounter("RejectedGraphTaskLimit")->Val(), 0);
+    }
+
+    void AssertRejected(ui32 count, size_t limit, size_t target, const char* source)
+    {
+        const auto executer = ActorRuntime_->AllocateEdgeActor();
+        const auto allocator = RegisterResourceAllocator(count, executer);
+        auto request = MakeAllocationRequest(TVector<TVector<TString>>(count), "TraceId", "RejectedUser");
+        request->Record.SetAllocationTimeoutMs(1000);
+        auto* file = request->Record.AddFiles();
+        file->SetLocalPath("/no/such/file");
+        file->SetObjectId("missing-file-id");
+        file->SetObjectType(Yql::DqsProto::TFile::EUDF_FILE);
+        ActorRuntime_->Send(new IEventHandle(
+            MakeWorkerManagerActorID(NodeId()), allocator, request.Release()));
+        const auto response = ActorRuntime_->GrabEdgeEvent<TEvAllocateWorkersResponse>(executer, TDuration::Seconds(5));
+        UNIT_ASSERT(response);
+        UNIT_ASSERT(response->Get()->Record.HasError());
+        const auto& error = response->Get()->Record.GetError();
+        UNIT_ASSERT(error.GetStatusCode() == NYql::NDqProto::StatusIds::LIMIT_EXCEEDED);
+        UNIT_ASSERT(error.GetAllocationErrorReason() == NDqProto::ALLOCATION_ERROR_REASON_UNSPECIFIED);
+        UNIT_ASSERT(!NCommon::IsRetriable(error.GetStatusCode()));
+        UNIT_ASSERT(NCommon::NeedFallback(error.GetStatusCode()));
+        UNIT_ASSERT_STRING_CONTAINS(error.GetMessage(), TStringBuilder() << "graph task limit of " << limit);
+        UNIT_ASSERT_STRING_CONTAINS(error.GetMessage(), TStringBuilder() << "target capacity: " << target);
+        UNIT_ASSERT_STRING_CONTAINS(error.GetMessage(), TStringBuilder() << "; source: " << source << ")");
+    }
+};
+
 class TGlobalWorkerManagerRunningLimiterTest: public TGlobalWorkerManagerTest {
 public:
     UNIT_TEST_SUITE(TGlobalWorkerManagerRunningLimiterTest);
@@ -912,6 +1090,12 @@ public:
             {"file0"},
         });
 
+        // Each test worker sends one heartbeat. Drive allocation explicitly before it expires.
+        const auto processAndGetResponse = [&](const TActorId& executer) {
+            RunGwmTick();
+            return ActorRuntime_->GrabEdgeEvent<TEvAllocateWorkersResponse>(executer);
+        };
+
         const auto firstExecuter = ActorRuntime_->AllocateEdgeActor();
         const auto firstAllocator = RegisterResourceAllocator(3U, firstExecuter);
         auto firstRequest = MakeAllocationRequest(TVector<TVector<TString>>(3U));
@@ -919,7 +1103,7 @@ public:
             MakeWorkerManagerActorID(NodeId()),
             firstAllocator,
             firstRequest.Release()));
-        const auto firstResponse = ActorRuntime_->GrabEdgeEvent<TEvAllocateWorkersResponse>(firstExecuter);
+        const auto firstResponse = processAndGetResponse(firstExecuter);
         UNIT_ASSERT(!firstResponse->Get()->Record.HasError());
 
         const auto secondExecuter = ActorRuntime_->AllocateEdgeActor();
@@ -929,7 +1113,7 @@ public:
             MakeWorkerManagerActorID(NodeId()),
             secondAllocator,
             secondRequest.Release()));
-        const auto secondResponse = ActorRuntime_->GrabEdgeEvent<TEvAllocateWorkersResponse>(secondExecuter);
+        const auto secondResponse = processAndGetResponse(secondExecuter);
         UNIT_ASSERT(!secondResponse->Get()->Record.HasError());
 
         const auto queuedExecuter = ActorRuntime_->AllocateEdgeActor();
@@ -955,20 +1139,25 @@ public:
             MakeWorkerManagerActorID(NodeId()),
             otherAllocator,
             otherRequest.Release()));
-        const auto otherResponse = ActorRuntime_->GrabEdgeEvent<TEvAllocateWorkersResponse>(otherExecuter);
+        const auto otherResponse = processAndGetResponse(otherExecuter);
         UNIT_ASSERT(!otherResponse->Get()->Record.HasError());
 
         ActorRuntime_->Send(new IEventHandle(
             MakeWorkerManagerActorID(NodeId()),
             firstAllocator,
             new TEvFreeWorkersNotify(firstResponse->Get()->Record.GetWorkers().GetResourceId())));
-        const auto queuedResponse = ActorRuntime_->GrabEdgeEvent<TEvAllocateWorkersResponse>(queuedExecuter);
+        const auto queuedResponse = processAndGetResponse(queuedExecuter);
         UNIT_ASSERT(!queuedResponse->Get()->Record.HasError());
     }
 
 protected:
     TVector<TResourceManagerOptions> GetResourceUploaderOptions() const override {
         return {MakeTargetCapacityOption(10U)};
+    }
+
+    TMaybe<size_t> GetTargetCapacity() const override
+    {
+        return ComputeTargetCapacity(GetResourceUploaderOptions());
     }
 
     NProto::TDqConfig::TScheduler GetSchedulerConfig() const override {
@@ -1195,6 +1384,11 @@ protected:
         };
     }
 
+    TMaybe<size_t> GetTargetCapacity() const override
+    {
+        return ComputeTargetCapacity(GetResourceUploaderOptions());
+    }
+
     NProto::TDqConfig::TScheduler GetSchedulerConfig() const override {
         return MakeRunningLimiterConfig();
     }
@@ -1385,7 +1579,7 @@ public:
         waitingRequest->Record.SetTraceId("KeepQueued");
         ActorRuntime_->Send(new IEventHandle(GetGwmActorId(), sender, waitingRequest.Release()));
 
-        auto failedRequest = MakeHolder<TEvAllocateWorkersRequest>(3U, "Username");
+        auto failedRequest = MakeHolder<TEvAllocateWorkersRequest>(2U, "Username");
         failedRequest->Record.SetTraceId("FailedUpload");
         failedRequest->Record.SetAllocationTimeoutMs(1000);
         auto* file = failedRequest->Record.AddFiles();
@@ -1421,6 +1615,11 @@ public:
 protected:
     TVector<TResourceManagerOptions> GetResourceUploaderOptions() const override {
         return {MakeTargetCapacityOption(6U)};
+    }
+
+    TMaybe<size_t> GetTargetCapacity() const override
+    {
+        return ComputeTargetCapacity(GetResourceUploaderOptions());
     }
 
     NProto::TDqConfig::TScheduler GetSchedulerConfig() const override {
@@ -2955,6 +3154,7 @@ public:
     UNIT_TEST(TestCapacityShrinkKeepsLargeAccounting)
     UNIT_TEST(TestExplicitZeroDisablesHardReserve)
     UNIT_TEST(TestIndependentClusterReserves)
+    UNIT_TEST(TestGraphLimitUsesConfiguredClusterReserves)
     UNIT_TEST_SUITE_END();
 
     void SetUp() override {
@@ -3165,6 +3365,30 @@ public:
         UNIT_ASSERT_VALUES_EQUAL(ClusterMetric("arnold", "LiteralHardReserveCurrentEpochLargeSlots"), 0);
     }
 
+    void TestGraphLimitUsesConfiguredClusterReserves() {
+        // Ten slots per backend. The first reserves ceil(25% * 10) = 3,
+        // the second reserves four, and the third contributes all ten.
+        TVector<TResourceManagerOptions> backends = {
+            MakeBackend("plato", 25),
+            MakeBackend("arnold", 0, 4),
+            MakeBackend("other", 0),
+        };
+        const auto targetCapacity = ComputeTargetCapacity(backends);
+        Initialize(std::move(backends), {.TargetCapacity = targetCapacity});
+        const auto sender = Runtime_->AllocateEdgeActor();
+        SendAllocation(24, sender, "over-target-reserve");
+        const auto response = Runtime_->GrabEdgeEvent<TEvAllocateWorkersResponse>(sender, TDuration::Seconds(5));
+        UNIT_ASSERT(response);
+        UNIT_ASSERT(response->Get()->Record.GetError().GetStatusCode() == NYql::NDqProto::StatusIds::LIMIT_EXCEEDED);
+        UNIT_ASSERT_STRING_CONTAINS(response->Get()->Record.GetError().GetMessage(), "graph task limit of 23");
+        UNIT_ASSERT_STRING_CONTAINS(response->Get()->Record.GetError().GetMessage(), "source: literal hard reserve");
+        UNIT_ASSERT_VALUES_EQUAL(GetWaitListSize(), 0);
+
+        RegisterWorker(GwmNodeId_ + 3, 3, "arnold", 10);
+        RegisterWorker(GwmNodeId_ + 4, 4, "other", 10);
+        Allocate(23, sender, "at-target-reserve");
+    }
+
 private:
     void Initialize(
         TVector<TResourceManagerOptions> backendOptions,
@@ -3187,6 +3411,8 @@ private:
     {
         TResourceManagerOptions options;
         options.YtBackend.SetClusterName(clusterName);
+        options.YtBackend.SetMaxJobs(2);
+        options.YtBackend.SetWorkerCapacity(5);
         options.YtBackend.SetDqLiteralReservePercent(percent);
         options.YtBackend.SetDqLiteralReserveMinSlots(minSlots);
         return options;
@@ -3488,6 +3714,7 @@ Y_UNIT_TEST_SUITE(TGlobalWorkerManagerWarmupUploadTest) {
 
 UNIT_TEST_SUITE_REGISTRATION(TGlobalWorkerManagerTest)
 UNIT_TEST_SUITE_REGISTRATION(TGlobalWorkerManagerWarmupTest)
+UNIT_TEST_SUITE_REGISTRATION(TGlobalWorkerManagerGraphLimitTest)
 UNIT_TEST_SUITE_REGISTRATION(TGlobalWorkerManagerRunningLimiterTest)
 UNIT_TEST_SUITE_REGISTRATION(TGlobalWorkerManagerRunningLimiterAllocationTimeoutTest)
 UNIT_TEST_SUITE_REGISTRATION(TGlobalWorkerManagerRunningLimiterShrinkTest)

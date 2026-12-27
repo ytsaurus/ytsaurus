@@ -26,6 +26,7 @@ import time
 
 CLEANER_ORCHID = "//sys/scheduler/orchid/scheduler/operations_cleaner"
 CLEANER_CONFIG = "//sys/scheduler/config/operations_cleaner"
+LONG_MAX_OPERATION_AGE_MS = 6 * 60 * 60 * 1000
 
 
 def _try_track(op, expect_fail=False):
@@ -156,6 +157,7 @@ class TestSchedulerOperationsCleaner(YTEnvSetup):
             self.Env.create_native_client(), override_tablet_cell_bundle="default"
         )
 
+        update_scheduler_config("operations_cleaner/max_operation_age", LONG_MAX_OPERATION_AGE_MS)
         ops = _run_maps_parallel(7, "cat")
 
         wait(lambda: len(self._get_removed_operations(ops)) == 4)
@@ -291,7 +293,7 @@ class TestSchedulerOperationsCleaner(YTEnvSetup):
             "operations_cleaner/operations_archived_with_incomplete_info")
 
         # Exercise count-based retention without expiring operations by age.
-        update_scheduler_config("operations_cleaner/max_operation_age", 6 * 60 * 60 * 1000)
+        update_scheduler_config("operations_cleaner/max_operation_age", LONG_MAX_OPERATION_AGE_MS)
 
         ops = _run_maps_parallel(7, "cat")
 
@@ -400,7 +402,7 @@ class TestSchedulerOperationsCleaner(YTEnvSetup):
             self.Env.create_native_client(), override_tablet_cell_bundle="default"
         )
 
-        update_scheduler_config("operations_cleaner/max_operation_age", 1000000)
+        update_scheduler_config("operations_cleaner/max_operation_age", LONG_MAX_OPERATION_AGE_MS)
 
         _run_maps_parallel(7, "cat")
 
@@ -416,6 +418,8 @@ class TestSchedulerOperationsCleaner(YTEnvSetup):
         init_operations_archive.create_tables_latest_version(
             self.Env.create_native_client(), override_tablet_cell_bundle="default"
         )
+
+        update_scheduler_config("operations_cleaner/max_operation_age", LONG_MAX_OPERATION_AGE_MS)
         ops = _run_maps_parallel(5, "false", expect_fail=True)
         wait(lambda: len(self._get_removed_operations(ops)) == 2)
 
@@ -510,7 +514,7 @@ class TestSchedulerOperationsCleaner(YTEnvSetup):
 
         config = {
             "analysis_period": 1 * 1000,
-            "max_operation_age": 1000 * 1000,
+            "max_operation_age": LONG_MAX_OPERATION_AGE_MS,
             "min_archivation_retry_sleep_delay": 1 * 1000,
             "max_archivation_retry_sleep_delay": 2 * 1000,
             "max_removal_sleep_delay": 1 * 1000,

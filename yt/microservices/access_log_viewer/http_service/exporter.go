@@ -24,17 +24,25 @@ import (
 	"go.ytsaurus.tech/yt/go/yt"
 	"go.ytsaurus.tech/yt/go/yt/ythttp"
 	"go.ytsaurus.tech/yt/go/yterrors"
+	bacclient "go.ytsaurus.tech/yt/microservices/bulk_acl_checker/client_go"
 	"go.ytsaurus.tech/yt/microservices/lib/go/ytmsvc"
 )
 
 const (
 	exportAnnotationKey        = "access_log_export"
 	exportOperationAliasPrefix = "*access_log_viewer_export:"
-	fullReadPrincipal          = ypath.Path("//sys/access_control_object_namespaces/access_log_viewer/full_read/principal")
-	fullReadCheckType          = "access_control_object"
+	fullExportPrincipal        = ypath.Path("//sys/access_control_object_namespaces/access_log_viewer/export_access_log_full/principal")
 	sourceClientTimeout        = 5 * time.Second
 	exportRequestTimeout       = 2 * time.Minute
 	maxExportRequestBodySize   = 1 << 20
+)
+
+// ExportCheckType is the check that decides whether a user may export the access log.
+type ExportCheckType string
+
+const (
+	ExportCheckTypeAccessControlObject ExportCheckType = "access_control_object"
+	ExportCheckTypeBulkACLChecker      ExportCheckType = "bulk_acl_checker"
 )
 
 type AccessLogExporterConfig struct {
@@ -45,6 +53,12 @@ type AccessLogExporterConfig struct {
 	DefaultPool        string
 	PoolTree           string
 	MaxInputTableCount int
+	// MaxAccessTransitions is the max_access_transitions of a request without it and the largest value that a request may set.
+	MaxAccessTransitions int64
+	// MaxACLTreeSize limits the response of Bulk ACL Checker with the ACL tree, in bytes.
+	MaxACLTreeSize int64
+	// MaxStartsInProgressPerUser limits the access log export starts of one user in progress at the same time.
+	MaxStartsInProgressPerUser int
 }
 
 type AccessLogExporter struct {
@@ -53,15 +67,21 @@ type AccessLogExporter struct {
 	logsLocation           *time.Location
 	operationClusterClient yt.Client
 	authorizer             *Authorizer
+	// bulkACLCheckerClient is nil when only the export_access_log_full access control object authorizes exports.
+	bulkACLCheckerClient *bacclient.Client
 
 	mutex sync.Mutex
 	robot string
+	// startsInProgress counts the access log export starts of each user in progress.
+	startsInProgress map[string]int
 }
 
 // exportAnnotation is stored in the operation spec and identifies the owner and the parameters of an export.
 type exportAnnotation struct {
 	Owner               string              `yson:"owner"`
 	EffectiveParameters EffectiveParameters `yson:"effective_parameters"`
+	// ACLSnapshotID is set when the export is authorized by the ACL tree from Bulk ACL Checker.
+	ACLSnapshotID string `yson:"acl_snapshot_id,omitempty"`
 }
 
 var exportOperationAttributes = []string{"id", "state", "brief_progress", "progress", "result", "authenticated_user", "runtime_parameters"}
@@ -85,7 +105,13 @@ var operationClusterNamePattern = regexp.MustCompile(`^[a-zA-Z0-9_.-]+$`)
 var unknownOperationAliasPattern = regexp.MustCompile(`[Oo]peration alias is unknown`)
 
 // NewAccessLogExporter validates the configuration without contacting the operation cluster.
-func NewAccessLogExporter(config AccessLogExporterConfig, operationClusterClient yt.Client, authorizer *Authorizer, logger *zap.Logger) (*AccessLogExporter, error) {
+func NewAccessLogExporter(
+	config AccessLogExporterConfig,
+	operationClusterClient yt.Client,
+	authorizer *Authorizer,
+	bulkACLCheckerClient *bacclient.Client,
+	logger *zap.Logger,
+) (*AccessLogExporter, error) {
 	if !operationClusterNamePattern.MatchString(config.OperationCluster) {
 		return nil, fmt.Errorf("access log export operation cluster %q must be a cluster name", config.OperationCluster)
 	}
@@ -98,6 +124,15 @@ func NewAccessLogExporter(config AccessLogExporterConfig, operationClusterClient
 	if config.MaxInputTableCount <= 0 {
 		return nil, fmt.Errorf("maximum input table count of an access log export must be positive")
 	}
+	if config.MaxAccessTransitions < 0 {
+		return nil, fmt.Errorf("maximum max_access_transitions of an access log export must not be negative")
+	}
+	if config.MaxACLTreeSize <= 0 {
+		return nil, fmt.Errorf("maximum ACL tree size of an access log export must be positive")
+	}
+	if config.MaxStartsInProgressPerUser <= 0 {
+		return nil, fmt.Errorf("maximum number of access log export starts of a user in progress at the same time must be positive")
+	}
 	logsLocation, err := time.LoadLocation(config.LogsTimezone)
 	if err != nil {
 		return nil, fmt.Errorf("invalid access log timezone %q: %w", config.LogsTimezone, err)
@@ -107,7 +142,9 @@ func NewAccessLogExporter(config AccessLogExporterConfig, operationClusterClient
 		logsLocation:           logsLocation,
 		operationClusterClient: operationClusterClient,
 		authorizer:             authorizer,
+		bulkACLCheckerClient:   bulkACLCheckerClient,
 		logger:                 logger,
+		startsInProgress:       map[string]int{},
 	}, nil
 }
 
@@ -133,10 +170,15 @@ func (e *AccessLogExporter) getRobot(ctx context.Context) (string, error) {
 	return identity.Login, nil
 }
 
-func (e *AccessLogExporter) authorizeExport(ctx context.Context, user, callerService string, parameters *ExportParameters) error {
-	allowed, err := e.checkFullRead(ctx, user, parameters.Cluster)
+func (e *AccessLogExporter) authorizeExport(
+	ctx context.Context,
+	user string,
+	callerService string,
+	parameters *ExportParameters,
+) (*exportAccess, error) {
+	allowed, err := e.checkFullExport(ctx, user, parameters.Cluster)
 	e.logger.Info("Access log export authorization checked",
-		log.String("check_type", fullReadCheckType),
+		log.String("check_type", string(ExportCheckTypeAccessControlObject)),
 		log.Bool("allowed", allowed),
 		log.Error(err),
 		log.String("user", user),
@@ -144,32 +186,35 @@ func (e *AccessLogExporter) authorizeExport(ctx context.Context, user, callerSer
 		log.String("cluster", parameters.Cluster),
 		log.String("path", parameters.Path))
 	if err != nil && !yterrors.ContainsResolveError(err) {
-		return yterrors.Err("access log export authorization is unavailable", yterrors.Attr("cluster", parameters.Cluster), err)
+		return nil, yterrors.Err("access log export authorization is unavailable", yterrors.Attr("cluster", parameters.Cluster), err)
 	}
-	if !allowed {
-		denial := []any{
-			"access log export requires the use permission on the full_read access control object",
-			yterrors.Attr("user", user),
-			yterrors.Attr("permissions", []yt.Permission{yt.PermissionUse}),
-			yterrors.Attr("path", fullReadPrincipal.String()),
-			yterrors.Attr("cluster", parameters.Cluster),
-		}
-		// A missing full_read ACO means that nobody has been granted the export on this cluster.
-		if err != nil {
-			denial = append(denial, err)
-		}
-		return yterrors.Err(denial...)
+	if allowed {
+		return &exportAccess{FullExport: true}, nil
 	}
-	return nil
+	if e.bulkACLCheckerClient != nil {
+		return e.authorizeExportByACLTree(ctx, user, callerService, parameters)
+	}
+	denial := []any{
+		"access log export requires the use permission on the export_access_log_full access control object; export by the ACL tree is not configured",
+		yterrors.Attr("user", user),
+		yterrors.Attr("permissions", []yt.Permission{yt.PermissionUse}),
+		yterrors.Attr("path", fullExportPrincipal.String()),
+		yterrors.Attr("cluster", parameters.Cluster),
+	}
+	// A missing export_access_log_full ACO means that nobody has been granted the export on this cluster.
+	if err != nil {
+		denial = append(denial, err)
+	}
+	return nil, yterrors.Err(denial...)
 }
 
-func (e *AccessLogExporter) checkFullRead(ctx context.Context, user, cluster string) (bool, error) {
+func (e *AccessLogExporter) checkFullExport(ctx context.Context, user, cluster string) (bool, error) {
 	client, err := newYTClient(cluster, e.config.TokenEnvVariable, e.logger, sourceClientTimeout)
 	if err != nil {
 		return false, fmt.Errorf("cannot create a client for source cluster %q: %w", cluster, err)
 	}
 	defer client.Stop()
-	response, err := client.CheckPermission(ctx, user, yt.PermissionUse, fullReadPrincipal, nil)
+	response, err := client.CheckPermission(ctx, user, yt.PermissionUse, fullExportPrincipal, nil)
 	if err != nil {
 		return false, err
 	}
@@ -245,6 +290,7 @@ func (e *AccessLogExporter) startExport(
 	user string,
 	callerService string,
 	parameters ExportParameters,
+	maxAccessTransitions int64,
 ) (*ExportAccessLogResponse, error) {
 	robot, err := e.getRobot(ctx)
 	if err != nil {
@@ -279,8 +325,15 @@ func (e *AccessLogExporter) startExport(
 			return nil, yterrors.Err("the table at output_path does not satisfy the export requirements", err)
 		}
 	}
-	if err := e.authorizeExport(ctx, user, callerService, &parameters); err != nil {
+	access, err := e.authorizeExport(ctx, user, callerService, &parameters)
+	if err != nil {
 		return nil, err
+	}
+	var transitions *AccessTransitions
+	if !access.FullExport {
+		if transitions, err = exportAccessTransitions(access, &parameters, maxAccessTransitions); err != nil {
+			return nil, err
+		}
 	}
 	inputTables, end, err := e.selectAccessLogInputTables(ctx, parameters.Cluster, parameters.Begin, parameters.End)
 	if err != nil {
@@ -288,12 +341,7 @@ func (e *AccessLogExporter) startExport(
 	}
 	inputTablePaths := inputTablePathsLimitedToPathKeyRange(inputTables, parameters.Path)
 	effectiveParameters := EffectiveParameters{ExportParameters: parameters, EffectiveEnd: end}
-	annotations := map[string]any{
-		exportAnnotationKey: exportAnnotation{
-			Owner:               user,
-			EffectiveParameters: effectiveParameters,
-		},
-	}
+	annotation := exportAnnotation{Owner: user, EffectiveParameters: effectiveParameters, ACLSnapshotID: access.ACLSnapshotID}
 	poolTree := e.config.PoolTree
 	if poolTree == "" {
 		// Use the same default tree for permission checks and the operation spec.
@@ -324,6 +372,11 @@ func (e *AccessLogExporter) startExport(
 			Scope:       parameters.Scope,
 			UserType:    parameters.UserType,
 		},
+		FullExport: access.FullExport,
+	}
+	// A strict export reads the whole subtree, so its rows need no check.
+	if !parameters.Strict {
+		mapper.ACLTree = access.ACLTree
 	}
 	if parameters.Metadata != nil {
 		mapper.Filters.MetadataSet = true
@@ -331,7 +384,7 @@ func (e *AccessLogExporter) startExport(
 	}
 	operationSpec := spec.Map()
 	operationSpec.Title = fmt.Sprintf("Export access log of %s for %s [%d, %d)", parameters.Cluster, user, parameters.Begin, effectiveParameters.EffectiveEnd)
-	operationSpec.Annotations = annotations
+	operationSpec.Annotations = map[string]any{exportAnnotationKey: annotation}
 	operationSpec.Alias = exportOperationAlias(outputTable.ID)
 	operationSpec.Pool = parameters.Pool
 	operationSpec.PoolTrees = []string{poolTree}
@@ -359,13 +412,16 @@ func (e *AccessLogExporter) startExport(
 		log.String("operation_id", operation.ID().String()),
 		log.String("user", user),
 		log.String("caller_service", callerService),
+		log.String("acl_snapshot_id", annotation.ACLSnapshotID),
 		log.Any("effective_parameters", effectiveParameters))
-	response := e.exportResponse(operation.ID(), &effectiveParameters)
+	response := e.exportResponse(operation.ID(), &annotation)
+	response.AccessTransitions = transitions
 	return &response, nil
 }
 
-func (e *AccessLogExporter) exportResponse(operationID yt.OperationID, parameters *EffectiveParameters) ExportAccessLogResponse {
-	return ExportAccessLogResponse{
+func (e *AccessLogExporter) exportResponse(operationID yt.OperationID, annotation *exportAnnotation) ExportAccessLogResponse {
+	parameters := &annotation.EffectiveParameters
+	response := ExportAccessLogResponse{
 		ExportID:      formatExportID(e.config.OperationCluster, operationID),
 		OutputCluster: e.config.OperationCluster,
 		OutputPath:    parameters.OutputPath,
@@ -373,6 +429,11 @@ func (e *AccessLogExporter) exportResponse(operationID yt.OperationID, parameter
 		Begin:         parameters.Begin,
 		End:           parameters.EffectiveEnd,
 	}
+	if annotation.ACLSnapshotID != "" {
+		response.Strict = ptr.Bool(parameters.Strict)
+		response.ACLSnapshotID = annotation.ACLSnapshotID
+	}
+	return response
 }
 
 func exportOperationAlias(outputID yt.NodeID) string {
@@ -394,7 +455,7 @@ func (e *AccessLogExporter) existingExportResponse(operation *yt.OperationStatus
 	if annotation.Owner != user {
 		return nil, yterrors.Err("the output_path is used by an access log export of another user")
 	}
-	response := e.exportResponse(operation.ID, &annotation.EffectiveParameters)
+	response := e.exportResponse(operation.ID, annotation)
 	if !sameExportParameters(requested, annotation.EffectiveParameters.ExportParameters) {
 		return nil, yterrors.Err("the output_path is used by an access log export with other parameters",
 			yterrors.Attr("export_id", response.ExportID))
@@ -496,7 +557,7 @@ func readExportAnnotation(operation *yt.OperationStatus) (*exportAnnotation, err
 
 func (e *AccessLogExporter) buildExportStatus(operation *yt.OperationStatus, annotation *exportAnnotation) *ExportAccessLogStatusResponse {
 	status := &ExportAccessLogStatusResponse{
-		ExportAccessLogResponse: e.exportResponse(operation.ID, &annotation.EffectiveParameters),
+		ExportAccessLogResponse: e.exportResponse(operation.ID, annotation),
 		State:                   operation.State,
 	}
 	if counter := operation.BriefProgress.TotalJobCounter; counter != nil {
@@ -561,6 +622,15 @@ func (e *AccessLogExporter) start(w http.ResponseWriter, r *http.Request) (*Expo
 	if err != nil {
 		return nil, err
 	}
+	maxAccessTransitions := e.config.MaxAccessTransitions
+	if request.MaxAccessTransitions != nil {
+		if *request.MaxAccessTransitions < 0 || *request.MaxAccessTransitions > maxAccessTransitions {
+			return nil, yterrors.Err("the value of max_access_transitions must not be negative and must not exceed the limit",
+				yterrors.Attr("max_access_transitions", *request.MaxAccessTransitions),
+				yterrors.Attr("limit", maxAccessTransitions))
+		}
+		maxAccessTransitions = *request.MaxAccessTransitions
+	}
 	states := clusterStates
 	if states == nil {
 		return nil, yterrors.Err("configured clusters have not been loaded")
@@ -572,7 +642,32 @@ func (e *AccessLogExporter) start(w http.ResponseWriter, r *http.Request) (*Expo
 	if err != nil {
 		return nil, err
 	}
-	return e.startExport(r.Context(), user, callerService, parameters)
+	release, err := e.reserveExportStart(user)
+	if err != nil {
+		return nil, err
+	}
+	defer release()
+	return e.startExport(r.Context(), user, callerService, parameters, maxAccessTransitions)
+}
+
+// reserveExportStart counts a start of the user as in progress until the returned function is called.
+func (e *AccessLogExporter) reserveExportStart(user string) (func(), error) {
+	e.mutex.Lock()
+	defer e.mutex.Unlock()
+	if e.startsInProgress[user] >= e.config.MaxStartsInProgressPerUser {
+		return nil, yterrors.Err("the user has too many access log export starts in progress",
+			yterrors.Attr("user", user),
+			yterrors.Attr("max_starts_in_progress_per_user", e.config.MaxStartsInProgressPerUser))
+	}
+	e.startsInProgress[user]++
+	return func() {
+		e.mutex.Lock()
+		defer e.mutex.Unlock()
+		e.startsInProgress[user]--
+		if e.startsInProgress[user] == 0 {
+			delete(e.startsInProgress, user)
+		}
+	}, nil
 }
 
 func (e *AccessLogExporter) getClusterStatus(ctx context.Context, cluster string) ExportClusterStatus {

@@ -217,6 +217,17 @@ func (e *Encoder) LinkNode(
 	return
 }
 
+func (e *Encoder) Concatenate(
+	ctx context.Context,
+	sources []ypath.YPath,
+	destination ypath.YPath,
+	options *yt.ConcatenateOptions,
+) (err error) {
+	call := e.newCall(NewConcatenateParams(sources, destination, options))
+	// The server rejects retries by mutation id, so every attempt needs its own transaction.
+	return e.doInTx(ctx, call, noopResultDecoder)
+}
+
 func (e *Encoder) LockNode(
 	ctx context.Context,
 	path ypath.YPath,
@@ -945,18 +956,29 @@ func (e *Encoder) ReadTablePartition(
 	var format any
 	var tableSchema *schema.Schema
 	if options != nil {
+		if options.TableReader != nil {
+			return nil, xerrors.New("http client does not support TableReader for table partitions")
+		}
+		if err = ValidatePartitionFormat(options); err != nil {
+			return nil, err
+		}
 		format = options.Format
 		tableSchema = options.TableSchema
-		if tableSchema != nil {
-			if _, ok := format.(skiff.Format); !ok {
-				return nil, xerrors.Errorf("unexpected output format: %+v", format)
-			}
-		}
 	}
 	call := e.newCall(NewReadTablePartitionParams(cookie, options))
 	call.Format = format
 	call.TableSchema = tableSchema
 	return e.InvokeReadRow(ctx, call)
+}
+
+func ValidatePartitionFormat(options *yt.ReadTablePartitionOptions) error {
+	if options.Format == nil && options.TableSchema == nil {
+		return nil
+	}
+	if _, ok := options.Format.(skiff.Format); !ok {
+		return xerrors.Errorf("unexpected output format: %+v", options.Format)
+	}
+	return nil
 }
 
 func (e *Encoder) GetTableColumnarStatistics(

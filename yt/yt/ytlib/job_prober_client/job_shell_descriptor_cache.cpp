@@ -150,7 +150,6 @@ private:
             }
 
             OnJobShellDescriptorFetchingFailed(std::move(rspOrError), key);
-            Y_UNREACHABLE();
         }
 
         const auto& rsp = rspOrError.Value();
@@ -166,7 +165,7 @@ private:
         return jobShellDescriptor;
     }
 
-    static void OnJobShellDescriptorFetchingFailed(
+    [[noreturn]] static void OnJobShellDescriptorFetchingFailed(
         TError error,
         const TJobShellDescriptorKey& key)
     {

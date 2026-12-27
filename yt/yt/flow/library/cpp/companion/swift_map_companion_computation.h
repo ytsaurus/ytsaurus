@@ -19,7 +19,7 @@ public:
 
     YT_FLOW_EXTEND_SPEC_VALIDATION(ValidateSpec);
 
-    static void ValidateSpec(const TComputationSpec& spec);
+    static void ValidateSpec(const TComputationSpec& spec, const TSpecValidationContext& context);
 
     //! Adds the epoch watermarks of the input streams to |request|.
     static void AddWatermarks(

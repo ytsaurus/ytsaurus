@@ -227,7 +227,8 @@ public:
             ColumnId,
             ColumnSchema_,
             blockWriter,
-            std::move(memoryTracker));
+            std::move(memoryTracker),
+            /*maxValueCount*/ 128 * 1024);
     }
 };
 
@@ -256,7 +257,8 @@ public:
             ColumnId,
             ColumnSchema_,
             blockWriter,
-            std::move(memoryTracker));
+            std::move(memoryTracker),
+            /*maxValueCount*/ 128 * 1024);
     }
 };
 
@@ -285,7 +287,8 @@ public:
             ColumnId,
             ColumnSchema_,
             blockWriter,
-            std::move(memoryTracker));
+            std::move(memoryTracker),
+            /*maxValueCount*/ 128 * 1024);
     }
 };
 
@@ -314,7 +317,8 @@ public:
             ColumnId,
             ColumnSchema_,
             blockWriter,
-            std::move(memoryTracker));
+            std::move(memoryTracker),
+            /*maxValueCount*/ 128 * 1024);
     }
 };
 
@@ -484,7 +488,8 @@ protected:
         return CreateUnversionedInt64ColumnWriter(
             ColumnIndex,
             blockWriter,
-            std::move(memoryTracker));
+            std::move(memoryTracker),
+            /*maxValueCount*/ 128 * 1024);
     }
 };
 
@@ -526,7 +531,8 @@ protected:
         return CreateUnversionedUint64ColumnWriter(
             ColumnIndex,
             blockWriter,
-            std::move(memoryTracker));
+            std::move(memoryTracker),
+            /*maxValueCount*/ 128 * 1024);
     }
 };
 

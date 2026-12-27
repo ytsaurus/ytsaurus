@@ -3,12 +3,13 @@ from yt_env_setup import YTEnvSetup, Restarter, CONTROLLER_AGENTS_SERVICE, ROOTF
 from yt_commands import (
     authors, wait, events_on_fs, create, get, vanilla, map_reduce, create_tmpdir, read_table, write_table,
     raises_yt_error, write_file, remove_default_layer_path, extract_statistic_v2,
-    get_allocation_id_from_job_id, get_operation,
+    get_allocation_id_from_job_id, get_operation, create_network_project,
     update_nodes_dynamic_config, update_controller_agent_config,
 )
 
 from yt_scheduler_helpers import scheduler_orchid_operation_path
 import yt_error_codes
+import yt.yson as yson
 from yt.common import YtError
 
 import pytest
@@ -17,6 +18,7 @@ import datetime
 import io
 import tarfile
 import time
+from pathlib import Path
 
 ##################################################################
 
@@ -38,19 +40,7 @@ class SidecarVanillaEnvironmentBase(YTEnvSetup):
     NUM_NODES = 5
     NUM_SCHEDULERS = 1
 
-    container_user_group_name = None
-
     USE_PORTO = None
-
-    DELTA_NODE_CONFIG = {
-        "exec_node": {
-            "slot_manager": {
-                "job_environment": {
-                    "container_user_group_name": container_user_group_name,
-                },
-            },
-        },
-    }
 
     DELTA_CONTROLLER_AGENT_CONFIG = {
         "controller_agent": {
@@ -61,7 +51,8 @@ class SidecarVanillaEnvironmentBase(YTEnvSetup):
     def get_docker_image(self):
         return None
 
-    def start_operation(self, master_command, sidecar_command, sidecar_restart_policy="fail_on_error"):
+    def start_operation(self, master_command, sidecar_commands, sidecar_restart_policy="fail_on_error",
+                        *, task_patch=None, **spec):
         op = vanilla(
             track=False,
             spec={
@@ -71,8 +62,8 @@ class SidecarVanillaEnvironmentBase(YTEnvSetup):
                         "command": master_command,
                         "docker_image": self.get_docker_image(),
                         "sidecars": {
-                            "sidecar1": {
-                                "command": sidecar_command,
+                            name: {
+                                "command": command,
                                 "docker_image": self.get_docker_image(),
                                 "restart_policy": sidecar_restart_policy,
                                 "sidecar_volume_mounts": [
@@ -81,13 +72,15 @@ class SidecarVanillaEnvironmentBase(YTEnvSetup):
                                         "mount_path": "/",
                                     }
                                 ] if self.get_docker_image() is None else [],
-                            }
+                            } for name, command in sidecar_commands.items()
                         },
                         "volumes": {
                             "sidecar_root": {},
                         } if self.get_docker_image() is None else {},
+                        **(task_patch or {}),
                     },
                 },
+                **spec,
             },
         )
         wait(lambda: len(get(op.get_path() + "/@progress/tasks")) == 1, ignore_exceptions=True)
@@ -179,7 +172,7 @@ class SidecarVanillaBase(SidecarVanillaEnvironmentBase):
             ]
         )
 
-        op = self.start_operation(master_command, sidecar_command)
+        op = self.start_operation(master_command, {"sidecar1": sidecar_command})
 
         # Wait until both master job and sidecar job are started, then finish the test.
         events_on_fs().wait_event("master_job_started", timeout=datetime.timedelta(1000))
@@ -187,6 +180,70 @@ class SidecarVanillaBase(SidecarVanillaEnvironmentBase):
         events_on_fs().notify_event("finish")
 
         self.ensure_operation_finish(op)
+
+    @authors("krasovav")
+    def test_shared_environment(self):
+        directory = Path(create_tmpdir("sidecar_env"))
+        shared_names = (
+            "YT_OPERATION_ID", "YT_JOB_ID", "YT_JOB_INDEX", "YT_TASK_JOB_INDEX", "YT_JOB_COOKIE",
+            "YT_TASK_NAME", "YT_POOL_TREE", "YT_NODE_HOST", "YT_PORT_0",
+        )
+        private_names = (
+            "JOB_ONLY", "YT_JOB_ONLY", "YT_PORT_1", "YT_IP_ADDRESS_UNASSIGNED",
+            "YT_SECURE_VAULT", "YT_SECURE_VAULT_test", "YT_FIRST_OUTPUT_TABLE_FD",
+            "YT_JOB_PROXY_SOCKET_PATH", "YT_JOB_PROXY_GRPC_SOCKET_PATH", "YT_JOB_PROXY_HTTP_SOCKET_PATH",
+        )
+        # Record only the presence of private variables.
+        arguments = [f'"${{{name}-}}"' for name in shared_names] + [f'"${{{name}+set}}"' for name in private_names]
+        dump = "printf '%s\\n' " + " ".join(arguments)
+        sidecar_commands = {}
+        main_commands = [f'{dump} > "{directory}/job"']
+        for name in ("logger", "monitor"):
+            restarted = f"{name}_restarted"
+            main_commands.append(events_on_fs().wait_event_cmd(restarted))
+            sidecar_commands[name] = (
+                f'if [[ ! -e "{directory}/{name}.first" ]]; then {dump} > "{directory}/{name}.first"; exit 1; fi; '
+                f'{dump} > "{directory}/{name}.second"; ' + events_on_fs().notify_event_cmd(restarted)
+            )
+        main_commands.append(events_on_fs().wait_event_cmd("finish"))
+        main_commands.append('test "$YT_JOB_PROXY_HTTP_SOCKET_PATH" = "socket=override"')
+
+        op = self.start_operation(
+            "; ".join(main_commands),
+            sidecar_commands,
+            "on_failure",
+            task_patch={
+                "port_count": 1,
+                "enable_rpc_proxy_in_job_proxy": True,
+                "environment": {
+                    "YT_JOB_ID": "overridden",
+                    "YT_JOB_PROXY_HTTP_SOCKET_PATH": "socket=override",
+                    "YT_PORT_1": "user",
+                    "YT_IP_ADDRESS_UNASSIGNED": "user",
+                    "YT_JOB_ONLY": "user",
+                    "JOB_ONLY": "user",
+                },
+            },
+            secure_vault={"test": "test-value"},
+        )
+        # Without the operations archive, the job ID is only available while the job is running.
+        wait(op.get_running_jobs)
+        job_id, = op.get_running_jobs()
+        events_on_fs().notify_event("finish")
+        self.ensure_operation_finish(op)
+
+        names = shared_names + private_names
+        job = dict(zip(names, (directory / "job").read_text().splitlines(), strict=True))
+        assert job["YT_OPERATION_ID"] == op.id
+        assert job["YT_JOB_ID"] == job_id
+        assert job["YT_TASK_NAME"] == "master"
+        assert all(job[name] for name in shared_names)
+        assert all(job[name] == "set" for name in private_names)
+        expected = {**job, **dict.fromkeys(private_names, "")}
+        for name in sidecar_commands:
+            for attempt in ("first", "second"):
+                values = (directory / f"{name}.{attempt}").read_text().splitlines()
+                assert dict(zip(names, values, strict=True)) == expected
 
     @authors("pavel-bash")
     def test_fail_no_command(self):
@@ -748,7 +805,24 @@ class PortoSidecarEnvironmentBase(SidecarVanillaEnvironmentBase):
 
 
 class TestPortoSidecar(PortoSidecarEnvironmentBase, SidecarVanillaBase):
-    pass
+    @authors("krasovav")
+    def test_job_image_environment_is_private(self):
+        create_network_project("n", attributes={"project_id": 42, "disable_network": True})
+        layers = yson.YsonList([ROOTFS_LAYER_PATH])
+        # The image also sets a name already shared with the sidecar.
+        layers.attributes = {"env": ["IMAGE_ONLY=literal=$(SandboxPath)", "YT_NETWORK_PROJECT_ID=image"]}
+        create("document", "//tmp/job-image/_tags", attributes={"value": {"tag": layers}}, recursive=True)
+
+        directory = Path(create_tmpdir("image_env"))
+        dump = 'echo "${IMAGE_ONLY-unset} $YT_NETWORK_PROJECT_ID"'
+        op = self.start_operation(
+            f'{dump} > "{directory}/job" && ' + events_on_fs().wait_event_cmd("sidecar_done"),
+            {"sidecar": f'{dump} > "{directory}/sidecar" && ' + events_on_fs().notify_event_cmd("sidecar_done")},
+            task_patch={"docker_image": "tmp/job-image:tag", "network_project": "n"},
+        )
+        self.ensure_operation_finish(op)
+        assert (directory / "job").read_text().strip() == "literal=$(SandboxPath) image"
+        assert (directory / "sidecar").read_text().strip() == "unset 42"
 
 
 class TestPortoSidecarVolumes(PortoSidecarEnvironmentBase):
@@ -1698,8 +1772,15 @@ class TestSimpleSidecar(YTEnvSetup):
 class TestCriSidecar(SidecarVanillaBase):
     JOB_ENVIRONMENT_TYPE = "cri"
 
-    def __init__(self):
-        self.container_user_group_name = "docker"
+    DELTA_NODE_CONFIG = {
+        "exec_node": {
+            "slot_manager": {
+                "job_environment": {
+                    "container_user_group_name": "docker",
+                },
+            },
+        },
+    }
 
     def get_docker_image(self):
         return self.Env.yt_config.default_docker_image

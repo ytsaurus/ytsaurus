@@ -7,9 +7,12 @@ import (
 	"math"
 	"net"
 	"os"
+	"path/filepath"
 	"runtime"
 	"strconv"
+	"strings"
 	"sync"
+	"time"
 
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
@@ -33,6 +36,11 @@ const (
 
 	// WorkerMode is the only mode a companion may run in.
 	WorkerMode = "Worker"
+
+	// TransportGRPC is the default companion transport.
+	TransportGRPC = "grpc"
+	// TransportYTRPC uses YT RPC with batch attachments over a Unix socket or TCP.
+	TransportYTRPC = "yt_rpc"
 )
 
 var (
@@ -44,12 +52,22 @@ var (
 
 	// ErrDuplicateComputation reports two computations registered under one id.
 	ErrDuplicateComputation = xerrors.NewSentinel("duplicate computation")
+
+	// ErrDuplicateResource reports two resource factories registered under one class name.
+	ErrDuplicateResource = xerrors.NewSentinel("duplicate resource class")
 )
 
 // Config configures a companion process.
 type Config struct {
-	// Port is the port the companion serves on; 0 binds an ephemeral one.
+	// Port is the TCP port to listen on; 0 binds an ephemeral one.
 	Port int
+	// Transport selects the RPC protocol. The zero value means gRPC.
+	Transport string
+	// UnixDomainSocketPath selects an absolute filesystem socket path for YT RPC.
+	// When set, it takes precedence over Port.
+	UnixDomainSocketPath string
+	// WorkerPID identifies the parent that Pipeline.Run monitors in Unix socket mode.
+	WorkerPID int
 }
 
 // LoadConfig reads companion configuration from the environment.
@@ -89,14 +107,45 @@ func ParseConfig(mode string, raw []byte) (Config, error) {
 			ErrInvalidConfig, parsed.CompanionProcessCount)
 	}
 
-	return Config{
-		Port: parsed.Port,
-	}, nil
+	config := Config{Port: parsed.Port, Transport: parsed.Transport}
+	if parsed.UnixDomainSocketPath != nil {
+		config.UnixDomainSocketPath = *parsed.UnixDomainSocketPath
+		if config.UnixDomainSocketPath == "" {
+			return Config{}, xerrors.Errorf("flow: %w: unix_domain_socket_path is empty", ErrInvalidConfig)
+		}
+		config.WorkerPID = parsed.WorkerPID
+	}
+	if err := config.validateTransport(); err != nil {
+		return Config{}, err
+	}
+	if config.Transport == TransportYTRPC && config.UnixDomainSocketPath == "" && config.Port == 0 {
+		return Config{}, xerrors.Errorf("flow: %w: YT RPC requires unix_domain_socket_path or a worker-assigned TCP port", ErrInvalidConfig)
+	}
+	return config, nil
+}
+
+func (c Config) validateTransport() error {
+	switch c.Transport {
+	case "", TransportGRPC:
+		if c.UnixDomainSocketPath != "" {
+			return xerrors.Errorf("flow: %w: unix_domain_socket_path requires YT RPC", ErrInvalidConfig)
+		}
+	case TransportYTRPC:
+		if path := c.UnixDomainSocketPath; path != "" && (!filepath.IsAbs(path) || strings.ContainsRune(path, 0)) {
+			return xerrors.Errorf("flow: %w: unix_domain_socket_path must be an absolute filesystem path", ErrInvalidConfig)
+		}
+	default:
+		return xerrors.Errorf("flow: %w: unknown transport %q", ErrInvalidConfig, c.Transport)
+	}
+	return nil
 }
 
 type rawConfig struct {
-	Port                  int `yson:"port"`
-	CompanionProcessCount int `yson:"companion_process_count"`
+	Transport             string  `yson:"transport"`
+	UnixDomainSocketPath  *string `yson:"unix_domain_socket_path"`
+	WorkerPID             int     `yson:"worker_pid"`
+	Port                  int     `yson:"port"`
+	CompanionProcessCount int     `yson:"companion_process_count"`
 }
 
 func validatePort(name string, port int) error {
@@ -117,6 +166,33 @@ func WithLogger(logger log.Structured) ServerOption {
 	}
 }
 
+type rpcServer interface {
+	Serve(net.Listener) error
+	GracefulStop()
+	Stop()
+}
+
+// Both transports can wait for active handlers in Stop. A handler that stops
+// its own server only needs to wait for the listening address to be released.
+type rpcListener struct {
+	net.Listener
+	closed     chan struct{}
+	once       sync.Once
+	socketPath string
+}
+
+func (l *rpcListener) Close() error {
+	var err error
+	l.once.Do(func() {
+		err = l.Listener.Close()
+		if l.socketPath != "" {
+			_ = os.Remove(l.socketPath)
+		}
+		close(l.closed)
+	})
+	return err
+}
+
 // Server serves computations through CompanionService.
 type Server struct {
 	config      Config
@@ -125,24 +201,26 @@ type Server struct {
 	cpuProfiler cpuProfiler
 	memoryProbe memoryProbe
 
-	mu            sync.Mutex
-	computations  map[string]*Computation
-	running       bool
-	grpcServer    *grpc.Server
-	listener      net.Listener
-	cpuTracker    *cpuTracker
-	memoryTracker *memoryTracker
+	mu                sync.Mutex
+	computations      map[string]*Computation
+	resourceFactories map[string]func() Resource
+	rpc               rpcServer
+	listener          *rpcListener
+	cpuTracker        *cpuTracker
+	memoryTracker     *memoryTracker
+	resources         *resourceStore
 }
 
 // NewServer returns a server configured but not yet listening.
 func NewServer(config Config, opts ...ServerOption) *Server {
 	s := &Server{
-		config:       config,
-		logger:       ytlog.Must(),
-		jobs:         newJobCache(),
-		cpuProfiler:  runtimeCPUProfiler{},
-		memoryProbe:  runtimeMemoryProbe{},
-		computations: map[string]*Computation{},
+		config:            config,
+		logger:            ytlog.Must(),
+		jobs:              newJobCache(),
+		cpuProfiler:       runtimeCPUProfiler{},
+		memoryProbe:       runtimeMemoryProbe{},
+		computations:      map[string]*Computation{},
+		resourceFactories: map[string]func() Resource{},
 	}
 	for _, opt := range opts {
 		opt(s)
@@ -160,7 +238,7 @@ func (s *Server) Register(computations ...*Computation) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	if s.running {
+	if s.rpc != nil {
 		return xerrors.Errorf("flow: register computations: %w", ErrServerRunning)
 	}
 	for _, computation := range computations {
@@ -173,70 +251,135 @@ func (s *Server) Register(computations ...*Computation) error {
 	return nil
 }
 
+// RegisterResource declares a companion-hosted resource class this companion can build.
+// The factory must return a fresh instance on every call.
+func (s *Server) RegisterResource(className string, factory func() Resource) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	if s.rpc != nil {
+		return xerrors.Errorf("flow: register resource class %q: %w", className, ErrServerRunning)
+	}
+	if _, ok := s.resourceFactories[className]; ok {
+		return xerrors.Errorf("flow: register resource class %q: %w", className, ErrDuplicateResource)
+	}
+	s.resourceFactories[className] = factory
+	return nil
+}
+
 // Start serves until Stop is called, and reports what stopped the server.
 func (s *Server) Start() error {
-	grpcServer, listener, err := s.listen()
+	rpc, listener, err := s.listen(false)
 	if err != nil {
 		return err
 	}
-	return s.serve(grpcServer, listener)
+	return s.serve(rpc, listener)
+}
+
+// runUntilShutdown lets in-flight batches finish before serve unloads the
+// resources. Bound the total wait, including user-defined unload hooks.
+func (s *Server) runUntilShutdown(ctx context.Context, gracePeriod time.Duration) error {
+	// A replacement worker creates its own socket directory, so it cannot
+	// discover orphaned companions by their listening port.
+	var checkParent <-chan time.Time
+	if pid := s.config.WorkerPID; pid != 0 {
+		if parent := os.Getppid(); parent != pid {
+			return xerrors.Errorf("flow: %w: parent PID %d differs from worker_pid %d; use exec in shell entrypoints",
+				ErrInvalidConfig, parent, pid)
+		}
+		ticker := time.NewTicker(100 * time.Millisecond)
+		defer ticker.Stop()
+		checkParent = ticker.C
+	}
+
+	// Even a forced Stop must wait for canceled handlers to release their
+	// leases before the companion process exits.
+	rpc, listener, err := s.listen(true)
+	if err != nil {
+		return err
+	}
+	done := make(chan error, 1)
+	go func() { done <- s.serve(rpc, listener) }()
+wait:
+	for {
+		select {
+		case err := <-done:
+			return err
+		case <-ctx.Done():
+			break wait
+		case <-checkParent:
+			if os.Getppid() != s.config.WorkerPID {
+				// There is no worker left to receive in-flight responses.
+				gracePeriod = 0
+				break wait
+			}
+		}
+	}
+
+	// A resource hook may itself be waiting for its lifetime to end.
+	s.mu.Lock()
+	if s.rpc == rpc {
+		s.resources.stop()
+	}
+	s.mu.Unlock()
+	go rpc.GracefulStop()
+	forceStop := time.AfterFunc(gracePeriod, rpc.Stop)
+	defer forceStop.Stop()
+	select {
+	case err := <-done:
+		return err
+	case <-time.After(30 * time.Second):
+		return xerrors.New("flow: companion shutdown timed out")
+	}
 }
 
 // StartAsync starts serving in the background.
 func (s *Server) StartAsync() error {
-	grpcServer, listener, err := s.listen()
+	rpc, listener, err := s.listen(false)
 	if err != nil {
 		return err
 	}
 	go func() {
-		if err := s.serve(grpcServer, listener); err != nil {
+		if err := s.serve(rpc, listener); err != nil {
 			s.logger.Error("flow: companion server stopped", log.Error(err))
 		}
 	}()
 	return nil
 }
 
-// Stop stops serving.
+// Stop releases the listener and initiates cancellation of active requests.
+// It may be called from a computation and does not wait for handlers to return.
 func (s *Server) Stop() {
-	grpcServer, stopResources := s.detachGeneration(nil)
-	if grpcServer != nil {
-		grpcServer.Stop()
-	}
-	stopResources()
+	s.stopGeneration(nil)
 }
 
-// detachGeneration clears the per-generation server state under the mutex and
-// returns the detached gRPC server plus a function stopping the generation's
-// resources. A non-nil match detaches only if it is still the current
-// generation (the serve() self-exit path); Stop passes nil to detach whatever
-// is current.
-func (s *Server) detachGeneration(match *grpc.Server) (*grpc.Server, func()) {
+// Stop detaches the current generation. A returning Serve may only stop its own.
+func (s *Server) stopGeneration(match rpcServer) {
 	s.mu.Lock()
-	defer s.mu.Unlock()
-
-	if match != nil && s.grpcServer != match {
-		return nil, func() {}
+	if s.rpc == nil || (match != nil && s.rpc != match) {
+		s.mu.Unlock()
+		return
 	}
-	grpcServer := s.grpcServer
-	cpuTracker := s.cpuTracker
-	memoryTracker := s.memoryTracker
-	s.grpcServer = nil
-	s.listener = nil
-	s.cpuTracker = nil
-	s.memoryTracker = nil
-	s.running = false
+	rpc, listener := s.rpc, s.listener
+	cpuTracker, memoryTracker, resources := s.cpuTracker, s.memoryTracker, s.resources
+	resources.stop()
+	s.rpc, s.listener = nil, nil
+	s.cpuTracker, s.memoryTracker, s.resources = nil, nil, nil
+	s.mu.Unlock()
 
-	return grpcServer, func() {
-		if cpuTracker != nil {
-			cpuTracker.Stop()
-		}
-		if memoryTracker != nil {
-			memoryTracker.Stop()
-		}
+	go rpc.Stop()
+	<-listener.closed
+	if cpuTracker != nil {
+		cpuTracker.Stop()
 	}
+	if memoryTracker != nil {
+		memoryTracker.Stop()
+	}
+	// In-flight batches retain their leases until they return.
+	resources.shutdown()
 }
 
-// Port returns the port the server is listening on, or 0 before it starts.
+// Port returns the TCP port, or 0 if the server is stopped or uses a Unix socket.
 func (s *Server) Port() int {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -256,27 +399,35 @@ func (s *Server) Running() bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	return s.running
+	return s.rpc != nil
 }
 
-func (s *Server) listen() (*grpc.Server, net.Listener, error) {
+func (s *Server) listen(waitForHandlers bool) (rpc rpcServer, listener *rpcListener, err error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	if s.running {
+	if s.rpc != nil {
 		return nil, nil, xerrors.Errorf("flow: start companion server: %w", ErrServerRunning)
 	}
 
-	listener, err := net.Listen("tcp", net.JoinHostPort("::", strconv.Itoa(s.config.Port)))
-	if err != nil {
-		return nil, nil, xerrors.Errorf("flow: listen on port %d: %w", s.config.Port, err)
+	if err = s.config.validateTransport(); err != nil {
+		return nil, nil, err
 	}
-
-	// Rejecting a worker-accepted batch by size would make it retry forever.
-	grpcServer := grpc.NewServer(
-		grpc.MaxRecvMsgSize(math.MaxInt32),
-		grpc.MaxSendMsgSize(math.MaxInt32),
-	)
+	network, address := "tcp", net.JoinHostPort("::", strconv.Itoa(s.config.Port))
+	if path := s.config.UnixDomainSocketPath; path != "" {
+		network, address = "unix", shortSocketPath(path)
+	}
+	raw, err := net.Listen(network, address)
+	if err != nil {
+		return nil, nil, xerrors.Errorf("flow: listen for companion RPC: %w", err)
+	}
+	listener = &rpcListener{Listener: raw, closed: make(chan struct{})}
+	if network == "unix" && !filepath.IsAbs(address) {
+		// A relative name is only valid at bind time. The process may change
+		// directories before Close, so unlink using the original absolute path.
+		raw.(*net.UnixListener).SetUnlinkOnClose(false)
+		listener.socketPath = s.config.UnixDomainSocketPath
+	}
 
 	// Do not answer for jobs of a previous serving generation.
 	s.jobs = newJobCache()
@@ -285,17 +436,20 @@ func (s *Server) listen() (*grpc.Server, net.Listener, error) {
 	if s.memoryProbe != nil {
 		memoryTracker = newMemoryTracker(s.jobs, s.logger, s.memoryProbe, defaultMemoryTrackerConfig)
 	}
+	resources := newResourceStore(maps.Clone(s.resourceFactories), s.logger)
 	service := &companionService{
 		computations: maps.Clone(s.computations),
 		jobs:         s.jobs,
+		resources:    resources,
 		logger:       s.logger,
 		memory:       memoryTracker,
 	}
-	companion.RegisterCompanionServiceServer(grpcServer, service)
-
-	healthServer := health.NewServer()
-	healthServer.SetServingStatus("", grpc_health_v1.HealthCheckResponse_SERVING)
-	grpc_health_v1.RegisterHealthServer(grpcServer, healthServer)
+	if s.config.Transport == TransportYTRPC {
+		service.maxBatchRequestSize = maxBatchRequestSize
+		rpc = newYTRPCServer(service, listener, waitForHandlers)
+	} else {
+		rpc = newGRPCServer(service, waitForHandlers)
+	}
 
 	var cpuTracker *cpuTracker
 	if s.cpuProfiler != nil {
@@ -305,20 +459,20 @@ func (s *Server) listen() (*grpc.Server, net.Listener, error) {
 	if memoryTracker != nil {
 		memoryTracker.Start()
 	}
-	s.grpcServer = grpcServer
+	s.rpc = rpc
 	s.listener = listener
 	s.cpuTracker = cpuTracker
 	s.memoryTracker = memoryTracker
-	s.running = true
+	s.resources = resources
 
-	return grpcServer, listener, nil
+	return rpc, listener, nil
 }
 
-func (s *Server) serve(grpcServer *grpc.Server, listener net.Listener) error {
-	err := grpcServer.Serve(listener)
-
-	_, stopResources := s.detachGeneration(grpcServer)
-	stopResources()
+func (s *Server) serve(rpc rpcServer, listener net.Listener) error {
+	err := rpc.Serve(listener)
+	// Stop can race with StartAsync before Serve takes ownership of the listener.
+	_ = listener.Close()
+	s.stopGeneration(rpc)
 
 	if errors.Is(err, grpc.ErrServerStopped) {
 		return nil
@@ -330,13 +484,45 @@ func (s *Server) serve(grpcServer *grpc.Server, listener net.Listener) error {
 }
 
 type companionService struct {
-	computations map[string]*Computation
-	jobs         *jobCache
-	logger       log.Structured
-	memory       *memoryTracker
+	computations        map[string]*Computation
+	jobs                *jobCache
+	resources           *resourceStore
+	logger              log.Structured
+	memory              *memoryTracker
+	maxBatchRequestSize int
 }
 
-var _ companion.CompanionServiceServer = (*companionService)(nil)
+func newGRPCServer(service *companionService, waitForHandlers bool) *grpc.Server {
+	// Rejecting a worker-accepted batch by size would make it retry forever.
+	server := grpc.NewServer(
+		grpc.WaitForHandlers(waitForHandlers),
+		grpc.MaxRecvMsgSize(math.MaxInt32),
+		grpc.MaxSendMsgSize(math.MaxInt32),
+		grpc.UnaryInterceptor(func(
+			ctx context.Context,
+			req any,
+			_ *grpc.UnaryServerInfo,
+			handle grpc.UnaryHandler,
+		) (rsp any, err error) {
+			rsp, err = handle(ctx, req)
+			if err == nil {
+				return rsp, nil
+			}
+			if _, ok := status.FromError(err); ok {
+				return nil, err
+			}
+			if ctx.Err() != nil {
+				return nil, status.FromContextError(ctx.Err()).Err()
+			}
+			return nil, status.Error(codes.Internal, err.Error())
+		}),
+	)
+	companion.RegisterCompanionServiceServer(server, service)
+	healthServer := health.NewServer()
+	healthServer.SetServingStatus("", grpc_health_v1.HealthCheckResponse_SERVING)
+	grpc_health_v1.RegisterHealthServer(server, healthServer)
+	return server
+}
 
 // CompanionInfo reports the served computations.
 func (s *companionService) CompanionInfo(
@@ -351,7 +537,10 @@ func (s *companionService) CompanionInfo(
 		}
 	}
 
-	payload, err := yson.Marshal(companionInfo{Computations: computations})
+	payload, err := yson.Marshal(companionInfo{
+		Computations:        computations,
+		MaxBatchRequestSize: s.maxBatchRequestSize,
+	})
 	if err != nil {
 		s.logger.Error("flow: companion info failed", log.Error(err))
 		return &companion.TRspCompanionInfo{
@@ -374,25 +563,21 @@ func (s *companionService) PutJob(
 	// The worker has abandoned this request; registering the job would leak
 	// an entry nobody will remove.
 	if err := ctx.Err(); err != nil {
-		return nil, status.FromContextError(err).Err()
+		return nil, err
 	}
 
-	var job *Job
-	var err error
 	jobID := misc.NewGUIDFromProto(req.GetJobId())
 	requestID := misc.NewGUIDFromProto(req.GetRequestId())
+	var err error
 	s.withJobResources(ctx, jobID, func(context.Context) {
-		job, err = putJobFromProto(req)
-		if err == nil {
-			s.jobs.Put(job)
-		}
+		_, err = s.cacheJob(jobID, req.GetComputationId(), req.GetJobInfo())
 	})
 	if err != nil {
 		s.logger.Error("flow: put job failed",
-			log.String("job_id", misc.NewGUIDFromProto(req.GetJobId()).String()),
+			log.String("job_id", jobID.String()),
 			log.String("computation_id", req.GetComputationId()),
 			log.Error(err))
-		return nil, status.Errorf(codes.Internal, "flow: put job failed: %v", err)
+		return nil, xerrors.Errorf("flow: put job failed: %v", err)
 	}
 
 	memoryUsage := int64(0)
@@ -401,7 +586,7 @@ func (s *companionService) PutJob(
 	}
 	return &companion.TRspPutJob{
 		RequestId: misc.NewProtoFromGUID(requestID),
-		JobId:     misc.NewProtoFromGUID(misc.NewGUIDFromProto(req.GetJobId())),
+		JobId:     misc.NewProtoFromGUID(jobID),
 		Metrics:   responseMetrics(0, memoryUsage),
 		Status:    companion.EResponseStatus_RS_OK.Enum(),
 	}, nil
@@ -415,87 +600,106 @@ func (s *companionService) ProcessBatch(
 	// The worker has abandoned this request; the heal path must not register
 	// a job nobody will remove.
 	if err := ctx.Err(); err != nil {
-		return nil, status.FromContextError(err).Err()
+		return nil, err
 	}
 
-	var data *companion.TResponseData
-	responseStatus := companion.EResponseStatus_RS_OK
-	var panicTrace []byte
 	jobID := misc.NewGUIDFromProto(req.GetJobId())
-
+	requestID := misc.NewGUIDFromProto(req.GetRequestId())
+	var outcome batchOutcome
 	var err error
 	s.withJobResources(ctx, jobID, func(ctx context.Context) {
-		err = func() (err error) {
-			defer func() {
-				if recovered := recover(); recovered != nil {
-					panicTrace = panicStack()
-					err = xerrors.Errorf("flow: computation %q panicked: %v",
-						req.GetComputationId(), recovered)
-				}
-			}()
-
-			job, ok, err := s.job(req)
-			if err != nil {
-				return err
-			}
-			if !ok {
-				responseStatus = companion.EResponseStatus_RS_JOB_NOT_FOUND
-				return nil
-			}
-
-			computation, ok := s.computations[req.GetComputationId()]
-			if !ok {
-				return xerrors.Errorf("flow: computation %q is not served by this companion",
-					req.GetComputationId())
-			}
-
-			requestRuntime, batch, err := processBatchFromProto(req, job)
-			if err != nil {
-				return err
-			}
-
-			results, err := computation.Process(ctx, requestRuntime, batch)
-			if err != nil {
-				return err
-			}
-
-			data, err = ResponseDataToProto(requestRuntime, results)
-			return err
-		}()
+		outcome, err = s.executeBatch(ctx, jobID, requestID, req)
 	})
 	if err != nil {
 		fields := []log.Field{
-			log.String("request_id", misc.NewGUIDFromProto(req.GetRequestId()).String()),
-			log.String("job_id", misc.NewGUIDFromProto(req.GetJobId()).String()),
+			log.String("request_id", requestID.String()),
+			log.String("job_id", jobID.String()),
 			log.String("computation_id", req.GetComputationId()),
 			log.Error(err),
 		}
-		if len(panicTrace) != 0 {
-			fields = append(fields, log.String("stack_trace", string(panicTrace)))
+		if len(outcome.panicTrace) != 0 {
+			fields = append(fields, log.String("stack_trace", string(outcome.panicTrace)))
 		}
 		s.logger.Error("flow: process batch failed", fields...)
-		return nil, status.Errorf(codes.Internal, "flow: process batch failed: %v", err)
+		return nil, xerrors.Errorf("flow: process batch failed: %v", err)
 	}
 
-	requestID := misc.NewGUIDFromProto(req.GetRequestId())
 	cpuTime := int64(0)
 	memoryUsage := int64(0)
-	if responseStatus == companion.EResponseStatus_RS_OK {
+	if outcome.status == companion.EResponseStatus_RS_OK {
 		cpuTime = s.jobs.ResponseCPUTime(jobID, requestID)
 	}
 	if s.memory != nil {
 		memoryUsage = s.memory.Usage(jobID)
-		if responseStatus == companion.EResponseStatus_RS_OK {
+		if outcome.status == companion.EResponseStatus_RS_OK {
 			memoryUsage = s.jobs.ResponseMemoryUsage(jobID, requestID, memoryUsage)
 		}
 	}
 	return &companion.TRspProcessBatch{
 		RequestId: misc.NewProtoFromGUID(requestID),
-		JobId:     misc.NewProtoFromGUID(misc.NewGUIDFromProto(req.GetJobId())),
-		Data:      data,
+		JobId:     misc.NewProtoFromGUID(jobID),
+		Data:      outcome.data,
 		Metrics:   responseMetrics(cpuTime, memoryUsage),
-		Status:    responseStatus.Enum(),
+		Status:    outcome.status.Enum(),
 	}, nil
+}
+
+// A batch reports retryable failures in status. On a panic, only panicTrace
+// accompanies the error so the RPC handler can log the stack locally.
+type batchOutcome struct {
+	data       *companion.TResponseData
+	status     companion.EResponseStatus
+	panicTrace []byte
+}
+
+func (s *companionService) executeBatch(
+	ctx context.Context,
+	jobID, requestID guid.GUID,
+	req *companion.TReqProcessBatch,
+) (outcome batchOutcome, err error) {
+	defer func() {
+		if recovered := recover(); recovered != nil {
+			outcome = batchOutcome{panicTrace: panicStack()}
+			err = xerrors.Errorf("flow: computation %q panicked: %v", req.GetComputationId(), recovered)
+		}
+	}()
+
+	job, ok, err := s.job(jobID, req)
+	if err != nil {
+		return batchOutcome{}, err
+	}
+	if !ok {
+		return batchOutcome{status: companion.EResponseStatus_RS_JOB_NOT_FOUND}, nil
+	}
+
+	// A lifecycle command may advance a resource at any time, so a
+	// mismatch is reported in-band and the worker heals with a re-init.
+	lease := s.resources.acquire(job.CompanionResources())
+	if lease == nil {
+		return batchOutcome{status: companion.EResponseStatus_RS_RESOURCE_NOT_INITIALIZED}, nil
+	}
+	defer lease.Release()
+
+	computation, ok := s.computations[req.GetComputationId()]
+	if !ok {
+		return batchOutcome{}, xerrors.Errorf("flow: computation %q is not served by this companion",
+			req.GetComputationId())
+	}
+
+	rt, batch, err := processBatchFromProto(req, job)
+	if err != nil {
+		return batchOutcome{}, xerrors.Errorf("flow: request %v of job %v: %w", requestID, jobID, err)
+	}
+	rt.SetResources(lease.Resources())
+	results, err := computation.Process(ctx, rt, batch)
+	if err != nil {
+		return batchOutcome{}, err
+	}
+	data, err := ResponseDataToProto(rt, results)
+	if err != nil {
+		return batchOutcome{}, err
+	}
+	return batchOutcome{data: data, status: companion.EResponseStatus_RS_OK}, nil
 }
 
 // RemoveJob removes a job from the registry; removal is idempotent.
@@ -531,21 +735,26 @@ func (s *companionService) ListJobs(
 	}, nil
 }
 
-// ResourceExecute reports that companion resources are not implemented by the Go companion.
+// ResourceExecute drives one companion-hosted resource through a lifecycle command.
 func (s *companionService) ResourceExecute(
-	_ context.Context,
+	ctx context.Context,
 	req *companion.TReqResourceExecute,
 ) (*companion.TRspResourceExecute, error) {
-	const message = "Companion resources are not supported by the Go companion"
+	// User-code failures travel in-band; the RPC itself fails only on
+	// companion bugs.
+	outcome := s.resources.execute(ctx, req.GetResourceId(), req.GetCommand(), req.GetArgument())
 
-	return &companion.TRspResourceExecute{
+	rsp := &companion.TRspResourceExecute{
 		RequestId: misc.NewProtoFromGUID(misc.NewGUIDFromProto(req.GetRequestId())),
-		Status:    companion.EResourceExecuteStatus_RES_UNSUPPORTED.Enum(),
-		Error: &misc.TError{
+		Status:    outcome.status.Enum(),
+	}
+	if outcome.errorMessage != "" {
+		rsp.Error = &misc.TError{
 			Code:    proto.Int32(1),
-			Message: proto.String(message),
-		},
-	}, nil
+			Message: proto.String(outcome.errorMessage),
+		}
+	}
+	return rsp, nil
 }
 
 // GetJfr collects a Java Flight Recorder profile, which only the Java companion can do.
@@ -562,20 +771,27 @@ func (s *companionService) GetJfr(
 	}, nil
 }
 
-func (s *companionService) job(req *companion.TReqProcessBatch) (*Job, bool, error) {
-	jobID := misc.NewGUIDFromProto(req.GetJobId())
-
+func (s *companionService) job(jobID guid.GUID, req *companion.TReqProcessBatch) (job *Job, ok bool, err error) {
 	if req.GetJobInfo() == nil {
-		job, ok := s.jobs.Get(jobID)
+		job, ok = s.jobs.Get(jobID)
 		return job, ok, nil
 	}
 
-	job, err := jobFromProto(jobID, req.GetComputationId(), req.GetJobInfo())
+	job, err = s.cacheJob(jobID, req.GetComputationId(), req.GetJobInfo())
+	return job, err == nil, err
+}
+
+func (s *companionService) cacheJob(
+	jobID guid.GUID,
+	computationID string,
+	info *companion.TJobInfo,
+) (*Job, error) {
+	job, err := jobFromProto(jobID, computationID, info)
 	if err != nil {
-		return nil, false, err
+		return nil, err
 	}
 	s.jobs.Put(job)
-	return job, true, nil
+	return job, nil
 }
 
 func (s *companionService) withJobResources(
@@ -593,7 +809,8 @@ func (s *companionService) withJobResources(
 }
 
 type companionInfo struct {
-	Computations map[string]companionComputationInfo `yson:"computations"`
+	Computations        map[string]companionComputationInfo `yson:"computations"`
+	MaxBatchRequestSize int                                 `yson:"max_batch_request_size,omitempty"`
 }
 
 type companionComputationInfo struct {

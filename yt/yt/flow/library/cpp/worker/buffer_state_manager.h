@@ -19,7 +19,7 @@ struct TJobStreamLimitUsageStates
 {
     TStreamLimitUsageStateMap Input;
     TStreamLimitUsageStateMap Output;
-    NFlow::TEpochCycleTrackerPtr InputEpochCycleTracker;
+    TBufferIOTrackerPtr IOTracker;
     THashMap<TStreamId, NFlow::TOfferedRateEstimatorPtr> InputOfferedRateEstimators;
 };
 
@@ -33,6 +33,7 @@ DEFINE_ENUM(EBufferLimitDecision,
     (StreamFloor)
     (DemandBackedScale)
     (SpeculativeScale)
+    (FloorScale)
     (PoolRoom)
     (ResidentMinusOne)
     (JobGuarantee)
@@ -47,18 +48,30 @@ struct TBufferStreamDiagnostics
     double MeasuredDemand{};
     //! The controller's 1-day speed per partition.
     double BaselineDemand{};
-    //! Output side: produced over consumed inflated rate and its product with the
-    //! job input demand (the fast path).
+    //! Ratio for a single observed input, or zero when there is no unique ratio.
     double IORatio{};
     double FastPathDemand{};
+    double ProjectedRate{};
+    double SupportedBytes{};
+    double ProductionRate{};
+    double ShortTermBytes{};
+    double StructuralBytes{};
+    double ProjectedBytes{};
     double OfferedRate{};
-    //! The drain rate estimator buckets last #EpochCycleSeconds.
+    //! Maximum of completed drain bucket rates.
     std::optional<double> MaxDrainRate;
+    std::optional<double> MeanDrainRate;
+    std::optional<double> ObservedPeakDrainRate;
+    std::optional<double> OwnGrantPeakDrainRate;
+    double DrainBucketSeconds{};
+    double StableDemand{};
+    bool Constrained{};
+    bool PoolCut{};
     i64 MaxDrainRateFilledBucketCount{};
     double SeedDemand{};
     double Demand{};
     double SmoothedDemand{};
-    double EpochCycleSeconds{};
+    double BatchSeconds{};
     double MaxDurationSeconds{};
     bool AutomaticDurationApplied{};
     std::optional<double> OverrideLimit;
@@ -77,12 +90,12 @@ struct TBufferStreamDiagnostics
     i64 StreamFloor{};
     i64 WantedLimit{};
     i64 DemandBackedWantedLimit{};
-    double SpeculativeResident{};
-    double ResidentAwareSpeculativeWantedLimit{};
+    i64 FloorWantedLimit{};
+    double FloorScale{};
+    i64 FairTarget{};
+    i64 AllocatedGrowth{};
     double DemandBackedScale{};
     double SpeculativeScale{};
-    //! Pool minus the other streams' used bytes; negative when they exhaust the pool.
-    std::optional<double> PoolRoom;
     i64 FinalWantedLimit{};
     bool Published{};
     i64 IssuedLimit{};
@@ -105,12 +118,13 @@ struct TBufferPoolDiagnostics
     double DemandBackedTotal{};
     double UsedTotal{};
     double DemandBackedScale{};
-    // Output side only.
-    double SpeculativeResident{};
-    double SpeculativeGrowthWanted{};
-    double SpeculativeRoom{};
+    double FloorWantedTotal{};
+    double FloorScale{};
+    double GrowthRoom{};
+    double AllocatedGrowth{};
+    double DemandGrowthScale{};
+    double FloorGrowthScale{};
     double SpeculativeGrowthScale{};
-    double RemainingPool{};
     double SpeculativeWantedTotal{};
     double SpeculativeScale{};
 
@@ -123,8 +137,6 @@ struct TJobBufferDiagnostics
     : public NYTree::TYsonStructLite
 {
     TComputationId ComputationId;
-    std::optional<double> MedianEpochCycleSeconds;
-    double SmoothedEpochCycleSeconds{};
     double InputDemand{};
     double InputInflatedRate{};
     THashMap<TStreamId, TBufferStreamDiagnostics> InputStreams;

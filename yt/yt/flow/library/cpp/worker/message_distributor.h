@@ -5,6 +5,8 @@
 #include <yt/yt/flow/library/cpp/common/distributing_tracker.h>
 #include <yt/yt/flow/library/cpp/common/message.h>
 
+#include <yt/yt/flow/library/cpp/status_profiler/public.h>
+
 #include <yt/yt/core/rpc/public.h>
 
 namespace NYT::NFlow::NWorker {
@@ -42,7 +44,8 @@ DEFINE_REFCOUNTED_TYPE(IMessageDistributor);
 IMessageDistributorPtr CreateMessageDistributor(
     IJobDirectoryPtr jobDirectory,
     NRpc::IChannelFactoryPtr channelFactory,
-    TStreamSpecStoragePtr streamSpecStorage);
+    TStreamSpecStoragePtr streamSpecStorage,
+    IStatusProfilerPtr statusProfiler);
 
 ////////////////////////////////////////////////////////////////////////////////
 

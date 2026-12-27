@@ -44,14 +44,14 @@ template <typename TStatePayload, typename TMutableProtoStates>
 void SerializeStates(
     TMutableProtoStates* mutableStates,
     const std::vector<NCompanion::TStateHolder<TStatePayload>>& states,
-    std::vector<TSharedRef>* attachments)
+    NCompanion::TBatchAttachmentBuilder* attachments)
 {
     for (const auto& state : states) {
         NCompanion::SerializeStateHolder(
             mutableStates->Add(),
+            attachments,
             state,
-            NCompanion::EStateDirection::Response,
-            attachments);
+            NCompanion::EStateDirection::Response);
     }
 }
 
@@ -158,6 +158,7 @@ void SerializeProcessBatchResponse(
     const TStreamSpecsPtr& messageStreamSpecs,
     std::vector<TSharedRef>* attachments)
 {
+    NCompanion::TBatchAttachmentBuilder builder(attachments);
     for (const auto& group : groups) {
         THROW_ERROR_EXCEPTION_IF(group.ParentIds.empty(),
             "Output group without parent ids");
@@ -166,14 +167,11 @@ void SerializeProcessBatchResponse(
 
         auto* protoGroup = data->add_output();
         for (const auto& message : group.Messages) {
-            auto* protoMessage = protoGroup->add_messages();
-            ToProto(protoMessage, message, messageStreamSpecs);
-            if (attachments) {
-                NCompanion::MoveMessagePayloadToAttachment(
-                    protoMessage,
-                    attachments,
-                    protoGroup->add_message_payload_attachments());
-            }
+            builder.EncodeMessage(
+                protoGroup->add_messages(),
+                message,
+                messageStreamSpecs,
+                attachments ? protoGroup->add_message_payload_attachments() : nullptr);
         }
         // Empty distribute list means "distribute all".
         if (std::find(group.Distribute.begin(), group.Distribute.end(), false) !=
@@ -209,8 +207,9 @@ void SerializeProcessBatchResponse(
         }
     }
 
-    SerializeStates(data->mutable_internal_states(), internalStates, attachments);
-    SerializeStates(data->mutable_external_states(), externalStates, attachments);
+    SerializeStates(data->mutable_internal_states(), internalStates, &builder);
+    SerializeStates(data->mutable_external_states(), externalStates, &builder);
+    builder.Finish();
 }
 
 ////////////////////////////////////////////////////////////////////////////////

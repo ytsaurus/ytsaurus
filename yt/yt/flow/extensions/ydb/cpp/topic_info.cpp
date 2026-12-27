@@ -486,9 +486,12 @@ void TYdbTopicInfoController::TryUpdateClusters()
     THashSet<std::string> discoveredEndpoints;
     bool federated = Options_.ExpectFederation;
 
+    using TClusterInfo = NYdb::NFederatedTopic::TFederatedTopicClient::TClusterInfo;
     for (const auto& entry : Options_.DiscoveryEntries) {
         const auto& entryEndpoint = entry.Endpoint;
-        std::vector<NYdb::NFederatedTopic::TFederatedTopicClient::TClusterInfo> clusters;
+        std::vector<TClusterInfo> clusters;
+        // The SDK may start discovery during client construction. The cluster may recover before the reply.
+        const auto discoveryStartedAt = TSystemTimestamp(TInstant::Now().Seconds());
         try {
             // A fresh client per tick, so every answer is a live discovery request. A shared observer
             // would serve its cached state: a discovery outage stays invisible while |ReadOnlyAt| keeps
@@ -522,6 +525,23 @@ void TYdbTopicInfoController::TryUpdateClusters()
             continue;
         }
 
+        auto getEndpoint = [&] (const TClusterInfo& cluster) {
+            // An empty cluster name is the SDK's single-cluster fallback for a non-federated YDB.
+            return cluster.Name.empty() ? entryEndpoint : std::string(cluster.Endpoint);
+        };
+
+        // Publish the whole answer before #DescribeTopic() can yield on the first cluster.
+        for (const auto& cluster : clusters) {
+            const auto endpoint = getEndpoint(cluster);
+            discoveredEndpoints.insert(endpoint);
+
+            if (cluster.Status == TClusterInfo::EStatus::UNAVAILABLE) {
+                UnavailableClusters_[endpoint] = discoveryStartedAt;
+            } else {
+                UnavailableClusters_.erase(endpoint);
+            }
+        }
+
         if (Options_.AllowFederation && AnyOf(clusters, [] (const auto& cluster) {
                 return !cluster.Name.empty();
             }))
@@ -531,9 +551,7 @@ void TYdbTopicInfoController::TryUpdateClusters()
         }
 
         for (const auto& cluster : clusters) {
-            // An empty cluster name is the SDK's single-cluster fallback for a non-federated YDB.
-            auto endpoint = cluster.Name.empty() ? entryEndpoint : std::string(cluster.Endpoint);
-            discoveredEndpoints.insert(endpoint);
+            const auto endpoint = getEndpoint(cluster);
             // Partitions of a degraded cluster must stay listed, so keep the entry (and its count).
             const bool availableForWrite = cluster.IsAvailableForWrite();
             MutateCluster(endpoint, [&] (TYdbClusterSnapshot* clusterInfo) {
@@ -550,8 +568,6 @@ void TYdbTopicInfoController::TryUpdateClusters()
                     wasUpdated = true;
                 }
             } else {
-                // Discovery reports READ_ONLY today; any other degraded status it may introduce (such as
-                // UNAVAILABLE) means the same here: record the instant and keep the cluster.
                 if (ReadOnlyEndpoints_.insert(endpoint).second) {
                     YT_TLOG_INFO("Cluster is reported as not available for write")
                         .With("Endpoint", endpoint)
@@ -609,6 +625,11 @@ void TYdbTopicInfoController::TryUpdateClusters()
         }
     }
 
+    // A failed discovery keeps the partition listing but cannot confirm unavailability.
+    EraseNodesIf(UnavailableClusters_, [&] (const auto& item) {
+        return !discoveredEndpoints.contains(item.first);
+    });
+
     auto state = StateAccess_.Read();
     if (discoveryComplete) {
         if (!federated) {
@@ -654,6 +675,13 @@ void TYdbTopicInfoController::TryUpdateClusters()
         YT_TLOG_INFO("Topic clusters were updated")
             .With("Clusters", FormatYdbClusters(state.Clusters));
     }
+}
+
+const THashMap<std::string, TSystemTimestamp>& TYdbTopicInfoController::GetUnavailableClusters() const
+{
+    YT_VERIFY(NConcurrency::VerifySerializedInvokerAffinity(Invoker_));
+
+    return UnavailableClusters_;
 }
 
 std::optional<bool> TYdbTopicInfoController::IsFederated() const

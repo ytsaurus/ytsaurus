@@ -116,6 +116,13 @@ public:
      */
     void UnregisterLiveJob(const TJobId& jobId, const ICompanionClientPtr& client);
 
+    //! Authorizes callbacks from one ProcessBatch attempt of a live job.
+    TCompanionThrottlerAttempt OpenThrottlerAttempt(
+        const TJobId& jobId,
+        const ICompanionClientPtr& client,
+        const NDistributedThrottler::IJobThrottlerFactoryPtr& factory,
+        TInstant deadline);
+
     static TCompanionProxy CreateLoadedCompanionProxy(int port);
 
 protected:
@@ -144,14 +151,18 @@ protected:
     TProcessManagerBasePtr ProcessManager_;
 
 private:
-    void ClaimPort();
-    void ReleasePort();
+    struct TThrottlerAttempt
+    {
+        TFuture<void> SessionExit;
+        TCancelableContextPtr Cancellation;
 
-    TFuture<void> LoadFuture_;
+        void Cancel() const;
+    };
 
     struct TLiveJob
     {
         ICompanionClientPtr Client;
+        TThrottlerAttempt Attempt;
         //! Pid the client's channel last answered a ListJobs from; 0 until
         //! the first reply. Lets the reconcile pass query one client per
         //! companion process instead of one per job.
@@ -162,13 +173,7 @@ private:
         bool Removing = false;
     };
 
-    //! Lists the jobs one companion process holds and removes the orphans.
-    void ReconcileClient(ICompanionClientPtr client);
-    //! Removes listed jobs that are absent from the live set. The live
-    //! snapshot is taken here, strictly after the reply arrived: a job that
-    //! registered itself before the reply was built is either still live or
-    //! already destroyed, so the difference contains no live job.
-    void RemoveOrphanJobs(const ICompanionClientPtr& client, const TCompanionJobList& jobList);
+    TFuture<void> LoadFuture_;
 
     YT_DECLARE_SPIN_LOCK(TSpinLock, LiveJobsLock_);
     THashMap<TJobId, TLiveJob> LiveJobs_;
@@ -178,6 +183,19 @@ private:
     NConcurrency::TPeriodicExecutorPtr JobReconciliationExecutor_;
     NProfiling::TCounter OrphanJobRemovalCounter_;
     NProfiling::TCounter JobRemovalFailureCounter_;
+
+    void ClaimPort();
+    void ReleasePort();
+
+    void OnSessionFinished(const std::string& sessionId);
+
+    //! Lists the jobs one companion process holds and removes the orphans.
+    void ReconcileClient(ICompanionClientPtr client);
+    //! Removes listed jobs that are absent from the live set. The live
+    //! snapshot is taken here, strictly after the reply arrived: a job that
+    //! registered itself before the reply was built is either still live or
+    //! already destroyed, so the difference contains no live job.
+    void RemoveOrphanJobs(const ICompanionClientPtr& client, const TCompanionJobList& jobList);
 };
 
 DEFINE_REFCOUNTED_TYPE(TCompanionManager);

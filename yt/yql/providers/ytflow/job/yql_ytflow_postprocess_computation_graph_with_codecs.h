@@ -13,6 +13,7 @@
 #include <yt/yt/flow/library/cpp/common/key.h>
 #include <yt/yt/flow/library/cpp/common/message.h>
 
+#include <util/generic/hash.h>
 #include <util/generic/string.h>
 #include <util/generic/vector.h>
 
@@ -44,7 +45,7 @@ public:
 
 THolder<IPostprocessComputationGraphWithCodecs> CreatePostprocessComputationGraphWithCodecs(
     TString lambdaFile,
-    TVector<TOutputStreamInfo> outputStreamInfos,
+    THashMap<ui32, TOutputInfo> outputInfosByOutputIndex,
     TVector<TString> udfPaths,
     TLangVersion langVersion,
     TString optLLVM,

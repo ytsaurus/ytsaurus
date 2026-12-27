@@ -731,7 +731,6 @@ class TestCypressLocks(YTEnvSetup):
 
     @authors("danilalexeev")
     def test_remove_map_subtree_lock(self):
-        set("//sys/@config/cypress_manager/enable_recursive_node_removal_locking", True)
         set("//tmp/a", {"b": {"c": 1}})
         tx = start_transaction()
         lock("//tmp/a/b/c", mode="exclusive", tx=tx)
@@ -1177,7 +1176,6 @@ class TestCypressLocks(YTEnvSetup):
 
     @authors("danilalexeev")
     def test_remove_locks(self):
-        set("//sys/@config/cypress_manager/enable_recursive_node_removal_locking", True)
         set("//tmp/a", {"b": 1})
 
         tx1 = start_transaction()

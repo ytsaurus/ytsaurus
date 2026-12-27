@@ -1,4 +1,4 @@
-#include <yt/cpp/mapreduce/interface/io.h>
+#include <yt/cpp/mapreduce/interface/raw_io_interface/fwd.h>
 
 #include <yt/yql/providers/yt/codec/yt_codec_io.h>
 #include <yt/yql/providers/yt/fmr/job/impl/yql_yt_job_impl.h>

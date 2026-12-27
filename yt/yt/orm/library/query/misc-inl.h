@@ -57,6 +57,8 @@ std::string GenerateLexicographicalFilter(
                 return "<=";
             case EOrderRelation::Equal:
                 return "=";
+            case EOrderRelation::NotEqual:
+                return "!=";
             case EOrderRelation::GreaterOrEqual:
                 return ">=";
             case EOrderRelation::Greater:

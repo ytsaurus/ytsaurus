@@ -199,7 +199,8 @@ private:
 
     NNbd::NImage::IImageReaderPtr CreateArtifactReader(
         const NLogging::TLogger& Logger,
-        const TArtifactKey& artifactKey);
+        const TArtifactKey& artifactKey,
+        const NChunkClient::TReplicationReaderConfigPtr& readerConfig);
 
     TFuture<NNbd::IBlockDevicePtr> CreateRONbdDevice(
         TGuid tag,
@@ -211,7 +212,8 @@ private:
     //! 3. Create RO NBD porto volume connected to RO NBD device.
     TFuture<IVolumePtr> PrepareRONbdVolume(
         TGuid tag,
-        TPrepareRONbdVolumeOptions options);
+        TPrepareRONbdVolumeOptions options,
+        const NChunkClient::TReplicationReaderConfigPtr& readerConfig);
 
     // RW volumes start here.
 

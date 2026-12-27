@@ -117,7 +117,6 @@
 #include <yt/yt/ytlib/cypress_client/rpc_helpers.h>
 
 #include <yt/yt/ytlib/sequoia_client/client.h>
-#include <yt/yt/ytlib/sequoia_client/connection.h>
 #include <yt/yt/ytlib/sequoia_client/helpers.h>
 #include <yt/yt/ytlib/sequoia_client/table_descriptor.h>
 #include <yt/yt/ytlib/sequoia_client/transaction.h>
@@ -4173,8 +4172,7 @@ private:
         }
 
         auto future = Bootstrap_
-            ->GetSequoiaConnection()
-            ->CreateClient(GetRootAuthenticationIdentity())
+            ->GetRootSequoiaClient()
             ->StartTransaction(
                 ESequoiaTransactionType::ChunkConfirmation,
                 {.CellTag = Bootstrap_->GetCellTag()})
@@ -4309,8 +4307,7 @@ private:
         }
 
         return Bootstrap_
-            ->GetSequoiaConnection()
-            ->CreateClient(GetRootAuthenticationIdentity())
+            ->GetRootSequoiaClient()
             ->StartTransaction(
                 ESequoiaTransactionType::ChunkConfirmation,
                 {.CellTag = Bootstrap_->GetCellTag()})
@@ -7520,8 +7517,7 @@ private:
     TFuture<void> RemoveDeadSequoiaChunkReplicas(std::unique_ptr<NProto::TReqRemoveDeadSequoiaChunkReplicas> request)
     {
         return Bootstrap_
-            ->GetSequoiaConnection()
-            ->CreateClient(GetRootAuthenticationIdentity())
+            ->GetRootSequoiaClient()
             ->StartTransaction(
                 ESequoiaTransactionType::DeadChunkReplicaRemoval,
                 {.CellTag = Bootstrap_->GetCellTag()})

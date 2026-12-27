@@ -8,13 +8,18 @@ namespace NYql::NYtflow::NPrepare {
 namespace {
 
 class TNoopAction
-    : public IAction
+    : public IResultPrepareAction
 {
 public:
     void Init(TExprNode::TPtr /*node*/, TContext& /*prepareCtx*/) override
     { }
 
     NYT::TFuture<void> Run(NYT::IInvokerPtr /*invoker*/) override
+    {
+        return NYT::OKFuture;
+    }
+
+    NYT::TFuture<void> Cleanup(NYT::IInvokerPtr /*invoker*/) override
     {
         return NYT::OKFuture;
     }
@@ -26,6 +31,13 @@ IActionPtr CreateNoopAction()
 }
 
 } // anonymous namespace
+
+IResultPrepareActionPtr CreateResultLogbrokerPrepareAction(
+    ILogbrokerCmClientsCachePtr /*cmClientsCache*/,
+    TString /*ydbToken*/)
+{
+    return NYT::New<TNoopAction>();
+}
 
 IActionPtr CreateLogbrokerDirectories(
     ILogbrokerCmClientsCachePtr /*cmClientsCache*/,

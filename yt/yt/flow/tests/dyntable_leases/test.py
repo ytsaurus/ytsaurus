@@ -103,24 +103,26 @@ class Test(TestBase):
 
         with federation:
             wait(lambda: self.read_leases()[1] is not None, timeout=120)
+            wait(lambda: self.owned_leases(), timeout=120)
 
-            # Grants rewrite the deadline too, so the count is taken once the leases stop appearing
-            # and every further move is a refresh.
-            wait(lambda: len(self.owned_leases()) > 0, timeout=120)
-            granted = len(self.owned_leases())
-            wait(lambda: len(self.owned_leases()) == granted, timeout=60)
-
+            # Grants also move the deadline, and the initial grants can arrive in batches.
+            # Count only changes between snapshots with the same nonempty set of lease rows.
+            previous_leases, previous_expiration = self.read_leases()
             deadlines = set()
-            deadline = time.time() + 20
-            while time.time() < deadline:
-                _, expiration = self.read_leases()
-                if expiration is not None:
-                    deadlines.add(expiration)
+            deadline = time.monotonic() + 20
+            while time.monotonic() < deadline:
                 time.sleep(0.5)
+                leases, expiration = self.read_leases()
+                if (
+                    leases
+                    and leases == previous_leases
+                    and expiration is not None
+                    and expiration != previous_expiration
+                ):
+                    deadlines.add(expiration)
+                previous_leases, previous_expiration = leases, expiration
 
-            logging.info("observed %d distinct deadlines over 20s", len(deadlines))
-            # A timeout-derived cadence would be 200s here, giving one value, maybe two if the
-            # window happened to straddle a refresh.
+            logging.info("observed %d distinct deadline refreshes over 20s", len(deadlines))
             assert len(deadlines) >= 3, sorted(deadlines)
 
     @pytest.mark.authors(["thenewone"])

@@ -6,7 +6,6 @@ namespace NYT::NFlow::NStaticTableConnectorV2 {
 
 ////////////////////////////////////////////////////////////////////////////////
 
-using EMigrationMode = NStaticTableConnector::EMigrationMode;
 using TSourceController = NStaticTableConnector::TSourceController;
 using TTableTimestampLocatorSpec = NStaticTableConnector::TTableTimestampLocatorSpec;
 using TTableTimestampLocatorSpecPtr = NStaticTableConnector::TTableTimestampLocatorSpecPtr;

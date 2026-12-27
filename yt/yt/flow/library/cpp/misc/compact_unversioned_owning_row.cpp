@@ -11,6 +11,7 @@
 #include <yt/yt/core/yson/pull_parser.h>
 #include <yt/yt/core/ytree/node.h>
 
+#include <library/cpp/yt/coding/varint.h>
 #include <library/cpp/yt/compact_containers/compact_vector.h>
 
 #include <library/cpp/yt/memory/new.h>
@@ -19,6 +20,8 @@
 #include <library/cpp/yt/yson/consumer.h>
 
 #include <util/generic/scope.h>
+
+#include <limits>
 
 namespace NYT::NFlow {
 
@@ -287,6 +290,63 @@ size_t GetWireByteSize(const TCompactUnversionedOwningRow& row)
 char* SerializeToBuffer(char* dst, const TCompactUnversionedOwningRow& row)
 {
     return NTableClient::SerializeRowToBuffer(dst, row.Elements());
+}
+
+void ValidateSerializedRow(const char* begin, const char* end, int expectedColumnCount)
+{
+    auto current = begin;
+    auto readUint = [&] {
+        ui64 value;
+        auto length = ReadVarUint64(current, end, &value);
+        current += length;
+        THROW_ERROR_EXCEPTION_IF(length > 1 && current[-1] == 0, "Invalid varint in serialized row");
+        return value;
+    };
+    auto skipBytes = [&] (ui64 length) {
+        THROW_ERROR_EXCEPTION_IF(length > static_cast<size_t>(end - current), "Truncated serialized row");
+        current += length;
+    };
+
+    THROW_ERROR_EXCEPTION_UNLESS(readUint() == 0, "Unsupported serialized row version");
+    auto count = readUint();
+    THROW_ERROR_EXCEPTION_IF(count != static_cast<ui64>(expectedColumnCount), "Serialized row column count mismatch");
+
+    for (ui64 index = 0; index < count; ++index) {
+        auto id = readUint();
+        auto tag = readUint();
+        THROW_ERROR_EXCEPTION_IF(id > std::numeric_limits<ui16>::max() || tag > std::numeric_limits<ui8>::max(), "Invalid serialized value header");
+        auto type = static_cast<EValueType>(tag);
+        switch (type) {
+            case EValueType::Null:
+            case EValueType::Min:
+            case EValueType::Max:
+            case EValueType::TheBottom:
+                break;
+            case EValueType::Int64:
+            case EValueType::Uint64:
+                readUint();
+                break;
+            case EValueType::Double:
+                skipBytes(sizeof(double));
+                break;
+            case EValueType::Boolean:
+                skipBytes(1);
+                THROW_ERROR_EXCEPTION_UNLESS(current[-1] == 0 || current[-1] == 1, "Invalid boolean in serialized row");
+                break;
+            case EValueType::String:
+            case EValueType::Any:
+            case EValueType::Composite: {
+                auto length = readUint();
+                THROW_ERROR_EXCEPTION_IF(length > std::numeric_limits<ui32>::max(), "Invalid serialized string length");
+                skipBytes(length);
+                break;
+            }
+            default:
+                ThrowUnexpectedValueType(type);
+        }
+    }
+
+    THROW_ERROR_EXCEPTION_UNLESS(current == end, "Trailing bytes in serialized row");
 }
 
 const char* DeserializeFromBuffer(const char* begin, const char* end, TCompactUnversionedOwningRow* row)

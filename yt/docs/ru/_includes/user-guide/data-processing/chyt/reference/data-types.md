@@ -17,6 +17,150 @@
 | `any`          | `String`        | Any-колонки читаются движком ClickHouse как строковые колонки, содержащие данные в YSON. Смотрите также: [`chyt.composite.default_yson_format`](../../../../../user-guide/data-processing/chyt/reference/settings.md). |
 | `T` с `required = %false` | `Nullable(T)` | Если колонка некоторого типа `T` не является `required`, то она видна как Nullable-колонка |
 
+## Даты и время с часовыми поясами { #time-zones }
+
+{% note info "Примечание" %}
+
+Типы `tz_*` экспериментальные — не используйте их в промышленной эксплуатации.
+
+{% endnote %}
+
+В {{product-name}} каждое [значение типа `tz_*`](../../../../../user-guide/storage/data-types.md#time_zones) хранит:
+* дату (для типов `tz_date`, `tz_date32`) или время (для типов `tz_datetime[64]`, `tz_timestamp[64]`) в UTC и
+* идентификатор часового пояса.
+Таким образом, в одной колонке с типом `tz_*` разные строки могут содержать одинаковое значение времени в UTC, но разное значение часового пояса. В ClickHouse часовой пояс хранится один раз в метаданных всей колонки, поэтому разные строки колонки с типом `DateTime[64]` всегда имеют один и тот же часовой пояс.
+
+В связи с этим существуют два режима чтения значений типов `tz_*`, контролируемые через [настройку запроса](../../../../../user-guide/data-processing/chyt/reference/settings.md) `chyt.conversion.tz_types_as_tuples`:
+- **Plain** (`0`, по умолчанию) возвращает только дату или время. Используйте этот режим, чтобы сравнивать моменты времени без учёта часовых поясов.
+- **Tuple** (`1`) возвращает именованный кортеж `(value Date[32|Time[64]], tz UInt16)`. Поле `value` содержит ту же дату или время, что и в режиме Plain, а поле `tz` — идентификатор часового пояса. Используйте этот режим, чтобы различать значения по часовому поясу или сохранить исходные часовые пояса при копировании данных.
+
+Рассмотрим для примера таблицу `//tmp/test_tz` с колонкой `column` типа `tz_timestamp64`:
+```
+$ yt query yql 'SELECT * FROM `//tmp/test_tz`' --format dsv
+column=2019-01-01T10:00:00.456789,Europe/Moscow
+column=2019-01-01T10:00:00.456789,GMT
+```
+
+Тогда результат чтения в CHYT в зависимости от режима будет:
+```
+SELECT * FROM `//tmp/test_tz`; -- SETTINGS chyt.conversion.tz_types_as_tuples=0;
+
+column
+1	2019-01-01 10:00:00.456789
+2	2019-01-01 10:00:00.456789
+
+SELECT * FROM `//tmp/test_tz` SETTINGS chyt.conversion.tz_types_as_tuples=1;
+
+column
+1	('2019-01-01 10:00:00.456789', 1)
+2	('2019-01-01 10:00:00.456789', 0)
+```
+
+Таблица преобразования типов в зависимости от режима чтения
+#|
+|| **Тип {{product-name}}** | **Plain**       | **Tuple**                               ||
+|| `tz_date`                | `Date`          | `Tuple(value Date, tz UInt16)`          ||
+|| `tz_date32`              | `Date32`        | `Tuple(value Date32, tz UInt16)`        ||
+|| `tz_datetime`            | `DateTime`      | `Tuple(value DateTime, tz UInt16)`      ||
+|| `tz_datetime64`          | `DateTime64(0)` | `Tuple(value DateTime64(0), tz UInt16)` ||
+|| `tz_timestamp`           | `DateTime64(6)` | `Tuple(value DateTime64(6), tz UInt16)` ||
+|| `tz_timestamp64`         | `DateTime64(6)` | `Tuple(value DateTime64(6), tz UInt16)` ||
+|#
+
+Для опционального столбца типа `optional(tz_*)` режим Plain даёт тип `Nullable(X)`, а режим Tuple — `Tuple(value Nullable(X), tz Nullable(UInt16))`. В кортеже отсутствующему значению соответствует пара `(NULL, NULL)`. Чтобы найти пропуски в столбце `column`, используйте:
+* `isNull(column)` в режиме Plain или
+* один из `isNull(column.value)`, `isNull(column.tz)`, `isNull(column.1)`, `isNull(column.2)` в режиме Tuple.
+
+Для работы с часовым поясом в текстовом формате см. [вспомогательные функции](../../../../../user-guide/data-processing/chyt/reference/functions.md#timezone_functions)
+
+### Группировка событий по времени и часовому поясу { #group-by-time-zone }
+
+Допустим, в таблице `//home/user/events` есть столбец `event_time` типа `tz_timestamp`. Два события произошли в один момент, но у одного указан часовой пояс `GMT`, а у другого — `Europe/Moscow`. В режиме чтения Plain запрос объединит оба события в одну строку с `events = 2`.
+
+```sql
+SELECT event_time, count() AS events
+FROM `//home/user/events`
+GROUP BY event_time
+SETTINGS chyt.conversion.tz_types_as_tuples = 0
+```
+
+В режиме Tuple группировка по обоим полям даст две строки с `events = 1` в каждой. Функция [`YTTzName`](../../../../../user-guide/data-processing/chyt/reference/functions.md#timezone_functions) вернёт название часового пояса по его идентификатору.
+
+```sql
+SELECT event_time.value, YTTzName(event_time.tz) AS zone, count() AS events
+FROM `//home/user/events`
+GROUP BY event_time.value, event_time.tz
+SETTINGS chyt.conversion.tz_types_as_tuples = 1
+```
+
+Чтобы в режиме Tuple сгруппировать события только по времени, уберите `zone` из `SELECT`, а `event_time.tz` — из `GROUP BY`.
+
+```sql
+SELECT event_time.value, count() AS events
+FROM `//home/user/events`
+GROUP BY event_time.value
+SETTINGS chyt.conversion.tz_types_as_tuples = 1
+```
+
+### Копирование значений с часовыми поясами { #copy-time-zones }
+
+Допустим, есть таблица
+```sql
+SELECT * FROM `//tmp/test_tz` SETTINGS chyt.conversion.tz_types_as_tuples=1;
+
+column
+1	('2019-01-01 10:00:00.456789', 1)
+2	('2019-01-01 10:00:00.456789', 0)
+```
+
+Чтобы сохранить идентификаторы часовых поясов при копировании данных в существующий столбец типа `tz_*`, включите режим Tuple в запросе `INSERT INTO … SELECT`:
+
+```sql
+INSERT INTO `//tmp/test_tz` (column)
+SELECT column FROM `//tmp/test_tz`
+SETTINGS chyt.conversion.tz_types_as_tuples=1
+;
+
+SELECT * FROM `//tmp/test_tz` SETTINGS chyt.conversion.tz_types_as_tuples=1;
+
+column
+1	('2019-01-01 10:00:00.456789', 1)
+2	('2019-01-01 10:00:00.456789', 0)
+3	('2019-01-01 10:00:00.456789', 1)
+4	('2019-01-01 10:00:00.456789', 0)
+```
+
+В режиме Plain CHYT использует часовой пояс, указанный в типе ClickHouse. Если он не задан, CHYT использует часовой пояс сервера по умолчанию:
+
+```sql
+INSERT INTO `//tmp/test_tz` (column)
+SELECT column FROM `//tmp/test_tz`
+; -- SETTINGS chyt.conversion.tz_types_as_tuples=0
+
+SELECT * FROM `//tmp/test_tz` SETTINGS chyt.conversion.tz_types_as_tuples=1;
+
+column
+1	('2019-01-01 10:00:00.456789', 1)
+2	('2019-01-01 10:00:00.456789', 0)
+3	('2019-01-01 10:00:00.456789', 1)
+4	('2019-01-01 10:00:00.456789', 1)
+```
+
+При записи в опциональный столбец в режиме Tuple оба поля кортежа должны быть заполнены или оба должны содержать `NULL`:
+```
+INSERT INTO `//tmp/test_tz` (column)
+SETTINGS chyt.conversion.tz_types_as_tuples=1
+VALUES (tuple(NULL, NULL)), (tuple(toDateTime64(now(), 6), toUInt16(0)))
+; -- ok
+
+INSERT INTO `//tmp/test_tz` (column)
+SETTINGS chyt.conversion.tz_types_as_tuples=1
+VALUES (tuple(toDateTime64(now(), 6), NULL))
+;
+Received exception from server (version 25.3.15):
+Code: 1001. DB::Exception: Received from ::1:4244. DB::Exception: NYT::TErrorException: Cannot convert time zone tuple because both tuple elements must be NULL or be present
+```
+
 ## Составные типы данных
 
 Полезные ссылки:

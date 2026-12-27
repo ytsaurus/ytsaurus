@@ -10,6 +10,7 @@
 #include <util/generic/hash_set.h>
 
 #include <optional>
+#include <typeinfo>
 
 namespace NYT::NFlow {
 
@@ -68,6 +69,19 @@ struct IJoinedStateKeyProvider
 };
 
 DEFINE_REFCOUNTED_TYPE(IJoinedStateKeyProvider)
+
+////////////////////////////////////////////////////////////////////////////////
+
+namespace NDetail {
+
+////////////////////////////////////////////////////////////////////////////////
+
+void ValidateExternalStateClass(const IMutableStateKeyProvider* provider, const std::type_info& expectedStateType);
+void ValidateExternalStateClass(const IJoinedStateKeyProvider* provider, const std::type_info& expectedStateType);
+
+////////////////////////////////////////////////////////////////////////////////
+
+} // namespace NDetail
 
 ////////////////////////////////////////////////////////////////////////////////
 

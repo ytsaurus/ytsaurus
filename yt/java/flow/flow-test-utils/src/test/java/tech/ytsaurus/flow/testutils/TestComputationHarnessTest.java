@@ -41,6 +41,7 @@ import tech.ytsaurus.flow.state.ProtoExternalStateDescriptor;
 import tech.ytsaurus.flow.state.StateDescriptors;
 import tech.ytsaurus.flow.stream.FlowStream;
 import tech.ytsaurus.flow.test.TOptionalTestMessage;
+import tech.ytsaurus.typeinfo.TiType;
 import tech.ytsaurus.ysontree.YTree;
 import tech.ytsaurus.ysontree.YTreeNode;
 import tech.ytsaurus.ysontree.YTreeTextSerializer;
@@ -1185,6 +1186,52 @@ class TestComputationHarnessTest {
 
             // Then: There are no external state names.
             assertTrue(response.allStates().externalNames().isEmpty());
+        }
+
+        @Test
+        @DisplayName("Timestamp settings reach both a schema-only row and a seeded profile")
+        void testExternalStateTimestamps() {
+            var pipeline = specDeclaringExternalStates(List.of(EXT_STATE_A, EXT_PROTO_STATE));
+            var managers = pipeline.asMap().get("spec").asMap().get("computations").asMap()
+                    .get(COMPUTATION_ID).asMap().get("external_state_managers").asMap();
+            managers.get(EXT_STATE_A).asMap().put("timestamp", YTree.mapBuilder()
+                    .key("column").value("ts").endMap().build());
+            managers.get(EXT_PROTO_STATE).asMap().put("timestamp", YTree.mapBuilder()
+                    .key("column").value("renamed").key("format").value("milli_seconds").endMap().build());
+
+            var row = StateDescriptors.external(EXT_STATE_A);
+            var context = new PipelineContext();
+            context.registerComputation(Computation.builder()
+                    .setComputationId(COMPUTATION_ID)
+                    .setProcessFunction(new RowFunction() {
+                        @Override
+                        public void onMessage(ExtendedMessage message, OutputCollector output, RuntimeContext ctx) {
+                            var state = ctx.getState(row, message);
+                            assertEquals(0, state.getTimestamp());
+                            state.setTimestamp(5);
+                            var profile = ctx.getState(EXT_PROTO, message);
+                            assertEquals(5, profile.getTimestamp());
+                            profile.setTimestamp(6);
+                        }
+                    })
+                    .build());
+
+            var messages = extMessages(1);
+            var key = messages.get(0).getKey();
+            try (var harness = TestComputationHarness.builder()
+                    .setPipelineContext(context)
+                    .setPipelineSpec(pipeline)
+                    .addExternalStateSchema(EXT_STATE_A, TableSchema.builder().addValue("ts", TiType.uint64()).build())
+                    .addProtoTimestampField(EXT_PROTO_STATE, TOptionalTestMessage.COUNT_FIELD_NUMBER)
+                    .build()) {
+                var response = harness.doProcess(TestDoProcessRequest.builder(COMPUTATION_ID)
+                        .setMessages(messages)
+                        .setState(EXT_PROTO, key, TOptionalTestMessage.newBuilder().setCount(5999).build())
+                        .build());
+                var updates = response.modifiedStates();
+                assertEquals(5L, updates.get(row, key).getOrDefault().get("ts", Long.class));
+                assertEquals(6000L, updates.get(EXT_PROTO, key).getOrDefault().getCount());
+            }
         }
 
         @Test

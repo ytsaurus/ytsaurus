@@ -1,0 +1,54 @@
+LIBRARY()
+
+PEERDIR(
+    library/cpp/streams/bzip2
+    contrib/ydb/core/base
+    contrib/ydb/core/blobstorage/base
+    contrib/ydb/core/blobstorage/groupinfo
+    contrib/ydb/core/blobstorage/pdisk
+    contrib/ydb/core/blobstorage/vdisk/chunk_keeper
+    contrib/ydb/core/blobstorage/vdisk/common
+    contrib/ydb/core/blobstorage/vdisk/huge
+    contrib/ydb/core/blobstorage/vdisk/hulldb/barriers
+    contrib/ydb/core/blobstorage/vdisk/hulldb/base
+    contrib/ydb/core/blobstorage/vdisk/synclog
+    contrib/ydb/core/util
+)
+
+SRCS(
+    defs.h
+    assimilation.cpp
+    assimilation.h
+    query_barrier.cpp
+    query_base.h
+    query_dumpdb.h
+    query_extr.cpp
+    query_public.cpp
+    query_public.h
+    query_range.cpp
+    query_readactor.cpp
+    query_readactor.h
+    query_readbatch.cpp
+    query_readbatch.h
+    query_spacereport.cpp
+    query_spacereport_scan.cpp
+    query_spacereport_scan.h
+    query_spacetracker.h
+    query_statalgo.h
+    query_stat_yield.h
+    query_statdb.cpp
+    query_statdb.h
+    query_statdb_stream.cpp
+    query_statdb_stream.h
+    query_stathuge.cpp
+    query_stathuge.h
+    query_stattablet.cpp
+    query_stattablet.h
+    query_stream.h
+)
+
+END()
+
+RECURSE_FOR_TESTS(
+    ut
+)

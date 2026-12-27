@@ -15,6 +15,7 @@ SRCS(
     framing.cpp
     helpers.cpp
     http_authenticator.cpp
+    persistent_state.cpp
     private.cpp
     profilers.cpp
     profiling.cpp

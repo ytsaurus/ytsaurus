@@ -1,5 +1,6 @@
 #include "companion_service.h"
 
+#include "batch_callbacks.h"
 #include "job.h"
 #include "job_registry.h"
 #include "profiling.h"
@@ -80,6 +81,9 @@ public:
             Profiler_->GetResourceProfiler()))
     {
         RegisterMethod(RPC_SERVICE_METHOD_DESC(ProcessBatch));
+        RegisterMethod(RPC_SERVICE_METHOD_DESC(ProcessBatchWithCallbacks)
+                .SetStreamingEnabled(true)
+                .SetCancelable(true));
         RegisterMethod(RPC_SERVICE_METHOD_DESC(CompanionInfo));
         RegisterMethod(RPC_SERVICE_METHOD_DESC(PutJob));
         RegisterMethod(RPC_SERVICE_METHOD_DESC(RemoveJob));
@@ -121,16 +125,34 @@ private:
     }
 
     DECLARE_RPC_SERVICE_METHOD(NProto::NCompanion, ProcessBatch);
+    DECLARE_RPC_SERVICE_METHOD_VIA_MESSAGES(
+        NProto::NCompanion::TReqProcessBatch,
+        NProto::NCompanion::TRspProcessBatch,
+        ProcessBatchWithCallbacks);
     DECLARE_RPC_SERVICE_METHOD(NProto::NCompanion, CompanionInfo);
     DECLARE_RPC_SERVICE_METHOD(NProto::NCompanion, PutJob);
     DECLARE_RPC_SERVICE_METHOD(NProto::NCompanion, RemoveJob);
     DECLARE_RPC_SERVICE_METHOD(NProto::NCompanion, ListJobs);
     DECLARE_RPC_SERVICE_METHOD(NProto::NCompanion, ResourceExecute);
     DECLARE_RPC_SERVICE_METHOD(NProto::NCompanion, GetJfr);
+
+    void DoProcessBatch(const TCtxProcessBatchPtr& context, bool withCallbacks);
 };
 
 DEFINE_RPC_SERVICE_METHOD(TCompanionService, ProcessBatch)
 {
+    DoProcessBatch(context, /*withCallbacks*/ false);
+}
+
+DEFINE_RPC_SERVICE_METHOD(TCompanionService, ProcessBatchWithCallbacks)
+{
+    DoProcessBatch(context, /*withCallbacks*/ true);
+}
+
+void TCompanionService::DoProcessBatch(const TCtxProcessBatchPtr& context, bool withCallbacks)
+{
+    auto* request = &context->Request();
+    auto* response = &context->Response();
     auto requestMessage = context->GetRequestMessage();
     const auto requestBodySize = NRpc::GetMessageBodySize(requestMessage);
     NCompanion::ValidateCompanionBatchRpcSize(requestBodySize, request->Attachments(), Context_->MaxBatchRpcSize);
@@ -226,6 +248,9 @@ DEFINE_RPC_SERVICE_METHOD(TCompanionService, ProcessBatch)
             dynamicSpec = execution->DynamicSpec,
             jobId,
             Logger = Logger,
+            context,
+            invoker = Context_->Invoker,
+            withCallbacks,
             request,
             response
         ] () -> TBatchOutcome {
@@ -240,6 +265,16 @@ DEFINE_RPC_SERVICE_METHOD(TCompanionService, ProcessBatch)
                 return {.Status = NProto::NCompanion::RS_RESOURCE_NOT_INITIALIZED};
             }
 
+            TBatchCallbacksPtr callbacks;
+            if (withCallbacks) {
+                callbacks = New<TBatchCallbacks>(context, invoker);
+                context->SubscribeCanceled(BIND_NO_PROPAGATE(&TBatchCallbacks::Abort, MakeWeak(callbacks)).Via(invoker));
+            }
+            auto abort = Finally([&] {
+                if (callbacks) {
+                    callbacks->Abort(TError(NYT::EErrorCode::Canceled, "Batch processing stopped"));
+                }
+            });
             bool processed = false;
             auto cpuTime = RunWithCpuAccounting([&] {
                 processed = job->ProcessBatch(
@@ -247,8 +282,13 @@ DEFINE_RPC_SERVICE_METHOD(TCompanionService, ProcessBatch)
                     dynamicSpec,
                     response->mutable_data(),
                     request->Attachments(),
-                    &response->Attachments());
+                    &response->Attachments(),
+                    callbacks);
             });
+            if (callbacks) {
+                callbacks->Finish();
+                abort.Release();
+            }
             if (!processed) {
                 // A lifecycle command advanced a resource between the check
                 // above and the job's own acquisition.

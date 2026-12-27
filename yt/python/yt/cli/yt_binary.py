@@ -807,7 +807,11 @@ def add_set_attribute_parser(add_parser):
 
 
 def add_remove_parser(add_parser):
-    parser = add_parser("remove", yt.remove)
+    parser = add_parser("remove", cli_impl._remove)
+    parser.add_argument("--to-trash", action="store_true",
+                        help="Move the node and its contents to its account's trash and record the original path.")
+    parser.add_argument("--trash-account", metavar="ACCOUNT",
+                        help="Override the account directory used by --to-trash. Defaults to the node's account.")
     add_ypath_argument(parser, "path", hybrid=True)
     parser.add_argument("-r", "--recursive", action="store_true")
     parser.add_argument("-f", "--force", action="store_true")
@@ -2835,7 +2839,10 @@ def show_flow_failed_message_result(
     if key is not None:
         argument["key"] = yson.loads(key.encode("utf-8"), encoding=None)
     if payload is not None:
-        argument["payload"] = yson.loads(payload.encode("utf-8"), encoding=None)
+        data = yson.loads(payload.encode("utf-8"), encoding=None)
+        if not isinstance(data, bytes):
+            raise yt.YtError("--payload expects a quoted YSON string containing serialized Flow payload bytes")
+        argument["payload"] = data
     if event_timestamp is not None:
         argument["event_timestamp"] = yson.YsonUint64(event_timestamp)
     result = yt.flow_execute(pipeline_path, flow_command=action + "-failed-message", flow_argument=argument)
@@ -2858,11 +2865,7 @@ def add_flow_failed_messages_parser(add_parser):
             help="Original message ID as a quoted YSON string; use YSON escapes for binary bytes",
         )
         if action == "repair":
-            command.add_argument(
-                "--payload",
-                required=True,
-                help="Complete replacement payload as a YSON map or positional list in the stored stream schema",
-            )
+            command.add_argument("--payload", required=True, help="Serialized Flow payload bytes as a quoted YSON string")
             command.add_argument("--event-timestamp", type=int, help="Optional replacement event timestamp, in seconds")
 
 

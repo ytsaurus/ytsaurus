@@ -25,7 +25,8 @@ public:
         TThrottlerId id,
         NRpc::IChannelPtr controllerChannel,
         IInvokerPtr serializedInvoker,
-        const TDynamicThrottlerSpecPtr& spec);
+        const TDynamicThrottlerSpecPtr& spec,
+        NProfiling::TProfiler profiler);
     ~TAdaptiveThrottlerWorker() override;
 
     NConcurrency::IThroughputThrottlerPtr CreateClient(

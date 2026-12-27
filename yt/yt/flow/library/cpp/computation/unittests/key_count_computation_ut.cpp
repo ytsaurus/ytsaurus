@@ -1,5 +1,7 @@
 #include <yt/yt/flow/library/cpp/common/controller/channel_provider.h>
 
+#include <yt/yt/flow/library/cpp/client/public.h>
+
 #include <yt/yt/flow/library/cpp/computation/computation_base.h>
 #include <yt/yt/flow/library/cpp/computation/swift_map_computation.h>
 #include <yt/yt/flow/library/cpp/computation/transform_computation.h>
@@ -312,7 +314,8 @@ public:
         ON_CALL(*timestampProvider, GenerateTimestamps(_, _))
             .WillByDefault([this, nextTimestamp] (auto, auto) {
                 if (Probe.FailTimestampAfterInput && Probe.InputBatchIndex > 0) {
-                    return MakeFuture<TTimestamp>(TError("Timestamp failed after input"));
+                    return MakeFuture<TTimestamp>(TError("Timestamp failed after input")
+                            .With(FlowNonRetriableAttribute, true));
                 }
                 return MakeFuture(TTimestamp((*nextTimestamp)++));
             });

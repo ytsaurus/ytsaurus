@@ -313,6 +313,16 @@ class GrafanaSerializerBase(SerializerBase):
                 f"Plain monitoring expression {expression.serialize()!r} cannot be "
                 "translated to a Grafana/Prometheus query"
             )
+        # Gaps are filled only in the displayed series, so functions and operators would still get them as input.
+        if (
+            expression.node_type != MonitoringExpr.NodeType.Terminal
+            and expression.args[0] != "alias"
+            and any(arg.get_tags().get(SystemFields.NanAsZero) for arg in expression.args if hasattr(arg, "get_tags"))
+        ):
+            raise NotImplementedError(
+                f"Tag nan_as_zero is not supported inside {expression.args[0]}. "
+                f"Expression: {expression}, expression type: {type(expression)}"
+            )
         if expression.node_type == MonitoringExpr.NodeType.BinaryOp:
             return self._prepare_bin_op_expr_query(expression)
         if expression.node_type == MonitoringExpr.NodeType.Terminal:
@@ -466,6 +476,7 @@ class GrafanaDictSerializer(GrafanaSerializerBase):
                     "unit": unit,
                     "min": min_value,
                     "max": max_value,
+                    "nan_as_zero": other_tags.get(SystemFields.NanAsZero, False),
                     "sensor_stack_override": sensor_stack_override,
                 }
                 series_list.append(series_info)
@@ -499,6 +510,9 @@ class GrafanaDictSerializer(GrafanaSerializerBase):
                 properties.append({"id": "min", "value": series_info["min"]})
             if series_info["max"] is not None:
                 properties.append({"id": "max", "value": series_info["max"]})
+            if series_info["nan_as_zero"]:
+                # Grafana turns missing points of a time series into nulls and draws nulls as "noValue".
+                properties.append({"id": "noValue", "value": "0"})
 
             if series_info["sensor_stack_override"] is not None:
                 stack_mode = "normal" if series_info["sensor_stack_override"] else "none"

@@ -34,10 +34,9 @@ struct TListStateKeysResult
     std::vector<TKey> Keys;
     //! Pass this offset to List to continue after the last raw row of a full page.
     std::optional<TKey> OffsetExclusive;
-    //! Existing rows rejected by the time filter, used to combine multiple sources in all mode.
-    std::vector<TKey> NonMatchingKeys;
-    //! A best-effort source could not read this range.
-    bool Unreadable = false;
+    //! Last computation key of a full page, even if the time filter skipped that row.
+    //! The source offset may include extra columns that distinguish rows with the same key.
+    std::optional<TKey> LastScannedKey;
 };
 
 ////////////////////////////////////////////////////////////////////////////////

@@ -9,6 +9,7 @@ SRCS(
     context.cpp
     failed_message_actions.cpp
     failed_messages.cpp
+    frontier_deduplication.cpp
     input_messages.cpp
     key_states.cpp
     key_visitor_states.cpp

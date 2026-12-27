@@ -72,4 +72,13 @@ void Deserialize(TNullState& /*state*/, NYson::TYsonPullParserCursor* cursor)
 
 ////////////////////////////////////////////////////////////////////////////////
 
+void IStateHolder::AdvanceTimestamp(TSystemTimestamp timestamp)
+{
+    if (timestamp > GetTimestamp()) {
+        SetTimestamp(timestamp);
+    }
+}
+
+////////////////////////////////////////////////////////////////////////////////
+
 } // namespace NYT::NFlow

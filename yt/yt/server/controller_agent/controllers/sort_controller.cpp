@@ -991,7 +991,21 @@ protected:
 
         bool IsJobInterruptible() const override
         {
-            return false;
+            if (!TTask::IsJobInterruptible() ||
+                !IsRoot() ||
+                Controller_->IsPushBasedShuffleUsed() ||
+                Controller_->Spec_->EnablePartitionedDataBalancing ||
+                CanLoseJobs() ||
+                Controller_->RootPartitionPoolJobSizeConstraints_->IsExplicitJobCount())
+            {
+                return false;
+            }
+
+            i64 totalJobCount = Controller_->GetTotalJobCounter()->GetTotal();
+            i64 partitionJobCount = GetJobCounter()->GetTotal();
+            return
+                2 * static_cast<i64>(Controller_->Options_->MaxOutputTablesTimesJobsCount) > totalJobCount * Controller_->GetOutputTableCount() &&
+                2 * static_cast<i64>(Controller_->Options_->MaxPartitionJobCount) > partitionJobCount;
         }
 
         PHOENIX_DECLARE_POLYMORPHIC_TYPE(TPartitionTask, 0x63a4c761);
@@ -1048,15 +1062,6 @@ protected:
             auto result = GetNeededResourcesForChunkStripe(statistics);
             AddFootprintAndUserJobResources(result);
             return result;
-        }
-
-        EJobType GetJobType() const override
-        {
-            if (IsFinal()) {
-                return Controller_->GetFinalSortJobType();
-            } else {
-                return Controller_->GetIntermediateSortJobType();
-            }
         }
 
         bool IsSimpleTask() const override
@@ -1279,6 +1284,15 @@ protected:
             , MultiChunkPoolOutput_(CreateMultiChunkPoolOutput(/*underlyingPools*/ {}))
         { }
 
+        EJobType GetJobType() const override
+        {
+            if (IsFinal()) {
+                return Controller_->GetFinalSortJobType();
+            } else {
+                return Controller_->GetIntermediateSortJobType();
+            }
+        }
+
         TDuration GetLocalityTimeout() const override
         {
             // Locality for one-job partition is not important.
@@ -1462,6 +1476,14 @@ protected:
                 controller->GetInputStreamDirectory()))
         {
             GetChunkPoolOutput()->GetDataWeightCounter()->AddParent(Controller_->SortDataWeightCounter_);
+        }
+
+        EJobType GetJobType() const override
+        {
+            // GetJobType() may be called before SetIsFinalSort().
+            auto jobType = Controller_->GetIntermediateSortJobType();
+            YT_VERIFY(jobType == Controller_->GetFinalSortJobType());
+            return jobType;
         }
 
         TDuration GetLocalityTimeout() const override

@@ -66,7 +66,7 @@ func (c *client) listRPCProxies() ([]string, error) {
 	}
 
 	if len(proxies.Proxies) == 0 {
-		return nil, xerrors.New("rpc proxy list is empty")
+		return nil, xerrors.Errorf("rpc proxy list is empty for role %q at %s", c.conf.ProxyRole, c.clusterURL.Address)
 	}
 
 	if c.conf.UseTVMOnlyEndpoint { // todo we should rather return tvm-only port in /discover_proxies response
@@ -86,6 +86,9 @@ func (c *client) listRPCProxies() ([]string, error) {
 }
 
 func (c *client) pickRPCProxy(ctx context.Context) (string, error) {
+	if socket := c.conf.RPCProxyUnixSocket; socket != "" {
+		return socket, nil
+	}
 	if proxy := c.conf.RPCProxy; proxy != "" {
 		return proxy, nil
 	}

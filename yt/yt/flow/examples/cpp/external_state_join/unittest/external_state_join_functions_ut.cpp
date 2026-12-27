@@ -9,7 +9,6 @@
 
 #include <yt/yt/flow/library/cpp/common/key.h>
 #include <yt/yt/flow/library/cpp/common/message.h>
-#include <yt/yt/flow/library/cpp/common/payload.h>
 #include <yt/yt/flow/library/cpp/common/registry.h>
 #include <yt/yt/flow/library/cpp/common/yson_message.h>
 
@@ -52,11 +51,7 @@ TInputMessageConstPtr MakeEvent(const TKey& key, ui64 eventKey)
 // Seeds the reference state for |key| with a "name" value the joiner will look up.
 void SeedReference(const TInMemorySimpleExternalStateJoinerPtr& joiner, const TKey& key, const std::string& name)
 {
-    auto holder = joiner->GetMutableState(key);
-    auto& state = holder->Get();
-    TPayloadBuilder builder(state.Schema);
-    builder.Set(name, "name");
-    state.Payload = builder.Finish();
+    joiner->GetMutableState(key)->Get().SetColumnValue("name", name);
 }
 
 IRuntimeContextPtr MakeContext()

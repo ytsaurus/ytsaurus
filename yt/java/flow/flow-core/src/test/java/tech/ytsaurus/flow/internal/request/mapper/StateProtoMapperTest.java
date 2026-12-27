@@ -18,8 +18,10 @@ import tech.ytsaurus.flow.row.PayloadBuilder;
 import tech.ytsaurus.flow.row.codec.CodecRegistry;
 import tech.ytsaurus.flow.rpc.TState;
 import tech.ytsaurus.flow.rpc.TStateItem;
+import tech.ytsaurus.flow.rpc.TStateTimestamp;
 import tech.ytsaurus.flow.state.DefaultStateBackend;
 import tech.ytsaurus.flow.state.DefaultStateManager;
+import tech.ytsaurus.flow.state.ExternalStateAccessor;
 import tech.ytsaurus.flow.state.State;
 import tech.ytsaurus.flow.state.StateAccessor;
 import tech.ytsaurus.flow.state.StateDescriptors;
@@ -212,6 +214,28 @@ class StateProtoMapperTest {
         assertTrue(proto.getSchema().isEmpty());
         assertEquals(1, proto.getStateItemsCount());
         assertEquals(bytes, proto.getStateItems(0).getState());
+    }
+
+    @Test
+    void timestampIsRequestMetadataOnly() {
+        var mapper = new ExternalStateProtoMapper(KEY_SCHEMA, CODECS.getKeyCodec());
+        var proto = TState.newBuilder()
+                .setName(PROTO_STATE)
+                .setSchema(YsonUtils.protoFromYTree(STATE_SCHEMA.toYTree()))
+                .setTimestamp(TStateTimestamp.newBuilder().setColumn("count").setUnitsPerSecond(1000))
+                .build();
+        var holders = mapper.fromProto(List.of(proto), GUID.create(), GUID.create());
+        var backend = DefaultStateBackend.builder()
+                .setExternalStateNames(Set.of(PROTO_STATE))
+                .setExternalStates(holders)
+                .setKeySchema(KEY_SCHEMA)
+                .build();
+        var state = (ExternalStateAccessor) new DefaultStateManager(backend)
+                .create(StateDescriptors.external(PROTO_STATE), () -> keyPayload(1));
+        state.setTimestamp(5);
+        assertEquals(5000L, state.getOrDefault().get("count", Long.class));
+        var holder = holders.get(PROTO_STATE);
+        assertFalse(mapper.toProto(holder, holder.collectModifiedStates()).hasTimestamp());
     }
 
     @Test

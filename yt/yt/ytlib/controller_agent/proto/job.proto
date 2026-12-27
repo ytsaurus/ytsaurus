@@ -209,6 +209,9 @@ message TSidecarJobSpec
     optional TGracefulShutdownSpec graceful_shutdown = 6;
 
     repeated TVolumeMount sidecar_volume_mounts = 7;
+
+    // Environment variables supplied by the controller when starting the sidecar.
+    map<string, string> environment = 8;
 }
 
 message TVolume
@@ -266,7 +269,7 @@ message TUserJobSpec
     required int64 memory_reserve = 9;
 
     // Tmpfs capacity is independent of the reservation; account growth during preparation too.
-    optional bool enable_tmpfs_reservation_overcommit = 93 [default = false];
+    optional bool enable_adaptive_tmpfs_memory_reserve = 93 [default = false];
 
     // Transaction for creating chunks for stderr and core tables.
     required NYT.NProto.TGuid debug_transaction_id = 8;
@@ -494,7 +497,6 @@ message TJobSpecExt
     // True if data_size and row_count are approximate (e.g. restarted sort jobs).
     optional bool is_approximate = 9 [default = false];
 
-    optional int64 job_proxy_memory_overcommit_limit = 16;
     optional int64 estimated_job_proxy_memory = 48;
 
     // Deprecated = 11
@@ -556,7 +558,7 @@ message TJobSpecExt
 
     optional bool use_cluster_throttlers = 46;
 
-    reserved 8, 28;
+    reserved 8, 16, 28;
 }
 
 message TJobResultExt

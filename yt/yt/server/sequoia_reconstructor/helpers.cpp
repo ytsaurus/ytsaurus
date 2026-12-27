@@ -4,13 +4,15 @@
 #include <yt/yt/server/master/cell_master/config.h>
 #include <yt/yt/server/master/cell_master/hydra_facade.h>
 
-#include <yt/yt/core/logging/config.h>
-
-#include <yt/yt/core/bus/tcp/dispatcher.h>
+#include <yt/yt/client/hydra/version.h>
 
 #include <yt/yt/library/fusion/service_directory.h>
 
 #include <yt/yt/library/program/helpers.h>
+
+#include <yt/yt/core/bus/tcp/dispatcher.h>
+
+#include <yt/yt/core/logging/config.h>
 
 #include <library/cpp/yson/node/node_builder.h>
 #include <library/cpp/yson/node/node_io.h>
@@ -36,10 +38,9 @@ TBootstrapPtr InitializeMasterBootstrap(
     masterConfig->SetUnrecognizedStrategy(NYTree::EUnrecognizedStrategy::KeepRecursive);
     masterConfig->Load(masterConfigNode);
 
-    ConfigureSingletons(masterConfig);
-
-    TweakConfigForDryRun(masterConfig, /*skipTvmServiceEnvValidation*/ false);
     masterConfig->SetSingletonConfig(NLogging::TLogManagerConfig::CreateQuiet());
+    TweakConfigForDryRun(masterConfig, /*skipTvmServiceEnvValidation*/ true);
+    ConfigureSingletons(masterConfig);
 
     auto bootstrap = CreateMasterBootstrap(
         masterConfig,
@@ -56,8 +57,6 @@ TBootstrapPtr InitializeMasterBootstrap(
         /*dumpMode*/ ESerializationDumpMode::None,
         /*dumpScopeFilter*/ std::nullopt,
         /*checkInvariants*/ true);
-
-    bootstrap->FinishRecoveryDryRun();
 
     return bootstrap;
 }
@@ -98,10 +97,21 @@ TNode TPathToNodeChangeRecord::ToNode() const
 void RunWithBootstrap(
     const std::string& masterConfigPath,
     const std::string& snapshotPath,
+    const std::vector<std::string>& changelogPaths,
+    const std::optional<TCellReplayState>& consistentState,
     const std::function<void(NCellMaster::TBootstrap*)>& callback,
     bool abortProcessAfterFinish)
 {
     auto bootstrap = InitializeMasterBootstrap(masterConfigPath, snapshotPath);
+
+    std::optional<NHydra::TReachableState> target;
+    if (consistentState) {
+        target.emplace(consistentState->SegmentId, consistentState->SequenceNumber);
+    }
+    if (target || !changelogPaths.empty()) {
+        bootstrap->ReplayChangelogs(changelogPaths, target);
+    }
+    bootstrap->FinishRecoveryDryRun();
 
     BIND(callback, Unretained(bootstrap.get()))
         .AsyncVia(bootstrap->GetHydraFacade()->GetAutomatonInvoker(EAutomatonThreadQueue::Default))

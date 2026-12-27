@@ -4,6 +4,7 @@
 #include <yt/microservices/resource_usage_roren/lib/misc.h>
 
 #include <yt/cpp/mapreduce/interface/client.h>
+#include <yt/cpp/mapreduce/interface/config.h>
 #include <yt/cpp/roren/interface/roren.h>
 #include <yt/cpp/roren/yt/yt.h>
 #include <yt/yt/client/api/rpc_proxy/config.h>

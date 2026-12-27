@@ -1,58 +1,82 @@
 package main
 
 const (
-	AbortFreeze        = "AbortFreeze"
-	AbortMount         = "AbortMount"
-	AbortReshard       = "AbortReshard"
-	AbortUnmount       = "AbortUnmount"
-	Alter              = "Alter"
-	BeginUpload        = "BeginUpload"
-	CheckPermission    = "CheckPermission"
-	CommitFreeze       = "CommitFreeze"
-	CommitMount        = "CommitMount"
-	CommitRemount      = "CommitRemount"
-	CommitReshard      = "CommitReshard"
-	CommitUnfreeze     = "CommitUnfreeze"
-	CommitUnmount      = "CommitUnmount"
-	Copy               = "Copy"
-	Create             = "Create"
-	EndUpload          = "EndUpload"
-	Exists             = "Exists"
-	Fetch              = "Fetch"
-	Get                = "Get"
-	GetBasicAttributes = "GetBasicAttributes"
-	Link               = "Link"
-	List               = "List"
-	Lock               = "Lock"
-	Move               = "Move"
-	PrepareFreeze      = "PrepareFreeze"
-	PrepareMount       = "PrepareMount"
-	PrepareRemount     = "PrepareRemount"
-	PrepareReshard     = "PrepareReshard"
-	PrepareUnfreeze    = "PrepareUnfreeze"
-	PrepareUnmount     = "PrepareUnmount"
-	Remove             = "Remove"
-	Set                = "Set"
-	TTLRemove          = "TtlRemove"
-	Unlock             = "Unlock"
+	AbortFreeze         = "AbortFreeze"
+	AbortMount          = "AbortMount"
+	AbortReshard        = "AbortReshard"
+	AbortUnmount        = "AbortUnmount"
+	Alter               = "Alter"
+	BeginUpload         = "BeginUpload"
+	CheckPermission     = "CheckPermission"
+	CommitFreeze        = "CommitFreeze"
+	CommitMount         = "CommitMount"
+	CommitRemount       = "CommitRemount"
+	CommitReshard       = "CommitReshard"
+	CommitUnfreeze      = "CommitUnfreeze"
+	CommitUnmount       = "CommitUnmount"
+	Copy                = "Copy"
+	Create              = "Create"
+	EndUpload           = "EndUpload"
+	Exists              = "Exists"
+	ExplainQuery        = "ExplainQuery"
+	Fetch               = "Fetch"
+	Get                 = "Get"
+	GetBasicAttributes  = "GetBasicAttributes"
+	GetInSyncReplicas   = "GetInSyncReplicas"
+	GetTableMountInfo   = "GetTableMountInfo"
+	GetTablePivotKeys   = "GetTablePivotKeys"
+	GetTabletErrors     = "GetTabletErrors"
+	GetTabletInfos      = "GetTabletInfos"
+	Link                = "Link"
+	List                = "List"
+	Lock                = "Lock"
+	LookupRows          = "LookupRows"
+	ModifyRows          = "ModifyRows"
+	Move                = "Move"
+	PrepareFreeze       = "PrepareFreeze"
+	PrepareMount        = "PrepareMount"
+	PrepareRemount      = "PrepareRemount"
+	PrepareReshard      = "PrepareReshard"
+	PrepareUnfreeze     = "PrepareUnfreeze"
+	PrepareUnmount      = "PrepareUnmount"
+	PullRows            = "PullRows"
+	Remove              = "Remove"
+	SelectRows          = "SelectRows"
+	Set                 = "Set"
+	TrimRows            = "TrimRows"
+	TTLRemove           = "TtlRemove"
+	Unlock              = "Unlock"
+	VersionedLookupRows = "VersionedLookupRows"
 )
 
 var methodGroups = map[string][]string{
 	"read": []string{
 		CheckPermission,
 		Exists,
+		ExplainQuery,
 		Fetch,
 		Get,
 		GetBasicAttributes,
+		GetInSyncReplicas,
+		GetTableMountInfo,
+		GetTablePivotKeys,
+		GetTabletErrors,
+		GetTabletInfos,
 		List,
+		LookupRows,
+		PullRows,
+		SelectRows,
+		VersionedLookupRows,
 	},
 	"write": []string{
 		Alter,
 		BeginUpload,
 		Create,
 		EndUpload,
-		Set,
+		ModifyRows,
 		Remove,
+		Set,
+		TrimRows,
 		TTLRemove,
 	},
 	"lock": []string{

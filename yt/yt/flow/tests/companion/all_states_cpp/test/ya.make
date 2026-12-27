@@ -5,6 +5,7 @@ INCLUDE(${ARCADIA_ROOT}/yt/yt/flow/library/python/integration_test_base/recipe.i
 TEST_SRCS(
     state_migration/yt_sync.py
     test_all_states.py
+    test_distributed_throttlers.py
     test_state_migration.py
     yt_sync.py
 )
@@ -22,6 +23,8 @@ DEPENDS(
 )
 
 DATA(
+    arcadia/yt/yt/core/test_framework/testdata/rpc_server_cert.pem
+    arcadia/yt/yt/core/test_framework/testdata/rpc_server_key.pem
     arcadia/${MODDIR}/alignment_watermarks.yson
     arcadia/${MODDIR}/pipeline.yson
     arcadia/${MODDIR}/state_migration/pipeline.yson

@@ -30,7 +30,10 @@ SRCS(
     yql_ytflow_computation_pattern_ut.cpp
     yql_ytflow_function_registry_ut.cpp
     yql_ytflow_map_validation_ut.cpp
+    yql_ytflow_output_message_writer_ut.cpp
     yql_ytflow_resources_ut.cpp
+    yql_ytflow_test_utils.cpp
+    yql_ytflow_utils_ut.cpp
 )
 
 END()

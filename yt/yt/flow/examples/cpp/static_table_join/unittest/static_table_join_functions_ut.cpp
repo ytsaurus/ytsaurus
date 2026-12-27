@@ -9,7 +9,6 @@
 
 #include <yt/yt/flow/library/cpp/common/key.h>
 #include <yt/yt/flow/library/cpp/common/message.h>
-#include <yt/yt/flow/library/cpp/common/payload.h>
 #include <yt/yt/flow/library/cpp/common/registry.h>
 #include <yt/yt/flow/library/cpp/common/state_client.h>
 #include <yt/yt/flow/library/cpp/common/yson_message.h>
@@ -111,12 +110,7 @@ TEST(TStaticTableJoinExampleTest, EnricherJoinsReferenceState)
 
     // Seed the read-only reference state for the joined key.
     auto key = MakeKey<ui64>(7);
-    {
-        auto& state = joiner->GetMutableState(key)->Get();
-        TPayloadBuilder builder(state.Schema);
-        builder.Set(std::string("bob"), "normalized_name");
-        state.Payload = builder.Finish();
-    }
+    joiner->GetMutableState(key)->Get().SetColumnValue("normalized_name", "bob");
 
     auto context = TTestRuntimeContextBuilder()
         .RegisterStream<TEnrichedRow>("enriched")

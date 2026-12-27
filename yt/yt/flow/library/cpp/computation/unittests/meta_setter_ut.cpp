@@ -1,10 +1,13 @@
 #include <yt/yt/flow/library/cpp/computation/computation_base.h>
 #include <yt/yt/flow/library/cpp/computation/event_timestamp_assigner.h>
 #include <yt/yt/flow/library/cpp/computation/meta_setter.h>
+#include <yt/yt/flow/library/cpp/computation/passthrough_computation.h>
 
 #include <yt/yt/flow/library/cpp/common/key.h>
 #include <yt/yt/flow/library/cpp/common/message.h>
 #include <yt/yt/flow/library/cpp/common/spec.h>
+
+#include <yt/yt/flow/library/cpp/process_function/host/swift_stable_batch_source_computation.h>
 
 #include <yt/yt/core/test_framework/framework.h>
 
@@ -470,6 +473,33 @@ protected:
             std::vector<TInputVisitConstPtr>{});
     }
 };
+
+TEST_F(TSwiftStableBatchMetaSetterTest, NonSequenceSuffixesAllowedUntilProducerOptsIn)
+{
+    auto parent = MakeParent("p1", 100, 90, 95);
+    for (bool stableBatch : {false, true}) {
+        auto spec = MakeSpec();
+        spec->ComputationClassName = stableBatch
+            ? TypeName<TSwiftStableBatchSourceComputation>()
+            : TypeName<TSwiftPassthroughOrderedSourceComputation>();
+
+        auto addMessage = [&] (const TOutputMessageIdSuffix& suffix) {
+            auto root = New<TRootOutputCollector>(spec, stableBatch ? MakeStableBatchSetter() : MakeDeterministicSetter());
+            root->SetParents({parent}, {}, {})->AddMessage(MakeOutputMessage(42), TAddMessageOptions{.MessageIdSuffix = suffix});
+            return root->CollectResult().OutputMessages.size();
+        };
+
+        auto custom = TOutputMessageIdSuffix::FromUserDefined("k");
+        auto hash = TOutputMessageIdSuffix::FromPayloadHash();
+        EXPECT_EQ(addMessage(custom), 1u);
+        EXPECT_EQ(addMessage(hash), 1u);
+
+        spec->DisableFrontierDeduplication = false;
+        EXPECT_THROW_WITH_SUBSTRING(addMessage(custom), "disable_frontier_deduplication");
+        EXPECT_THROW_WITH_SUBSTRING(addMessage(hash), "disable_frontier_deduplication");
+        EXPECT_EQ(addMessage(TOutputMessageIdSuffix::FromSequenceNumber()), 1u);
+    }
+}
 
 TEST_F(TSwiftStableBatchMetaSetterTest, SingleParentMatchesDeterministicSetter)
 {

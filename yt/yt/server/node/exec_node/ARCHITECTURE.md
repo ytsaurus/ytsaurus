@@ -208,7 +208,9 @@ Artifacts are placed into the sandbox via `IUserSlot`: symlinks (`MakeLink`), co
 - **Request** (prepared by `IJobController::PrepareSchedulerHeartbeatRequest`): current allocation states, resource usage, finished allocations, min spare resources hint.
 - **Response** (processed by `IJobController::ProcessSchedulerHeartbeatResponse`): new allocations to start, allocations to abort/preempt, registered controller_agent descriptors.
 
-Out-of-band heartbeats are triggered immediately when: resources are acquired/released, an allocation finishes, or the scheduler explicitly requests one.
+Waiting allocations can prevent new assignments while the node continues to report resources at the regular heartbeat interval. The connector treats a skipped scheduling round as a successful heartbeat only for `WaitingAllocations`. Throttling, an unknown or missing skip reason, and RPC failures trigger backoff.
+
+Resource changes can trigger an out-of-band heartbeat when there are no pending resource holders and the node has enough spare resources. Finishing an allocation also requests an out-of-band heartbeat. The executor suppresses out-of-band requests during backoff.
 
 **Preemption**: the scheduler sends a preemption command with a timeout and reason. `TAllocation::Preempt()` calls `TJob::Interrupt()` which forwards to job_proxy via `IJobProbe::Interrupt()`. If the job doesn't finish within the timeout, it is forcefully aborted.
 
@@ -347,7 +349,7 @@ Key RPC methods:
 2. **Thread affinity**: All job and allocation state mutations run on `JobThread`. Do not mutate job/allocation state from other threads without going through the job invoker.
 3. **Slot count is fixed at startup**: `TSlotManager::SlotCount_` is set from config and does not change at runtime. Slot resurrection re-initializes existing slots, it does not add new ones.
 4. **Alert-based disabling is sticky**: Once a persistent alert is set, job scheduling stays disabled until the alert is explicitly reset (via RPC or restart). Do not silently swallow errors that should set alerts.
-5. **Cleanup must complete**: `TJob::Cleanup()` must always run, even on abnormal termination. It releases the slot, GPU slots, and resources. Failure to clean up leaks slots permanently.
+5. **Cleanup must complete**: `TJob::Cleanup()` must always run, even on abnormal termination. Allocation cleanup waits for the last attached job's cleanup, cleans the allocation workspace, and releases the slot and GPU slots. Slot manager synchronization waits for allocation cleanup.
 6. **Supervisor channel loss is fatal for job_proxy**: If job_proxy cannot reach `SupervisorService`, it exits. exec_node detects this via `OnJobProxyFinished` callback and transitions the job to failed state.
 7. **`TJobFSSecretary` is shared across sequential jobs**: It is owned by `TAllocation`, not `TJob`. When a new job starts in the same allocation, `OnNewJobStarted` is called to reset per-job state while preserving allocation-level state.
 
@@ -360,7 +362,7 @@ Key RPC methods:
 - **Do NOT** add environment-specific logic directly to `TJob` — extend `IJobEnvironment` or `TJobWorkspaceBuilder` instead.
 - **Do NOT** launch preparation actions or processes for a finished job after `CleanProcesses()`. Filesystem cleanup remains valid until the resource holder resets and releases the slot.
 - **Do NOT** forget to release allocation-scoped `TJobFSSecretary` resources on allocation cleanup — reusable volumes, prepared layers, and artifact cache entries are all kept across sequential jobs in the same allocation.
-- **Do NOT** call `TJobFSSecretary::ReleaseVolumes()`, `ReleaseWorkspaceResources()`, or `ReleaseArtifacts()` from `OnNewJobStarted` or `TJob::Cleanup`. Reusable volumes and prepared layers must live for the lifetime of the allocation; they are released once in `TAllocation::OnAllocationFinished`.
+- **Do NOT** call `TJobFSSecretary::ReleaseVolumes()`, `ReleaseWorkspaceResources()`, or `ReleaseArtifacts()` from `OnNewJobStarted` or `TJob::Cleanup`. Reusable volumes and prepared layers live for the lifetime of the allocation and are released once in `TAllocation::Cleanup`.
 
 ## Extension Points
 

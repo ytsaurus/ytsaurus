@@ -2,6 +2,11 @@
 
 #include "config.h"
 
+#include <yt/yt/ytlib/chunk_client/data_source.h>
+
+#include <yt/yt/ytlib/controller_agent/proto/job.pb.h>
+
+#include <yt/yt/client/chunk_client/helpers.h>
 #include <yt/yt/client/chunk_client/public.h>
 
 #include <yt/yt/client/security_client/public.h>
@@ -19,6 +24,8 @@
 #include <library/cpp/yt/error/error_helpers.h>
 
 #include <library/cpp/yt/system/exit.h>
+
+#include <library/cpp/iterator/concatenate.h>
 
 #include <util/generic/hash.h>
 #include <util/generic/hash_set.h>
@@ -105,25 +112,25 @@ std::optional<EAbortReason> DeduceJobAbortReason(
         {NChunkClient::EErrorCode::ChunkBlockFetchFailed, EAbortReason::ChunkBlockFetchFailed},
         {NChunkClient::EErrorCode::ChunkMetaFetchFailed, EAbortReason::ChunkMetaFetchFailed},
         {NChunkClient::EErrorCode::AutoRepairFailed, EAbortReason::AutoRepairFailed},
-        {NExecNode::EErrorCode::ConfigCreationFailed, EAbortReason::ConfigCreationFailed},
-        {NExecNode::EErrorCode::SlotNotFound, EAbortReason::SlotNotFound},
-        {NExecNode::EErrorCode::JobEnvironmentDisabled, EAbortReason::JobEnvironmentDisabled},
-        {NExecNode::EErrorCode::ArtifactCopyingFailed, EAbortReason::ArtifactCopyingFailed},
-        {NExecNode::EErrorCode::ArtifactDownloadFailed, EAbortReason::ArtifactDownloadFailed},
-        {NExecNode::EErrorCode::NodeDirectoryPreparationFailed, EAbortReason::NodeDirectoryPreparationFailed},
-        {NExecNode::EErrorCode::SlotLocationDisabled, EAbortReason::SlotLocationDisabled},
-        {NExecNode::EErrorCode::NoLayerLocationAvailable, EAbortReason::NoLayerLocationAvailable},
-        {NExecNode::EErrorCode::NotEnoughDiskSpace, EAbortReason::NotEnoughDiskSpace},
+        {EErrorCode::ConfigCreationFailed, EAbortReason::ConfigCreationFailed},
+        {EErrorCode::SlotNotFound, EAbortReason::SlotNotFound},
+        {EErrorCode::JobEnvironmentDisabled, EAbortReason::JobEnvironmentDisabled},
+        {EErrorCode::ArtifactCopyingFailed, EAbortReason::ArtifactCopyingFailed},
+        {EErrorCode::ArtifactDownloadFailed, EAbortReason::ArtifactDownloadFailed},
+        {EErrorCode::NodeDirectoryPreparationFailed, EAbortReason::NodeDirectoryPreparationFailed},
+        {EErrorCode::SlotLocationDisabled, EAbortReason::SlotLocationDisabled},
+        {EErrorCode::NoLayerLocationAvailable, EAbortReason::NoLayerLocationAvailable},
+        {EErrorCode::NotEnoughDiskSpace, EAbortReason::NotEnoughDiskSpace},
         {NJobProxy::EErrorCode::MemoryCheckFailed, EAbortReason::MemoryCheckFailed},
         {NContainers::EErrorCode::FailedToStartContainer, EAbortReason::FailedToStartContainer},
         {EProcessErrorCode::CannotResolveBinary, EAbortReason::CannotResolveBinary},
         {NNet::EErrorCode::ResolveTimedOut, EAbortReason::ResolveTimedOut},
-        {NExecNode::EErrorCode::JobProxyPreparationTimeout, EAbortReason::JobProxyPreparationTimeout},
-        {NExecNode::EErrorCode::JobPreparationTimeout, EAbortReason::JobPreparationTimeout},
-        {NExecNode::EErrorCode::GpuCheckCommandFailed, EAbortReason::GpuCheckCommandFailed},
-        {NExecNode::EErrorCode::GpuLayerNotFetched, EAbortReason::GpuLayerNotFetched},
+        {EErrorCode::JobProxyPreparationTimeout, EAbortReason::JobProxyPreparationTimeout},
+        {EErrorCode::JobPreparationTimeout, EAbortReason::JobPreparationTimeout},
+        {EErrorCode::GpuCheckCommandFailed, EAbortReason::GpuCheckCommandFailed},
+        {EErrorCode::GpuLayerNotFetched, EAbortReason::GpuLayerNotFetched},
         {NJobProxy::EErrorCode::JobNotRunning, EAbortReason::JobNotRunning},
-        {NExecNode::EErrorCode::ArtifactFetchFailed, EAbortReason::ArtifactFetchFailed},
+        {EErrorCode::ArtifactFetchFailed, EAbortReason::ArtifactFetchFailed},
     };
 
     if (hasFailedChunks && !resultError.FindMatching(IgnoredFailedChunksErrorCodes)) {
@@ -264,6 +271,50 @@ std::optional<EAbortReason> DeduceJobAbortReason(
     }
 
     return std::nullopt;
+}
+
+////////////////////////////////////////////////////////////////////////////////
+
+THashSet<NNodeTrackerClient::TNodeId> CollectLocalInputNodeIds(
+    const NControllerAgent::NProto::TJobSpecExt& jobSpecExt,
+    const NChunkClient::TDataSourceDirectoryPtr& dataSourceDirectory,
+    bool includeHunkChunks)
+{
+    THashSet<NNodeTrackerClient::TNodeId> inputNodeIds;
+
+    auto collect = [&] (const auto& chunkSpecs) {
+        for (const auto& chunkSpec : chunkSpecs) {
+            if (dataSourceDirectory) {
+                const auto& dataSources = dataSourceDirectory->DataSources();
+                auto tableIndex = chunkSpec.table_index();
+
+                YT_VERIFY(tableIndex >= 0 && tableIndex < std::ssize(dataSources));
+
+                if (!IsLocal(dataSources[tableIndex]->GetClusterName())) {
+                    continue;
+                }
+            }
+
+            for (auto replica : NChunkClient::GetReplicasFromChunkSpec(chunkSpec)) {
+                if (auto nodeId = replica.GetNodeId(); nodeId != NNodeTrackerClient::OffshoreNodeId) {
+                    inputNodeIds.insert(nodeId);
+                }
+            }
+        }
+    };
+
+    for (const auto& tableSpec : Concatenate(
+        jobSpecExt.input_table_specs(),
+        jobSpecExt.foreign_input_table_specs()))
+    {
+        collect(tableSpec.chunk_specs());
+
+        if (includeHunkChunks) {
+            collect(tableSpec.hunk_chunk_specs());
+        }
+    }
+
+    return inputNodeIds;
 }
 
 ////////////////////////////////////////////////////////////////////////////////

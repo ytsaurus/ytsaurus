@@ -22,6 +22,7 @@ class JobLogViewer(YTComponent):
         self.env = None
         self.address = None
         self.cluster = None
+        self.ui_url = None
         self.pid = None
 
     def prepare(self, env, config):
@@ -33,13 +34,14 @@ class JobLogViewer(YTComponent):
         logger.info("Preparing job-log-viewer")
         self.env = env
         self.binary = os.path.abspath(config["path"])
-        endpoint = "127.0.0.1:{}".format(next(env._open_port_iterator))
-        self.address = "http://" + endpoint
-        # Requests must name the cluster by this exact string, and the YT recipe exports the proxy as localhost:<port>.
+        port = next(env._open_port_iterator)
+        self.address = "http://127.0.0.1:{}".format(port)
+        self.ui_url = "http://{}:{}/logs".format(env.yt_config.fqdn, port)
+        # The YT recipe exports the proxy as localhost:<port>, and the YT UI names it by the address it was opened at.
         self.cluster = "localhost:" + env.get_http_proxy_address().rsplit(":", 1)[1]
 
         viewer_config = {
-            "http_addr": endpoint,
+            "http_addr": ":{}".format(port),
             "debug_http_addr": "127.0.0.1:{}".format(next(env._open_port_iterator)),
             "metrics_http_addr": "127.0.0.1:{}".format(next(env._open_port_iterator)),
             "auth": {
@@ -48,6 +50,7 @@ class JobLogViewer(YTComponent):
             },
             "logviewer": {
                 "cluster": self.cluster,
+                "include_clusters": [env.get_http_proxy_address()],
                 "logs_table": JOB_LOGS_PATH + "/logs",
                 "logs_meta_table": JOB_LOGS_PATH + "/logs_meta",
                 "jobs_meta_table": JOB_LOGS_PATH + "/jobs_meta",
@@ -76,7 +79,7 @@ class JobLogViewer(YTComponent):
         logger.info("job-log-viewer ready at %s for cluster %s", self.address, self.cluster)
 
     def init(self):
-        pass
+        self.env.create_client().set("//sys/@ui_config/job_log_viewer_base_url", self.ui_url)
 
     def stop(self):
         if self.pid is not None:

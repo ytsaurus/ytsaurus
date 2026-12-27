@@ -104,6 +104,13 @@
             "uri": "https://{canondata_backend}/1781765/c4be8ffdf4ebb9b7bea187f72e557e775e4eb1fd/resource.tar.gz#test.test_aggregate-group_by_session_star--Plan_/plan.txt"
         }
     ],
+    "test.TestDqFile_aggregate-group_by_with_where-.test[Plan]": [
+        {
+            "checksum": "f529174444b443c062293bd9c3f2c53e",
+            "size": 5205,
+            "uri": "https://{canondata_backend}/212715/cf68b4366cedfcd59eab5287d35efc4ecca91dc1/resource.tar.gz#test.test_aggregate-group_by_with_where-default.txt-Plan_/plan.txt"
+        }
+    ],
     "test.TestDqFile_aggregate-group_compact_sorted_distinct-.test[Plan]": [
         {
             "checksum": "683fe495c075d2b1f1efcc8737139f4c",
@@ -496,18 +503,18 @@
             "uri": "https://{canondata_backend}/1781765/c4be8ffdf4ebb9b7bea187f72e557e775e4eb1fd/resource.tar.gz#test.test_sampling-bind_expr_udf--Plan_/plan.txt"
         }
     ],
-    "test.TestDqFile_sampling-sort-default.txt.test[Plan]": [
+    "test.TestDqFile_sampling-join_left_sample-.test[Plan]": [
         {
-            "checksum": "52153b39639de8b55659620856cfe364",
-            "size": 4232,
-            "uri": "https://{canondata_backend}/1781765/c4be8ffdf4ebb9b7bea187f72e557e775e4eb1fd/resource.tar.gz#test.test_sampling-sort-default.txt-Plan_/plan.txt"
+            "checksum": "27aaf18d48f6e7ec3cb1d01b6161a7ad",
+            "size": 6379,
+            "uri": "https://{canondata_backend}/22810552/2f27a8ad55e4880068da18305403ccd94a4fd112/resource.tar.gz#test.TestDqFile_sampling-join_left_sample-.test_Plan_/plan.txt"
         }
     ],
-    "test.TestDqFile_sampling-topsort-default.txt.test[Plan]": [
+    "test.TestDqFile_sampling-mapjoin_left_sample-.test[Plan]": [
         {
-            "checksum": "57b36b82261dc4e0820acc28532a6bc5",
-            "size": 4352,
-            "uri": "https://{canondata_backend}/1781765/c4be8ffdf4ebb9b7bea187f72e557e775e4eb1fd/resource.tar.gz#test.test_sampling-topsort-default.txt-Plan_/plan.txt"
+            "checksum": "236513619b97fe7e255cb116ba4732d5",
+            "size": 6386,
+            "uri": "https://{canondata_backend}/22810552/2f27a8ad55e4880068da18305403ccd94a4fd112/resource.tar.gz#test.TestDqFile_sampling-mapjoin_left_sample-.test_Plan_/plan.txt"
         }
     ],
     "test.TestDqFile_schema-insert-row_spec.test[Plan]": [

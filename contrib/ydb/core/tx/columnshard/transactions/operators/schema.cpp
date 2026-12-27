@@ -1,0 +1,338 @@
+#include "schema.h"
+
+#include <contrib/ydb/core/tx/columnshard/data_locks/locks/list.h>
+#include <contrib/ydb/core/tx/columnshard/subscriber/abstract/subscriber/subscriber.h>
+#include <contrib/ydb/core/tx/columnshard/subscriber/events/tables_erased/event.h>
+#include <contrib/ydb/core/tx/columnshard/transactions/transactions/tx_finish_async.h>
+
+#include <contrib/ydb/library/actors/struct_log/log_stack.h>
+
+#include <util/stream/output.h>
+#include <util/string/join.h>
+
+#define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::TX_COLUMNSHARD
+
+namespace NKikimr::NColumnShard {
+
+class TWaitOnProposeTxSubscriberBase: public NSubscriber::ISubscriber {
+    const ui64 TxId;
+
+protected:
+    TWaitOnProposeTxSubscriberBase(const ui64 txId)
+        : TxId(txId)
+    {
+    }
+
+    void OnEvent(const std::shared_ptr<NSubscriber::ISubscriptionEvent>& ev, TColumnShard& shard) {
+        const YDB_LOG_CREATE_CONTEXT_COMP(NKikimrServices::TX_COLUMNSHARD_WRITE,
+                  {"event", "on_subscriber_event"},
+                  {"txId", TxId},
+                  {"ev", ev->DebugString()});
+        YDB_LOG_VERIFY(!IsFinished());
+        DoOnEvent(ev);
+        if (IsFinished()) {
+            shard.Execute(new TTxFinishAsyncTransaction(shard, TxId));
+        }
+    }
+
+protected:
+    virtual void DoOnEvent(const std::shared_ptr<NSubscriber::ISubscriptionEvent>& ev) = 0;
+};
+
+class TWaitEraseTablesTxSubscriber: public TWaitOnProposeTxSubscriberBase {
+private:
+    THashSet<TInternalPathId> WaitTables;
+
+public:
+    TWaitEraseTablesTxSubscriber(const ui64 txId, THashSet<TInternalPathId>&& waitTables)
+        : TWaitOnProposeTxSubscriberBase(txId)
+        , WaitTables(std::move(waitTables))
+    {
+    }
+
+    virtual std::set<NSubscriber::EEventType> GetEventTypes() const override {
+        return { NSubscriber::EEventType::TablesErased };
+    }
+
+    virtual void DoOnEvent(const std::shared_ptr<NSubscriber::ISubscriptionEvent>& ev) override {
+        YDB_LOG_VERIFY(ev->GetType() == NSubscriber::EEventType::TablesErased);
+        auto* evErased = static_cast<const NSubscriber::TEventTablesErased*>(ev.get());
+        for (auto&& i : evErased->GetPathIds()) {
+            WaitTables.erase(i);
+        }
+        YDB_LOG_NOTICE("",
+            {"remained", JoinSeq(",", WaitTables)});
+    }
+
+    virtual bool IsFinished() const override {
+        return WaitTables.empty();
+    }
+};
+
+TTxController::TProposeResult TSchemaTransactionOperator::DoStartProposeOnExecute(
+    TColumnShard& owner, NTabletFlatExecutor::TTransactionContext& txc) {
+    YDB_LOG_VERIFY(!WaitOnPropose);
+    auto seqNo = SeqNoFromProto(SchemaTxBody.GetSeqNo());
+    auto lastSeqNo = owner.LastSchemaSeqNo;
+
+    // Independent seq no for DropTable, CopyTable, MoveTable and TruncateTable
+    std::optional<TSchemeShardLocalPathId> targetPathId;
+    switch (SchemaTxBody.TxBody_case()) {
+        case NKikimrTxColumnShard::TSchemaTxBody::kDropTable:
+            targetPathId = TSchemeShardLocalPathId::FromProto(SchemaTxBody.GetDropTable());
+            break;
+        case NKikimrTxColumnShard::TSchemaTxBody::kCopyTable:
+            targetPathId = TSchemeShardLocalPathId::FromRawValue(SchemaTxBody.GetCopyTable().GetDstPathId());
+            break;
+        case NKikimrTxColumnShard::TSchemaTxBody::kMoveTable:
+            targetPathId = TSchemeShardLocalPathId::FromRawValue(SchemaTxBody.GetMoveTable().GetDstPathId());
+            break;
+        case NKikimrTxColumnShard::TSchemaTxBody::kTruncateTable:
+            targetPathId = TSchemeShardLocalPathId::FromProto(SchemaTxBody.GetTruncateTable());
+            break;
+        default:
+            break;
+    }
+
+    if (targetPathId) {
+        // For path-specific operations, check SeqNo against the per-path SeqNo
+        auto pathSeqNoIt = owner.LastSchemaSeqNoByPath.find(*targetPathId);
+        if (pathSeqNoIt != owner.LastSchemaSeqNoByPath.end() && seqNo < pathSeqNoIt->second) {
+            auto errorMessage = TStringBuilder() << "Ignoring outdated schema tx proposal at tablet " << owner.TabletID() << " txId "
+                                                 << GetTxId() << " ssId " << owner.CurrentSchemeShardId << " seqNo " << seqNo << " lastSeqNo "
+                                                 << pathSeqNoIt->second << " pathId " << *targetPathId;
+            return TProposeResult(NKikimrTxColumnShard::EResultStatus::SCHEMA_CHANGED, errorMessage);
+        }
+    } else {
+        // For shard-wide operations, use the global SeqNo check
+        if (seqNo < lastSeqNo) {
+            auto errorMessage = TStringBuilder() << "Ignoring outdated schema tx proposal at tablet " << owner.TabletID() << " txId "
+                                                 << GetTxId() << " ssId " << owner.CurrentSchemeShardId << " seqNo " << seqNo << " lastSeqNo "
+                                                 << lastSeqNo;
+            return TProposeResult(NKikimrTxColumnShard::EResultStatus::SCHEMA_CHANGED, errorMessage);
+        }
+    }
+
+    switch (SchemaTxBody.TxBody_case()) {
+        case NKikimrTxColumnShard::TSchemaTxBody::kInitShard: {
+            if (owner.InitShardCounter.Add(1) != 1) {
+                YDB_LOG_WARN("",
+                    {"event", "repeated_initialization"},
+                    {"txId", GetTxId()},
+                    {"counter", owner.InitShardCounter.Val()});
+            }
+            auto validationStatus = ValidateTables(SchemaTxBody.GetInitShard().GetTables());
+            if (validationStatus.IsFail()) {
+                return TProposeResult(
+                    NKikimrTxColumnShard::EResultStatus::SCHEMA_ERROR, "Invalid schema: " + validationStatus.GetErrorMessage());
+            }
+            auto pathIdsToErase = GetNotErasedTableIds(owner, SchemaTxBody.GetInitShard().GetTables());
+            if (!pathIdsToErase.empty()) {
+                WaitOnPropose = std::make_shared<TWaitEraseTablesTxSubscriber>(GetTxId(), std::move(pathIdsToErase));
+            }
+        } break;
+        case NKikimrTxColumnShard::TSchemaTxBody::kEnsureTables: {
+            const auto& tables = SchemaTxBody.GetEnsureTables().GetTables();
+            auto validationStatus = ValidateTables(tables);
+            if (validationStatus.IsFail()) {
+                return TProposeResult(
+                    NKikimrTxColumnShard::EResultStatus::SCHEMA_ERROR, "Invalid schema: " + validationStatus.GetErrorMessage());
+            }
+            auto waitPathIdsToErase = GetNotErasedTableIds(owner, SchemaTxBody.GetEnsureTables().GetTables());
+            if (!waitPathIdsToErase.empty()) {
+                WaitOnPropose = std::make_shared<TWaitEraseTablesTxSubscriber>(GetTxId(), std::move(waitPathIdsToErase));
+            }
+        } break;
+        case NKikimrTxColumnShard::TSchemaTxBody::kAlterTable:
+        case NKikimrTxColumnShard::TSchemaTxBody::kAlterStore:
+        case NKikimrTxColumnShard::TSchemaTxBody::kDropTable:
+            break;
+        case NKikimrTxColumnShard::TSchemaTxBody::kMoveTable: {
+            const auto srcSchemeShardLocalPathId = TSchemeShardLocalPathId::FromProto(SchemaTxBody.GetMoveTable());
+            const auto dstSchemeShardLocalPathId = TSchemeShardLocalPathId::FromRawValue(SchemaTxBody.GetMoveTable().GetDstPathId());
+            YDB_LOG_INFO("",
+                {"proposeExecute", "move_table"},
+                {"src", srcSchemeShardLocalPathId},
+                {"dst", dstSchemeShardLocalPathId});
+            const auto srcInternalPathId = owner.TablesManager.ResolveInternalPathId(srcSchemeShardLocalPathId, false);
+            if (!srcInternalPathId) {
+                return TProposeResult(NKikimrTxColumnShard::EResultStatus::SCHEMA_ERROR, "No such table");
+            }
+            if (owner.TablesManager.ResolveInternalPathId(dstSchemeShardLocalPathId, false)) {
+                return TProposeResult(NKikimrTxColumnShard::EResultStatus::SCHEMA_ERROR, "Rename to existing table");
+            }
+            if (auto tableTtl = owner.TablesManager.GetTableTtl(*srcInternalPathId)) {
+                if (!tableTtl->GetUsedTiers().empty()) {
+                    return TProposeResult(NKikimrTxColumnShard::EResultStatus::SCHEMA_ERROR, "Cannot move a table that has tiering configured");
+                }
+            }
+            owner.GetOperationsManager().BreakUnplannedLocksForTable(owner, srcSchemeShardLocalPathId);
+            owner.TablesManager.MoveTablePropose(srcSchemeShardLocalPathId);
+            break;
+        }
+        case NKikimrTxColumnShard::TSchemaTxBody::kCopyTable: {
+            const auto srcSchemeShardLocalPathId = TSchemeShardLocalPathId::FromProto(SchemaTxBody.GetCopyTable());
+            const auto dstSchemeShardLocalPathId = TSchemeShardLocalPathId::FromRawValue(SchemaTxBody.GetCopyTable().GetDstPathId());
+            YDB_LOG_INFO("",
+                {"proposeExecute", "copy_table"},
+                {"src", srcSchemeShardLocalPathId},
+                {"dst", dstSchemeShardLocalPathId});
+            if (!owner.TablesManager.ResolveInternalPathId(srcSchemeShardLocalPathId, false)) {
+                return TProposeResult(NKikimrTxColumnShard::EResultStatus::SCHEMA_ERROR, "No such table");
+            }
+            if (owner.TablesManager.ResolveInternalPathId(dstSchemeShardLocalPathId, false)) {
+                return TProposeResult(NKikimrTxColumnShard::EResultStatus::SCHEMA_ERROR, "Copy to existing table");
+            }
+            // CopyTable creates a new path pointing to the same data without changing
+            // the source mapping, so existing transactions can continue using it.
+            owner.TablesManager.CopyTablePropose(srcSchemeShardLocalPathId);
+            break;
+        }
+        case NKikimrTxColumnShard::TSchemaTxBody::kTruncateTable: {
+            const auto schemeShardLocalPathId = TSchemeShardLocalPathId::FromProto(SchemaTxBody.GetTruncateTable());
+            owner.TablesManager.TruncateTablePropose(schemeShardLocalPathId);
+            break;
+        }
+        case NKikimrTxColumnShard::TSchemaTxBody::TXBODY_NOT_SET:
+            break;
+    }
+    if (WaitOnPropose) {
+        owner.Subscribers->RegisterSubscriber(WaitOnPropose);
+    }
+
+    owner.UpdateSchemaSeqNo(seqNo, txc);
+    // Update per-path SeqNo for path-specific operations
+    if (targetPathId) {
+        owner.LastSchemaSeqNoByPath[*targetPathId] = seqNo;
+    }
+    return TProposeResult();
+}
+
+NKikimr::TConclusionStatus TSchemaTransactionOperator::ValidateTableSchema(const NKikimrSchemeOp::TColumnTableSchema& schema) const {
+    namespace NTypeIds = NScheme::NTypeIds;
+    static const THashSet<NScheme::TTypeId> pkSupportedTypes = { NTypeIds::Bool, NTypeIds::Timestamp, NTypeIds::Date32, NTypeIds::Datetime64,
+        NTypeIds::Timestamp64, NTypeIds::Interval64, NTypeIds::Interval, NTypeIds::Int8, NTypeIds::Int16, NTypeIds::Int32, NTypeIds::Int64,
+        NTypeIds::Uint8, NTypeIds::Uint16, NTypeIds::Uint32, NTypeIds::Uint64, NTypeIds::Date, NTypeIds::Datetime,
+        //NTypeIds::Float,
+        //NTypeIds::Double,
+        NTypeIds::String, NTypeIds::Utf8, NTypeIds::Decimal, NTypeIds::DyNumber, NTypeIds::Uuid };
+
+    if (!schema.KeyColumnNamesSize()) {
+        return TConclusionStatus::Fail("There is no key columns");
+    }
+
+    THashSet<TString> keyColumns(schema.GetKeyColumnNames().begin(), schema.GetKeyColumnNames().end());
+    TVector<TString> columnErrors;
+    for (const NKikimrSchemeOp::TOlapColumnDescription& column : schema.GetColumns()) {
+        TString name = column.GetName();
+        NScheme::TTypeId typeId = column.GetTypeId();
+        NScheme::TTypeInfo schemeType;
+        if (column.HasTypeInfo()) {
+            schemeType = NScheme::TypeInfoFromProto(typeId, column.GetTypeInfo());
+        } else {
+            schemeType = typeId;
+        }
+
+        if (keyColumns.contains(name) && !pkSupportedTypes.contains(column.GetTypeId())) {
+            columnErrors.emplace_back("key column " + name + " has unsupported type " + column.GetTypeName());
+        }
+        auto arrowType = NArrow::GetArrowType(schemeType);
+        if (!arrowType.ok()) {
+            columnErrors.emplace_back("column " + name + ": " + arrowType.status().ToString());
+        }
+        keyColumns.erase(name);
+    }
+    if (!columnErrors.empty()) {
+        return TConclusionStatus::Fail("Column errors: " + JoinSeq("; ", columnErrors));
+    }
+
+    if (!keyColumns.empty()) {
+        return TConclusionStatus::Fail("Key columns not in scheme: " + JoinSeq(", ", keyColumns));
+    }
+    return TConclusionStatus::Success();
+}
+
+NKikimr::TConclusionStatus TSchemaTransactionOperator::ValidateTables(
+    ::google::protobuf::RepeatedPtrField<::NKikimrTxColumnShard::TCreateTable> tables) const {
+    for (auto& table : tables) {
+        if (table.HasSchemaPreset()) {
+            const auto validationStatus = ValidateTablePreset(table.GetSchemaPreset());
+            if (validationStatus.IsFail()) {
+                return validationStatus;
+            }
+        }
+        if (table.HasSchema()) {
+            const auto validationStatus = ValidateTableSchema(table.GetSchema());
+            if (validationStatus.IsFail()) {
+                return validationStatus;
+            }
+        }
+    }
+    return TConclusionStatus::Success();
+}
+
+void TSchemaTransactionOperator::DoOnTabletInit(TColumnShard& owner) {
+    YDB_LOG_VERIFY(!WaitOnPropose);
+    switch (SchemaTxBody.TxBody_case()) {
+        case NKikimrTxColumnShard::TSchemaTxBody::kInitShard:
+            break;
+        case NKikimrTxColumnShard::TSchemaTxBody::kEnsureTables: {
+            THashSet<TInternalPathId> waitPathIdsToErase;
+            for (auto&& i : SchemaTxBody.GetEnsureTables().GetTables()) {
+                const auto& schemeShardLocalPathId = TSchemeShardLocalPathId::FromProto(i);
+                if (const auto internalPathId = owner.TablesManager.ResolveInternalPathId(schemeShardLocalPathId, false)) {
+                    if (owner.TablesManager.HasTable(*internalPathId, true)) {
+                        waitPathIdsToErase.emplace(*internalPathId);
+                    }
+                }
+            }
+            if (!waitPathIdsToErase.empty()) {
+                WaitOnPropose = std::make_shared<TWaitEraseTablesTxSubscriber>(GetTxId(), std::move(waitPathIdsToErase));
+            }
+        } break;
+        case NKikimrTxColumnShard::TSchemaTxBody::kAlterTable:
+        case NKikimrTxColumnShard::TSchemaTxBody::kAlterStore:
+        case NKikimrTxColumnShard::TSchemaTxBody::kDropTable:
+            break;
+        case NKikimrTxColumnShard::TSchemaTxBody::kMoveTable: {
+            const auto srcSchemeShardLocalPathId = TSchemeShardLocalPathId::FromRawValue(SchemaTxBody.GetMoveTable().GetSrcPathId());
+            const auto dstSchemeShardLocalPathId = TSchemeShardLocalPathId::FromRawValue(SchemaTxBody.GetMoveTable().GetDstPathId());
+
+            YDB_LOG_VERIFY(owner.TablesManager.ResolveInternalPathId(srcSchemeShardLocalPathId, false));
+            YDB_LOG_VERIFY(!owner.TablesManager.ResolveInternalPathId(dstSchemeShardLocalPathId, false));
+            owner.TablesManager.MoveTablePropose(srcSchemeShardLocalPathId);
+        } break;
+        case NKikimrTxColumnShard::TSchemaTxBody::kCopyTable: {
+            const auto srcSchemeShardLocalPathId = TSchemeShardLocalPathId::FromRawValue(SchemaTxBody.GetCopyTable().GetSrcPathId());
+            const auto dstSchemeShardLocalPathId = TSchemeShardLocalPathId::FromRawValue(SchemaTxBody.GetCopyTable().GetDstPathId());
+            const auto srcInternalPathId = owner.TablesManager.ResolveInternalPathId(srcSchemeShardLocalPathId, false);
+            YDB_LOG_VERIFY(srcInternalPathId);
+            // CopyTablePlanStep persists dst in TableInfoV1 before progress completes. After tablet restart
+            // dst is already in SchemeShardLocalToInternal, so replay must be idempotent (same as CopyTableProgress).
+            if (const auto dstInternalPathId = owner.TablesManager.ResolveInternalPathId(dstSchemeShardLocalPathId, false)) {
+                YDB_LOG_VERIFY(*dstInternalPathId == *srcInternalPathId,
+                    {"src", *srcInternalPathId},
+                    {"dst", *dstInternalPathId});
+            }
+            owner.TablesManager.CopyTablePropose(srcSchemeShardLocalPathId);
+        } break;
+        case NKikimrTxColumnShard::TSchemaTxBody::kTruncateTable: {
+            const auto schemeShardLocalPathId = TSchemeShardLocalPathId::FromProto(SchemaTxBody.GetTruncateTable());
+            owner.TablesManager.TruncateTablePropose(schemeShardLocalPathId);
+            break;
+        }
+        case NKikimrTxColumnShard::TSchemaTxBody::TXBODY_NOT_SET:
+            break;
+    }
+    if (WaitOnPropose) {
+        YDB_LOG_WARN("",
+            {"event", "wait_on_propose"},
+            {"txId", GetTxId()});
+        owner.Subscribers->RegisterSubscriber(WaitOnPropose);
+    }   // else we need to wait for SS resend
+}
+
+void TSchemaTransactionOperator::DoStartProposeOnComplete(TColumnShard& /*owner*/, const TActorContext& /*ctx*/) {
+}
+
+}   //namespace NKikimr::NColumnShard

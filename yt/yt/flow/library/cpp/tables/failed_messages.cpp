@@ -31,6 +31,7 @@
 #include <util/generic/hash_set.h>
 
 #include <tuple>
+#include <utility>
 
 namespace NYT::NFlow::NTables {
 
@@ -76,7 +77,10 @@ std::vector<TPreparedFailedMessage> TFailedMessagesStore::Prepare(
         }
 
         auto payload = ToProto<TProtobufString>(message->Payload);
-        auto streamSpecId = StreamSpecs_->GetStreamSpecId(message->PayloadSchema);
+        std::optional<TStreamSpecId> streamSpecId;
+        if (StreamSpecs_) {
+            streamSpecId = StreamSpecs_->GetStreamSpecId(message->PayloadSchema);
+        }
         // clang-format off
         auto diagnostic = BuildYsonStringFluently()
             .BeginMap()
@@ -118,17 +122,34 @@ std::vector<TPreparedFailedMessage> TFailedMessagesStore::Prepare(
     return result;
 }
 
-void TFailedMessagesStore::Write(
-    const IRetryableTransactionPtr& transaction,
+void TFailedMessagesStore::Register(
     const TComputationId& computationId,
     const TPartitionId& partitionId,
     TSystemTimestamp systemTimestamp,
-    const std::vector<TFailedMessage>& messages)
+    std::vector<TFailedMessage> messages)
 {
-    auto prepared = Prepare(partitionId, systemTimestamp, messages);
-    if (prepared.empty()) {
+    if (messages.empty()) {
         return;
     }
+
+    YT_VERIFY(!PendingBatch_);
+
+    PendingBatch_ = TPendingBatch{
+        .ComputationId = computationId,
+        .PartitionId = partitionId,
+        .SystemTimestamp = systemTimestamp,
+        .Messages = std::move(messages),
+    };
+}
+
+void TFailedMessagesStore::Sync(const IRetryableTransactionPtr& transaction)
+{
+    auto batch = std::exchange(PendingBatch_, std::nullopt);
+    if (!batch) {
+        return;
+    }
+
+    auto prepared = Prepare(batch->PartitionId, batch->SystemTimestamp, batch->Messages);
     auto nameTable = New<TNameTable>();
     const auto computationIdField = nameTable->GetIdOrRegisterName("computation_id");
     const auto streamIdField = nameTable->GetIdOrRegisterName("stream_id");
@@ -146,7 +167,7 @@ void TFailedMessagesStore::Write(
     for (const auto& failure : prepared) {
         const auto& message = failure.Message;
         TUnversionedRowBuilder builder;
-        builder.AddValue(MakeUnversionedStringValue(computationId.Underlying(), computationIdField));
+        builder.AddValue(MakeUnversionedStringValue(batch->ComputationId.Underlying(), computationIdField));
         builder.AddValue(MakeUnversionedStringValue(message->StreamId.Underlying(), streamIdField));
         auto key = ConvertToYsonString(message->Key.Underlying());
         builder.AddValue(MakeUnversionedAnyValue(key.AsStringBuf(), keyField));
@@ -154,7 +175,9 @@ void TFailedMessagesStore::Write(
         keys.push_back(rowBuffer->CaptureRow(builder.GetRow()));
         builder.AddValue(MakeUnversionedUint64Value(message->EventTimestamp.Underlying(), eventTimestampField));
         builder.AddValue(MakeUnversionedStringValue(failure.Payload, payloadField));
-        builder.AddValue(MakeUnversionedInt64Value(failure.StreamSpecId.Underlying(), streamSpecIdField));
+        builder.AddValue(failure.StreamSpecId
+                ? MakeUnversionedInt64Value(failure.StreamSpecId->Underlying(), streamSpecIdField)
+                : MakeUnversionedNullValue(streamSpecIdField));
         builder.AddValue(MakeUnversionedUint64Value(failure.FailedAt.MilliSeconds(), failedAtField));
         builder.AddValue(MakeUnversionedUint64Value(0, replayAttemptsField));
         builder.AddValue(MakeUnversionedAnyValue(failure.Diagnostic.AsStringBuf(), diagnosticField));

@@ -419,6 +419,7 @@ struct TJobProxyInternalConfig
     // Job-specific parameters.
     int SlotIndex = -1;
 
+    //! Absolute path to the slot on the container runtime host.
     std::string SlotPath;
 
     TTmpfsManagerConfigPtr TmpfsManager;
@@ -433,6 +434,9 @@ struct TJobProxyInternalConfig
 
     //! Path for container root, if root volume is already prepared.
     std::optional<std::string> RootPath;
+
+    //! Absolute path to the root filesystem of the user job container on the Porto host.
+    std::optional<std::string> JobRootPathOnHost;
 
     //! Prepared root volume paths indexed by sidecar name.
     THashMap<std::string, std::string> SidecarRootPaths;
@@ -496,6 +500,7 @@ struct TJobProxyInternalConfig
 
     //! Network addresses to bind into container.
     std::vector<TUserJobNetworkAddressPtr> NetworkAddresses;
+    THashMap<std::string, std::vector<NNet::TIP6Address>> SidecarNetworkAddresses;
 
     bool AbortOnUnrecognizedOptions;
 

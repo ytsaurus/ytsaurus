@@ -497,6 +497,42 @@ func (e *Encoder) LinkNode(
 	return
 }
 
+func (e *Encoder) Concatenate(
+	ctx context.Context,
+	sources []ypath.YPath,
+	destination ypath.YPath,
+	opts *yt.ConcatenateOptions,
+) (err error) {
+	if opts == nil {
+		opts = &yt.ConcatenateOptions{}
+	}
+
+	srcPaths := make([][]byte, 0, len(sources))
+	for _, source := range sources {
+		srcPath, err := convertRichPath(source)
+		if err != nil {
+			return xerrors.Errorf("unable to serialize source path: %w", err)
+		}
+		srcPaths = append(srcPaths, srcPath)
+	}
+
+	dstPath, err := convertRichPath(destination)
+	if err != nil {
+		return xerrors.Errorf("unable to serialize destination path: %w", err)
+	}
+
+	req := &rpc_proxy.TReqConcatenateNodes{
+		SrcPaths:             srcPaths,
+		DstPath:              dstPath,
+		TransactionalOptions: convertTransactionOptions(opts.TransactionOptions),
+	}
+
+	call := e.newCall(MethodConcatenateNodes, NewConcatenateNodesRequest(req), nil)
+
+	// The server rejects retries by mutation id, so every attempt needs its own transaction.
+	return e.InvokeInTx(ctx, call, &rpc_proxy.TRspConcatenateNodes{})
+}
+
 var _ yt.FileClient = (*client)(nil)
 
 func (e *Encoder) WriteFile(
@@ -545,17 +581,46 @@ func (e *Encoder) WriteTable(
 func (e *Encoder) PartitionTables(
 	ctx context.Context,
 	paths []ypath.YPath,
-	options *yt.PartitionTablesOptions,
+	opts *yt.PartitionTablesOptions,
 ) (partitions yt.MultiTablePartitions, err error) {
-	return yt.MultiTablePartitions{}, xerrors.New("implement me")
-}
+	if opts == nil {
+		opts = &yt.PartitionTablesOptions{}
+	}
 
-func (e *Encoder) ReadTablePartition(
-	ctx context.Context,
-	cookie []byte,
-	options *yt.ReadTablePartitionOptions,
-) (r yt.TablePartitionReader, err error) {
-	return nil, xerrors.New("implement me")
+	mode, err := convertPartitionMode(opts.PartitionMode)
+	if err != nil {
+		return
+	}
+
+	req := &rpc_proxy.TReqPartitionTables{
+		PartitionMode:     mode,
+		MaxPartitionCount: intPtrToInt32Ptr(opts.MaxPartitionCount),
+		// The server takes an unset flag for false and then fails a request that exceeds MaxPartitionCount.
+		AdjustDataWeightPerPartition: ptr.Bool(true),
+		EnableCookies:                opts.EnableCookies,
+		TransactionalOptions:         convertTransactionOptions(opts.TransactionOptions),
+	}
+	// The server makes a partition of every row if it gets zero weight.
+	if opts.DataWeightPerPartition != 0 {
+		req.DataWeightPerPartition = &opts.DataWeightPerPartition
+	}
+	for _, path := range paths {
+		rawPath, err := convertRichPath(path)
+		if err != nil {
+			return partitions, xerrors.Errorf("unable to serialize path: %w", err)
+		}
+		req.Paths = append(req.Paths, rawPath)
+	}
+
+	call := e.newCall(MethodPartitionTables, NewPartitionTablesRequest(req), nil)
+
+	var rsp rpc_proxy.TRspPartitionTables
+	if err = e.Invoke(ctx, call, &rsp); err != nil {
+		return
+	}
+
+	partitions.Partitions, err = makeTablePartitions(rsp.GetPartitions())
+	return
 }
 
 func (e *Encoder) GetTableColumnarStatistics(

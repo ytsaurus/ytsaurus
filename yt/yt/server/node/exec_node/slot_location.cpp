@@ -865,10 +865,11 @@ TFuture<void> TSlotLocation::MakeConfig(int slotIndex, INodePtr config)
 
         try {
             TFile file(proxyConfigPath, CreateAlways | WrOnly | Seq | CloseOnExec);
-            TUnbufferedFileOutput output(file);
+            TFileOutput output(file);
             TBufferedYsonWriter writer(&output, EYsonFormat::Pretty);
             Serialize(config, &writer);
             writer.Flush();
+            output.Finish();
         } catch (const std::exception& ex) {
             // Job will be aborted.
             auto error = TError(

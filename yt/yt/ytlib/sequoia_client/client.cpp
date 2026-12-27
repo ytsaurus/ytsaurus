@@ -64,7 +64,7 @@ public:
         }));
     }
 
-    const NNative::IClientPtr& GetAuthenticatedLocalClient() const override
+    NNative::IClientPtr GetAuthenticatedLocalClient() const override
     {
         return AuthenticatedLocalClient_;
     }

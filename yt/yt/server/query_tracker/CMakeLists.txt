@@ -40,6 +40,7 @@ target_link_libraries(yt-server-query_tracker PUBLIC
   yt-chyt-client
   yt-client-arrow
   yt-client-driver
+  yt-library-arrow_metadata
   yt-library-dynamic_config
   yt-library-clickhouse_discovery
   yt-library-coredumper

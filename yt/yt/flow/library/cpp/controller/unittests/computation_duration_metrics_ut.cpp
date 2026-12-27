@@ -38,7 +38,7 @@ protected:
         FlowView_->State->TraverseData->Computations[ComputationId_] = New<TNodeTraverseData>();
     }
 
-    TProcessingObservationPtr AddPartition(
+    TJobStatus::TProcessingObservation* AddPartition(
         TDuration duration,
         i64 count,
         TInstant updateTime,
@@ -55,13 +55,12 @@ protected:
         layout->CreatePartition(partition);
         layout->CommitMutation();
 
-        auto observation = New<TProcessingObservation>();
-        observation->NonemptyEpochDuration = duration;
-        observation->NonemptyEpochCount = count;
         auto status = New<TPartitionJobStatus>();
         status->CurrentJobStatusUpdateTime = updateTime;
         status->CurrentJobStatus = New<TJobStatus>();
-        status->CurrentJobStatus->ProcessingObservation = observation;
+        auto* observation = status->CurrentJobStatus->mutable_processing_observation();
+        observation->set_nonempty_epoch_duration(duration.MicroSeconds());
+        observation->set_nonempty_epoch_count(count);
         FlowView_->Feedback->PartitionJobStatuses[partitionId] = status;
         return observation;
     }
@@ -88,7 +87,7 @@ protected:
 TEST_F(TComputationDurationMetricsTest, DefaultSpecAndOverrideRemoval)
 {
     auto now = TInstant::Seconds(10);
-    auto observation = AddPartition(TDuration::Seconds(4), 2, now);
+    auto* observation = AddPartition(TDuration::Seconds(4), 2, now);
     auto& dynamicSpecs = FlowView_->State->ExecutionSpec->DynamicPipelineSpec->GetValue()->Computations;
     ASSERT_TRUE(dynamicSpecs.empty());
     Update(now);
@@ -103,7 +102,7 @@ TEST_F(TComputationDurationMetricsTest, DefaultSpecAndOverrideRemoval)
     EXPECT_DOUBLE_EQ(ReadSensor("/batch_duration"), 2.5);
 
     dynamicSpecs.erase(ComputationId_);
-    observation->NonemptyEpochDuration = TDuration::Seconds(8);
+    observation->set_nonempty_epoch_duration(TDuration::Seconds(8).MicroSeconds());
     Update(now);
     EXPECT_DOUBLE_EQ(ReadSensor("/batch_duration"), 1.0);
     EXPECT_DOUBLE_EQ(ReadSensor("/partition_epoch_duration.avg"), 4.0);
@@ -118,10 +117,10 @@ TEST_F(TComputationDurationMetricsTest, AggregationFreshnessAndReset)
     AddPartition(TDuration::Seconds(100), 1, now - TDuration::Seconds(1));
     AddPartition(TDuration::Seconds(100), 1, now, EPartitionState::Completing);
     AddPartition(TDuration::Seconds(100), 0, now);
-    auto missingDuration = AddPartition(TDuration::Seconds(100), 1, now);
-    missingDuration->NonemptyEpochDuration.reset();
-    auto missingCount = AddPartition(TDuration::Seconds(100), 1, now);
-    missingCount->NonemptyEpochCount.reset();
+    auto* missingDuration = AddPartition(TDuration::Seconds(100), 1, now);
+    missingDuration->clear_nonempty_epoch_duration();
+    auto* missingCount = AddPartition(TDuration::Seconds(100), 1, now);
+    missingCount->clear_nonempty_epoch_count();
     Update(now);
     EXPECT_DOUBLE_EQ(ReadSensor("/partition_epoch_duration.avg"), 5.5);
     EXPECT_DOUBLE_EQ(ReadSensor("/partition_epoch_duration.max"), 10.0);

@@ -8,6 +8,8 @@
 
 * [CREATE TABLE](create_table.md)
 * [DROP TABLE](drop_table.md)
+* [CREATE SYMLINK](create-symlink.md)
+* [DROP SYMLINK](drop-symlink.md)
 * [INSERT](insert_into.md)
 * [REPLACE](replace_into.md)
 

@@ -39,4 +39,11 @@ struct TPipeFactoryOptions {
 
 IProxyFactory::TPtr CreatePipeFactory(const TPipeFactoryOptions& options);
 
+// Permanently cancel pipe RUNs and wake a reader waiting for a RUN reply only.
+// Other runners and in-flight commands such as VERSION and PREPARE are unaffected.
+// A reply may be partially consumed. Keep the initial PREPARE, then issue no further
+// protocol commands: the serialized owner must call Kill() to terminate and reap.
+void InterruptPipeRun(ITaskRunner* taskRunner);
+bool IsPipeRunCancelled(const ITaskRunner* taskRunner);
+
 } // namespace NYql::NTaskRunnerProxy

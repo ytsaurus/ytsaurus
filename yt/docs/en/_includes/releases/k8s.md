@@ -8,6 +8,62 @@ Is released as helm charts on [GitHub Packages](https://github.com/ytsaurus/ytsa
 
 **Releases:**
 
+{% cut "**v0.37.0**" %}
+
+**Release date:** 2026-12-18
+
+
+**Release page:** [v0.37.0](https://github.com/ytsaurus/ytsaurus-k8s-operator/releases/tag/v0.37.0)
+
+
+**Helm chart:** [0.37.0](https://github.com/orgs/ytsaurus/packages/container/ytop-chart/1797357897?tag=0.37.0)
+
+
+#### What's Changed
+* Set master max_changelog/snapshot_size_to_keep by @koct9i in https://github.com/ytsaurus/ytsaurus-k8s-operator/pull/878
+* Add tablet-node option to set tablet-cell slots by @koct9i in https://github.com/ytsaurus/ytsaurus-k8s-operator/pull/875
+* Add job HTTPS certificate by @koct9i in https://github.com/ytsaurus/ytsaurus-k8s-operator/pull/886
+* Add support for cluster without default medium by @koct9i in https://github.com/ytsaurus/ytsaurus-k8s-operator/pull/887
+* Always forward bus CA bundle to job proxy if defined by @koct9i in https://github.com/ytsaurus/ytsaurus-k8s-operator/pull/889
+* Add options for job network capacity and port range by @koct9i in https://github.com/ytsaurus/ytsaurus-k8s-operator/pull/893
+* Add options for NRI plugins in CRI job environment by @koct9i in https://github.com/ytsaurus/ytsaurus-k8s-operator/pull/895
+* Automate cgroup setup for CRI service sidecar by @koct9i in https://github.com/ytsaurus/ytsaurus-k8s-operator/pull/908
+* Add logging option useDateTimeSuffix by @koct9i in https://github.com/ytsaurus/ytsaurus-k8s-operator/pull/888
+* Validate logging configuration by @koct9i in https://github.com/ytsaurus/ytsaurus-k8s-operator/pull/905
+* Handle low-watermark for logs locations by @koct9i in https://github.com/ytsaurus/ytsaurus-k8s-operator/pull/916
+* Add workaround for bug in kubelet static CPU manager by @koct9i in https://github.com/ytsaurus/ytsaurus-k8s-operator/pull/917
+* Disable tablet cell decommission while removing them by @koct9i in https://github.com/ytsaurus/ytsaurus-k8s-operator/pull/873
+* API: opt-in remove tablet cells on updating tablet nodes by @koct9i in https://github.com/ytsaurus/ytsaurus-k8s-operator/pull/920
+* Data nodes: wait for each updated node to rejoin the cluster during rolling update by @qurname2 in https://github.com/ytsaurus/ytsaurus-k8s-operator/pull/933
+* Initialize //sys/client_config/default by @koct9i in https://github.com/ytsaurus/ytsaurus-k8s-operator/pull/927
+* Actualizing SPYT CRD to reflect the latest changes in QT SPYT engine by @alextokarew in https://github.com/ytsaurus/ytsaurus-k8s-operator/pull/921
+* CHYT, SPYT: allow release initialization in UpdateBlocked state by @temich-nosov in https://github.com/ytsaurus/ytsaurus-k8s-operator/pull/935
+
+#### Minor changes
+* generate specs by @koct9i in https://github.com/ytsaurus/ytsaurus-k8s-operator/pull/874
+* Do not setup queue-agent during maintenance by @koct9i in https://github.com/ytsaurus/ytsaurus-k8s-operator/pull/880
+* Handle maintenance shutdown in ytsaurus client component by @koct9i in https://github.com/ytsaurus/ytsaurus-k8s-operator/pull/881
+* Set cluster_connection/secondary_masters at master cells settlement by @koct9i in https://github.com/ytsaurus/ytsaurus-k8s-operator/pull/883
+* Setup logger name for controllers by @koct9i in https://github.com/ytsaurus/ytsaurus-k8s-operator/pull/879
+* Refactor config overrides - add YAML by @koct9i in https://github.com/ytsaurus/ytsaurus-k8s-operator/pull/867
+* Add header/footer config overrides by @koct9i in https://github.com/ytsaurus/ytsaurus-k8s-operator/pull/891
+* Update README.md by @koct9i in https://github.com/ytsaurus/ytsaurus-k8s-operator/pull/896
+* Set "proxy_address" in DQ YT backend config by @koct9i in https://github.com/ytsaurus/ytsaurus-k8s-operator/pull/894
+* Add Guide by @koct9i in https://github.com/ytsaurus/ytsaurus-k8s-operator/pull/897
+* Fix YQL DQ configuration for HTTPS by @koct9i in https://github.com/ytsaurus/ytsaurus-k8s-operator/pull/902
+* Fix e2e tests by @koct9i in https://github.com/ytsaurus/ytsaurus-k8s-operator/pull/910
+* Attempt to fix some e2e tests by @qurname2 in https://github.com/ytsaurus/ytsaurus-k8s-operator/pull/924
+* api: update comments for YQL agent and DQ options by @koct9i in https://github.com/ytsaurus/ytsaurus-k8s-operator/pull/926
+
+#### New Contributors
+* @alextokarew made their first contribution in https://github.com/ytsaurus/ytsaurus-k8s-operator/pull/921
+* @temich-nosov made their first contribution in https://github.com/ytsaurus/ytsaurus-k8s-operator/pull/935
+
+**Full Changelog**: https://github.com/ytsaurus/ytsaurus-k8s-operator/compare/v0.36.0...v0.37.0
+
+{% endcut %}
+
+
 {% cut "**v0.36.0**" %}
 
 **Release date:** 2026-08-20

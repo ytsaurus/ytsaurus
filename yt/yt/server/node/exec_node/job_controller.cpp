@@ -242,7 +242,7 @@ public:
         YT_TLOG_INFO("Node disconnected from master");
 
         YT_UNUSED_FUTURE(BIND(
-            &TJobController::AbortAllJobs,
+            &TJobController::AbortAllAllocations,
             MakeStrong(this),
             TError("Master disconnected")
                 .With("abort_reason", EAbortReason::NodeOffline))
@@ -414,22 +414,21 @@ public:
             .With("abort_reason", NScheduler::EAbortReason::JobMemoryThrashing));
     }
 
-    TFuture<void> AbortAllJobs(const TError& error) override
+    TFuture<void> AbortAllAllocations(const TError& error) override
     {
         YT_ASSERT_THREAD_AFFINITY(JobThread);
 
-        YT_TLOG_INFO("Aborting all jobs")
+        YT_TLOG_INFO("Aborting all allocations")
             .With(error);
 
         TForbidContextSwitchGuard guard;
 
-        auto result = GetAllJobsCleanupFinishedFuture();
-
+        auto cleanupFinished = GetAllAllocationCleanupFinishedFuture();
         for (auto& [_, allocation] : IdToAllocations_) {
             allocation->Abort(error);
         }
 
-        return result;
+        return cleanupFinished;
     }
 
     void AbortAllocation(TAllocationId allocationId, TError error)
@@ -446,24 +445,26 @@ public:
         it->second->Abort(std::move(error));
     }
 
-    TFuture<void> GetAllJobsCleanupFinishedFuture() override
+    TFuture<void> GetAllAllocationCleanupFinishedFuture() override
     {
         YT_ASSERT_THREAD_AFFINITY(JobThread);
 
         TForbidContextSwitchGuard guard;
 
-        std::vector<TFuture<void>> jobResourceReleaseFutures;
-        jobResourceReleaseFutures.reserve(std::size(JobsWaitingForCleanup_) + std::size(IdToJob_));
+        std::vector<TFuture<void>> cleanupFutures;
+        cleanupFutures.reserve(
+            std::size(IdToAllocations_) +
+            std::size(AllocationCleanupFutures_));
 
-        for (const auto& job : JobsWaitingForCleanup_) {
-            jobResourceReleaseFutures.push_back(job->GetCleanupFinishedEvent());
+        for (const auto& [_, cleanupFinished] : AllocationCleanupFutures_) {
+            cleanupFutures.push_back(cleanupFinished);
         }
 
-        for (TForbidContextSwitchGuard guard; const auto& [_, job] : IdToJob_) {
-            jobResourceReleaseFutures.push_back(job->GetCleanupFinishedEvent());
+        for (const auto& [_, allocation] : IdToAllocations_) {
+            cleanupFutures.push_back(allocation->GetCleanupFinishedFuture());
         }
 
-        return AllSucceeded(std::move(jobResourceReleaseFutures))
+        return AllSucceeded(std::move(cleanupFutures))
             .AsVoid();
     }
 
@@ -591,6 +592,7 @@ private:
 
     THashMap<TJobId, TJobPtr> IdToJob_;
     THashMap<TAllocationId, TAllocationPtr> IdToAllocations_;
+    THashMap<TAllocationId, TFuture<void>> AllocationCleanupFutures_;
     std::vector<TAllocationPtr> AllocationsWaitingForResources_;
     THashMap<TOperationId, THashSet<TJobPtr>> OperationIdToJobs_;
 
@@ -651,9 +653,16 @@ private:
 
         TForbidContextSwitchGuard guard;
 
-        EraseOrCrash(IdToAllocations_, allocation->GetId());
+        auto allocationId = allocation->GetId();
+        auto cleanupFinished = allocation->GetCleanupFinishedFuture();
+        EmplaceOrCrash(AllocationCleanupFutures_, allocationId, cleanupFinished);
+        cleanupFinished.Subscribe(BIND_NO_PROPAGATE([this, this_ = MakeStrong(this), allocationId] (const TError&) {
+            YT_ASSERT_THREAD_AFFINITY(JobThread);
 
-        allocation->Cleanup();
+            EraseOrCrash(AllocationCleanupFutures_, allocationId);
+        }).Via(Bootstrap_->GetJobInvoker()));
+
+        EraseOrCrash(IdToAllocations_, allocationId);
 
         const auto& schedulerConnector = Bootstrap_->GetExecNodeBootstrap()->GetSchedulerConnector();
         schedulerConnector->EnqueueFinishedAllocation(std::move(allocation));

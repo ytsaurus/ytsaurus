@@ -88,6 +88,7 @@ NoOnlineNodeToScheduleJob = 4410
 ControllerMemoryLimitExceeded = 4416
 InvalidTransactionState = 11003
 ParticipantFailedToPrepare = 11004
+SomeParticipantsAreDown = 11005
 ChaosCoordinatorsAreNotAvailable = 11016
 ContainerDoesNotExist = 12004
 

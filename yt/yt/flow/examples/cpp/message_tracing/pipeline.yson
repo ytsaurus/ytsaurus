@@ -1,0 +1,41 @@
+{
+    "cluster_url" = "cluster_name";
+    "proxy_role" = "default";
+    "path" = "//path/to/pipeline";
+    "spec" = {
+        "computations" = {
+            "normalize" = {
+                "computation_class_name" = "NYT::NFlow::TProcessFunctionTransformOrderedSourceComputation";
+                "processing_function" = "NYT::NFlow::NExample::TMessageTracingProcessFunction";
+                "output_stream_ids" = ["normalized"];
+                "source_streams" = {
+                    "queue" = {
+                        "source_class_name" = "NYT::NFlow::TQueueSource";
+                        "parameters" = {
+                            "queue_path" = "<cluster=cluster_name>//path/to/input_queue";
+                            "consumer_path" = "<cluster=cluster_name>//path/to/consumer";
+                            "finite" = %false;
+                        };
+                    };
+                };
+                "sinks" = {
+                    "queue" = {
+                        "sink_class_name" = "NYT::NFlow::TSyncQueueSink";
+                        "input_stream_ids" = ["normalized"];
+                        "parameters" = {
+                            "queue_path" = "//path/to/output_queue";
+                        };
+                    };
+                };
+            };
+        };
+    };
+    "dynamic_spec" = {
+        "computations" = {
+            "normalize" = {
+                "parameters" = {"desired_partition_count" = 1;};
+                "tracer" = {"trace_probability" = 0;};
+            };
+        };
+    };
+}

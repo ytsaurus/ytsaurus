@@ -8,13 +8,13 @@ This page describes **unit testing** of the [computations](../../flow/concepts/g
 
 ## General testing architecture {#architecture}
 
-In production, the C++ [worker](../../flow/concepts/glossary.md#worker) sends gRPC requests to the [companion](../../flow/concepts/companion.md), passing [messages](../../flow/concepts/glossary.md#message), [timers](../../flow/concepts/glossary.md#timer), visits, [states](state.md), and [watermarks](../../flow/concepts/watermarks.md). The companion parses the request, builds a `flow.Job` and a `flow.Runtime` from it, and calls the Process Function of the registered computation.
+In production, the C++ [worker](../../flow/concepts/glossary.md#worker) sends RPC requests to the [companion](../../flow/concepts/companion.md), passing [messages](../../flow/concepts/glossary.md#message), [timers](../../flow/concepts/glossary.md#timer), visits, [states](state.md), and [watermarks](../../flow/concepts/watermarks.md). The companion parses the request, builds a `flow.Job` and a `flow.Runtime` from it, and calls the Process Function of the registered computation.
 
 In unit tests, the worker’s place is taken by `flowtest.Harness` from the [`flowtest`]({{source-root}}/yt/go/flow/flowtest) package. The harness stores what the worker reports to the companion — the streams, the key schema, the declared states, and the parameters — and runs the computation through the same job, the same runtime, and the same dispatching as the companion server does, down to rendering the response into the wire format. As a result, a message to an undeclared stream or a key that cannot be encoded fails in the unit test rather than in the job.
 
 The value under test is the same `*flow.Computation` that is registered in the pipeline: the harness is given the result of `flow.NewRowComputation` or a related constructor, and a source differs from a transform only in what created it — you don’t need to tell the harness about that separately.
 
-Unit tests need no cluster, no gRPC connection, and no `flow_server`. Tests are written with the standard `testing` package; the examples use [testify](https://github.com/stretchr/testify) (`require`) for assertions.
+Unit tests need no cluster, no RPC connection, and no `flow_server`. Tests are written with the standard `testing` package; the examples use [testify](https://github.com/stretchr/testify) (`require`) for assertions.
 
 ## Dependencies {#dependencies}
 
@@ -50,6 +50,7 @@ The fields of `flowtest.Options`:
 | `InternalStates` | The names of the [internal states](internal-state.md) the computation declares — they reach it as `parameters.internal_states`. |
 | `ExternalStates` | The schemas of the [external states](external-state.md) the computation owns, by state name. The names are absolute paths, as the worker requires. |
 | `JoinedExternalStates` | The schemas of the external states the computation reads without owning them. |
+| `JoinerKeySchemas` | The `join_on/key_schema_override` of the joined states that declare one. A state left out is addressed by the computation’s own key. |
 | `Parameters` | The `parameters` map of the static [spec](../../flow/concepts/glossary.md#spec-and-dynamic-spec) — what the computation reads through `rt.Parameters()`. |
 | `DynamicParameters` | The `parameters` map of the dynamic spec. |
 
@@ -174,6 +175,28 @@ h.PutJoinedExternalState(referenceStateName, key, flowtest.Row{"key": uint64(1),
 
 A key no row was put for doesn’t reach the computation — just as in production, where the worker joins what it found and nothing beyond that. For a complete set of tests, see [external_state_join]({{source-root}}/yt/yt/flow/examples/go/external_state_join/lookup_join_test.go).
 
+The worker keys a joiner declaring `join_on/key_schema_override` by that override rather than by the computation’s key, so a test declares it in `JoinerKeySchemas` and builds the key with `h.JoinerKey(name, row)`:
+
+```go
+h := flowtest.New(t, flow.NewRowComputation("labeler", &labeler{}), flowtest.Options{
+    Streams:              map[string]flow.Schema{"words": flowtest.Schema("word:string")},
+    KeySchema:            flowtest.Schema("count:int64"),
+    JoinedExternalStates: map[string]flow.Schema{"/word-metadata": flowtest.Schema("label:string")},
+    JoinerKeySchemas: map[string]flow.Schema{
+        "/word-metadata": flowtest.JoinerKeySchema(
+            "hash uint64 required expression farm_hash(word)",
+            "word string required",
+        ),
+    },
+})
+
+h.PutJoinedExternalState("/word-metadata", h.JoinerKey("/word-metadata", flowtest.Row{"word": "hello"}), flowtest.Row{"label": "greeting"})
+```
+
+A column computed by an expression may be left out: the computation addresses the state by the remaining override columns, taken from the message payload (from its key for a timer).
+
+A state no input of the batch resolves a row of is not read at all, and `flow.OpenJoinedExternalState` reports `flow.ErrStateNotRead` rather than an empty row — as it does in production. A computation that has to survive that handles the sentinel the way [lookup_join]({{source-root}}/yt/yt/flow/examples/go/external_state_join/lookup_join.go) does.
+
 ## Analyzing the results {#analyzing-response}
 
 The `*flowtest.Response` returned by `Process` is what the run produced: the collected output and the states in the form they will be saved in.
@@ -258,7 +281,7 @@ The test inherits from `FlowTestGoBase` and sets the `GO_COMPANION_BINARY` attri
 | Attribute | Description |
 |---------|----------|
 | `GO_COMPANION_BINARY` | The path to the Go pipeline binary: the same binary is both the runner and the companion. |
-| `VANILLA_WORKER_PORT_COUNT` | The number of ports per worker; `3` by default — rpc, monitoring, and the port the worker brings the companion up on. |
+| `VANILLA_WORKER_PORT_COUNT` | The number of ports per worker; `3` by default for RPC, monitoring, and the companion's TCP listener. A companion using a Unix domain socket leaves the third port unused. |
 
 The pipeline is started by the `start_flow_process_federation` method, which is given the spec through the `--config` argument; the base class sets `--flow-bin` itself. For a local federation, it also writes the path to the built binary into the companion resources, so that the worker starts it from disk.
 

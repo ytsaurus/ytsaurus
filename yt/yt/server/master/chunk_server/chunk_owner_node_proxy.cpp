@@ -2073,8 +2073,11 @@ DEFINE_YPATH_SERVICE_METHOD(TChunkOwnerNodeProxy, BeginUpload)
         .With("TableSchemaId", tableSchemaId)
         .With("ChunkSchemaId", chunkSchemaId);
 
-    // NB: No need for a permission check;
-    // the client must have invoked GetBasicAttributes.
+    const auto& config = Bootstrap_->GetConfigManager()->GetConfig()->ChunkManager;
+    if (config->EnablePermissionValidationDuringUpload && node->IsNative()) {
+        const auto& securityManager = Bootstrap_->GetSecurityManager();
+        securityManager->ValidatePermission(node, EPermission::Write);
+    }
 
     ValidateBeginUpload();
 

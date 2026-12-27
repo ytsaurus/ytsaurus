@@ -26,6 +26,7 @@ target_link_libraries(unittester-ytlib PUBLIC
   library-cpp-cpuid_check
   cpp-testing-gtest
   cpp-testing-gtest_main
+  yt-library-arrow_metadata
   library-query-engine
   query-unittests-helpers
   library-query-row_comparer

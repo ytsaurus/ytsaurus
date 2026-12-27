@@ -7,6 +7,8 @@ SRCS(
     async_processor_ut.cpp
     output_system_timestamp_ut.cpp
     graph_ut.cpp
+    manual_keyed_state_preload_ut.cpp
+    message_trace_context_ut.cpp
     process_function_ut.cpp
     registry_ut.cpp
     source_adapter_ut.cpp

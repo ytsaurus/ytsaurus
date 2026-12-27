@@ -8,6 +8,29 @@ Is released as a docker image.
 
 **Releases:**
 
+{% cut "**2.12.1**" %}
+
+**Release date:** 2026-12-22
+
+
+**Release page:** [2.12.1](https://github.com/ytsaurus/ytsaurus-spyt/releases/tag/spyt/2.12.1)
+
+
+**Docker image:** [ghcr.io/ytsaurus/spyt:2.12.1](https://github.com/orgs/ytsaurus/packages/container/spyt/1820856706?tag=2.12.1)
+
+
+Maintenance release with minor enhancements and bug fixes:
+
+- Route spark-submit-yt cluster submissions through Python REST, including task proxy endpoints
+- Clickable Spark web UI links in Operation UI, Master and History web UI links in operation description
+- Set is_spark annotation by default
+- Add support for explicitly provided YT tokens in SPYT Connect
+- Fix SPYT Connect idle timeouts for requests longer than timeout
+- Fix double decoding of structs in Spark SQL Arrow reads
+
+{% endcut %}
+
+
 {% cut "**2.12.0**" %}
 
 **Release date:** 2026-12-03

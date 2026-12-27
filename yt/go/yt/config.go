@@ -36,10 +36,22 @@ type Config struct {
 	//
 	// If set, proxy discovery is disabled and provided value is used for all requests.
 	//
-	// If left empty, RPC proxies are discovered via HTTP using Proxy setting.
+	// If both RPCProxy and RPCProxyUnixSocket are empty, RPC proxies are discovered via HTTP using Proxy setting.
 	//
 	// Only relevant for RPC client.
 	RPCProxy string
+
+	// RPCProxyUnixSocket pins unix domain socket of YT RPC proxy running inside job proxy.
+	//
+	// If set, proxy discovery is disabled and provided socket is used for all requests.
+	//
+	// If enable_rpc_proxy_in_job_proxy is set in the spec, the job gets socket path in YT_JOB_PROXY_SOCKET_PATH.
+	//
+	// Proxy must be equal to cluster name. E.g. hahn or markov.
+	// Can't be used together with RPCProxy or UseTLS.
+	//
+	// Only relevant for RPC client.
+	RPCProxyUnixSocket string
 
 	// ClockClusterTag configures the clock cluster used to generate timestamps.
 	//
@@ -193,7 +205,7 @@ type Config struct {
 	//
 	// YT transaction is aborted by server after not receiving pings from client for TxTimeout seconds.
 	//
-	// TxTimeout of zero means default timeout of 15 seconds.
+	// TxTimeout of zero means default timeout of 30 seconds.
 	TxTimeout time.Duration
 
 	// TxPingPeriod specifies period of pings for YT transactions.
@@ -215,8 +227,19 @@ type Config struct {
 
 	// CompressionCodec specifies codec used for compression of client requests and server responses.
 	//
+	// The RPC client applies it only to streamed responses; ClientCodecGZIP leaves them uncompressed.
+	//
 	// NOTE: this codec has nothing to do with codec used for storing table chunks.
 	CompressionCodec ClientCompressionCodec
+
+	// CompressionBlockSize specifies the size (in bytes) of blocks the request body is split into before compression.
+	// Blocks are compressed independently: larger blocks compress better, but take more memory on the client and the proxy.
+	// Every write request allocates a buffer of this size, however small the request is.
+	//
+	// CompressionBlockSize of zero means default size of 32 KiB. Values above MaxCompressionBlockSize are rejected.
+	//
+	// Only relevant for HTTP client with a block codec, i.e. any CompressionCodec except ClientCodecGZIP and ClientCodecNone.
+	CompressionBlockSize int
 
 	// IPVersion restricts the address family used for outbound connections.
 	//
@@ -440,6 +463,14 @@ func (c *Config) GetClientCompressionCodec() ClientCompressionCodec {
 	return c.CompressionCodec
 }
 
+func (c *Config) GetCompressionBlockSize() int {
+	if c.CompressionBlockSize == 0 {
+		return DefaultCompressionBlockSize
+	}
+
+	return c.CompressionBlockSize
+}
+
 func parseEnvBool(name string) bool {
 	v := os.Getenv(name)
 	if v == "" {
@@ -479,8 +510,12 @@ type ClusterURL struct {
 
 const (
 	DefaultLightRequestTimeout = 5 * time.Minute
-	DefaultTxTimeout           = 15 * time.Second
+	DefaultTxTimeout           = 30 * time.Second
 	DefaultTxPingPeriod        = 3 * time.Second
+
+	DefaultCompressionBlockSize = 32 * 1024
+	// MaxCompressionBlockSize is the largest block the proxy decompresses.
+	MaxCompressionBlockSize = 128 * 1024 * 1024
 )
 
 // ClientCompressionCodec. See yt.Config doc for more details.

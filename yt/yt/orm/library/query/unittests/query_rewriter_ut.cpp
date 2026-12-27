@@ -472,7 +472,7 @@ TEST_P(TNullAsDefaultKeyConstraintsTest, KeyConstraints)
             GetDefaultMemoryChunkProvider());
         auto root = constraints.ExtractFromExpression(
             NQueryClient::PrepareExpression(filterExpression, schema),
-            {"x"},
+            /*keyColumns*/ {"x"},
             rowBuffer);
         return NQueryClient::ToString(constraints, root);
     };

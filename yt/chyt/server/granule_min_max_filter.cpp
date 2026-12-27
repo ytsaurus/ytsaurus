@@ -1,6 +1,7 @@
 #include "granule_min_max_filter.h"
 
 #include "conversion.h"
+#include "helpers.h"
 #include "query_context.h"
 
 #include <yt/yt/client/table_client/columnar_statistics.h>
@@ -86,18 +87,24 @@ public:
 
         for (int columnIndex = 0; columnIndex < QueryRealColumnsSchema_->GetColumnCount(); ++columnIndex) {
             const auto& columnSchema = QueryRealColumnsSchema_->Columns()[columnIndex];
+            const auto& columnType = columnSchema.LogicalType();
+            bool optionalTzTuple = IsOptionalTzTypeReadAsTuple(columnType);
             auto columnId = granuleNameTable->FindId(columnSchema.Name());
 
             if (!columnId || *columnId >= statistics.GetColumnCount() || statistics.ColumnNonNullValueCounts[*columnId] == 0) {
                 // All column values are null.
-                columnRanges.emplace_back(DB::NEGATIVE_INFINITY);
+                columnRanges.emplace_back(optionalTzTuple
+                    ? ColumnDataTypes_[columnIndex]->getDefault()
+                    : DB::Field(DB::NEGATIVE_INFINITY));
             } else {
                 bool hasNull = statistics.ColumnNonNullValueCounts[*columnId] != statistics.ChunkRowCount;
-                auto columnType = columnSchema.LogicalType();
 
                 auto range = hasNull
                     ? DB::Range::createWholeUniverse()
                     : DB::Range::createWholeUniverseWithoutNull();
+                if (hasNull && optionalTzTuple) {
+                    range.left = ColumnDataTypes_[columnIndex]->getDefault();
+                }
 
                 if (UseMinMaxBounds_[columnIndex]) {
                     if (statistics.ColumnMinValues[*columnId].Type() != EValueType::Min && !hasNull) {

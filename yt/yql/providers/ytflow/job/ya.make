@@ -40,6 +40,7 @@ SRCS(
     yql_ytflow_message_holder.cpp
     yql_ytflow_metrics.cpp
     yql_ytflow_node_factory.cpp
+    yql_ytflow_output_message_writer.cpp
     yql_ytflow_source_transformer.cpp
     yql_ytflow_secure_params.cpp
     yql_ytflow_stream_value.cpp

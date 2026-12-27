@@ -330,8 +330,10 @@ class TWorkerThrottlerFactory
 public:
     TWorkerThrottlerFactory(
         const THashMap<NFlow::TThrottlerId, TDynamicThrottlerSpecPtr>& specs,
-        NRpc::IChannelPtr controllerChannel)
+        NRpc::IChannelPtr controllerChannel,
+        NProfiling::TProfiler profiler)
         : ControllerChannel_(std::move(controllerChannel))
+        , Profiler_(std::move(profiler))
     {
         Reconfigure(specs);
     }
@@ -421,6 +423,7 @@ public:
 
 private:
     const NRpc::IChannelPtr ControllerChannel_;
+    const NProfiling::TProfiler Profiler_;
 
     std::mutex Mutex_;
     TClientSpecsPtr Specs_ = std::make_shared<TClientSpecs>();
@@ -435,7 +438,8 @@ private:
             id,
             ControllerChannel_,
             NConcurrency::CreateSerializedInvoker(NRpc::TDispatcher::Get()->GetLightInvoker()),
-            spec);
+            spec,
+            Profiler_.WithRequiredTag("throttler_id", id));
     }
 };
 
@@ -457,9 +461,10 @@ IJobThrottlerFactoryPtr IWorkerThrottlerFactory::CreateFactoryForComputation(
 
 IWorkerThrottlerFactoryPtr CreateWorkerThrottlerFactory(
     const THashMap<NFlow::TThrottlerId, TDynamicThrottlerSpecPtr>& specs,
-    NRpc::IChannelPtr controllerChannel)
+    NRpc::IChannelPtr controllerChannel,
+    NProfiling::TProfiler profiler)
 {
-    return New<TWorkerThrottlerFactory>(specs, std::move(controllerChannel));
+    return New<TWorkerThrottlerFactory>(specs, std::move(controllerChannel), std::move(profiler));
 }
 
 ////////////////////////////////////////////////////////////////////////////////

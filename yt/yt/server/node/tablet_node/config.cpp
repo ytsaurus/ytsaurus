@@ -207,7 +207,7 @@ void TStoreFlusherConfig::Register(TRegistrar registrar)
         .GreaterThan(0)
         .Default(2);
     registrar.Parameter("max_concurrent_flushes", &TThis::MaxConcurrentFlushes)
-        .GreaterThan(0)
+        .GreaterThanOrEqual(0)
         .Default(128);
     registrar.Parameter("min_forced_flush_data_size", &TThis::MinForcedFlushDataSize)
         .GreaterThan(0)
@@ -227,7 +227,7 @@ void TStoreFlusherDynamicConfig::Register(TRegistrar registrar)
         .GreaterThan(0)
         .Optional();
     registrar.Parameter("max_concurrent_flushes", &TThis::MaxConcurrentFlushes)
-        .GreaterThan(0)
+        .GreaterThanOrEqual(0)
         .Optional();
     registrar.Parameter("min_forced_flush_data_size", &TThis::MinForcedFlushDataSize)
         .GreaterThan(0)
@@ -246,10 +246,10 @@ void TStoreCompactorConfig::Register(TRegistrar registrar)
         .GreaterThan(0)
         .Default(4);
     registrar.Parameter("max_concurrent_compactions", &TThis::MaxConcurrentCompactions)
-        .GreaterThan(0)
+        .GreaterThanOrEqual(0)
         .Default(64);
     registrar.Parameter("max_concurrent_partitionings", &TThis::MaxConcurrentPartitionings)
-        .GreaterThan(0)
+        .GreaterThanOrEqual(0)
         .Default(16);
 }
 
@@ -263,10 +263,10 @@ void TStoreCompactorDynamicConfig::Register(TRegistrar registrar)
         .GreaterThan(0)
         .Optional();
     registrar.Parameter("max_concurrent_compactions", &TThis::MaxConcurrentCompactions)
-        .GreaterThan(0)
+        .GreaterThanOrEqual(0)
         .Optional();
     registrar.Parameter("max_concurrent_partitionings", &TThis::MaxConcurrentPartitionings)
-        .GreaterThan(0)
+        .GreaterThanOrEqual(0)
         .Optional();
 
     registrar.Parameter("compaction_hint_fetchers", &TThis::CompactionHintFetchers)
@@ -367,7 +367,7 @@ TInMemoryManagerConfigPtr TInMemoryManagerConfig::ApplyDynamic(
 void TInMemoryManagerConfig::Register(TRegistrar registrar)
 {
     registrar.Parameter("max_concurrent_preloads", &TThis::MaxConcurrentPreloads)
-        .GreaterThan(0)
+        .GreaterThanOrEqual(0)
         .Default(8);
     registrar.Parameter("intercepted_data_retention_time", &TThis::InterceptedDataRetentionTime)
         .Default(TDuration::Seconds(30));
@@ -392,7 +392,7 @@ void TInMemoryManagerConfig::Register(TRegistrar registrar)
 void TInMemoryManagerDynamicConfig::Register(TRegistrar registrar)
 {
     registrar.Parameter("max_concurrent_preloads", &TThis::MaxConcurrentPreloads)
-        .GreaterThan(0)
+        .GreaterThanOrEqual(0)
         .Optional();
     registrar.Parameter("intercepted_data_retention_time", &TThis::InterceptedDataRetentionTime)
         .Optional();
@@ -425,7 +425,7 @@ void TPartitionBalancerConfig::Register(TRegistrar registrar)
         .Default(1'000)
         .GreaterThanOrEqual(10);
     registrar.Parameter("max_concurrent_samplings", &TThis::MaxConcurrentSamplings)
-        .GreaterThan(0)
+        .GreaterThanOrEqual(0)
         .Default(8);
     registrar.Parameter("resampling_period", &TThis::ResamplingPeriod)
         .Default(TDuration::Minutes(1));
@@ -439,6 +439,7 @@ TPartitionBalancerConfigPtr TPartitionBalancerConfig::ApplyDynamic(
     auto config = CloneYsonStruct(MakeStrong(this));
     UpdateYsonStructField(config->MinPartitioningSampleCount, dynamicConfig->MinPartitioningSampleCount);
     UpdateYsonStructField(config->MaxPartitioningSampleCount, dynamicConfig->MaxPartitioningSampleCount);
+    UpdateYsonStructField(config->MaxConcurrentSamplings, dynamicConfig->MaxConcurrentSamplings);
     UpdateYsonStructField(config->SplitRetryDelay, dynamicConfig->SplitRetryDelay);
     config->Postprocess();
     return config;
@@ -457,7 +458,7 @@ void TPartitionBalancerDynamicConfig::Register(TRegistrar registrar)
         .GreaterThanOrEqual(10)
         .Optional();
     registrar.Parameter("max_concurrent_samplings", &TThis::MaxConcurrentSamplings)
-        .GreaterThan(0)
+        .GreaterThanOrEqual(0)
         .Optional();
     registrar.Parameter("split_retry_delay", &TThis::SplitRetryDelay)
         .Optional();
@@ -594,7 +595,7 @@ void TCompressionDictionaryBuilderConfig::Register(TRegistrar registrar)
         .GreaterThan(0)
         .Default(1);
     registrar.Parameter("max_concurrent_build_tasks", &TThis::MaxConcurrentBuildTasks)
-        .GreaterThan(0)
+        .GreaterThanOrEqual(0)
         .Default(2);
 }
 
@@ -608,7 +609,7 @@ void TCompressionDictionaryBuilderDynamicConfig::Register(TRegistrar registrar)
         .GreaterThan(0)
         .Optional();
     registrar.Parameter("max_concurrent_build_tasks", &TThis::MaxConcurrentBuildTasks)
-        .GreaterThan(0)
+        .GreaterThanOrEqual(0)
         .Optional();
 }
 

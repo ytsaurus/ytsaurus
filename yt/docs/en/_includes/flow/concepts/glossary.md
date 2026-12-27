@@ -202,7 +202,9 @@ A component responsible for creating and maintaining the current sizes of all (o
 
 ### Companion {#companion}
 
-A separate process launched on the same host as the [worker](#worker) and executing user code in [Python](../../../flow/python/getting-started.md), [Go](../../../flow/go/getting-started.md), [Java or Kotlin](../../../flow/java/getting-started.md), or C++. It runs [computations](#computation) outside the worker process, including non-C++ implementations and C++ code through the [C++ companion](../../../flow/concepts/companion.md#cpp-companion). C++ companions communicate with the worker over YT RPC, using a Unix domain socket by default. Python, Go, and JVM companions use gRPC.
+A separate process that runs user code on the same host as a [worker](#worker) or [controller](#controller). Worker companions run [computations](#computation). Companions written in [Python](../../../flow/python/getting-started.md), [Java or Kotlin](../../../flow/java/getting-started.md), or [C++](../../../flow/concepts/companion.md#cpp-companion) can also host [resources](#resource) for either the worker or the controller. [Go](../../../flow/go/getting-started.md) companions run only on workers.
+
+C++ companions communicate with the worker or controller over YT RPC, using a Unix domain socket by default. Python, Go, and JVM companions use gRPC.
 
 For more details, see the [Companion](../../../flow/concepts/companion.md) section.
 
@@ -312,7 +314,7 @@ Examples of changes:
 ||
 |#
 
-{% if audience == "internal" %}Most migrations are run by the user by launching the [ensure_heavy scenario](../../../../ru/pando/yt_sync/legacy/getting_started.md#ensure-heavy-scenario) in YtSync.{% endif %}
+{% if audience == "internal" %}Most migrations are run by the user by launching the [ensure_heavy scenario](../../../../ru/pando/yt_sync/getting_started.md#ensure-heavy-scenario) in YtSync.{% endif %}
 
 ### Environment {#environment}
 

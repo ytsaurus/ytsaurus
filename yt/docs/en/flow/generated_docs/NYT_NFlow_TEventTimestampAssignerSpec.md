@@ -9,7 +9,7 @@ Source: [yt/yt/flow/library/cpp/common/spec.h]({{source-root}}/yt/yt/flow/librar
 The time column. ||
 || `format` | **Type**: [NYT::NFlow::ETimestampFormat](./all_yson_structs#NYT_NFlow_ETimestampFormat)
 **Default value**: `seconds`
-The time format used (`seconds` and `milliseconds`). ||
+Time format (`seconds`, `milli_seconds`, `microseconds`, or `iso8601`). ||
 || `limit_by_system_timestamp` | **Type**: `bool`
 **Default value**: `false`
 Limit `EventTimestamp` to the `SystemTimestamp` value to protect against corrupted values from the future. ||

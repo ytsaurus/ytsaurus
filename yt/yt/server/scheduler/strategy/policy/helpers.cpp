@@ -27,6 +27,7 @@ TDiskResources GetDiskResourcesForAllocation(
     for (auto& diskLocation : diskResources.DiskLocationResources) {
         diskLocation.Usage = 0;
     }
+
     return diskResources;
 }
 

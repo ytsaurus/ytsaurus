@@ -5,6 +5,7 @@
 #include <yt/yt/flow/library/cpp/common/output_collector.h>
 #include <yt/yt/flow/library/cpp/common/timer.h>
 
+#include <yt/yt/core/actions/callback.h>
 #include <yt/yt/core/misc/error.h>
 #include <yt/yt/core/ytree/yson_struct.h>
 
@@ -14,6 +15,7 @@ namespace NYT::NFlow::NProto::NCompanion {
 
 class TCompanionResourceInstanceReference;
 class TMessageIdSuffix;
+class TStateTimestamp;
 
 } // namespace NYT::NFlow::NProto::NCompanion
 
@@ -51,6 +53,16 @@ void ToProto(
 
 TOutputMessageIdSuffix FromProto(
     const NProto::NCompanion::TMessageIdSuffix& protoSuffix);
+
+////////////////////////////////////////////////////////////////////////////////
+
+void ToProto(
+    NProto::NCompanion::TStateTimestamp* protoTimestamp,
+    const TCompanionStateTimestamp& timestamp);
+
+void FromProto(
+    TCompanionStateTimestamp* timestamp,
+    const NProto::NCompanion::TStateTimestamp& protoTimestamp);
 
 ////////////////////////////////////////////////////////////////////////////////
 
@@ -93,6 +105,7 @@ struct TStateHolder
     EStateFormat Format = EStateFormat::SimpleRow;
     //! Fully qualified proto message name of the payloads; set for #EStateFormat::Proto.
     std::string ProtoType;
+    TCompanionStateTimestamp Timestamp;
 };
 
 struct TStreamWatermark
@@ -107,6 +120,15 @@ struct TNewTimer
     TSystemTimestamp TriggerTimestamp;
     std::optional<TSystemTimestamp> EventTimestamp;
     std::optional<TStreamId> StreamId;
+};
+
+struct TCompanionThrottlerAttempt
+{
+    NDistributedThrottler::IJobThrottlerFactoryPtr Factory;
+    TInstant Deadline;
+    TFuture<void> SessionExit;
+    TCancelableContextPtr Cancellation;
+    TClosure Close;
 };
 
 struct TCompanionProcessRequest
@@ -142,6 +164,11 @@ struct TCompanionProcessRequest
     TStreamSpecsPtr JobStreamSpecs;
     // StreamSpecs for streams overriding at source computations.
     TStreamSpecsPtr OverrideStreamSpecs;
+
+    bool NoThrottlers = false;
+
+    //! Grants throttler access for one ProcessBatch attempt when supported by the companion.
+    TCallback<TCompanionThrottlerAttempt(TInstant deadline)> OpenThrottlerAttempt;
 
     //! Returns TStreamSpecsPtr for message serialization and deserialization.
     TStreamSpecsPtr GetMessageStreamSpecs() const;
@@ -198,6 +225,8 @@ struct TCompanionInfo
 {
     //! Process serving the client channel used for this request.
     std::optional<i64> ProcessId;
+    bool SupportsThrottlerCallbacks = false;
+    size_t MaxBatchRequestSize = MaxCompanionBatchRpcSize;
     THashMap<TComputationId, TCompanionComputationInfoPtr> Computations;
 
     REGISTER_YSON_STRUCT(TCompanionInfo);
@@ -271,6 +300,7 @@ struct TUnloadResourceCommandArg
     : public NYTree::TYsonStructLite
 {
     TResourceInstanceId IncarnationId;
+    ui64 IncarnationGeneration{};
 
     REGISTER_YSON_STRUCT_LITE(TUnloadResourceCommandArg);
 

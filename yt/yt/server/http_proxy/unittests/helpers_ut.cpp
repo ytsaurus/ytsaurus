@@ -3,6 +3,7 @@
 #include <yt/yt/server/http_proxy/config.h>
 #include <yt/yt/server/http_proxy/helpers.h>
 
+#include <yt/yt/library/auth_server/config.h>
 #include <yt/yt/library/auth_server/cookie_authenticator.h>
 #include <yt/yt/library/auth_server/helpers.h>
 
@@ -18,6 +19,11 @@
 #include <yt/yt/core/ytree/convert.h>
 #include <yt/yt/core/ytree/fluent.h>
 #include <yt/yt/core/ytree/node.h>
+
+#include <util/generic/yexception.h>
+
+#include <util/system/fs.h>
+#include <util/system/tempfile.h>
 
 namespace NYT::NHttpProxy {
 namespace {
@@ -67,6 +73,74 @@ TEST(TCsrfTokenTest, Sample)
     auto token = SignCsrfToken("prime", "abcd", now);
     CheckCsrfToken(token, "prime", "abcd", now - TDuration::Minutes(1))
         .ThrowOnError();
+}
+
+////////////////////////////////////////////////////////////////////////////////
+
+TEST(TCsrfTokenTest, LoadSigningKey)
+{
+    TTempFileHandle file;
+    file.Write(" ", /*len*/ 1);
+    auto config = New<TAuthenticationManagerConfig>();
+    const auto& cookie = config->BlackboxCookieAuthenticator;
+    cookie->Load(BuildYsonNodeFluently()
+        .BeginMap()
+            .Item("csrf_secret_path").Value(std::string(file.Name()))
+        .EndMap());
+    EXPECT_THROW_WITH_SUBSTRING(config->LoadCsrfSecret(), "is empty");
+
+    constexpr std::string_view Contents = "csrf-signing-key\r\n";
+    file.Write(Contents.data(), Contents.size());
+    EXPECT_EQ(config->LoadCsrfSecret(), "csrf-signing-key");
+
+    cookie->Load(BuildYsonNodeFluently()
+        .BeginMap()
+            .Item("csrf_secret").Value("inline-key")
+        .EndMap());
+    EXPECT_EQ(config->LoadCsrfSecret(), "inline-key");
+
+    cookie->Load(BuildYsonNodeFluently()
+        .BeginMap()
+            .Item("csrf_secret").Value("csrf-signing-key")
+            .Item("csrf_secret_path").Value(std::string(file.Name()))
+        .EndMap());
+    EXPECT_EQ(config->LoadCsrfSecret(), "csrf-signing-key");
+
+    cookie->Load(BuildYsonNodeFluently()
+        .BeginMap()
+            .Item("csrf_secret").Value("inline-key")
+            .Item("csrf_secret_path").Value(std::string(file.Name()))
+        .EndMap());
+    EXPECT_THROW_WITH_SUBSTRING(config->LoadCsrfSecret(), "does not match csrf_secret");
+
+    file.Close();
+    ASSERT_TRUE(NFs::Remove(file.Name()));
+    EXPECT_THROW(config->LoadCsrfSecret(), TFileError);
+}
+
+////////////////////////////////////////////////////////////////////////////////
+
+TEST(TCsrfTokenTest, OrchidConfig)
+{
+    auto checkRedaction = [] (const TYPath& authPath, const TYPath& tvmOnlyAuthPath) {
+        auto config = BuildYsonNodeFluently().BeginMap().EndMap();
+        SetNodeByYPath(config, authPath + "/csrf_secret", ConvertToNode("inline"), /*force*/ true);
+        SetNodeByYPath(config, tvmOnlyAuthPath + "/csrf_secret_path", ConvertToNode("key-file"), /*force*/ true);
+        EXPECT_EQ(HideCsrfSecret(config), config);
+
+        SetNodeByYPath(config, authPath + "/csrf_secret_path", ConvertToNode("key-file"));
+        SetNodeByYPath(config, tvmOnlyAuthPath + "/csrf_secret", ConvertToNode("inline"));
+        auto published = HideCsrfSecret(config);
+
+        for (const auto& cookiePath : {authPath, tvmOnlyAuthPath}) {
+            EXPECT_FALSE(FindNodeByYPath(published, cookiePath + "/csrf_secret"));
+            EXPECT_EQ(ConvertTo<std::string>(GetNodeByYPath(published, cookiePath + "/csrf_secret_path")), "key-file");
+            EXPECT_EQ(ConvertTo<std::string>(GetNodeByYPath(config, cookiePath + "/csrf_secret")), "inline");
+        }
+    };
+
+    checkRedaction("/auth/blackbox_cookie_authenticator", "/tvm_only_auth/cookie_authenticator");
+    checkRedaction("/auth/cookie_authenticator", "/tvm_only_auth/blackbox_cookie_authenticator");
 }
 
 ////////////////////////////////////////////////////////////////////////////////

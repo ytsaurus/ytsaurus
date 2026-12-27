@@ -1377,7 +1377,7 @@ void TChunkReplicator::ScheduleReplicationJobs(IJobSchedulingContext* context)
                     medium->AsDomestic(),
                     nodeId,
                     replicas);
-                YT_VERBOSE_LOG_CHUNK_EVENT(chunk.Get(), "Misschedule reason when scheduling a job")
+                YT_TLOG_DEBUG("Job was misscheduled")
                     .With("ChunkId", chunkIdWithIndex)
                     .With("Reason", misscheduleReason);
                 if (misscheduleReason == EMisscheduleReason::None) {
@@ -2540,7 +2540,7 @@ void TChunkReplicator::OnProfiling(TSensorBuffer* buffer, TSensorBuffer* detaile
         TWithTagGuard tagGuard(buffer, "repair_queue_priority", ToString(priority));
 
         const auto& repairQueues = ChunkRepairQueues(priority);
-        for (auto [_, medium] : chunkManager->Media()) {
+        for (const auto& [_, medium] : chunkManager->Media()) {
             if (!IsObjectAlive(medium)) {
                 continue;
             }

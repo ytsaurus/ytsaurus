@@ -2,6 +2,7 @@
 #include <yt/yt/flow/library/cpp/worker/input_manager.h>
 #include <yt/yt/flow/library/cpp/worker/job_tracker.h>
 #include <yt/yt/flow/library/cpp/worker/message_distributor.h>
+#include <yt/yt/flow/library/cpp/worker/message_service.h>
 
 #include <yt/yt/flow/library/cpp/common/controller/worker_tracker_service_proxy.h>
 
@@ -169,18 +170,21 @@ class TFakeMessageDistributor
 {
 public:
     std::atomic<int> ReconfigureCount = 0;
-    bool FailFirstReconfigure = true;
+    int FailOnReconfigure = 0;
+    std::atomic<int> OfferRecalculationPeriodMultiplier = 0;
 
     void DistributeOutputMessages(TJobId /*fromJobId*/, std::deque<TDistributorOutputMessage>&& /*messages*/) override
     {
         YT_ABORT();
     }
 
-    void Reconfigure(TPipelineSpecPtr /*pipelineSpec*/, TDynamicPipelineSpecPtr /*dynamicPipelineSpec*/) override
+    void Reconfigure(TPipelineSpecPtr /*pipelineSpec*/, TDynamicPipelineSpecPtr dynamicPipelineSpec) override
     {
-        if (++ReconfigureCount == 1 && FailFirstReconfigure) {
+        if (++ReconfigureCount == FailOnReconfigure) {
             THROW_ERROR_EXCEPTION("Test reconfiguration failure");
         }
+
+        OfferRecalculationPeriodMultiplier = dynamicPipelineSpec->MessageDistributor->OfferRecalculationPeriodMultiplier;
     }
 
     void UpdateMessageTransferingInfo(TMessageTransferingInfoPtr /*messageTransferingInfo*/) override
@@ -203,9 +207,9 @@ public:
     void CancelAllJobs(TError /*error*/) override
     { }
 
-    TFuture<std::vector<TJobStatusPtr>> GetStatuses() override
+    TFuture<std::vector<TWorkerJobStatusPtr>> GetStatuses(const TProtobufArenaPtr& /*arena*/) override
     {
-        return MakeFuture(std::vector<TJobStatusPtr>());
+        return MakeFuture(std::vector<TWorkerJobStatusPtr>{});
     }
 
     void FillRuntimeStatus(const TWorkerStatusPtr& /*status*/) override
@@ -277,6 +281,12 @@ protected:
             ControlQueue_->GetInvoker(),
             New<TFakeChannelFactory>(Server_),
             MessageDistributor_,
+            CreateMessageService(
+                CreateInputManager(),
+                JobDirectory_,
+                /*authenticator*/ nullptr,
+                StreamSpecStorage_,
+                ServiceQueue_->GetInvoker()),
             JobDirectory_,
             StreamSpecStorage_,
             /*ignoreSingletonsDynamicConfig*/ true,
@@ -308,12 +318,51 @@ TEST_F(TControllerConnectorTest, ReconnectsAfterHeartbeatResponseHandlingError)
 
 TEST_F(TControllerConnectorTest, RetriesFailedEpochReconfigurationAfterReconnect)
 {
+    MessageDistributor_->FailOnReconfigure = 1;
     Start(/*sendValidSpecUpdates*/ true);
 
     WaitForPredicate([&] {
         return Service_->HandshakeCount.load() >= 2 && JobTracker_->ReconfigureCount.load() >= 2;
     });
     EXPECT_EQ(MessageDistributor_->ReconfigureCount.load(), 2);
+}
+
+TEST_F(TControllerConnectorTest, RetriesFailedDynamicSpecUpdateOnEmptySpecDelta)
+{
+    MessageDistributor_->FailOnReconfigure = 2;
+    Start(
+        /*sendValidSpecUpdates*/ true,
+        /*tracker*/ {},
+        BIND([] (const NController::NProto::TReqHeartbeat& request, NController::NProto::TRspHeartbeat* response) {
+            auto versions = ConvertTo<TExecutionSpecVersionsPtr>(NYson::TYsonStringBuf(request.execution_spec_versions()));
+            if (versions->DynamicPipelineSpecVersion == TVersion(0)) {
+                response->set_execution_spec(R"({
+                    pipeline_state={version=102};
+                    dynamic_pipeline_spec={version=100;value={
+                        controller_connector={controller_heartbeat_period=10};
+                        message_distributor={offer_recalculation_period_multiplier=3};
+                    }};
+                })");
+            } else if (versions->DynamicPipelineSpecVersion == TVersion(100)) {
+                response->set_execution_spec(R"({
+                    execution_config_version=103;
+                    dynamic_pipeline_spec={version=101;value={
+                        controller_connector={controller_heartbeat_period=10};
+                        message_distributor={offer_recalculation_period_multiplier=7};
+                    }};
+                })");
+            } else {
+                response->set_execution_spec("{}");
+            }
+        }));
+
+    // Wait for the initial spec, the successful retry and one unchanged heartbeat.
+    WaitForPredicate([&] {
+        return JobTracker_->ReconfigureCount.load() >= 3;
+    });
+    EXPECT_EQ(Service_->HandshakeCount.load(), 2);
+    EXPECT_EQ(MessageDistributor_->ReconfigureCount.load(), 3);
+    EXPECT_EQ(MessageDistributor_->OfferRecalculationPeriodMultiplier.load(), 7);
 }
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -474,7 +523,6 @@ protected:
         constexpr int jobThreadCount = 2;
         NodeInfo_->VcpuFactor = 1;
         NodeInfo_->VcpuLimit = jobThreadCount * 1000;
-        MessageDistributor_->FailFirstReconfigure = false;
 
         const TComputationId computationId("destruction-probe");
         auto computationSpec = New<TComputationSpec>();
@@ -645,6 +693,8 @@ private:
             return;
         }
         for (const auto& runningJob : request.running_jobs()) {
+            EXPECT_TRUE(runningJob.has_input_metrics());
+            EXPECT_TRUE(runningJob.has_performance_metrics());
             if (!Spec_->Layout->Jobs.contains(FromProto<TJobId>(runningJob.job_id()))) {
                 return;
             }

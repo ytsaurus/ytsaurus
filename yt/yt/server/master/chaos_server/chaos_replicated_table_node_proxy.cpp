@@ -107,9 +107,7 @@ public:
                         std::move(replicaClusterConnection)));
                 }
 
-                return AllSetWithTimeout(
-                    std::move(requests),
-                    getTableInfoWaitTimeout);
+                return AllSet(std::move(requests), {.Timeout = getTableInfoWaitTimeout});
             }));
 
         return replicaTabletCountRequestsFuture

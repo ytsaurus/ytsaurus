@@ -1,5 +1,7 @@
 #include "yql_yt_fmr_block_iterator.h"
 
+#include <yt/cpp/mapreduce/interface/raw_io_interface/io.h>
+
 namespace NYql::NFmr {
 
 TTempFileHandle WriteTempFile(const TString& content) {

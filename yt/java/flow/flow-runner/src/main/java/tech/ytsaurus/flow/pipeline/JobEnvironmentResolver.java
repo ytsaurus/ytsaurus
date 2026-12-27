@@ -52,17 +52,11 @@ final class JobEnvironmentResolver {
         }
 
         PortoLayers porto = new PortoLayers();
-        // A worker that declares its own layers owns its JDK too, so the built-in java path does
-        // not apply.
-        boolean workerOwnsJdk = vanilla.get("worker")
-                .filter(YTreeNode::isMapNode)
-                .map(worker -> hasExplicitLayers(worker.mapNode()))
-                .orElse(false);
         return new PortoJobEnvironment(
                 envReader,
                 List.of(porto.jdkLayerPath),
                 porto.systemLayerPath,
-                /*defaultJdkBinPath*/ workerOwnsJdk ? null : porto.javaBinPath,
+                porto.javaBinPath,
                 /*overrideTaskLayers*/ false);
     }
 
@@ -82,13 +76,6 @@ final class JobEnvironmentResolver {
             }
         }
         return false;
-    }
-
-    // Mirrors PortoJobEnvironment#hasExplicitLayers; an empty or entity value means "not set",
-    // as in C++.
-    private boolean hasExplicitLayers(YTreeMapNode task) {
-        YTreeNode layers = task.get("layers").orElse(null);
-        return layers != null && layers.isListNode() && !layers.asList().isEmpty();
     }
 
     private List<String> parseJdkLayers(String yson) {

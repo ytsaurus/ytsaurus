@@ -1346,6 +1346,49 @@ func convertTableReplicaMode(mode *yt.TableReplicaMode) (*rpc_proxy.ETableReplic
 	return &ret, nil
 }
 
+func convertPartitionMode(mode *yt.PartitionMode) (*rpc_proxy.EPartitionTablesMode, error) {
+	if mode == nil {
+		return rpc_proxy.EPartitionTablesMode_TPM_UNORDERED.Enum(), nil
+	}
+
+	switch *mode {
+	case yt.PartitionModeSorted:
+		return rpc_proxy.EPartitionTablesMode_TPM_SORTED.Enum(), nil
+	case yt.PartitionModeOrdered:
+		return rpc_proxy.EPartitionTablesMode_TPM_ORDERED.Enum(), nil
+	case yt.PartitionModeUnordered:
+		return rpc_proxy.EPartitionTablesMode_TPM_UNORDERED.Enum(), nil
+	default:
+		return nil, xerrors.Errorf("unexpected partition mode %q", *mode)
+	}
+}
+
+func makeTablePartitions(partitions []*rpc_proxy.TMultiTablePartition) ([]yt.TablePartition, error) {
+	ret := make([]yt.TablePartition, 0, len(partitions))
+	for _, partition := range partitions {
+		tableRanges := make([]ypath.Rich, 0, len(partition.GetTableRanges()))
+		for _, rawPath := range partition.GetTableRanges() {
+			path, err := ypath.Parse(string(rawPath))
+			if err != nil {
+				return nil, xerrors.Errorf("unable to parse table range: %w", err)
+			}
+			tableRanges = append(tableRanges, *path)
+		}
+
+		statistics := partition.GetAggregateStatistics()
+		ret = append(ret, yt.TablePartition{
+			TableRanges: tableRanges,
+			Cookie:      partition.GetCookie(),
+			AggregateStatistics: yt.PartitionStatistics{
+				ChunkCount: statistics.GetChunkCount(),
+				DataWeight: statistics.GetDataWeight(),
+				RowCount:   statistics.GetRowCount(),
+			},
+		})
+	}
+	return ret, nil
+}
+
 func convertTimestamp(ts *yt.Timestamp) *uint64 {
 	if ts == nil {
 		return nil

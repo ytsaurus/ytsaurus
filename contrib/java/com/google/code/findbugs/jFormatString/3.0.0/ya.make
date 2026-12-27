@@ -1,0 +1,16 @@
+JAVA_CONTRIB()
+
+VERSION(3.0.0)
+
+LICENSE(
+    LGPL-2.1-or-later AND
+    LGPL-3.0-only
+)
+
+JAR_RESOURCE(2053153503)
+
+SRC_RESOURCE(2053146065)
+
+ORIGINAL_SOURCE(https://code.google.com/p/findbugs/)
+
+END()

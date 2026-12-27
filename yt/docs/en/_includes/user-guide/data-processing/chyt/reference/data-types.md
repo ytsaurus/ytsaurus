@@ -17,6 +17,161 @@ The table below shows the correspondence between the __primitive__ (not composit
 | `any` | `String` | Any columns are read by the ClickHouse engine as string columns containing data in YSON. See also: [`chyt.composite.default_yson_format`](../../../../../user-guide/data-processing/chyt/reference/settings.md). |
 | `T` with `required = %false` | `Nullable(T)` | If a column of a `T` type is not `required`, it is seen as a Nullable column. |
 
+## Dates and times with time zones { #time-zones }
+
+{% note info "Note" %}
+
+`tz_*` types are experimental. Do not use them in production.
+
+{% endnote %}
+
+In {{product-name}}, each [`tz_*` value](../../../../../user-guide/storage/data-types.md#time_zones) stores two pieces of information.
+
+- A UTC date (`tz_date`, `tz_date32`) or time (`tz_datetime[64]`, `tz_timestamp[64]`).
+- A time zone ID.
+
+Two rows in the same `tz_*` column can have the same UTC time but different time zone IDs. ClickHouse stores the time zone in the column metadata, so all rows in a `DateTime[64]` column share one time zone.
+
+Use the [query setting](../../../../../user-guide/data-processing/chyt/reference/settings.md) `chyt.conversion.tz_types_as_tuples` to choose how CHYT reads `tz_*` values.
+
+- **Plain** (`0`, default) returns only the date or time. Use this mode to compare instants regardless of time zone.
+- **Tuple** (`1`) returns a named tuple `(value Date[32|Time[64]], tz UInt16)`. The `value` field contains the same date or time as in Plain mode. The `tz` field contains the time zone ID. Use this mode to distinguish values by time zone or preserve the original time zones when copying data.
+
+For example, the table `//tmp/test_tz` has a column named `column` of type `tz_timestamp64`.
+
+```
+$ yt query yql 'SELECT * FROM `//tmp/test_tz`' --format dsv
+column=2019-01-01T10:00:00.456789,Europe/Moscow
+column=2019-01-01T10:00:00.456789,GMT
+```
+
+In Plain mode, CHYT returns the same timestamp for both rows. In Tuple mode, it also returns each row's time zone ID.
+
+```
+SELECT * FROM `//tmp/test_tz`; -- SETTINGS chyt.conversion.tz_types_as_tuples=0;
+
+column
+1	2019-01-01 10:00:00.456789
+2	2019-01-01 10:00:00.456789
+
+SELECT * FROM `//tmp/test_tz` SETTINGS chyt.conversion.tz_types_as_tuples=1;
+
+column
+1	('2019-01-01 10:00:00.456789', 1)
+2	('2019-01-01 10:00:00.456789', 0)
+```
+
+The following table shows how CHYT maps each `tz_*` type to a ClickHouse type in each mode.
+
+#|
+|| **{{product-name}} type** | **Plain** | **Tuple** ||
+|| `tz_date` | `Date` | `Tuple(value Date, tz UInt16)` ||
+|| `tz_date32` | `Date32` | `Tuple(value Date32, tz UInt16)` ||
+|| `tz_datetime` | `DateTime` | `Tuple(value DateTime, tz UInt16)` ||
+|| `tz_datetime64` | `DateTime64(0)` | `Tuple(value DateTime64(0), tz UInt16)` ||
+|| `tz_timestamp` | `DateTime64(6)` | `Tuple(value DateTime64(6), tz UInt16)` ||
+|| `tz_timestamp64` | `DateTime64(6)` | `Tuple(value DateTime64(6), tz UInt16)` ||
+|#
+
+For an `optional(tz_*)` column, let `X` be the corresponding type in the **Plain** column above. Plain mode returns `Nullable(X)`. Tuple mode returns `Tuple(value Nullable(X), tz Nullable(UInt16))` and represents a missing value as `(NULL, NULL)`.
+
+To find missing values in `column`, use the expression for your read mode.
+
+- **Plain** — Use `isNull(column)`.
+- **Tuple** — Use `isNull(column.value)`, `isNull(column.tz)`, `isNull(column.1)`, or `isNull(column.2)`.
+
+To convert between time zone names and IDs, see [Time zone names and IDs](../../../../../user-guide/data-processing/chyt/reference/functions.md#timezone_functions).
+
+### Group events by time and time zone { #group-by-time-zone }
+
+Suppose the `event_time` column in `//home/user/events` has type `tz_timestamp`. Two events occurred at the same instant, one with the time zone `GMT` and the other with `Europe/Moscow`. In Plain mode, the query groups both events into one row with `events = 2`.
+
+```sql
+SELECT event_time, count() AS events
+FROM `//home/user/events`
+GROUP BY event_time
+SETTINGS chyt.conversion.tz_types_as_tuples = 0
+```
+
+In Tuple mode, grouping by both fields produces two rows with `events = 1` each. [`YTTzName`](../../../../../user-guide/data-processing/chyt/reference/functions.md#timezone_functions) converts each ID to the corresponding time zone name.
+
+```sql
+SELECT event_time.value, YTTzName(event_time.tz) AS zone, count() AS events
+FROM `//home/user/events`
+GROUP BY event_time.value, event_time.tz
+SETTINGS chyt.conversion.tz_types_as_tuples = 1
+```
+
+To group events by instant in Tuple mode, omit `zone` from `SELECT` and `event_time.tz` from `GROUP BY`.
+
+```sql
+SELECT event_time.value, count() AS events
+FROM `//home/user/events`
+GROUP BY event_time.value
+SETTINGS chyt.conversion.tz_types_as_tuples = 1
+```
+
+### Copy values with time zones { #copy-time-zones }
+
+Each copy example starts with the same two rows in `//tmp/test_tz`.
+
+```sql
+SELECT * FROM `//tmp/test_tz` SETTINGS chyt.conversion.tz_types_as_tuples=1;
+
+column
+1	('2019-01-01 10:00:00.456789', 1)
+2	('2019-01-01 10:00:00.456789', 0)
+```
+
+To preserve time zone IDs when copying values into an existing `tz_*` column, enable Tuple mode in `INSERT INTO … SELECT`.
+
+```sql
+INSERT INTO `//tmp/test_tz` (column)
+SELECT column FROM `//tmp/test_tz`
+SETTINGS chyt.conversion.tz_types_as_tuples=1
+;
+
+SELECT * FROM `//tmp/test_tz` SETTINGS chyt.conversion.tz_types_as_tuples=1;
+
+column
+1	('2019-01-01 10:00:00.456789', 1)
+2	('2019-01-01 10:00:00.456789', 0)
+3	('2019-01-01 10:00:00.456789', 1)
+4	('2019-01-01 10:00:00.456789', 0)
+```
+
+In Plain mode, CHYT uses the time zone specified in the ClickHouse type. If the type doesn't specify a time zone, CHYT uses the server's default time zone.
+
+```sql
+INSERT INTO `//tmp/test_tz` (column)
+SELECT column FROM `//tmp/test_tz`
+; -- SETTINGS chyt.conversion.tz_types_as_tuples=0
+
+SELECT * FROM `//tmp/test_tz` SETTINGS chyt.conversion.tz_types_as_tuples=1;
+
+column
+1	('2019-01-01 10:00:00.456789', 1)
+2	('2019-01-01 10:00:00.456789', 0)
+3	('2019-01-01 10:00:00.456789', 1)
+4	('2019-01-01 10:00:00.456789', 1)
+```
+
+When writing to an optional column in Tuple mode, supply both tuple fields or set both to `NULL`. The second statement fails because only the time zone ID is `NULL`.
+
+```
+INSERT INTO `//tmp/test_tz` (column)
+SETTINGS chyt.conversion.tz_types_as_tuples=1
+VALUES (tuple(NULL, NULL)), (tuple(toDateTime64(now(), 6), toUInt16(0)))
+; -- ok
+
+INSERT INTO `//tmp/test_tz` (column)
+SETTINGS chyt.conversion.tz_types_as_tuples=1
+VALUES (tuple(toDateTime64(now(), 6), NULL))
+;
+Received exception from server (version 25.3.15):
+Code: 1001. DB::Exception: Received from ::1:4244. DB::Exception: NYT::TErrorException: Cannot convert time zone tuple because both tuple elements must be NULL or be present
+```
+
 ## Composite data types
 
 Useful links:

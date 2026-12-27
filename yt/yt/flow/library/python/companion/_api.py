@@ -162,18 +162,24 @@ class Pipeline:
         )
 
     def run(self, *, port: Optional[int] = None):
-        """Entry point with two modes, selected by ``YT_FLOW_COMPANION_CONFIG``:
+        """Launch the pipeline or serve it as a companion.
 
-        * unset → host launch: enrich the pipeline spec to ship this binary as the companion and
-          hand off to flow_server (``--config <pipeline.yson> [--flow-bin <flow_server>]``; without
-          ``--flow-bin``, ``$YT_FLOW_BIN``), which bootstraps the pipeline.
-        * set → flow_server spawned us as the companion: run the gRPC companion server.
+        When neither ``YT_FLOW_MODE`` nor ``YT_FLOW_COMPANION_CONFIG`` is set, launch
+        flow_server with the enriched pipeline spec. Use
+        ``--config <pipeline.yson> [--flow-bin <flow_server>]``, or set ``YT_FLOW_BIN``
+        in place of ``--flow-bin``. Pass ``--dump-config`` to print the prepared static spec and exit.
+
+        A Flow node sets both variables to start the gRPC companion server. The
+        mode must be ``Worker`` or ``Controller`` and the config must be a YSON map.
         """
-        if "YT_FLOW_COMPANION_CONFIG" not in os.environ:
-            from yt.yt.flow.library.python.runner import launch, parse_launch_args
+        if "YT_FLOW_MODE" not in os.environ and "YT_FLOW_COMPANION_CONFIG" not in os.environ:
+            from yt.yt.flow.library.python.runner import launch, parse_launch_options
 
+            options = parse_launch_options(sys.argv)
             launch(
-                *parse_launch_args(sys.argv),
+                options.config,
+                options.flow_bin,
+                dump_config=options.dump_config,
                 proto_external_states=self._context.get_proto_external_states(),
                 joined_proto_external_states=self._context.get_joined_proto_external_states(),
             )

@@ -300,12 +300,25 @@ public:
 
     void WriteVersionedValues(TRange<TVersionedRow> rows) override
     {
-        DoWriteValues(rows);
+        DoWriteValues(GetColumnValues(rows, ColumnIndex_));
     }
 
     void WriteUnversionedValues(TRange<TUnversionedRow> rows) override
     {
-        DoWriteValues(rows);
+        DoWriteValues(GetColumnValues(rows, ColumnIndex_));
+    }
+
+    void WriteColumnarValues(
+        const IUnversionedColumnarRowBatch::TColumn& column,
+        i64 startIndex,
+        i64 valueCount,
+        TFunctionRef<void(TUnversionedValue)> onValue) override
+    {
+        if (column.Dictionary || column.Rle) {
+            DoWriteValues(GetColumnValues(column, startIndex, valueCount), onValue);
+            return;
+        }
+        AddColumnarValues(column, startIndex, valueCount, onValue);
     }
 
     i64 GetMemoryUsage() const
@@ -541,18 +554,63 @@ private:
         }
     }
 
-    template <class TRow>
-    void DoWriteValues(TRange<TRow> rows)
+    void AddColumnarValues(
+        const IUnversionedColumnarRowBatch::TColumn& column,
+        i64 startIndex,
+        i64 valueCount,
+        TFunctionRef<void(TUnversionedValue)> onValue)
     {
-        AddValues(rows);
+        while (valueCount > 0) {
+            auto count = std::min<i64>(
+                valueCount,
+                std::max<i64>(1, MaxValueCount_ - std::ssize(Values_)));
+            auto oldSize = Values_.size();
+            bool previousNull = oldSize > 0 && NullBitmap_[oldSize - 1];
+            ui64 previousData = oldSize > 0 ? Values_.back() : 0;
+            Values_.resize(oldSize + count);
+            AppendDenseColumnarValues(
+                column,
+                startIndex,
+                count,
+                onValue,
+                [&] (i64 index, TUnversionedValue value) {
+                    bool isNull = value.Type == EValueType::Null;
+                    ui64 data = 0;
+                    if (!isNull) {
+                        data = EncodeValue(GetValue<TValue>(value));
+                        UpdateStatistics(data);
+                    }
+                    if (oldSize + index == 0 || previousNull != isNull || previousData != data) {
+                        ++RunCount_;
+                    }
+                    Values_[oldSize + index] = data;
+                    previousNull = isNull;
+                    previousData = data;
+                },
+                &NullBitmap_);
+            RowCount_ += count;
+            startIndex += count;
+            valueCount -= count;
+            if (std::ssize(Values_) >= MaxValueCount_) {
+                FinishCurrentSegment();
+            }
+        }
         MemoryGuard_.SetSize(GetMemoryUsage());
     }
 
-    template <class TRow>
-    void AddValues(TRange<TRow> rows)
+    template <class TValues, class TOnValue = TIgnoreColumnValue>
+    void DoWriteValues(const TValues& values, const TOnValue& onValue = {})
     {
-        for (auto row : rows) {
-            const auto& value = GetUnversionedValue(row, ColumnIndex_);
+        AddValues(values, onValue);
+        MemoryGuard_.SetSize(GetMemoryUsage());
+    }
+
+    template <class TValues, class TOnValue = TIgnoreColumnValue>
+    void AddValues(const TValues& values, const TOnValue& onValue = {})
+    {
+        for (const auto& value : values) {
+            onValue(value);
+
             bool isNull = value.Type == EValueType::Null;
             ui64 data = 0;
             if (!isNull) {

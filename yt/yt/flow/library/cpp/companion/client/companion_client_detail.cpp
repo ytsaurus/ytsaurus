@@ -1,5 +1,6 @@
 #include "companion_client_detail.h"
 
+#include "batch_callbacks.h"
 #include "batch_codec.h"
 #include "companion_model.h"
 #include "config.h"
@@ -18,11 +19,15 @@
 
 #include <yt/yt/flow/library/cpp/status_profiler/status_profiler.h>
 
+#include <yt/yt/core/misc/finally.h>
+
 #include <yt/yt/core/rpc/message.h>
 
 #include <yt/yt/core/yson/protobuf_helpers.h>
 
 #include <library/cpp/yt/yson_string/convert.h>
+
+#include <algorithm>
 
 namespace NYT::NFlow::NCompanion {
 
@@ -46,6 +51,12 @@ void TCompanionInfo::Register(TRegistrar registrar)
 {
     registrar.Parameter("pid", &TThis::ProcessId)
         .Default();
+    registrar.Parameter("supports_throttler_callbacks", &TThis::SupportsThrottlerCallbacks)
+        .Default(false);
+    registrar.Parameter("max_batch_request_size", &TThis::MaxBatchRequestSize)
+        .Default(MaxCompanionBatchRpcSize)
+        .DontSerializeDefault()
+        .GreaterThan(0);
     registrar.Parameter("computations", &TThis::Computations)
         .Default();
 }
@@ -128,10 +139,10 @@ template <typename TMutableStatesPtr, typename TStatePayload>
 void AddStatesToRequest(
     TMutableStatesPtr mutableStates,
     const THashMap<TStateName, TStateHolder<TStatePayload>>& states,
-    std::vector<TSharedRef>* attachments)
+    TBatchAttachmentBuilder* attachments)
 {
     for (const auto& [stateName, state] : states) {
-        SerializeStateHolder(mutableStates->Add(), state, EStateDirection::Request, attachments);
+        SerializeStateHolder(mutableStates->Add(), attachments, state, EStateDirection::Request);
     }
 }
 
@@ -193,6 +204,7 @@ TCompanionClient::TCompanionClient(
     size_t maxBatchRpcSize)
     : Transport_(config.Transport)
     , MaxBatchRpcSize_(maxBatchRpcSize)
+    , MaxBatchRequestSize_(maxBatchRpcSize)
     , Timeout_(timeout)
     , ProcessBatchTimeout_(processBatchTimeout)
     , BackoffOptions_(backoffOptions)
@@ -208,10 +220,14 @@ TCompanionResponsePtr TCompanionClient::DoProcessWithCompanionSync(
     const TCompanionProcessRequestPtr& companionRequest,
     const IExternalPerformanceMetricsReporterPtr& reporter)
 {
-    auto request = CompanionProxy_.ProcessBatch();
-    request->SetTimeout(ProcessBatchTimeout_);
     const bool useAttachments = Transport_ == ECompanionTransport::YTRpc;
-    auto* requestAttachments = useAttachments ? &request->Attachments() : nullptr;
+    const bool withCallbacks = useAttachments && companionRequest->OpenThrottlerAttempt;
+    auto request = withCallbacks ? CompanionProxy_.ProcessBatchWithCallbacks() : CompanionProxy_.ProcessBatch();
+    const auto batchTimeout = ProcessBatchTimeout_;
+    if (useAttachments && companionRequest->NoThrottlers) {
+        request->set_no_throttlers(true);
+    }
+    TBatchAttachmentBuilder requestAttachments(useAttachments ? &request->Attachments() : nullptr);
 
     SetupBasicRequestFields(
         request,
@@ -264,22 +280,23 @@ TCompanionResponsePtr TCompanionClient::DoProcessWithCompanionSync(
     request->mutable_messages()->Reserve(companionRequest->Messages.size());
     for (auto& msg : companionRequest->Messages) {
         auto addMessagePtr = request->add_messages();
-        auto* message = addMessagePtr->mutable_message();
-        ToProto(message, *msg, messageStreamSpecs);
-        if (requestAttachments) {
-            MoveMessagePayloadToAttachment(message, requestAttachments, addMessagePtr->mutable_payload_attachment());
-        }
+        requestAttachments.EncodeMessage(
+            addMessagePtr->mutable_message(),
+            *msg,
+            messageStreamSpecs,
+            useAttachments ? addMessagePtr->mutable_payload_attachment() : nullptr);
         ToProto(addMessagePtr->mutable_key(), msg->Key);
     }
     YT_TLOG_DEBUG("Messages added to process batch request")
         .With("Size", companionRequest->Messages.size());
 
     // Internal states.
-    AddStatesToRequest(request->mutable_internal_states(), companionRequest->InternalStates, requestAttachments);
+    AddStatesToRequest(request->mutable_internal_states(), companionRequest->InternalStates, &requestAttachments);
     // External states.
-    AddStatesToRequest(request->mutable_external_states(), companionRequest->ExternalStates, requestAttachments);
+    AddStatesToRequest(request->mutable_external_states(), companionRequest->ExternalStates, &requestAttachments);
     // Read-only joined external states.
-    AddStatesToRequest(request->mutable_joined_external_states(), companionRequest->JoinedExternalStates, requestAttachments);
+    AddStatesToRequest(request->mutable_joined_external_states(), companionRequest->JoinedExternalStates, &requestAttachments);
+    requestAttachments.Finish();
     // Timers.
     request->mutable_timers()->Reserve(companionRequest->Timers.size());
     for (const auto& timer : companionRequest->Timers) {
@@ -326,21 +343,43 @@ TCompanionResponsePtr TCompanionClient::DoProcessWithCompanionSync(
         request->set_epoch_unique_seq_no(companionRequest->EpochUniqueSeqNo->Underlying());
     }
 
-    if (requestAttachments) {
-        ValidateCompanionBatchRpcSize(request->ByteSizeLong(), *requestAttachments, MaxBatchRpcSize_);
+    if (useAttachments) {
+        ValidateCompanionBatchRpcSize(
+            request->ByteSizeLong(),
+            request->Attachments(),
+            MaxBatchRequestSize_.load());
     }
 
-    auto reqReqId = request->request_id();
-    // Request itself with retry logic.
-    auto responseFuture = ExecuteWithRetry(BIND([request, this_ = MakeStrong(this)] () {
-        return request->Invoke();
-    }),
-        "DoProcess");
+    bool invoked = false;
+    auto processBatch = BIND([&, this_ = MakeStrong(this)] () -> TCompanionProxy::TErrorOrRspProcessBatchPtr {
+        if (withCallbacks) {
+            auto deadline = TInstant::Now() + batchTimeout;
+            TCompanionThrottlerAttempt attempt;
+            try {
+                attempt = companionRequest->OpenThrottlerAttempt(deadline);
+            } catch (const TErrorException& ex) {
+                // A restarting companion has no active session until the next spawn.
+                if (ex.Error().FindMatching(NRpc::EErrorCode::Unavailable)) {
+                    return ex.Error();
+                }
+                throw;
+            }
+            auto closeAttempt = Finally([&] {
+                attempt.Close();
+            });
+            if (invoked) {
+                request = CreateCallbackBatchRetry(CompanionProxy_, *request);
+            }
+            invoked = true;
+            request->SetTimeout(deadline - TInstant::Now());
+            return InvokeBatchWithCallbacks(request, attempt);
+        }
+        request->SetTimeout(batchTimeout);
+        return NConcurrency::WaitFor(request->Invoke());
+    });
+    auto response = ExecuteWithRetry(processBatch, "DoProcess");
 
-    // Future.GetOrCrash called after WaitFor at ExecuteWithRetry function.
-    auto response = responseFuture.GetOrCrash().Value();
-
-    VerifyRequestResponseIds(reqReqId, response->request_id());
+    VerifyRequestResponseIds(request->request_id(), response->request_id());
     // Metrics.
     ReportMetrics(response, reporter);
 
@@ -451,19 +490,18 @@ TCompanionInfoPtr TCompanionClient::GetCompanionInfo()
 {
     auto request = CompanionProxy_.CompanionInfo();
     request->SetTimeout(Timeout_);
-    auto responseFuture = ExecuteWithRetry(BIND([request, this_ = MakeStrong(this)] () {
-        return request->Invoke();
+    auto response = ExecuteWithRetry(BIND([request, this_ = MakeStrong(this)] {
+        return NConcurrency::WaitFor(request->Invoke());
     }),
         "GetCompanionInfo");
-    // Future.GetOrCrash called after WaitFor at ExecuteWithRetry function.
-    auto response = responseFuture.GetOrCrash().Value();
     auto responseStatus = static_cast<ECompanionResponseStatus>(response->status());
 
     auto ysonPayload = NYson::TYsonString(FromProto<TProtobufString>(response->payload()));
     YT_TLOG_DEBUG("Received companion info response from companion")
         .With("Status", responseStatus)
         .With("YsonPayload", ysonPayload);
-    TCompanionInfoPtr result = NYT::NYTree::ConvertTo<TCompanionInfoPtr>(ysonPayload);
+    auto result = NYT::NYTree::ConvertTo<TCompanionInfoPtr>(ysonPayload);
+    MaxBatchRequestSize_.store(std::min(MaxBatchRpcSize_, result->MaxBatchRequestSize));
     return result;
 }
 
@@ -494,12 +532,10 @@ TCompanionPutJobResponsePtr TCompanionClient::PutJob(
         jobInfo,
         companionRequest->CompanionResources);
     AddPartitionIdToJobInfo(jobInfo, companionRequest->PartitionId);
-    auto responseFuture = ExecuteWithRetry(BIND([request, this_ = MakeStrong(this)] () {
-        return request->Invoke();
+    auto response = ExecuteWithRetry(BIND([request, this_ = MakeStrong(this)] {
+        return NConcurrency::WaitFor(request->Invoke());
     }),
         "PutJob");
-    // Future.GetOrCrash called after WaitFor at ExecuteWithRetry function.
-    auto response = responseFuture.GetOrCrash().Value();
     auto responseStatus = static_cast<ECompanionResponseStatus>(response->status());
     YT_TLOG_DEBUG("Received put job response from companion")
         .With("Status", responseStatus);
@@ -572,12 +608,10 @@ TFuture<TCompanionResourceExecuteResponsePtr> TCompanionClient::ResourceExecute(
         request->set_argument(ToProto(argument));
     }
     auto reqReqId = request->request_id();
-    auto responseFuture = ExecuteWithRetry(BIND([request, this_ = MakeStrong(this)] () {
-        return request->Invoke();
+    auto response = ExecuteWithRetry(BIND([request, this_ = MakeStrong(this)] {
+        return NConcurrency::WaitFor(request->Invoke());
     }),
         "ResourceExecute");
-    // Future.GetOrCrash called after WaitFor at ExecuteWithRetry function.
-    auto response = responseFuture.GetOrCrash().Value();
     VerifyRequestResponseIds(reqReqId, response->request_id());
     auto executeResponse = ParseResourceExecuteResponse(*response);
     YT_TLOG_DEBUG("Received resource execute response from companion")
@@ -590,17 +624,16 @@ TFuture<TCompanionResourceExecuteResponsePtr> TCompanionClient::ResourceExecute(
 ////////////////////////////////////////////////////////////////////////////////
 
 template <typename TResponse>
-TFuture<TResponse> TCompanionClient::ExecuteWithRetry(
-    const TCallback<TFuture<TResponse>()>& callback,
+TResponse TCompanionClient::ExecuteWithRetry(
+    const TCallback<TErrorOr<TResponse>()>& callback,
     const std::string& operationName)
 {
     auto backoffStrategy = TBackoffStrategy(BackoffOptions_);
     auto errorState = StatusProfiler_->ErrorState(Format("/operations/%v", operationName));
     while (true) {
-        auto future = callback();
-        auto resultOrError = NConcurrency::WaitFor(future);
+        auto resultOrError = callback();
         if (resultOrError.IsOK()) {
-            return future;
+            return std::move(resultOrError).Value();
         }
         errorState->SetError(resultOrError);
         if (resultOrError.FindMatching(EErrorCode::CompanionBatchTooLarge) || !backoffStrategy.Next()) {

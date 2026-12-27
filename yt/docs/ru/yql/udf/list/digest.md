@@ -7,6 +7,9 @@
 
 ## Список функций
 
+В версии языка [2026.03](../../changelog/2026.03.md#digest-module) добавлены три функции. `Digest::Crc32` вычисляет контрольную сумму CRC-32 (IEEE). `Digest::Sha224` и `Digest::Sha384` возвращают хеши SHA-224 и SHA-384 в виде байтовых строк.
+
+* `Digest::Crc32(String{Flags:AutoMap}) -> Uint32`
 * `Digest::Crc32c(String{Flags::AutoMap}) -> Uint32`
 * `Digest::Crc64(String{Flags::AutoMap}) -> Uint64`
 * `Digest::Fnv32(String{Flags::AutoMap}) -> Uint32`
@@ -113,7 +116,9 @@ SELECT Digest::FarmHashFingerprint128("Who set this ancient quarrel new abroach?
 
 * `Digest::SuperFastHash(String{Flags:AutoMap}) -> Uint32`
 * `Digest::Sha1(String{Flags:AutoMap}) -> String`
+* `Digest::Sha224(String{Flags:AutoMap}) -> String`
 * `Digest::Sha256(String{Flags:AutoMap}) -> String`
+* `Digest::Sha384(String{Flags:AutoMap}) -> String`
 * `Digest::Sha512(String{Flags:AutoMap}) -> String` - добавлена в версии [2025.03](../../changelog/2025.03.md)
 * `Digest::IntHash64(Uint64{Flags:AutoMap}) -> Uint64`
 * `Digest::XXH3(String{Flags:AutoMap}) -> Uint64`

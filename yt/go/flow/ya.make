@@ -1,6 +1,7 @@
 GO_LIBRARY()
 
 SRCS(
+    batch_codec.go
     computation.go
     context.go
     cpu.go
@@ -12,9 +13,12 @@ SRCS(
     output.go
     protomap.go
     payload.go
+    resource.go
+    resource_store.go
     server.go
     state.go
     stream.go
+    yt_rpc_server.go
 )
 
 GO_TEST_SRCS(
@@ -23,14 +27,17 @@ GO_TEST_SRCS(
     cpu_test.go
     flow_test.go
     job_test.go
+    joiner_key_override_test.go
     message_test.go
     memory_test.go
     output_test.go
     protomap_test.go
     payload_test.go
+    resource_store_test.go
     server_test.go
     state_test.go
     stream_test.go
+    yt_rpc_server_test.go
 )
 
 END()

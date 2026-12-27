@@ -315,7 +315,7 @@ TEST_F(TStaticTableKeyVisitorJoinerTest, FailedListSwallowedWhenMarkUnreadable)
 
     auto result = WaitFor(joiner->List({}, 100, std::nullopt)).ValueOrThrow();
     EXPECT_TRUE(result.Keys.empty());
-    EXPECT_TRUE(result.Unreadable);
+    EXPECT_FALSE(result.OffsetExclusive);
 
     WaitFor(joiner->PreloadKeyStates({unreadable})).ThrowOnError();
     EXPECT_EQ(joiner->GetState(unreadable), nullptr);
@@ -460,7 +460,8 @@ TEST_F(TStaticTableKeyVisitorJoinerTest, CapTruncatedListLeavesTailUnreadable)
     joiner->ScriptListFailure(TError("source unavailable"));
     auto failedPage = WaitFor(joiner->List({}, 2, page.OffsetExclusive))
         .ValueOrThrow();
-    EXPECT_TRUE(failedPage.Unreadable);
+    EXPECT_TRUE(failedPage.Keys.empty());
+    EXPECT_FALSE(failedPage.OffsetExclusive);
     WaitFor(joiner->PreloadKeyStates({k2}))
         .ThrowOnError();
     EXPECT_EQ(joiner->GetState(k2), nullptr);
@@ -742,11 +743,11 @@ TEST_F(TStaticTableJoinerCursorTest, TimeFilterCapsRawRowsAndKeepsFreshPayload)
     auto first = WaitFor(joiner->List(filter, 2, std::nullopt)).ValueOrThrow();
     auto freshKey = MakeKey(2u, "two");
     EXPECT_EQ(first.Keys, (std::vector<TKey>{MakeKey(1u, "one")}));
-    EXPECT_EQ(first.NonMatchingKeys, (std::vector<TKey>{freshKey}));
+    EXPECT_EQ(first.LastScannedKey, freshKey);
     ASSERT_TRUE(first.OffsetExclusive);
     auto next = WaitFor(joiner->List(filter, 1, first.OffsetExclusive))
         .ValueOrThrow();
-    EXPECT_TRUE(next.NonMatchingKeys.empty());
+    EXPECT_EQ(next.LastScannedKey, MakeKey(3u, "three"));
     EXPECT_EQ(std::ssize(ReaderOpens_), 1);
     EXPECT_EQ(next.Keys, (std::vector<TKey>{MakeKey(3u, "three")}));
     joiner->RetainListed({.Lower = freshKey, .Upper = MaxKey()}, {freshKey});
@@ -768,7 +769,8 @@ TEST_F(TStaticTableJoinerCursorTest, ResumesInsideKeyGroupAfterReadingAnotherRan
     filter.TimestampUpperBound = TSystemTimestamp(10);
     auto first = WaitFor(joiner->List(filter, 1, std::nullopt))
         .ValueOrThrow();
-    EXPECT_EQ(first.NonMatchingKeys, (std::vector{key}));
+    EXPECT_TRUE(first.Keys.empty());
+    EXPECT_EQ(first.LastScannedKey, key);
     ASSERT_TRUE(first.OffsetExclusive);
 
     WaitFor(joiner->List(MakeFilter(filter.UpperKey, {}), 1, std::nullopt))

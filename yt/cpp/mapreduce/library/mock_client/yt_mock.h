@@ -133,6 +133,9 @@ public:
     MOCK_METHOD(void, Shutdown, (), (override));
 
     MOCK_METHOD(TNodeId, CreateTable, (const TYPath&, const ::google::protobuf::Descriptor&, const TSortColumns&, const TCreateOptions&), ());
+
+private:
+    MOCK_METHOD(const TNode&, GetCachedCypressValue, (const TString&), (override));
 };
 
 class TTransactionMock

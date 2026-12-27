@@ -17,7 +17,6 @@
 #include <yt/yt/server/master/incumbent_server/incumbent_manager.h>
 
 #include <yt/yt/ytlib/sequoia_client/client.h>
-#include <yt/yt/ytlib/sequoia_client/connection.h>
 #include <yt/yt/ytlib/sequoia_client/transaction.h>
 
 #include <yt/yt/ytlib/sequoia_client/records/chunk_refresh_queue.record.h>
@@ -658,8 +657,7 @@ private:
                     .With("TrimmedRowCount", trimmedRowCount);
                 // Index is both replicator shard index and tablet index.
                 trimFutures.push_back(Bootstrap_
-                    ->GetSequoiaConnection()
-                    ->CreateClient(NRpc::GetRootAuthenticationIdentity())
+                    ->GetRootSequoiaClient()
                     ->TrimTable(descriptor, index, trimmedRowCount));
             }
             auto trimResult = WaitFor(AllSucceeded(trimFutures));
@@ -787,8 +785,7 @@ private:
             YT_TLOG_DEBUG("Adding chunks to refresh queue during global Sequoia chunk refresh");
 
             auto addToRefreshQueueResult = WaitFor(Bootstrap_
-                ->GetSequoiaConnection()
-                ->CreateClient(NRpc::GetRootAuthenticationIdentity())
+                ->GetRootSequoiaClient()
                 ->StartTransaction(
                     ESequoiaTransactionType::GlobalRefresh,
                     {.CellTag = Bootstrap_->GetCellTag()})
@@ -900,8 +897,7 @@ private:
         }
 
         return Bootstrap_
-            ->GetSequoiaConnection()
-            ->CreateClient(NRpc::GetRootAuthenticationIdentity())
+            ->GetRootSequoiaClient()
             ->SelectRows<NRecords::TChunkReplicas>(query);
     }
 
@@ -1019,8 +1015,7 @@ private:
         YT_TLOG_DEBUG("Fetched replicas for Sequoia location refresh");
 
         auto addToRefreshQueueResult = WaitFor(Bootstrap_
-            ->GetSequoiaConnection()
-            ->CreateClient(NRpc::GetRootAuthenticationIdentity())
+            ->GetRootSequoiaClient()
             ->StartTransaction(
                 ESequoiaTransactionType::LocationRefresh,
                 {.CellTag = Bootstrap_->GetCellTag()})

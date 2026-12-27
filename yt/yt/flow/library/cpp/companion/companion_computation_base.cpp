@@ -104,6 +104,7 @@ void AddJoinedExternalStates(
                     .Schema = descriptor.Schema,
                     .Format = descriptor.Format,
                     .ProtoType = descriptor.ProtoType,
+                    .Timestamp = descriptor.Timestamp,
                 };
             });
         for (const auto& key : keys) {

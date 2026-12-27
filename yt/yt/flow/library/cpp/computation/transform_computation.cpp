@@ -50,7 +50,7 @@ void TTransformComputation::TDynamicParameters::Register(TRegistrar /*registrar*
 
 ////////////////////////////////////////////////////////////////////////////////
 
-void TTransformComputation::ValidateSpec(const TComputationSpec& spec)
+void TTransformComputation::ValidateSpec(const TComputationSpec& spec, const TSpecValidationContext& /*context*/)
 {
     if (spec.InputStreamIds.empty() && spec.KeyVisitorStreams.empty()) {
         THROW_ERROR_EXCEPTION("TTransformComputation requires at least one input stream or a key_visitor_streams entry");
@@ -66,13 +66,30 @@ void TTransformComputation::ValidateSpec(const TComputationSpec& spec)
     if (spec.WatermarkStrategy && spec.WatermarkStrategy->WatermarkAlignment) {
         THROW_ERROR_EXCEPTION("TTransformComputation does not support watermark alignment");
     }
+
+    if (spec.InputDeduplication != EInputDeduplication::InputMessages) {
+        auto parameters = spec.Parameters ? ConvertTo<TParametersPtr>(spec.Parameters) : New<TParameters>();
+        auto processingMode = parameters->ProcessingMode;
+        THROW_ERROR_EXCEPTION_IF(
+            processingMode != EProcessingMode::ExactlyOnce,
+            "\"input_deduplication\" = %Qlv requires \"processing_mode\" = %Qlv, but got %Qlv",
+            spec.InputDeduplication,
+            EProcessingMode::ExactlyOnce,
+            processingMode);
+    }
 }
 
 TTransformComputation::TTransformComputation(
     TComputationContextPtr context,
     TDynamicComputationContextPtr dynamicContext)
     : TUniversalComputationBase(std::move(context), std::move(dynamicContext))
+    , FailedMessagesStore_(CreateFailedMessagesStore())
 { }
+
+NTables::TFailedMessagesStore* TTransformComputation::GetFailedMessagesStore() const
+{
+    return FailedMessagesStore_.Get();
+}
 
 void TTransformComputation::DoPrepare(const IComputationRunContextPtr& context)
 {
@@ -160,7 +177,6 @@ void ValidateSwiftTimerTriggers(const TComputationSpec& spec, const std::vector<
 void TTransformComputation::DoExecute(const IComputationRunContextPtr& context, TTraceContextGuard&& initTraceContextGuard)
 {
     YT_TLOG_INFO("Started DoExecute");
-    const auto failedMessages = CreateFailedMessagesStore();
     const auto repairStore = CreateRepairedMessagesStore();
     const auto repairReader = CreateRepairReader(repairStore);
     YT_VERIFY(TimerStore_);
@@ -214,16 +230,13 @@ void TTransformComputation::DoExecute(const IComputationRunContextPtr& context, 
 
         std::vector<TInputMessageConstPtr> repairedInputs;
         if (repairReader && !dynamicSpec->Draining) {
-            if (auto future = repairReader->GetNextBatch(
+            repairedInputs = repairReader->GetNextBatch(
                 allowedInputStreams,
                 GetDynamicContext()->FailureHandler->RepairedMessagesPollPeriod,
                 std::min<i64>(
                     GetDynamicContext()->FailureHandler->RepairedMessagesMaxRowsPerRead,
                     dynamicSpec->MaxRowsPerBatch),
-                dynamicSpec->MaxBytesPerBatch)) {
-                TTraceContextGuard waitGuard(Tracer_->CreateEpochPartTraceContext("Repair.WaitForBatch", EEpochPartKind::WaitingForInput));
-                repairedInputs = WaitFor(future).ValueOrThrow();
-            }
+                dynamicSpec->MaxBytesPerBatch);
         }
 
         std::vector<TInputMessageConstPtr> inputs;
@@ -369,7 +382,7 @@ void TTransformComputation::DoExecute(const IComputationRunContextPtr& context, 
             DoSync(tx);
             std::vector<TFailedMessage> ordinaryFailures;
             std::vector<TFailedMessage> replayFailures;
-            const auto* failuresToWrite = &processResult.FailedMessages;
+            auto* failuresToRegister = &processResult.FailedMessages;
             if (repairedInputs.size() > 0 && processResult.FailedMessages.size() > 0) {
                 // In at_least_once_consistent mode, an original redelivery and its repair can share a batch.
                 // Match by input object so the redelivery's failure does not overwrite the repair outcome.
@@ -383,28 +396,19 @@ void TTransformComputation::DoExecute(const IComputationRunContextPtr& context, 
                     auto& destination = isRepaired ? replayFailures : ordinaryFailures;
                     destination.push_back(failure);
                 }
-                failuresToWrite = &ordinaryFailures;
+                failuresToRegister = &ordinaryFailures;
             }
             if (repairStore) {
                 std::vector<NTables::TPreparedFailedMessage> preparedFailures;
                 if (replayFailures.size() > 0) {
-                    preparedFailures = failedMessages->Prepare(
+                    preparedFailures = FailedMessagesStore_->Prepare(
                         GetContext()->Partition->PartitionId,
                         now,
                         replayFailures);
                 }
                 repairStore->Confirm(tx, repairedInputs, TInstant::Seconds(now.Underlying()), preparedFailures);
             }
-            if (failuresToWrite->size() > 0) {
-                YT_VERIFY(failedMessages);
-
-                failedMessages->Write(
-                    tx,
-                    GetContext()->Partition->ComputationId,
-                    GetContext()->Partition->PartitionId,
-                    now,
-                    *failuresToWrite);
-            }
+            RegisterFailedMessages(now, std::move(*failuresToRegister));
             YT_TLOG_INFO("Transaction prepared");
         }
         Commit(context, tx);

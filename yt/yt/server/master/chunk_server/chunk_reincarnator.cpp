@@ -1369,6 +1369,7 @@ private:
 
         auto ephemeralOldChunk = TEphemeralObjectPtr<TChunk>(oldChunk);
         auto ephemeralNewChunk = TEphemeralObjectPtr<TChunk>(newChunk);
+        auto jobEpoch = JobEpoch_;
 
         // This may be a context switch, chunk or node may die.
         auto replicasOrError = chunkReplicaFetcher->GetChunkReplicas(ephemeralOldChunk, /*includeUnapproved*/ true);
@@ -1376,11 +1377,17 @@ private:
             return;
         }
 
-        // Make sure chunks and node are still alive.
-        if (!IsObjectAlive(ephemeralOldChunk) ||
-            !IsObjectAlive(ephemeralNewChunk) ||
-            !context->GetNode()->CheckDataNodeIsAliveAndUnchanged(nodeRegistrationRevision))
-        {
+        if (jobEpoch != JobEpoch_ || !IsLeader() || !IsObjectAlive(ephemeralOldChunk)) {
+            return;
+        }
+
+        if (!IsObjectAlive(ephemeralNewChunk)) {
+            OnReincarnationFinished(EReincarnationResult::Transient);
+            RescheduleReincarnation(oldChunk, jobInfo.Options);
+            return;
+        }
+
+        if (!context->GetNode()->CheckDataNodeIsAliveAndUnchanged(nodeRegistrationRevision)) {
             return;
         }
 

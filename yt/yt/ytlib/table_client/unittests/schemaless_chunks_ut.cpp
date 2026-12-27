@@ -809,6 +809,65 @@ TEST_F(TColumnarReadTest, EmptyKeyRange)
     EXPECT_EQ(0, reader->GetDataStatistics().row_count());
 }
 
+TEST(TColumnarChunkMetaConsistencyTest, NameTableColumnMissingFromColumnMeta)
+{
+    auto chunkSchema = ConvertTo<TTableSchemaPtr>(TYsonString(TStringBuf(
+        "<strict=%true>[{name = c1; type = int64}]")));
+
+    auto chunkNameTable = TNameTable::FromSchemaStable(*chunkSchema);
+    chunkNameTable->RegisterName("c2");
+
+    auto memoryWriter = New<TMemoryWriter>();
+
+    auto config = New<TChunkWriterConfig>();
+    config->Postprocess();
+
+    auto options = New<TChunkWriterOptions>();
+    options->OptimizeFor = EOptimizeFor::Scan;
+    options->Postprocess();
+
+    auto chunkWriter = CreateSchemalessChunkWriter(
+        config,
+        options,
+        chunkSchema,
+        chunkNameTable,
+        memoryWriter,
+        /*writeBlocksOptions*/ {},
+        /*dataSink*/ std::nullopt);
+
+    TUnversionedRowsBuilder builder;
+    builder.AddRow(1);
+    Y_UNUSED(chunkWriter->Write(builder.Build()));
+    ASSERT_TRUE(WaitForFast(chunkWriter->Close()).IsOK());
+
+    TChunkSpec chunkSpec;
+    ToProto(chunkSpec.mutable_chunk_id(), NullChunkId);
+
+    // Non-strict reader schema lets the reader map the extra column.
+    auto chunkState = New<TChunkState>(TChunkState{
+        .BlockCache = GetNullBlockCache(),
+        .ChunkSpec = std::move(chunkSpec),
+        .TableSchema = ConvertTo<TTableSchemaPtr>(TYsonString(TStringBuf(
+            "<strict=%false>[{name = c1; type = int64}]"))),
+    });
+
+    EXPECT_THROW_WITH_SUBSTRING(
+        CreateSchemalessRangeChunkReader(
+            CreateColumnEvaluatorCache(New<NQueryClient::TColumnEvaluatorCacheConfig>()),
+            chunkState,
+            New<TColumnarChunkMeta>(*memoryWriter->GetChunkMeta()),
+            TChunkReaderConfig::GetDefault(),
+            TChunkReaderOptions::GetDefault(),
+            CreateMemoryReader(memoryWriter->GetChunkMeta(), memoryWriter->GetBlocks()),
+            New<TNameTable>(),
+            /*chunkReadOptions*/ {},
+            /*sortColumns*/ {},
+            /*omittedInaccessibleColumns*/ {},
+            TColumnFilter(),
+            TReadRange()),
+        "Chunk name table contains columns missing from columnar chunk meta");
+}
+
 ////////////////////////////////////////////////////////////////////////////////
 
 class TSchemalessSortedChunksTest

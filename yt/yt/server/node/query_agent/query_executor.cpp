@@ -1739,7 +1739,6 @@ private:
                             .With("Weight", currentGroupWeight);
 
                         groupedReadRanges.push_back(std::move(tabletBoundsGroup));
-                        // NB: we plan to reuse this buffer for the next group, but C++ moved-from containers are formally in "valid but unspecified state".
                         tabletBoundsGroup = {};
 
                         // Initialize new group.
@@ -1774,7 +1773,6 @@ private:
                         tabletBoundsGroup.push_back(tabletReadItems);
                     } else {
                         regroupedReadRanges.push_back(std::move(tabletBoundsGroup));
-                        // NB: we plan to reuse this buffer, but C++ moved-from containers are formally in "valid but unspecified state".
                         tabletBoundsGroup = {};
                     }
                 }

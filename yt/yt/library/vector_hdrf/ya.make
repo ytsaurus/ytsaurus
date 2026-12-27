@@ -7,6 +7,8 @@ SRCS(
 
     # Files below this line, depends on core/
     base_element.cpp
+    discrete_demand.cpp
+    discrete_fair_share_update.cpp
     fair_share_update.cpp
     job_resources.cpp
     resource_vector.cpp

@@ -28,11 +28,11 @@ Computation на стороне Worker-a собирает батч сообще�
 
 Вывод компаньон возвращает группами; каждая группа несёт [lineage](../../../flow/concepts/lineage.md) — список id входных сообщений батча, из которых получен её вывод (с ключами lineage не связан). Когда lineage необходимо задавать явно и что именно указывать — см. [Когда задавать lineage явно](../../../flow/concepts/lineage.md#explicit-lineage).
 
-В режиме Unix-сокета воркер создаёт сокет в каталоге с правами `0700` внутри рабочей директории джобы. Сокет изолирует джобы с разными UID или раздельной видимостью файловой системы. Джобы с общим UID и общей видимостью файловой системы могут обращаться к сокетам друг друга.
+В режиме Unix-сокета воркер или контроллер создаёт сокет в каталоге с правами `0700` внутри рабочей директории джобы. Сокет изолирует джобы с разными UID или раздельной видимостью файловой системы. Джобы с общим UID и общей видимостью файловой системы могут обращаться к сокетам друг друга.
 
 ![](../../../flow/_images/companion_v1.svg)
 
-Управление процессом-компаньоном осуществляется через [ресурс](../../../flow/concepts/glossary.md#resource) `CompanionManager`.
+Flow запускает компаньона, когда отдельный воркер или контроллер загружает ресурс `CompanionManager`. Flow передаёт батчи компьютейшенов компаньонам воркеров. SDK для Python, Java/Kotlin и C++ позволяют размещать [ресурсы](../../../flow/concepts/glossary.md#resource) в компаньонах обеих ролей. Компаньоны на Go запускаются только на воркерах.
 
 ### Конфигурация
 
@@ -121,11 +121,12 @@ int main(int argc, const char** argv)
 
 Process function в компаньоне может брать в `Init` HTTP-клиенты из `IRuntimeInitContext` (`GetHttpClient()`, `GetHttpsClient()`). Клиенты настраиваются полями `http_client_config`, `https_client_config` и `http_poller_threads` блока `companion` конфига воркера ([TCompanionConfig](../../../flow/generated_docs/all_yson_structs.md#NYT_NFlow_NCompanion_TCompanionConfig)).
 
+При обработке батча C++ process-функция может [запросить квоту у распределённого троттлера](../../../flow/cpp/companion.md#throttlers) через `IRuntimeContext`. Если меняется только `dynamic_spec/throttlers`, джоб продолжает работать, а сохранённые указатели на троттлеры остаются действительными.
+
 Ограничения C++ компаньона:
 
 - не поддерживаются sync process function-ы (у протокола компаньона нет фазы Sync): функция, переопределяющая `Sync`, отклоняется при инициализации;
 - не поддерживаются графы process function-ов;
-- недоступны распределённые троттлеры (`GetThrottlerOrThrow`, `TryGetThrottler`);
 - `AsPartition()` и `AsKey()` контекста инициализации, а также join по внутреннему стейту (`CreateJoinedStateKeyProvider`) не поддерживаются и выбрасывают исключение;
 - не поддерживается `AddFailedMessage`;
 - в `TProcessFunctionContext` заполнены `InitContext`, `ComputationSpec`, `Logger`, `StatusProfiler` и `Invoker`. Функция может планировать обратные вызовы на сериализованном invoker задания и дожидаться их выполнения через `WaitFor`. Поля `ClientsCache` и `RetryableClient` равны `nullptr`.
@@ -134,10 +135,9 @@ Process function в компаньоне может брать в `Init` HTTP-к
 - `GetStreamSpecs()->ComputeKey()` не вычисляет ключ, если в `group_by_schema` есть вычисляемые колонки: компаньон не вычисляет выражения. Ключ приходит вместе с сообщением — используйте `message->Key`;
 - внешние стейты поддерживаются только в виде `TSimpleExternalState`;
 - таймеры на выходе могут указывать только ключ одной из родительских сущностей батча;
-- при изменении динамической спеки компаньон создаёт process function заново и снова вызывает `Init`, поэтому данные в памяти функции не сохраняются;
 - компаньон работает одним многопоточным процессом.
 
-Для `ProcessBatch` по YT RPC действует лимит 1 ГиБ отдельно на запрос и на ответ. В лимит входит суммарный размер protobuf-тела и всех вложений. Компаньон проверяет размер ответа после обработки батча. Если ответ превышает лимит, клиент компаньона на воркере завершает вызов с ошибкой `CompanionBatchTooLarge` без повтора.
+Для `ProcessBatch` и `ProcessBatchWithCallbacks` по YT RPC действует лимит 1 ГиБ отдельно на запрос и на ответ. В лимит входит суммарный размер protobuf-тела и статических вложений. Компаньон проверяет размер ответа после обработки батча. Если ответ превышает лимит, клиент компаньона на воркере завершает вызов с ошибкой `CompanionBatchTooLarge` без повтора.
 
 Пример: `yt/yt/flow/examples/cpp/companion_word_count`.
 
@@ -149,7 +149,7 @@ Process function в компаньоне может брать в `Init` HTTP-к
 
 ### Подключение ресурсов companion {#companion-resources}
 
-Ресурс companion — объект, который создаётся внутри companion и доступен джобам этого процесса. Воркер хранит прокси ресурса и передаёт команды жизненного цикла. API ресурсов описаны для [Python](../../../flow/python/resources.md), [Java и Kotlin](../../../flow/java/resources.md) и [C++](../../../flow/cpp/companion.md#resources-and-http).
+Ресурс создаётся в процессе-компаньоне. Воркер или контроллер хранит прокси ресурса и передаёт ему команды жизненного цикла. API ресурсов описаны для [Go](../../../flow/go/computation.md#companion-resources), [Python](../../../flow/python/resources.md), [Java и Kotlin](../../../flow/java/resources.md) и [C++](../../../flow/cpp/companion.md#resources-and-http).
 
 Три имени выполняют разные задачи:
 
@@ -164,12 +164,12 @@ Process function в компаньоне может брать в `Init` HTTP-к
 
 1. Настройте менеджер companion по руководству по началу работы для выбранного языка.
 1. Добавьте ресурс в `spec.resources` с `resource_class_name = "NYT::NFlow::NCompanion::TCompanionResource"`. В `parameters.companion_resource_class` укажите зарегистрированное имя реализации; в тот же словарь `parameters` добавьте свои статические параметры.
-1. В `dependencies` ресурса добавьте требование менеджера на воркере под псевдонимом `CompanionManager`. Задайте `worker = %true` и `controller = %false`. Если сам идентификатор ресурса — `CompanionManager`, явный псевдоним не нужен.
-1. В том же словаре объявите остальные зависимости, размещённые в companion, также только для воркера. Их псевдонимы действуют в контексте зависимостей этого ресурса. Flow инициализирует зависимости раньше зависимых ресурсов.
-1. В `required_resource_ids` компьютейшена добавьте менеджер и размещённый ресурс с `worker = %true`, `controller = %false`. Менеджер должен быть доступен под именем `CompanionManager`; псевдоним размещённого ресурса используется в пользовательском коде.
+1. В `dependencies` ресурса добавьте менеджер под псевдонимом `CompanionManager`. Псевдоним можно опустить, если идентификатор менеджера — `CompanionManager`.
+1. В том же словаре объявите остальные зависимости, размещённые в компаньоне. Их псевдонимы действуют в контексте зависимостей этого ресурса. Flow инициализирует зависимости раньше зависимых ресурсов на том же узле.
+1. В `required_resource_ids` компьютейшена укажите флаги `worker` и `controller` для ресурса, размещённого в компаньоне. Они определяют, где загружается ресурс, и по умолчанию равны `%true`. Если компьютейшен работает в компаньоне воркера, добавьте также требование менеджера на воркере под псевдонимом `CompanionManager`. Пользовательский код обращается к размещённому ресурсу по его псевдониму.
 1. Динамические параметры ресурса задайте в `dynamic_spec.resources.<resource_id>.parameters`. Flow передаёт обновления методам жизненного цикла. При изменении статической конфигурации соблюдайте [правила настройки пайплайна](../../../flow/devops/vanilla/releases.md#release-and-configure-basic-rules).
 
-См. поддерживаемые спецификации [Python]({{source-root}}/yt/yt/flow/tests/companion/resource/python/pipeline.yson), [JVM]({{source-root}}/yt/yt/flow/tests/companion/resource/java/companion/src/main/resources/pipeline.yson) и [C++]({{source-root}}/yt/yt/flow/tests/companion/resource/cpp/pipeline.yson). В них различаются идентификатор ресурса `greeting`, псевдоним компьютейшена `greeting_view` и локальный псевдоним зависимости `dependency`.
+См. поддерживаемые спецификации [Go]({{source-root}}/yt/yt/flow/tests/companion/resource/go/pipeline/pipeline.yson), [Python]({{source-root}}/yt/yt/flow/tests/companion/resource/python/pipeline.yson), [JVM]({{source-root}}/yt/yt/flow/tests/companion/resource/java/companion/src/main/resources/pipeline.yson) и [C++]({{source-root}}/yt/yt/flow/tests/companion/resource/cpp/pipeline.yson). В них различаются идентификатор ресурса `greeting`, псевдоним компьютейшена `greeting_view` и локальный псевдоним зависимости `dependency`.
 
 #### Инициализация и восстановление {#companion-resource-failures}
 

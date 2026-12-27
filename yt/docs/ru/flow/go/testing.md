@@ -8,13 +8,13 @@
 
 ## Общая архитектура тестирования {#architecture}
 
-В продакшене C++ [воркер](../../flow/concepts/glossary.md#worker) отправляет gRPC-запросы [компаньону](../../flow/concepts/companion.md), передавая [сообщения](../../flow/concepts/glossary.md#message), [таймеры](../../flow/concepts/glossary.md#timer), визиты, [стейты](state.md) и [вотермарки](../../flow/concepts/watermarks.md). Компаньон разбирает запрос, собирает по нему `flow.Job` и `flow.Runtime` и вызывает Process Function зарегистрированного компьютейшена.
+В продакшене C++ [воркер](../../flow/concepts/glossary.md#worker) отправляет RPC-запросы [компаньону](../../flow/concepts/companion.md), передавая [сообщения](../../flow/concepts/glossary.md#message), [таймеры](../../flow/concepts/glossary.md#timer), визиты, [стейты](state.md) и [вотермарки](../../flow/concepts/watermarks.md). Компаньон разбирает запрос, собирает по нему `flow.Job` и `flow.Runtime` и вызывает Process Function зарегистрированного компьютейшена.
 
 В юнит-тестах место воркера занимает `flowtest.Harness` из пакета [`flowtest`]({{source-root}}/yt/go/flow/flowtest). Харнесс хранит то, что воркер сообщает компаньону, — стримы, схему ключа, объявленные стейты и параметры — и прогоняет компьютейшен через ту же джобу, тот же рантайм и ту же диспетчеризацию, что и сервер компаньона, вплоть до рендеринга ответа в проволочный формат. Поэтому сообщение в необъявленный стрим и незакодируемый ключ падают уже в юнит-тесте, а не в джобе.
 
 Тестируется то же значение `*flow.Computation`, которое регистрируется в пайплайне: харнессу передаётся результат `flow.NewRowComputation` или родственного конструктора, а сорс отличается от трансформа только тем, чем он был создан, — сообщать об этом харнессу отдельно не нужно.
 
-Ни кластера, ни gRPC-соединения, ни `flow_server` для юнит-тестов не требуется. Тесты пишутся на стандартном `testing`; в примерах для проверок используется [testify](https://github.com/stretchr/testify) (`require`).
+Ни кластера, ни RPC-соединения, ни `flow_server` для юнит-тестов не требуется. Тесты пишутся на стандартном `testing`; в примерах для проверок используется [testify](https://github.com/stretchr/testify) (`require`).
 
 ## Зависимости {#dependencies}
 
@@ -50,6 +50,7 @@ h := flowtest.New(t, flow.NewRowComputation("mapper", &wordCountMapper{}), flowt
 | `InternalStates` | Имена [внутренних стейтов](internal-state.md), которые объявляет компьютейшен, — они доезжают до него как `parameters.internal_states`. |
 | `ExternalStates` | Схемы [внешних стейтов](external-state.md), которыми компьютейшен владеет, по имени стейта. Имена — абсолютные пути, как того требует воркер. |
 | `JoinedExternalStates` | Схемы внешних стейтов, которые компьютейшен читает, не владея ими. |
+| `JoinerKeySchemas` | `join_on/key_schema_override` присоединённых стейтов, у которых он объявлен. Стейт, которого здесь нет, адресуется собственным ключом компьютейшена. |
 | `Parameters` | Карта `parameters` статической [спеки](../../flow/concepts/glossary.md#spec-and-dynamic-spec) — то, что компьютейшен читает через `rt.Parameters()`. |
 | `DynamicParameters` | Карта `parameters` динамической спеки. |
 
@@ -174,6 +175,28 @@ h.PutJoinedExternalState(referenceStateName, key, flowtest.Row{"key": uint64(1),
 
 Ключ, для которого строка не положена, до компьютейшена не доезжает — как и в проде, где воркер джойнит то, что нашёл, и ничего сверх того. Полный набор тестов — в [external_state_join]({{source-root}}/yt/yt/flow/examples/go/external_state_join/lookup_join_test.go).
 
+Джойнер с `join_on/key_schema_override` воркер ключует не ключом компьютейшена, а этим оверрайдом, поэтому в тесте он объявляется в `JoinerKeySchemas`, а ключ строится `h.JoinerKey(name, row)`:
+
+```go
+h := flowtest.New(t, flow.NewRowComputation("labeler", &labeler{}), flowtest.Options{
+    Streams:              map[string]flow.Schema{"words": flowtest.Schema("word:string")},
+    KeySchema:            flowtest.Schema("count:int64"),
+    JoinedExternalStates: map[string]flow.Schema{"/word-metadata": flowtest.Schema("label:string")},
+    JoinerKeySchemas: map[string]flow.Schema{
+        "/word-metadata": flowtest.JoinerKeySchema(
+            "hash uint64 required expression farm_hash(word)",
+            "word string required",
+        ),
+    },
+})
+
+h.PutJoinedExternalState("/word-metadata", h.JoinerKey("/word-metadata", flowtest.Row{"word": "hello"}), flowtest.Row{"label": "greeting"})
+```
+
+Колонку, которую считает выражение, можно не задавать: компьютейшен адресует стейт остальными колонками оверрайда, взятыми из payload сообщения (для таймера — из его ключа).
+
+Стейт, к строке которого не разрешился ни один вход батча, не читается вовсе, и `flow.OpenJoinedExternalState` возвращает `flow.ErrStateNotRead`, а не пустую строку, — так же, как в проде. Компьютейшен, который должен это пережить, разбирает этот sentinel так же, как [lookup_join]({{source-root}}/yt/yt/flow/examples/go/external_state_join/lookup_join.go).
+
 ## Анализ результатов {#analyzing-response}
 
 `*flowtest.Response`, возвращённый `Process`, — это то, что произвёл прогон: собранный вывод и стейты в том виде, в каком они будут сохранены.
@@ -258,7 +281,7 @@ go test ./... -run 'TestCounterSurvivesTheBatch'
 | Атрибут | Описание |
 |---------|----------|
 | `GO_COMPANION_BINARY` | Путь к бинарю Go-пайплайна: он же раннер, он же компаньон. |
-| `VANILLA_WORKER_PORT_COUNT` | Число портов на воркер; по умолчанию `3` — rpc, мониторинг и порт, на котором воркер поднимает компаньон. |
+| `VANILLA_WORKER_PORT_COUNT` | Число портов на воркер; по умолчанию `3` — RPC, мониторинг и TCP-порт компаньона. При работе через Unix-сокет компаньон не использует третий порт. |
 
 Пайплайн запускается методом `start_flow_process_federation`, которому спека передаётся аргументом `--config`; `--flow-bin` базовый класс проставляет сам. Для локальной федерации он же прописывает в ресурсы компаньона путь к собранному бинарю, чтобы воркер запустил его с диска.
 

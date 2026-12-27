@@ -103,7 +103,10 @@ public:
 
     TFuture<IMutableStateProviderPtr> CreatePartitionMutableStateProvider(TStateName path, std::function<IStateHolderPtr()> ctor);
     TFuture<IMutableStateProviderPtr> CreateKeyMutableStateProvider(TKey key, TStateName path, std::function<IStateHolderPtr()> ctor);
-    TFuture<IMutableStateKeyProviderPtr> CreateMutableStateKeyProvider(TStateName path, std::function<IStateHolderPtr()> ctor);
+    TFuture<IMutableStateKeyProviderPtr> CreateMutableStateKeyProvider(
+        TStateName path,
+        std::function<IStateHolderPtr()> ctor,
+        TMutableStateKeyClientOptions options = {});
     TFuture<IJoinedStateKeyProviderPtr> CreateJoinedStateKeyProvider(TStateName name, std::function<IStateHolderPtr()> ctor);
 
     IExternalStateManagerPtr GetExternalStateManagerOrThrow(const TStateName& name) const;
@@ -167,6 +170,9 @@ public:
         TAsyncProcessorManagerPtr asyncProcessorManager = nullptr);
 
     TFuture<IMutableStateKeyProviderPtr> CreateMutableStateKeyProvider(std::function<IStateHolderPtr()> ctor) const override;
+    TFuture<IMutableStateKeyProviderPtr> CreateMutableStateKeyProviderWithOptions(
+        std::function<IStateHolderPtr()> ctor,
+        TMutableStateKeyClientOptions options) const override;
     TFuture<IJoinedStateKeyProviderPtr> CreateJoinedStateKeyProvider(std::function<IStateHolderPtr()> ctor) const override;
 
     IInitContextPtr AsPartition() const override;

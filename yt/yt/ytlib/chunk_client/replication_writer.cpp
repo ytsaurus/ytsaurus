@@ -582,6 +582,10 @@ private:
 
     std::vector<std::string> BannedNodeAddresses_;
 
+    mutable YT_DECLARE_SPIN_LOCK(TSpinLock, FailedNodeAddressesLock_);
+    //! Retry checkers can run on RPC threads while the writer is still populating Nodes_.
+    THashSet<std::string> FailedNodeAddresses_;
+
     bool CloseDemanded_ = false;
 
     YT_DECLARE_SPIN_LOCK(TSpinLock, CandidateNodesLock_);
@@ -809,6 +813,14 @@ private:
     }
 
 
+    bool IsNodeFailed(const std::string& address) const
+    {
+        YT_ASSERT_THREAD_AFFINITY_ANY();
+
+        auto guard = Guard(FailedNodeAddressesLock_);
+        return FailedNodeAddresses_.contains(address);
+    }
+
     void OnNodeFailed(const TNodePtr& node, const TError& error)
     {
         YT_ASSERT_THREAD_AFFINITY(WriterThread);
@@ -830,7 +842,13 @@ private:
         }
 
         YT_UNUSED_FUTURE(node->StopPing());
-        node->SetError(wrappedError);
+
+        {
+            auto guard = Guard(FailedNodeAddressesLock_);
+            node->SetError(wrappedError);
+            FailedNodeAddresses_.insert(node->GetDefaultAddress());
+        }
+
         --AliveNodeCount_;
 
         if (!StateError_.IsSet() && AliveNodeCount_ < MinUploadReplicationFactor_) {
@@ -1046,16 +1064,9 @@ private:
                         return false;
                     }
 
-                    // TODO(don-dron): Come up with a more accurate solution.
+                    // For SendBlocks the throttling error may come from the destination node.
                     auto address = innerError->Attributes().Find<std::string>("address");
-                    auto needRetry = !address || std::count_if(
-                        this_->Nodes_.begin(),
-                        this_->Nodes_.end(),
-                        [&] (const auto& node) {
-                            return node->GetDefaultAddress() == address && !node->IsAlive();
-                        }) == 0;
-
-                    return needRetry;
+                    return !address || !this_->IsNodeFailed(*address);
                 }));
             // NB: A transport timeout may arrive after the node has executed the request,
             // so timeouts are only retried for RPCs that the node handles idempotently.

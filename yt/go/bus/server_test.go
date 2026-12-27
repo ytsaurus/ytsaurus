@@ -145,7 +145,11 @@ func startTestServer(t *testing.T, server *Server) (addr string, stop func()) {
 
 	lsn, err := net.Listen("tcp", "localhost:0")
 	require.NoError(t, err)
+	return serveTestListener(t, server, lsn)
+}
 
+func serveTestListener(t *testing.T, server *Server, lsn net.Listener) (addr string, stop func()) {
+	t.Helper()
 	done := make(chan error, 1)
 	go func() {
 		done <- server.Serve(lsn)
@@ -638,6 +642,27 @@ func TestServer_TLS(t *testing.T) {
 		Certificates: []tls.Certificate{certificate},
 	}
 
+	t.Run("UnixSocket", func(t *testing.T) {
+		lsn, err := net.Listen("unix", unixSocketPath(t))
+		require.NoError(t, err)
+		server := NewServer(WithServerEncryptionMode(EncryptionModeRequired), WithServerTLSConfig(serverTLSConfig))
+		registerTestService(server)
+		addr, stop := serveTestListener(t, server, lsn)
+		defer stop()
+		c := NewTestServiceClient(addr, WithNetwork("unix"),
+			WithEncryptionMode(EncryptionModeRequired), WithTLSConfig(clientTLSConfig))
+		defer func() {
+			c.Close()
+			<-c.conn.Done()
+		}()
+
+		var attachments [][]byte
+		_, err = c.RegularAttachments(t.Context(), &testservice.TReqRegularAttachments{},
+			WithAttachmentStrings("one", "two"), WithResponseAttachments(&attachments))
+		require.NoError(t, err)
+		require.Equal(t, [][]byte{[]byte("one_"), []byte("two_")}, attachments)
+	})
+
 	tests := []struct {
 		name                       string
 		encryptedConn              bool
@@ -866,17 +891,16 @@ func TestServer_peerDisconnectDuringHandshake(t *testing.T) {
 	addr, stop := startTestServer(t, server)
 	defer stop()
 
-	// A TCP probe (e.g. a balancer health check) disconnects without sending
-	// a handshake. It resets the connection, as a probe that closes with the
-	// server handshake unread does.
+	// A TCP probe (e.g. a balancer health check) resets the connection
+	// without sending a handshake.
 	rawConn, err := net.Dial("tcp", addr)
 	require.NoError(t, err)
 
-	probe := NewBus(rawConn, Options{})
-	_, err = probe.receive()
-	require.NoError(t, err)
+	require.Eventually(t, func() bool {
+		return serverConnCount(server) == 1
+	}, 10*time.Second, 10*time.Millisecond)
 	require.NoError(t, rawConn.(*net.TCPConn).SetLinger(0))
-	probe.Close()
+	require.NoError(t, rawConn.Close())
 
 	require.Eventually(t, func() bool {
 		return serverConnCount(server) == 0

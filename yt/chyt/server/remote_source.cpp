@@ -40,6 +40,9 @@ extern const SettingsBool extremes;
 
 extern const SettingsMaxThreads max_threads;
 
+extern const SettingsUInt64 limit;
+extern const SettingsUInt64 offset;
+
 extern const SettingsUInt64 max_network_bandwidth;
 extern const SettingsUInt64 max_network_bytes;
 
@@ -97,6 +100,15 @@ DB::Settings PrepareLeafJobSettings(const DB::Settings& settings)
     newSettings[DB::Setting::max_result_bytes] = 0;
     // Same as above.
     newSettings[DB::Setting::max_result_rows] = 0;
+
+    // Keep explicit zeros so they can override worker profiles.
+    for (const auto& setting : {DB::Setting::limit, DB::Setting::offset}) {
+        auto& value = newSettings[setting];
+        if (value) {
+            value = 0;
+            value.changed = false;
+        }
+    }
 
     // TODO(dakovalkov): Remove it after CHYT-670.
     // Disable query size limit for secondary queries manually

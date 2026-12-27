@@ -59,6 +59,49 @@ TEST(TDownedCellTrackerTest, BanUnbanByTimeout)
     ASSERT_TRUE(downedCellTracker->IsEmpty());
 }
 
+TEST(TDownedCellTrackerTest, ReaddCellAtExpiration)
+{
+    auto config = New<TDownedCellTrackerConfig>();
+    config->ChaosCellExpirationTime = TDuration::Seconds(10);
+    auto tracker = New<TDownedCellTracker>(config);
+    std::vector<TCellId> cells = {MakeRandomId(EObjectType::ChaosCell, TCellTag(1))};
+    auto now = TInstant::Now();
+
+    tracker->Update(/*toRemove*/ {}, /*toAdd*/ cells, now);
+    now += config->ChaosCellExpirationTime;
+    tracker->Update(/*toRemove*/ {}, /*toAdd*/ cells, now);
+
+    EXPECT_FALSE(tracker->IsEmpty());
+    EXPECT_EQ(tracker->RetainDowned(cells, now), cells);
+    now += config->ChaosCellExpirationTime;
+    EXPECT_TRUE(tracker->RetainDowned(cells, now).empty());
+}
+
+TEST(TDownedCellTrackerTest, IndependentExpirationQueues)
+{
+    auto config = New<TDownedCellTrackerConfig>();
+    config->TabletCellExpirationTime = TDuration::Seconds(10);
+    config->ChaosCellExpirationTime = TDuration::Seconds(2);
+    auto tracker = New<TDownedCellTracker>(config);
+    auto tabletId = MakeRandomId(EObjectType::TabletCell, TCellTag(1));
+    auto chaosId = MakeRandomId(EObjectType::ChaosCell, TCellTag(2));
+    auto now = TInstant::Now();
+
+    tracker->Update(/*toRemove*/ {}, /*toAdd*/ {tabletId, chaosId}, now);
+    now += TDuration::Seconds(2);
+    EXPECT_EQ(tracker->ChooseOne({tabletId, chaosId}, now), chaosId);
+    EXPECT_FALSE(tracker->IsDowned(chaosId));
+    EXPECT_TRUE(tracker->IsDowned(tabletId));
+
+    tracker->Update(/*toRemove*/ {tabletId}, /*toAdd*/ {}, now);
+    EXPECT_TRUE(tracker->IsEmpty());
+
+    tracker->Update(/*toRemove*/ {}, /*toAdd*/ {tabletId}, now);
+    ASSERT_TRUE(tracker->IsDowned(tabletId));
+    now += config->TabletCellExpirationTime;
+    EXPECT_TRUE(tracker->RetainDowned({tabletId}, now).empty());
+}
+
 ////////////////////////////////////////////////////////////////////////////////
 
 } // namespace

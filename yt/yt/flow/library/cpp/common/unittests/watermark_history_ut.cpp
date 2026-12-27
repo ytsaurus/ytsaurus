@@ -3,6 +3,7 @@
 
 #include <yt/yt/core/test_framework/framework.h>
 
+#include <limits>
 #include <random>
 
 namespace NYT::NFlow {
@@ -163,6 +164,17 @@ TEST_F(TResolveTriggerReachTest, CurrentTimeIsDueAtTriggerTimestamp)
         EXPECT_EQ(Resolve(condition, /*triggerTimestamp*/ 200, /*now*/ 115), NotReached);
         EXPECT_EQ(Resolve(condition, /*triggerTimestamp*/ 0, /*now*/ 115), Reached(0));
     }
+}
+
+TEST_F(TResolveTriggerReachTest, CurrentTimeIncludesCommonDelay)
+{
+    auto condition = MakeCondition(ETimeType::CurrentTime, {});
+    condition.CurrentTimeDelay = TDuration::Seconds(30);
+    EXPECT_EQ(Resolve(condition, /*triggerTimestamp*/ 0, /*now*/ 10), Reached(0));
+    EXPECT_EQ(Resolve(condition, /*triggerTimestamp*/ 100, /*now*/ 129), NotReached);
+    EXPECT_EQ(Resolve(condition, /*triggerTimestamp*/ 100, /*now*/ 130), Reached(130));
+    EXPECT_EQ(Resolve(condition, /*triggerTimestamp*/ 100, /*now*/ 150), Reached(130));
+    EXPECT_EQ(Resolve(condition, std::numeric_limits<ui64>::max() - 10), NotReached);
 }
 
 TEST_F(TResolveTriggerReachTest, EmptyConditionAndZeroTriggerTimestampAreReached)

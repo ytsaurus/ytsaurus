@@ -13,6 +13,7 @@ TAG(
     ya:relwithdebinfo
     ya:dump_test_env
     ya:large_tests_on_single_slots
+    ya:strip_global_resources
 )
 
 INCLUDE(${ARCADIA_ROOT}/yt/yt/tests/integration/yt_spec.inc)

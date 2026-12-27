@@ -54,7 +54,7 @@ std::optional<T> TDecayingMaxMinBalancer<T, W>::ChooseRangeWinner(R&& range) con
 {
     std::optional<T> result;
     std::optional<W> resultWeight;
-    for (auto contender : range) {
+    for (const auto& contender : range) {
         auto it = ContenderToWeight_.find(contender);
         YT_VERIFY(it != ContenderToWeight_.end());
         auto contenderWeight = it->second;

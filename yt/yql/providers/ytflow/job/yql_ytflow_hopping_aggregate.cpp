@@ -111,16 +111,9 @@ public:
             parameters->Interval + parameters->Delay)
             .Seconds();
 
-        const auto& outputIndicesByOutputStreamId = parameters->OutputIndicesByOutputStreamId;
-
-        TVector<TOutputStreamInfo> outputStreamInfos;
-        for (const auto& [outputStreamId, outputIndex] : outputIndicesByOutputStreamId) {
-            outputStreamInfos.push_back(
-                TOutputStreamInfo{
-                    .StreamId = outputStreamId,
-                    .OutputSchema = streamSpecStorage->GetSchema(outputStreamId),
-                });
-        }
+        auto outputInfosByOutputIndex = BuildOutputInfosByOutputIndex(
+            parameters->OutputIndicesByOutputStreamId,
+            *streamSpecStorage);
 
         auto runtimeSettings = parameters->RuntimeSettings.empty()
             ? MakeRuntimeSettings()
@@ -146,7 +139,7 @@ public:
 
         PostprocessComputationGraphWithCodecs = CreatePostprocessComputationGraphWithCodecs(
             parameters->PostprocessLambdaFile,
-            outputStreamInfos,
+            std::move(outputInfosByOutputIndex),
             parameters->UdfPaths,
             parameters->LangVersion,
             parameters->OptLLVM,

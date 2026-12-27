@@ -246,6 +246,11 @@ public:
     {
         YT_ASSERT_THREAD_AFFINITY_ANY();
 
+        // Leadership startup callbacks run on this invoker and cannot yield.
+        if (VerifyInvokerAffinity(SerializedInvoker_)) {
+            return GetPrerequisiteIdImpl();
+        }
+
         return WaitFor(BIND(&TYTConnector::GetPrerequisiteIdImpl, MakeStrong(this))
                 .AsyncVia(SerializedInvoker_)
                 .Run())

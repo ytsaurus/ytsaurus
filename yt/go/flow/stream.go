@@ -38,13 +38,13 @@ func NewStreamSpecs(specIDs map[string]int64, streams []Stream) StreamSpecs {
 }
 
 // Stream returns the stream named streamID.
-func (s StreamSpecs) Stream(streamID string) (Stream, bool) {
-	stream, ok := s.streamByStreamID[streamID]
+func (s StreamSpecs) Stream(streamID string) (stream Stream, ok bool) {
+	stream, ok = s.streamByStreamID[streamID]
 	return stream, ok
 }
 
 // StreamBySpecID returns the stream addressed by specID.
-func (s StreamSpecs) StreamBySpecID(specID int64) (Stream, bool) {
+func (s StreamSpecs) StreamBySpecID(specID int64) (stream Stream, ok bool) {
 	streamID, ok := s.streamIDBySpecID[specID]
 	if !ok {
 		return Stream{}, false
@@ -53,14 +53,14 @@ func (s StreamSpecs) StreamBySpecID(specID int64) (Stream, bool) {
 }
 
 // StreamID returns the stream id addressed by specID.
-func (s StreamSpecs) StreamID(specID int64) (string, bool) {
-	streamID, ok := s.streamIDBySpecID[specID]
+func (s StreamSpecs) StreamID(specID int64) (streamID string, ok bool) {
+	streamID, ok = s.streamIDBySpecID[specID]
 	return streamID, ok
 }
 
 // SpecID returns the spec id streamID is addressed by.
-func (s StreamSpecs) SpecID(streamID string) (int64, bool) {
-	specID, ok := s.specIDByStreamID[streamID]
+func (s StreamSpecs) SpecID(streamID string) (specID int64, ok bool) {
+	specID, ok = s.specIDByStreamID[streamID]
 	return specID, ok
 }
 

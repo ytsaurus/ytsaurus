@@ -41,24 +41,38 @@ func jobFromProto(id guid.GUID, computationID string, info *companion.TJobInfo) 
 	if err != nil {
 		return nil, xerrors.Errorf("flow: job %v: %w", id, err)
 	}
-	return NewJob(id, computationID, streams, info.GetSpec(), info.GetDynamicSpec())
-}
-
-func putJobFromProto(req *companion.TReqPutJob) (*Job, error) {
-	return jobFromProto(misc.NewGUIDFromProto(req.GetJobId()), req.GetComputationId(), req.GetJobInfo())
-}
-
-func processBatchFromProto(req *companion.TReqProcessBatch, job *Job) (*RequestRuntime, Batch, error) {
-	runtime, batch, err := readProcessBatch(req, job)
+	job, err := NewJob(id, computationID, streams, info.GetSpec(), info.GetDynamicSpec())
 	if err != nil {
-		return nil, Batch{}, xerrors.Errorf("flow: request %v of job %v: %w",
-			misc.NewGUIDFromProto(req.GetRequestId()), misc.NewGUIDFromProto(req.GetJobId()), err)
+		return nil, err
 	}
-	return runtime, batch, nil
+	job.companionResources = companionResourcesFromProto(info.GetCompanionResources())
+	return job, nil
 }
 
-func readProcessBatch(req *companion.TReqProcessBatch, job *Job) (*RequestRuntime, Batch, error) {
-	runtime := NewRequestRuntime(job)
+func companionResourcesFromProto(
+	protoReferences []*companion.TCompanionResourceInstanceReference,
+) []CompanionResourceReference {
+	if len(protoReferences) == 0 {
+		return nil
+	}
+	references := make([]CompanionResourceReference, 0, len(protoReferences))
+	for _, protoReference := range protoReferences {
+		reference := CompanionResourceReference{
+			ResourceID:              protoReference.GetResourceId(),
+			IncarnationID:           misc.NewGUIDFromProto(protoReference.GetIncarnationId()),
+			ConfigurationGeneration: protoReference.GetConfigurationGeneration(),
+		}
+		if protoReference.Alias != nil {
+			reference.Alias = protoReference.GetAlias()
+			reference.HasAlias = true
+		}
+		references = append(references, reference)
+	}
+	return references
+}
+
+func processBatchFromProto(req *companion.TReqProcessBatch, job *Job) (rt *RequestRuntime, batch Batch, err error) {
+	rt = NewRequestRuntime(job)
 
 	// Source input streams are request-scoped.
 	if len(req.GetStreams()) > 0 {
@@ -66,18 +80,18 @@ func readProcessBatch(req *companion.TReqProcessBatch, job *Job) (*RequestRuntim
 		if err != nil {
 			return nil, Batch{}, err
 		}
-		runtime.SetStreamSpecs(streams)
+		rt.SetStreamSpecs(streams)
 	}
 
 	for _, watermark := range req.GetWatermarks() {
-		runtime.SetWatermark(watermark.GetStreamId(), watermark.GetWatermark())
-		runtime.SetSystemWatermark(watermark.GetStreamId(), watermark.GetSystemWatermark())
+		rt.SetWatermark(watermark.GetStreamId(), watermark.GetWatermark())
+		rt.SetSystemWatermark(watermark.GetStreamId(), watermark.GetSystemWatermark())
 	}
 
 	keySchema := job.GroupBySchema()
-	streams := runtime.StreamSpecs()
+	streams := rt.StreamSpecs()
 
-	batch := Batch{
+	batch = Batch{
 		Messages: make([]ExtendedMessage, 0, len(req.GetMessages())),
 		Timers:   make([]Timer, 0, len(req.GetTimers())),
 		Visits:   make([]Visit, 0, len(req.GetVisits())),
@@ -107,11 +121,11 @@ func readProcessBatch(req *companion.TReqProcessBatch, job *Job) (*RequestRuntim
 		batch.Visits = append(batch.Visits, visit)
 	}
 
-	if err := loadStates(runtime, req, keySchema); err != nil {
+	if err := loadStates(rt, req, keySchema); err != nil {
 		return nil, Batch{}, err
 	}
 
-	return runtime, batch, nil
+	return rt, batch, nil
 }
 
 // ResponseDataToProto renders computation output for the worker.
@@ -277,7 +291,7 @@ func groupToProto(result OutputGroup, streams StreamSpecs) (*companion.TResponse
 		return nil, errNoParentIDs
 	}
 	if len(result.MessageIDSuffixes) > 0 && len(result.MessageIDSuffixes) != len(result.Messages) {
-		return nil, xerrors.Errorf("message ID suffixes count must match output messages count")
+		return nil, xerrors.New("message ID suffixes count must match output messages count")
 	}
 
 	group := &companion.TResponseData_TGroup{
@@ -337,22 +351,43 @@ func loadStates(runtime *RequestRuntime, req *companion.TReqProcessBatch, keySch
 		}
 	}
 
-	if err := loadExternalStates(req.GetExternalStates(), keySchema, runtime.LoadExternalState); err != nil {
+	if err := runtime.loadExternalStates(
+		req.GetExternalStates(), keySchema, runtime.external,
+		runtime.job.ValidateExternalStateName, (*StatesHolder[ExternalState]).Load,
+	); err != nil {
 		return err
 	}
 
-	return loadExternalStates(req.GetJoinedExternalStates(), keySchema, runtime.LoadJoinedExternalState)
+	return runtime.loadExternalStates(
+		req.GetJoinedExternalStates(), keySchema, runtime.joined,
+		runtime.job.ValidateJoinedExternalStateName, runtime.loadJoinedEntry,
+	)
 }
 
-func loadExternalStates(
+func (r *RequestRuntime) loadExternalStates(
 	protoStates []*companion.TState,
 	keySchema Schema,
-	load func(name string, stateSchema Schema, key Payload, value ExternalState) error,
+	holders map[string]*StatesHolder[ExternalState],
+	validate func(string) error,
+	load func(*StatesHolder[ExternalState], Payload, ExternalState) error,
 ) error {
 	for _, protoState := range protoStates {
 		stateSchema, err := schemaFromProto(protoState.GetSchema())
 		if err != nil {
 			return xerrors.Errorf("external state %q: %w", protoState.GetName(), err)
+		}
+		if len(protoState.GetStateItems()) == 0 && protoState.GetTimestamp() == nil {
+			continue
+		}
+		holder, err := r.loadExternalHolder(holders, protoState.GetName(), stateSchema, validate)
+		if err != nil {
+			return err
+		}
+		if ts := protoState.GetTimestamp(); ts != nil {
+			binding := StateTimestamp{Column: ts.GetColumn(), UnitsPerSecond: ts.GetUnitsPerSecond()}
+			if err := binding.bind(holder); err != nil {
+				return err
+			}
 		}
 
 		for _, item := range protoState.GetStateItems() {
@@ -368,7 +403,7 @@ func loadExternalStates(
 				}
 			}
 
-			if err := load(protoState.GetName(), stateSchema, key, value); err != nil {
+			if err := load(holder, key, value); err != nil {
 				return err
 			}
 		}

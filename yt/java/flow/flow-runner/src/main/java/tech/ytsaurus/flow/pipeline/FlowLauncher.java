@@ -15,6 +15,7 @@ import org.jspecify.annotations.Nullable;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import tech.ytsaurus.flow.config.EnvironmentReader;
+import tech.ytsaurus.flow.config.FlowRunMode;
 import tech.ytsaurus.flow.config.PipelineRunnerConfig;
 import tech.ytsaurus.flow.state.StateDescriptor;
 import tech.ytsaurus.flow.stream.FlowStream;
@@ -26,7 +27,7 @@ import tech.ytsaurus.ysontree.YTreeNode;
 /**
  * Java-side runner for the {@code --config --flow-bin} vanilla launch path.
  *
- * <p>Enriches the pipeline spec so the worker gets the Java companion jars (shipped by the launcher
+ * <p>Enriches the pipeline spec so each companion host gets the Java companion jars (shipped by the launcher
  * unless the companion resources declare a classpath of the job environment) and a JDK delivered
  * by the job environment resolved from the vanilla config (porto layers or the task's docker
  * image; see the SDK README), then spawns flow_server, which performs the launch and sets the
@@ -72,6 +73,10 @@ public class FlowLauncher {
      *
      * <p>This overload declares no registered streams or states. The config or the transformation must supply
      * their schemas and state descriptors; a profile state must carry its own descriptor source.
+     *
+     * <p>If the transform changes which vanilla tasks host a companion, it must also supply the
+     * task files and job environment for those hosts. Shipment and JDK selection use the config
+     * before the transform.
      *
      * @param configPath path to the pipeline config in YSON format.
      * @param flowBin path to flow_server, or null/empty to use {@code $YT_FLOW_BIN}.
@@ -164,6 +169,9 @@ public class FlowLauncher {
             List<String> flowServerFlags,
             UnaryOperator<YTreeNode> configTransform
     ) throws IOException, InterruptedException {
+        if (FlowRunMode.fromEnvironment(envReader).isPresent()) {
+            throw new IllegalArgumentException("YT_FLOW_MODE must be unset for the pipeline runner");
+        }
         String inputPath = requireConfigPath(configPath);
         String flowBinPath = flowBin == null || flowBin.isEmpty() ? envReader.getVar(ENV_VAR_YT_FLOW_BIN) : flowBin;
         if (flowBinPath == null || flowBinPath.isEmpty()) {
@@ -179,9 +187,7 @@ public class FlowLauncher {
             command.addAll(flowServerFlags);
             log.info("Launching {}", command);
 
-            Process flowServer = new ProcessBuilder(command)
-                    .inheritIO()
-                    .start();
+            Process flowServer = startNativeRunner(new ProcessBuilder(command));
             // flow_server mutates the cluster, so it must not outlive the runner watching its exit code.
             // The JVM halts once the hook returns, so the config is deleted here too; flow_server
             // reads it once at startup, so deleting it is safe even after an async destroy.
@@ -205,6 +211,12 @@ public class FlowLauncher {
         } finally {
             deleteExtendedConfig(extendedConfig);
         }
+    }
+
+    static Process startNativeRunner(ProcessBuilder builder) throws IOException {
+        // The native entry point selects node mode whenever this variable is present, even if blank.
+        builder.environment().remove(EnvironmentReader.ENV_VAR_FLOW_MODE);
+        return builder.inheritIO().start();
     }
 
     /**
@@ -291,20 +303,64 @@ public class FlowLauncher {
      * completes the companion resources. Visible for tests.
      */
     void enrichForVanillaLaunch(YTreeMapNode vanilla, YTreeMapNode spec) {
-        JobEnvironment environment = environmentResolver.resolve(vanilla);
-
+        var companions = PipelineSpecEnricher.javaCompanionResources(spec);
+        var controllerResources = PipelineSpecEnricher.requiredResourceIds(spec, "controller");
+        var workerResources = PipelineSpecEnricher.requiredResourceIds(spec, "worker");
         YTreeMapNode worker = getOrCreateMap(vanilla, "worker");
-        // One shipment serves every resource without a classpath; a resource that declares one
-        // keeps it, so a mixed spec still ships.
-        if (PipelineSpecEnricher.needsShippedJars(spec)) {
-            companionJars.ship(worker);
-        } else {
-            log.info("Every Java companion resource declares its classpath: shipping no companion jars,"
-                    + " the job environment provides them");
+        JobEnvironment environment = environmentResolver.resolve(vanilla);
+        YTreeMapNode controller = null;
+        if (companions.keySet().stream().anyMatch(controllerResources::contains)) {
+            boolean sharedCompanion = companions.keySet().stream()
+                    .anyMatch(id -> controllerResources.contains(id) && workerResources.contains(id));
+            controller = prepareControllerTask(vanilla, worker);
+            if (sharedCompanion && environment instanceof PortoJobEnvironment porto) {
+                porto.inheritTaskLayers(worker, controller);
+            }
         }
 
+        boolean shipToWorker = false;
+        boolean shipToController = false;
+        for (var entry : companions.entrySet()) {
+            String resourceId = entry.getKey();
+            boolean useOnController = controllerResources.contains(resourceId);
+            // Preserve worker enrichment for specs that declare a manager without referencing it.
+            boolean useOnWorker = !useOnController || workerResources.contains(resourceId);
+            boolean needsJars = PipelineSpecEnricher.patchCompanionResource(
+                    resourceId,
+                    entry.getValue(),
+                    environment,
+                    useOnWorker ? worker : Objects.requireNonNull(controller),
+                    useOnWorker && useOnController ? controller : null);
+            shipToWorker |= useOnWorker && needsJars;
+            shipToController |= useOnController && needsJars;
+        }
+
+        var shipmentTasks = new ArrayList<YTreeMapNode>(2);
+        if (shipToWorker) {
+            shipmentTasks.add(worker);
+        }
+        if (shipToController) {
+            shipmentTasks.add(Objects.requireNonNull(controller));
+        }
+        companionJars.ship(vanilla, shipmentTasks);
         environment.patchVanillaConfig(vanilla);
-        PipelineSpecEnricher.patchCompanionResources(spec, environment);
+    }
+
+    private YTreeMapNode prepareControllerTask(YTreeMapNode vanilla, YTreeMapNode worker) {
+        YTreeMapNode controller = PipelineSpecEnricher.mapNode(vanilla, "controller").orElseGet(() -> {
+            // Match the default task that flow_server would create.
+            var task = YTree.mapBuilder().key("count").value(1).buildMap();
+            vanilla.put("controller", task);
+            return task;
+        });
+        if (controller.get("docker_image").filter(image -> !image.isEntityNode()).isEmpty()
+                && !PortoJobEnvironment.hasExplicitLayers(controller)) {
+            worker.get("docker_image")
+                    .filter(YTreeNode::isStringNode)
+                    .filter(image -> !image.stringValue().isEmpty())
+                    .ifPresent(image -> controller.put("docker_image", YTree.deepCopy(image)));
+        }
+        return controller;
     }
 
     private YTreeMapNode getOrCreateMap(YTreeMapNode parent, String key) {

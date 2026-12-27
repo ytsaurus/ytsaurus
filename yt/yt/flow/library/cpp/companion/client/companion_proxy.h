@@ -21,6 +21,13 @@ public:
 
     DEFINE_RPC_PROXY_METHOD(NProto::NCompanion, ProcessBatch);
 
+    // YT RPC only. The gRPC companion protocol has no attachment streams.
+    DEFINE_RPC_PROXY_METHOD_GENERIC(
+        ProcessBatchWithCallbacks,
+        NProto::NCompanion::TReqProcessBatch,
+        NProto::NCompanion::TRspProcessBatch,
+        .SetStreamingEnabled(true));
+
     DEFINE_RPC_PROXY_METHOD(NProto::NCompanion, CompanionInfo);
 
     DEFINE_RPC_PROXY_METHOD(NProto::NCompanion, PutJob);

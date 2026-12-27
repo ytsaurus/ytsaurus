@@ -35,6 +35,8 @@ Retention window for the peak measured steady demand, excluding catch-up. Defaul
 || `normal_backlog_batch_count` | **Type**: `double`
 **Default value**: `2.0`
 Number of actual batches treated as ordinary backlog rather than catch-up demand. ||
+|| `read_rate_limit_threshold` | **Type**: `double`
+Fraction of the read rate limit at which the autoscaler ignores this stream's backlog when choosing the partition count. Defaults to 0.95. Must be greater than zero and at most one. ||
 || `minimum_busy_time_share` | **Type**: `double`
 **Default value**: `0.75`
 Minimum mean busy-time share for a partition to count as loaded in capacity comparisons. ||

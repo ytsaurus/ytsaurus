@@ -463,9 +463,15 @@ protected:
         }
     }
 
-    static TTableSchemaPtr MakeSchema()
+    static TTableSchemaPtr MakeSchema(bool tzAsTuple, bool optional = false)
     {
         TLogicalTypePtr type = SimpleLogicalType(ESimpleLogicalValueType::TzTimestamp64);
+        if (optional) {
+            type = OptionalLogicalType(std::move(type));
+        }
+        if (tzAsTuple) {
+            type = TaggedLogicalType(TzAsTupleTag, std::move(type));
+        }
         return New<TTableSchema>(std::vector{
             TColumnSchema("k", std::move(type)).SetSortOrder(ESortOrder::Ascending),
             TColumnSchema("v", EValueType::Int64)});
@@ -482,7 +488,7 @@ protected:
         auto tableNode = std::make_shared<DB::TableNode>(storage, context);
 
         DB::ParserExpressionWithOptionalAlias parser(false);
-        auto predicateAst = DB::parseQuery(parser, predicate, 0 /*maxQuerySize*/, 0 /*maxQueryDepth*/, 0 /*max_parser_backtracks*/);
+        auto predicateAst = DB::parseQuery(parser, predicate, /*maxQuerySize*/ 0, /*maxQueryDepth*/ 0, /*max_parser_backtracks*/ 0);
         auto queryTree = DB::buildQueryTree(predicateAst, context);
 
         DB::QueryAnalysisPass queryAnalysisPass(tableNode);
@@ -492,14 +498,15 @@ protected:
     }
 
     //! Returns a description of rows that match the predicate but are not covered by the ranges.
-    std::string FindLostRows(const char* predicate, const TPredicate& matches) const
+    std::string FindLostRows(bool tzAsTuple, const char* predicate, const TPredicate& matches, bool optional = false) const
     {
-        auto schema = MakeSchema();
+        auto schema = MakeSchema(tzAsTuple, optional);
         auto ranges = Infer(schema, predicate);
         // NB: No inferred ranges means that the whole table is read.
         if (ranges.empty()) {
             return {};
         }
+
         auto comparator = schema->ToComparator();
 
         std::string lost;
@@ -524,9 +531,9 @@ protected:
         return lost;
     }
 
-    bool HasInferredRanges(const char* predicate) const
+    bool HasInferredRanges(bool tzAsTuple, const char* predicate, bool optional = false) const
     {
-        return !Infer(MakeSchema(), predicate).empty();
+        return !Infer(MakeSchema(tzAsTuple, optional), predicate).empty();
     }
 };
 
@@ -553,19 +560,64 @@ TEST_F(TTzReadRangeInferenceTest, PlainMode)
         {"k = toDateTime64(42, 6) and v = 1", [] (const TTzKey& key) { return key.Seconds == 42; }},
     };
     for (const auto& [predicate, matches] : cases) {
-        EXPECT_TRUE(HasInferredRanges(predicate)) << predicate;
-        EXPECT_EQ(FindLostRows(predicate, matches), "") << predicate;
+        EXPECT_TRUE(HasInferredRanges(/*tzAsTuple*/ false, predicate)) << predicate;
+        EXPECT_EQ(FindLostRows(/*tzAsTuple*/ false, predicate, matches), "") << predicate;
     }
 
     // Ranges are still narrowed down to the matching time values: all the other rows are not covered.
-    auto notCovered = FindLostRows("k = toDateTime64(42, 6)", [] (const TTzKey& key) { return key.Seconds != 42; });
+    auto notCovered = FindLostRows(/*tzAsTuple*/ false, "k = toDateTime64(42, 6)", [] (const TTzKey& key) { return key.Seconds != 42; });
     for (const auto& key : Keys_) {
         auto description = Format("(%v s, tz %v) ", key.Seconds, NTzTypes::GetTzName(key.TzId));
         EXPECT_EQ(notCovered.find(description) != std::string::npos, key.Seconds != 42) << description;
     }
 
     // NB: CH drops NULL from the set.
-    EXPECT_EQ(FindLostRows("k in (toDateTime64(42, 6), NULL)", [] (const TTzKey& key) { return key.Seconds == 42; }), "");
+    EXPECT_EQ(FindLostRows(/*tzAsTuple*/ false, "k in (toDateTime64(42, 6), NULL)", [] (const TTzKey& key) { return key.Seconds == 42; }), "");
+}
+
+TEST_F(TTzReadRangeInferenceTest, TupleMode)
+{
+    auto tokyo = NTzTypes::GetTzIndex("Asia/Tokyo");
+    auto tuple = [&] (i64 seconds) {
+        return Format("tuple(toDateTime64(%v, 6), toUInt16(%v))", seconds, tokyo);
+    };
+    auto less = [&] (const TTzKey& key, i64 seconds) {
+        return std::tie(key.Seconds, key.TzId) < std::tuple(seconds, tokyo);
+    };
+    auto equal = [&] (const TTzKey& key, i64 seconds) {
+        return key.Seconds == seconds && key.TzId == tokyo;
+    };
+
+    struct TCase
+    {
+        std::string Predicate;
+        TPredicate Matches;
+    };
+    std::vector<TCase> cases = {
+        {"k = " + tuple(42), [&] (const TTzKey& key) { return equal(key, 42); }},
+        {"k >= " + tuple(42), [&] (const TTzKey& key) { return !less(key, 42); }},
+        {"k <= " + tuple(42), [&] (const TTzKey& key) { return less(key, 42) || equal(key, 42); }},
+        {"k > " + tuple(42), [&] (const TTzKey& key) { return !less(key, 42) && !equal(key, 42); }},
+        {"k < " + tuple(42), [&] (const TTzKey& key) { return less(key, 42); }},
+    };
+    for (const auto& [predicate, matches] : cases) {
+        EXPECT_TRUE(HasInferredRanges(/*tzAsTuple*/ true, predicate.c_str(), /*optional*/ false)) << predicate;
+        EXPECT_TRUE(HasInferredRanges(/*tzAsTuple*/ true, predicate.c_str(), /*optional*/ true)) << predicate;
+
+        EXPECT_EQ(FindLostRows(/*tzAsTuple*/ true, predicate.c_str(), matches, /*optional*/ false), "") << predicate;
+        EXPECT_EQ(FindLostRows(/*tzAsTuple*/ true, predicate.c_str(), matches, /*optional*/ true), "") << predicate;
+    }
+
+    // Predicates on the value element only and IN with tuples are not converted, so the whole table is read.
+    // TODO(ivanzhukov): Support them to narrow down read ranges.
+    for (const auto& predicate : {
+        std::string("k.value = toDateTime64(42, 6)"),
+        std::string("tupleElement(k, 'value') >= toDateTime64(42, 6)"),
+        std::string("k in (" + tuple(42) + ", " + tuple(43) + ")"),
+    }) {
+        EXPECT_FALSE(HasInferredRanges(/*tzAsTuple*/ true, predicate.c_str(), /*optional*/ false)) << predicate;
+        EXPECT_FALSE(HasInferredRanges(/*tzAsTuple*/ true, predicate.c_str(), /*optional*/ true)) << predicate;
+    }
 }
 
 ////////////////////////////////////////////////////////////////////////////////

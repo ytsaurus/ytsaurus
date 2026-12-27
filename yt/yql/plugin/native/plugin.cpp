@@ -79,6 +79,7 @@
 #include <yt/yt/library/program/config.h>
 #include <yt/yt/library/program/helpers.h>
 
+#include <yt/cpp/mapreduce/interface/config.h>
 #include <yt/cpp/mapreduce/interface/logging/logger.h>
 
 #include <yt/yt/core/misc/fs.h>
@@ -270,7 +271,7 @@ public:
         TScopedAlloc alloc(__LOCATION__);
         THolderFactory holderFactory(alloc.Ref(), memInfo, state->FunctionRegistry);
         TTypeEnvironment env(alloc);
-        NYql::NCommon::TCodecContext codecCtx(env, *state->FunctionRegistry, &holderFactory);
+        NYql::NCommon::TCodecContext codecCtx(env, &holderFactory);
 
         auto skiffBuilder = MakeHolder<TSkiffExecuteResOrPull>(fillSettings.RowsLimitPerWrite, fillSettings.AllResultsBytesLimit, codecCtx, holderFactory, rowSpec, state->TypeCtx->OptLLVM.GetOrElse("OFF"), columns);
         if (item.IsList()) {
@@ -770,6 +771,10 @@ public:
         program->SetOperationId(ToString(queryId));
         program->SetOperationUrl(sqlSettings.DefaultCluster);
         program->SetAuthenticatedUser(userContext.User);
+        program->SetIsAgent(userContext.IsAgent());
+        if (auto owner = userContext.GetAgentOwner()) {
+            program->SetAgentOwner(*owner);
+        }
 
         auto settingsMap = NodeFromYsonString(settings.ToString()).AsMap();
         if (auto parameters = settingsMap.FindPtr("declared_parameters")) {
@@ -868,6 +873,7 @@ public:
             .Statistics = MaybeToOptional(program->GetStatistics()),
             .TaskInfo = MaybeToOptional(program->GetTasksInfo()),
             .Ast = MaybeToOptional(program->GetQueryAst()),
+            .YsonIssues = program->Issues().Empty() ? std::nullopt : std::make_optional(IssuesToYtErrorYson(program->Issues())),
         };
     }
 

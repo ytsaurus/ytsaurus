@@ -482,13 +482,6 @@
             "uri": "https://{canondata_backend}/1781765/6239f41269ea25b1a6c653819738ddd35e65126b/resource.tar.gz#test.test_ql_filter-integer_multiple_tables_concat--Plan_/plan.txt"
         }
     ],
-    "test.TestDqFile_sampling-bind_with_schema-default.txt.test[Plan]": [
-        {
-            "checksum": "3dbb5da9da6aa6644bd298b1538eb071",
-            "size": 3630,
-            "uri": "https://{canondata_backend}/1781765/6239f41269ea25b1a6c653819738ddd35e65126b/resource.tar.gz#test.test_sampling-bind_with_schema-default.txt-Plan_/plan.txt"
-        }
-    ],
     "test.TestDqFile_sampling-direct_read-dynamic.test[Plan]": [
         {
             "checksum": "3dbb5da9da6aa6644bd298b1538eb071",
@@ -496,25 +489,11 @@
             "uri": "https://{canondata_backend}/1781765/6239f41269ea25b1a6c653819738ddd35e65126b/resource.tar.gz#test.test_sampling-direct_read-dynamic-Plan_/plan.txt"
         }
     ],
-    "test.TestDqFile_sampling-join_left_sample-default.txt.test[Plan]": [
-        {
-            "checksum": "27aaf18d48f6e7ec3cb1d01b6161a7ad",
-            "size": 6379,
-            "uri": "https://{canondata_backend}/1781765/6239f41269ea25b1a6c653819738ddd35e65126b/resource.tar.gz#test.test_sampling-join_left_sample-default.txt-Plan_/plan.txt"
-        }
-    ],
     "test.TestDqFile_sampling-table_content-.test[Plan]": [
         {
             "checksum": "79a3a19daf7940ee93d060ea0bf3bed4",
             "size": 6110,
             "uri": "https://{canondata_backend}/1781765/6239f41269ea25b1a6c653819738ddd35e65126b/resource.tar.gz#test.test_sampling-table_content--Plan_/plan.txt"
-        }
-    ],
-    "test.TestDqFile_sampling-take_with_sampling-default.txt.test[Plan]": [
-        {
-            "checksum": "5bac9f829fe021fa15db5019ee055759",
-            "size": 4451,
-            "uri": "https://{canondata_backend}/1781765/6239f41269ea25b1a6c653819738ddd35e65126b/resource.tar.gz#test.test_sampling-take_with_sampling-default.txt-Plan_/plan.txt"
         }
     ],
     "test.TestDqFile_schema-user_schema_existing_column-.test[Plan]": [

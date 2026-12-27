@@ -396,8 +396,7 @@ public:
                         this,
                         this_ = MakeStrong(this)
                     ] () mutable {
-                        // See PORTO-460 for "//" prefix.
-                        TString placePath = "//" + result->Volume->GetPath();
+                        const auto& placePath = result->Volume->GetPath();
                         YT_TLOG_DEBUG("Place overlay volume in NBD volume")
                             .With("PortoPlace", placePath);
                         return DoCreateOverlayVolume(
