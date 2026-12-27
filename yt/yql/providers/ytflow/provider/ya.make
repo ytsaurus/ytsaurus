@@ -30,6 +30,7 @@ PEERDIR(
 )
 
 SRCS(
+    yql_ytflow_aggregate.cpp
     yql_ytflow_configuration.cpp
     yql_ytflow_constants.cpp
     yql_ytflow_datasink.cpp

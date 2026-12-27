@@ -151,6 +151,11 @@ Ytflow {
     }
 
     DefaultSettings {
+        Name: "DistinctAggregationMaxSetSize"
+        Value: "10000"
+    }
+
+    DefaultSettings {
         Name: "LookupJoinInflightRowLimit"
         Value: "2"
     }

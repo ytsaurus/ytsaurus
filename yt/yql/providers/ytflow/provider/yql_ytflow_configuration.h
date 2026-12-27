@@ -119,6 +119,8 @@ public:
     NCommon::TConfSetting<uint64_t, Static> LookupJoinInflightLookupLimit;
     NCommon::TConfSetting<TDuration, Static> LookupJoinLookupTimeout;
 
+    NCommon::TConfSetting<uint64_t, Static> DistinctAggregationMaxSetSize;
+
     NCommon::TConfSetting<TString, Static> LogbrokerAbcService;
     NCommon::TConfSetting<TString, Static> LogbrokerAbcId;
     NCommon::TConfSetting<TString, Static> LogbrokerResponsible;

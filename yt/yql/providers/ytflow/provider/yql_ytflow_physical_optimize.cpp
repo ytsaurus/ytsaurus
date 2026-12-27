@@ -1,9 +1,9 @@
 #include "yql_ytflow_provider_impl.h"
+#include "yql_ytflow_aggregate.h"
 #include "yql_ytflow_constants.h"
 #include "yql_ytflow_join_utils.h"
 #include "yql_ytflow_utils.h"
 
-#include <yql/essentials/ast/yql_ast.h>
 #include <yql/essentials/ast/yql_expr.h>
 #include <yql/essentials/core/expr_nodes/yql_expr_nodes.h>
 #include <yql/essentials/core/type_ann/type_ann_expr.h>
@@ -40,20 +40,7 @@ TExprNode::TPtr BuildLambdaFromSExprFactory(
     TExprContext& ctx,
     TTypeAnnotationContext& types)
 {
-    auto factoryAst = ParseAst(factorySExpr);
-    YQL_ENSURE(factoryAst.IsOk());
-
-    TExprNode::TPtr factory;
-    YQL_ENSURE(CompileExpr(*factoryAst.Root, factory, ctx, nullptr, nullptr));
-
-    dependencies.insert(dependencies.begin(), std::move(factory));
-    auto factoryApply = ctx.NewCallable(pos, "Apply", std::move(dependencies));
-
-    TExprNode::TPtr lambda;
-    ctx.Step.Repeat(TExprStep::ExpandApplyForLambdas);
-    YQL_ENSURE(
-        ExpandApplyNoRepeat(factoryApply, lambda, ctx, types) == IGraphTransformer::TStatus::Ok
-    );
+    auto lambda = BuildExprFromSExprFactory(factorySExpr, std::move(dependencies), pos, ctx, types);
 
     YQL_ENSURE(lambda->IsLambda());
 
@@ -692,6 +679,15 @@ private:
             return node;
         }
 
+        const auto maxSetSize = State_->Configuration->DistinctAggregationMaxSetSize.Get();
+        YQL_ENSURE(maxSetSize, "Ytflow.DistinctAggregationMaxSetSize pragma is not set");
+
+        aggregate = WrapYtflowDistinctAggregates(
+            aggregate,
+            ctx,
+            *State_->Types,
+            *maxSetSize);
+
         auto maybeHopTraits = NHopping::ExtractHopTraits(
             aggregate,
             ctx,
@@ -715,8 +711,6 @@ private:
         if (!EnsureValidSettings(*settings, {}, {}, ctx)) {
             return {};
         }
-
-        NHopping::EnsureNotDistinct(aggregate);
 
         auto* inputStructItemType = inputItemType->Cast<TStructExprType>();
 
