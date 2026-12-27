@@ -14,8 +14,13 @@ PEERDIR(
     contrib/ydb/public/api/protos
     contrib/ydb/public/sdk/cpp/src/client/common_client/impl
     contrib/ydb/public/sdk/cpp/src/client/driver
+    contrib/ydb/public/sdk/cpp/src/client/impl/internal/make_request
     contrib/ydb/public/sdk/cpp/src/client/proto
     contrib/ydb/public/sdk/cpp/src/client/types/operation
 )
 
 END()
+
+RECURSE_FOR_TESTS(
+    ut
+)

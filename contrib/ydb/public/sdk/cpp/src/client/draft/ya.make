@@ -19,6 +19,8 @@ GENERATE_ENUM_SERIALIZATION(contrib/ydb/public/sdk/cpp/include/ydb-cpp-sdk/clien
 PEERDIR(
     contrib/ydb/public/sdk/cpp/src/library/issue
     contrib/ydb/public/api/grpc/draft
+    contrib/ydb/public/sdk/cpp/src/client/params
+    contrib/ydb/public/sdk/cpp/src/client/proto
     contrib/ydb/public/sdk/cpp/src/client/table
     contrib/ydb/public/sdk/cpp/src/client/types
     contrib/ydb/public/sdk/cpp/src/client/types/operation

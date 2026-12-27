@@ -28,6 +28,7 @@
 #include <util/digest/numeric.h>
 
 #include <atomic>
+#include <chrono>
 #include <condition_variable>
 #include <deque>
 #include <mutex>
@@ -137,13 +138,19 @@ using TCallbackContextPtr = std::shared_ptr<TCallbackContext<TSingleClusterReadS
 template <bool UseMigrationProtocol>
 class TUserRetrievedEventsInfoAccumulator {
 public:
-    void Add(TDataDecompressionInfoPtr<UseMigrationProtocol> info, i64 decompressedSize, size_t messagesCount = 1);
+    void Add(TDataDecompressionInfoPtr<UseMigrationProtocol> info, i64 decompressedSize,
+             size_t messagesCount = 1, std::optional<size_t> bufferMessagesCount = std::nullopt);
     void OnUserRetrievedEvent() const;
+
+    const auto& GetCounters() const {
+        return Counters;
+    }
 
 private:
     struct TCounter {
         i64 DecompressedSize = 0;
         size_t MessagesCount = 0;
+        size_t InFlightMessagesCount = 0;
     };
 
     std::map<TDataDecompressionInfoPtr<UseMigrationProtocol>, TCounter> Counters;
@@ -251,11 +258,15 @@ public:
     using TMessage = typename TADataReceivedEvent<UseMigrationProtocol>::TMessage;
     using TCompressedMessage = typename TADataReceivedEvent<UseMigrationProtocol>::TCompressedMessage;
 
+    // Set before tasks are planned; zero without metrics.
+    std::chrono::steady_clock::time_point ReceivedAt;
+
     struct TDecompressedData {
         std::vector<TMessage> Messages;
         std::vector<TCompressedMessage> CompressedMessages;
         size_t DataSize = 0;
         size_t MessagesTaken = 0;
+        std::optional<size_t> BufferMessagesTaken;
     };
 
     TDataDecompressionInfo(const TDataDecompressionInfo&) = default;
@@ -383,6 +394,10 @@ private:
         }
         size_t AddedMessagesCount() const {
             return LogicalMessagesCount;
+        }
+
+        bool HasMessages() const {
+            return !Messages.empty();
         }
 
         i64 GetEstimatedDecompressedSize() const {
@@ -1466,7 +1481,7 @@ private:
 
     // TODO(qyryq) Is it possible to revert back to the approach without TLockFreeQueue?
     // void OnDirectReadDone(Ydb::Topic::StreamDirectReadMessage::DirectReadResponse&&, TDeferredActions<false>&);
-    void OnDirectReadDone(std::shared_ptr<TLockFreeQueue<Ydb::Topic::StreamDirectReadMessage::DirectReadResponse>>); //, TDeferredActions<false>&);
+    void OnDirectReadDone(std::shared_ptr<TLockFreeQueue<TDirectReadResponse>>); //, TDeferredActions<false>&);
 
     void StopPartitionSession(TPartitionSessionId);
     void StopPartitionSessionImpl(TIntrusivePtr<TPartitionStreamImpl<false>>, bool graceful, TDeferredActions<false>&);

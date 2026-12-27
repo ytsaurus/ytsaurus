@@ -3,12 +3,15 @@ LIBRARY()
 PEERDIR(
     contrib/libs/apache/arrow
     contrib/ydb/core/formats/arrow
+    contrib/ydb/core/formats/arrow/accessor/plain
     contrib/ydb/core/kqp/common/events
     contrib/ydb/core/protos
     contrib/ydb/core/testlib
     contrib/ydb/core/tx/columnshard
     contrib/ydb/core/tx/columnshard/blobs_action/bs
     contrib/ydb/core/tx/columnshard/engines/protos
+    contrib/ydb/core/tx/columnshard/engines/scheme/versions
+    contrib/ydb/core/tx/columnshard/engines/storage/chunks
     contrib/ydb/core/tx/long_tx_service/public
     contrib/ydb/core/wrappers
     contrib/ydb/library/actors/core

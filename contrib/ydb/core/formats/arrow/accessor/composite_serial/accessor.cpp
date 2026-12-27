@@ -4,6 +4,7 @@
 
 #include <contrib/ydb/library/actors/core/log.h>
 #include <contrib/ydb/library/actors/prof/tag.h>
+#include <contrib/ydb/library/conclusion/verify/verify.h>
 
 #define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::ARROW_HELPER
 
@@ -23,14 +24,14 @@ IChunkedArray::TLocalChunkedArrayAddress TDeserializeChunkedArray::DoGetLocalChu
     }
     if (!!Data) {
         auto result = Loader->ApplyConclusion(Data, GetRecordsCount(), std::nullopt, AdditionalAccessorData);
-        YDB_LOG_VERIFY(result.IsSuccess(),
+        YDB_LOG_VERIFY_OR_THROW(result.IsSuccess(),
             {"event", "deserialization_error"},
             {"error", result.GetErrorMessage()});
         return TLocalChunkedArrayAddress(result.DetachResult(), 0, 0);
     } else {
-        YDB_LOG_VERIFY(!!DataBuffer);
+        YDB_LOG_VERIFY_OR_THROW(!!DataBuffer);
         auto result = Loader->ApplyConclusion(TString(DataBuffer.data(), DataBuffer.size()), GetRecordsCount(), std::nullopt, AdditionalAccessorData);
-        YDB_LOG_VERIFY(result.IsSuccess(),
+        YDB_LOG_VERIFY_OR_THROW(result.IsSuccess(),
             {"event", "deserialization_error"},
             {"error", result.GetErrorMessage()});
         return TLocalChunkedArrayAddress(result.DetachResult(), 0, 0);

@@ -1,5 +1,6 @@
 #include "kqp_finalize_script_actor.h"
 
+#include <contrib/ydb/core/kqp/common/simple/services.h>
 #include <contrib/ydb/core/kqp/script_executions/table_queries/kqp_script_executions.h>
 #include <contrib/ydb/core/mind/tenant_node_enumeration.h>
 #include <contrib/ydb/core/protos/config.pb.h>
@@ -39,10 +40,11 @@ public:
             {"logPrefix", LogPrefix()});
         Become(&TScriptExecutionLeaseCheckActor::MainState);
 
-        const auto& creatorId = Register(CreateScriptExecutionsTablesCreator(AppData()->FeatureFlags.GetEnableSecureScriptExecutions()));
-        YDB_LOG_DEBUG("Starting script execution tables creation",
-            {"logPrefix", LogPrefix()},
-            {"creator", creatorId});
+        EnsureTables();
+    }
+
+    void EnsureTables() {
+        Send(MakeKqpProxyID(SelfId().NodeId()), new TEvEnsureScriptExecutionTables());
     }
 
     STRICT_STFUNC(MainState,
@@ -67,13 +69,9 @@ public:
                     {"checker", checkerId});
                 break;
             }
-            case EWakeup::CreateTables: {
-                const auto& creatorId = Register(CreateScriptExecutionsTablesCreator(AppData()->FeatureFlags.GetEnableSecureScriptExecutions()));
-                YDB_LOG_DEBUG("Starting script execution tables creation",
-                    {"logPrefix", LogPrefix()},
-                    {"creator", creatorId});
+            case EWakeup::CreateTables:
+                EnsureTables();
                 break;
-            }
         }
     }
 

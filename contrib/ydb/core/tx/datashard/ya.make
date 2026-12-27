@@ -132,6 +132,7 @@ JOIN_SRCS(
     create_cdc_stream_unit.cpp
     create_persistent_snapshot_unit.cpp
     create_table_unit.cpp
+    publish_checksum_result.cpp
     create_volatile_snapshot_unit.cpp
 )
 
@@ -499,6 +500,7 @@ PEERDIR(
     contrib/ydb/core/tx/locks
     contrib/ydb/core/tx/long_tx_service/public
     contrib/ydb/core/tx/sequenceproxy/public
+    contrib/ydb/core/tx/time_cast
     contrib/ydb/core/util
     contrib/ydb/core/wrappers
     contrib/ydb/core/ydb_convert
@@ -510,6 +512,7 @@ PEERDIR(
     contrib/ydb/library/chunks_limiter
     contrib/ydb/library/json_index
     contrib/ydb/library/protobuf_printer
+    contrib/ydb/library/table_digest
     contrib/ydb/library/yql/dq/actors
     contrib/ydb/public/api/protos
     contrib/ydb/services/lib/sharding
@@ -539,7 +542,6 @@ ELSE()
     PEERDIR(
         contrib/libs/apache/arrow
         contrib/ydb/core/formats/arrow
-        contrib/ydb/library/table_digest
     )
 ENDIF()
 

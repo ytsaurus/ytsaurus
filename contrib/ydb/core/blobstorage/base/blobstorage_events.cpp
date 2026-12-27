@@ -1,7 +1,19 @@
 #include "blobstorage_events.h"
 #include <contrib/ydb/core/protos/blobstorage_distributed_config.pb.h>
 
+#include <contrib/ydb/library/protobuf_printer/security_printer.h>
+
 namespace NKikimr {
+
+    NKikimrBlobStorage::TConfigRequest RedactConfigRequest(NKikimrBlobStorage::TConfigRequest request) {
+        ClearSensitiveFields(request, true);
+        return request;
+    }
+
+    TString TEvBlobStorage::TEvControllerConfigRequest::ToString() const {
+        return EventPBBaseToString(ToStringHeader(), RedactConfigRequest(Record.GetRequest()).ShortDebugString());
+    }
+
 
     TEvNodeWardenStorageConfig::TEvNodeWardenStorageConfig(std::shared_ptr<const NKikimrBlobStorage::TStorageConfig> config,
             bool selfManagementEnabled, TBridgeInfo::TPtr bridgeInfo,

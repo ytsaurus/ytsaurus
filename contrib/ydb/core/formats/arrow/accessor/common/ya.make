@@ -1,6 +1,7 @@
 LIBRARY(library-formats-arrow-accessor-common)
 
 PEERDIR(
+    contrib/ydb/library/conclusion/verify
     contrib/libs/apache/arrow
     library/cpp/json
     library/cpp/json/writer

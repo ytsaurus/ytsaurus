@@ -15,6 +15,7 @@ PEERDIR(
     contrib/ydb/core/formats/arrow/program
     contrib/ydb/core/protos
     contrib/ydb/library/formats/arrow/protos
+    contrib/ydb/library/conclusion/verify
     contrib/ydb/core/tablet_flat
     yql/essentials/minikql/comp_nodes
     yql/essentials/core/arrow_kernels/registry
