@@ -9,6 +9,7 @@
 #include <contrib/ydb/core/kqp/common/kqp.h>
 #include <contrib/ydb/core/mind/tenant_pool.h>
 #include <contrib/ydb/core/kqp/common/kqp_event_ids.h>
+#include <contrib/ydb/core/kqp/common/simple/services.h>
 
 #include <contrib/ydb/library/actors/core/actor_bootstrapped.h>
 #include <contrib/ydb/library/actors/interconnect/interconnect.h>
@@ -143,10 +144,6 @@ private:
             retrySetting.MaxDelayMs = TDuration::MilliSeconds(settings.GetMaxDelayMs());
         }
         return ret;
-    }
-
-    static TString MakeKqpInfoExchangerBoardPath(TStringBuf database) {
-        return TStringBuilder() << "kqpexch+" << database;
     }
 
     void CreateSubscriber() {
@@ -432,7 +429,7 @@ private:
         }
 
         BoardState.Tenant = tenant;
-        BoardState.Path = MakeKqpInfoExchangerBoardPath(tenant);
+        BoardState.Path = MakeKqpResourceExchangeBoardPath(tenant);
 
         if (auto *domain = AppData()->DomainsInfo->GetDomain(); domain->Name != ExtractDomain(tenant)) {
             YDB_LOG_ERROR("Cannot find default state storage group for database",

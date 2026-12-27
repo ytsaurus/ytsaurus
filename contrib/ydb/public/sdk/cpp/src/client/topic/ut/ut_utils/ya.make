@@ -2,6 +2,7 @@ LIBRARY()
 INCLUDE(${ARCADIA_ROOT}/contrib/ydb/public/sdk/cpp/sdk_common_arcadia.inc)
 
 SRCS(
+    reader_metrics_fixtures.h
     topic_sdk_test_setup.cpp
     topic_sdk_test_setup.h
     txusage_fixture.cpp

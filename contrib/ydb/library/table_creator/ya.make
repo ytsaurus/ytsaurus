@@ -1,8 +1,8 @@
 YQL_LIBRARY()
 
 SRCS(
+    acl.cpp
     table_creator.cpp
-    table_creator.h
 )
 
 PEERDIR(
@@ -11,6 +11,7 @@ PEERDIR(
     contrib/ydb/core/tx/scheme_cache
     contrib/ydb/core/tx/schemeshard
     contrib/ydb/core/tx/tx_proxy
+    contrib/ydb/library/aclib
     contrib/ydb/library/actors/core
 )
 

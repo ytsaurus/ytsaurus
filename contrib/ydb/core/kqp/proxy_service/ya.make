@@ -16,6 +16,7 @@ PEERDIR(
     contrib/ydb/core/actorlib_impl
     contrib/ydb/core/base
     contrib/ydb/core/cms/console/events
+    contrib/ydb/core/fq/libs/row_dispatcher
     contrib/ydb/core/kqp/common
     contrib/ydb/core/kqp/common/events
     contrib/ydb/core/kqp/common/simple

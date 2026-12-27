@@ -11,6 +11,7 @@ PEERDIR(
     contrib/ydb/core/local_indexes/bloom
     contrib/ydb/core/tx/columnshard/engines/storage/indexes/portions
     contrib/ydb/core/tx/columnshard/engines/storage/indexes/helper
+    contrib/ydb/core/tx/columnshard/engines/storage/indexes/bits_storage
     contrib/ydb/core/tx/columnshard/engines/storage/indexes/skip_index
     contrib/ydb/library/conclusion
 )

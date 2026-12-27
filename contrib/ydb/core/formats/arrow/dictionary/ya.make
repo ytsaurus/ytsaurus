@@ -1,6 +1,7 @@
 LIBRARY()
 
 PEERDIR(
+    contrib/ydb/library/conclusion/verify
     contrib/libs/apache/arrow
     contrib/ydb/core/protos
     contrib/ydb/core/formats/arrow/switch

@@ -13,6 +13,8 @@ ENDIF()
 FORK_SUBTESTS()
 
 PEERDIR(
+    contrib/libs/opentelemetry-cpp
+    contrib/ydb/public/sdk/cpp/plugins/metrics/otel
     contrib/ydb/public/sdk/cpp/src/client/topic/ut/ut_utils
 )
 
@@ -30,6 +32,8 @@ SRCS(
     describe_topic_ut.cpp
     direct_read_ut.cpp
     local_partition_ut.cpp
+    reader_buffer_metrics_ut.cpp
+    reader_metrics_ut.cpp
     topic_to_table_ut.cpp
 )
 

@@ -1,6 +1,7 @@
 YQL_LIBRARY()
 
 PEERDIR(
+    contrib/ydb/library/conclusion/verify
     library/cpp/containers/absl
     contrib/ydb/core/formats/arrow/accessor/abstract
     contrib/ydb/core/formats/arrow/accessor/common

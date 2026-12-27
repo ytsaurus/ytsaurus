@@ -232,9 +232,7 @@
     ],
     "test.TestDqFile_join-join_left_cbo-.test[Plan]": [
         {
-            "checksum": "20976575ac90eec00160692e02d87344",
-            "size": 7321,
-            "uri": "https://{canondata_backend}/1781765/15c2e821990d52c015cdaecc18c524ba12d5ed25/resource.tar.gz#test.test_join-join_left_cbo--Plan_/plan.txt"
+            "uri": "file://test.test_join-join_left_cbo--Plan_/plan.txt"
         }
     ],
     "test.TestDqFile_join-lookupjoin_not_selected-off.test[Plan]": [

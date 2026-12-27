@@ -20,7 +20,6 @@ SRCS(
     main.h
     run.cpp
     run.h
-    service_initializer.cpp
     service_initializer.h
 )
 
@@ -59,29 +58,32 @@ PEERDIR(
     contrib/ydb/core/counters_info
     contrib/ydb/core/driver_lib/cli_config_base
     contrib/ydb/core/driver_lib/cli_utils
+    contrib/ydb/core/driver_lib/federated_query
+    contrib/ydb/core/driver_lib/federated_query/grpc
+    contrib/ydb/core/driver_lib/federated_query/init
+    contrib/ydb/core/driver_lib/http_proxy/init
+    contrib/ydb/core/driver_lib/kqp/init
+    contrib/ydb/core/driver_lib/service_initializer
     contrib/ydb/core/driver_lib/version
+    contrib/ydb/core/driver_lib/workload_manager/init
     contrib/ydb/core/formats
-    contrib/ydb/core/fq/libs/init
+    contrib/ydb/core/fq/libs/config/protos
     contrib/ydb/core/fq/libs/logs
     contrib/ydb/core/graph/service
     contrib/ydb/core/graph/shard
     contrib/ydb/core/grpc_services
     contrib/ydb/core/grpc_services/base
     contrib/ydb/core/health_check
-    contrib/ydb/core/http_proxy
     contrib/ydb/core/jaeger_tracing
     contrib/ydb/core/kafka_proxy
     contrib/ydb/core/kesus/proxy
     contrib/ydb/core/kesus/tablet
     contrib/ydb/core/keyvalue
-    contrib/ydb/core/kqp
     contrib/ydb/core/kqp/common/dynamic_function_registry
     contrib/ydb/core/kqp/common/shutdown
+    contrib/ydb/core/kqp/common/simple
     contrib/ydb/core/kqp/common/warmup
-    contrib/ydb/core/kqp/federated_query/actors
-    contrib/ydb/core/kqp/rm_service
     contrib/ydb/core/kqp/runtime
-    contrib/ydb/core/kqp/runtime/scheduler
     contrib/ydb/core/kqp/script_executions/finalization
     contrib/ydb/core/load_test
     contrib/ydb/core/log_backend
@@ -100,7 +102,6 @@ PEERDIR(
     contrib/ydb/core/persqueue/deferred_publish
     contrib/ydb/core/persqueue/public/write_sessions_quoter
     contrib/ydb/core/protos
-    contrib/ydb/core/public_http
     contrib/ydb/core/quoter
     contrib/ydb/core/retro_tracing_impl/distributed_collector
     contrib/ydb/core/retro_tracing_impl/spans
@@ -121,7 +122,6 @@ PEERDIR(
     contrib/ydb/core/tablet_flat
     contrib/ydb/core/test_tablet
     contrib/ydb/core/tracing
-    contrib/ydb/core/transfer
     contrib/ydb/core/tx
     contrib/ydb/core/tx/columnshard
     contrib/ydb/core/tx/columnshard/column_fetching
@@ -171,7 +171,6 @@ PEERDIR(
     contrib/ydb/library/slide_limiter/service
     contrib/ydb/library/slide_limiter/usage
     contrib/ydb/library/yql/providers/pq/cm_client
-    contrib/ydb/library/yql/providers/s3/actors
     contrib/ydb/public/lib/base
     contrib/ydb/public/lib/deprecated/client
     contrib/ydb/public/sdk/cpp/src/library/grpc/client
@@ -186,7 +185,6 @@ PEERDIR(
     contrib/ydb/services/discovery
     contrib/ydb/services/distributed_storage
     contrib/ydb/services/dynamic_config
-    contrib/ydb/services/fq
     contrib/ydb/services/kesus
     contrib/ydb/services/keyvalue
     contrib/ydb/services/local_discovery
@@ -198,18 +196,14 @@ PEERDIR(
     contrib/ydb/services/persqueue_v1
     contrib/ydb/services/rate_limiter
     contrib/ydb/services/replication
-    contrib/ydb/services/scheme_secret
     contrib/ydb/services/tablet
     contrib/ydb/services/test_shard
     contrib/ydb/services/udf_store
     contrib/ydb/services/udf_store/compile_controller
     contrib/ydb/services/view
-    contrib/ydb/services/workload_manager/service
     contrib/ydb/services/ydb
     yql/essentials/minikql/comp_nodes/llvm16
     yql/essentials/public/udf/service/exception_policy
-    yt/yql/providers/yt/comp_nodes/dq/llvm16
-    yt/yql/providers/yt/comp_nodes/llvm16
 )
 
 DEFAULT(YDB_EMBEDDED_NBS_ENABLED yes)

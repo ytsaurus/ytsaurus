@@ -92,6 +92,7 @@ PEERDIR(
     contrib/ydb/library/arrow_parquet
     contrib/ydb/library/naming_conventions
     contrib/ydb/library/plan2svg
+    contrib/ydb/library/sql_identifier
     contrib/ydb/library/yverify_stream
     contrib/ydb/public/lib/ydb_cli/common/ini_config
 )

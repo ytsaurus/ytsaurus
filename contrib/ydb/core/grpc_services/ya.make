@@ -198,6 +198,7 @@ PEERDIR(
     contrib/ydb/core/discovery
     contrib/ydb/core/engine
     contrib/ydb/core/formats
+    contrib/ydb/core/fq/libs/audit
     contrib/ydb/core/fq/libs/control_plane_proxy/events
     contrib/ydb/core/fq/libs/events
     contrib/ydb/core/grpc_services/base
@@ -288,5 +289,6 @@ RECURSE_FOR_TESTS(
     grpc_request_check_actor_ut
     grpc_request_tracing_ut
     ut
+    ut_cms
     ut_read_rows_bench
 )

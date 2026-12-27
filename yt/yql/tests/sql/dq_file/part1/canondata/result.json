@@ -288,9 +288,7 @@
     ],
     "test.TestDqFile_join-join_cbo_3_tables-.test[Plan]": [
         {
-            "checksum": "a6eb4d6791d851cd3ebec2d0c4ab866b",
-            "size": 13320,
-            "uri": "https://{canondata_backend}/1781765/4e434b8f53de2ccd229245c77552f3a4e8200f55/resource.tar.gz#test.test_join-join_cbo_3_tables--Plan_/plan.txt"
+            "uri": "file://test.test_join-join_cbo_3_tables--Plan_/plan.txt"
         }
     ],
     "test.TestDqFile_join-join_without_correlation_and_struct_access-.test[Plan]": [

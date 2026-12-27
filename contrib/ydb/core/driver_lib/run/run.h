@@ -15,7 +15,6 @@
 #include <contrib/ydb/core/formats/factory.h>
 #include <contrib/ydb/public/lib/base/msgbus.h>
 #include <contrib/ydb/core/client/server/grpc_server.h>
-#include <contrib/ydb/core/fq/libs/shared_resources/interface/shared_resources.h>
 #include <contrib/ydb/core/kqp/common/shutdown/controller.h>
 #include <contrib/ydb/core/base/memory_controller_iface.h>
 #include <contrib/ydb/core/tablet/node_tablet_monitor.h>
@@ -54,7 +53,6 @@ protected:
     TIntrusivePtr<NScheme::TTypeRegistry> TypeRegistry;
     TIntrusivePtr<NMiniKQL::IMutableFunctionRegistry> FunctionRegistry;
     TIntrusivePtr<TFormatFactory> FormatFactory;
-    NFq::IYqSharedResources::TPtr YqSharedResources;
 
     TAutoPtr<TMon> Monitoring;
     ::NMonitoring::TDynamicCounterPtr Counters;
@@ -70,6 +68,7 @@ protected:
     THolder<NYdb::TDriver> YdbDriver;
 
     std::vector<std::shared_ptr<void>> GlobalObjects;
+    TIntrusivePtr<TServiceInitializersList> ModuleServiceInitializers;
 
     THolder<NKqp::TKqpShutdownController> KqpShutdownController;
 

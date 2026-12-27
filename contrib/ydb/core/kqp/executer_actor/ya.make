@@ -10,6 +10,7 @@ SRCS(
     kqp_partitioned_executer.cpp
     kqp_planner.cpp
     kqp_planner_strategy.cpp
+    kqp_publish_checksum_executer.cpp
     kqp_scan_executer.cpp
     kqp_scheme_executer.cpp
     kqp_streaming_helper.cpp
@@ -47,6 +48,7 @@ PEERDIR(
     contrib/ydb/core/scheme/mkql
     contrib/ydb/core/sys_view/common
     contrib/ydb/core/tx/long_tx_service/public
+    contrib/ydb/core/tx/replication/checksum
     contrib/ydb/core/ydb_convert
     contrib/ydb/library/actors/core
     contrib/ydb/library/json_index

@@ -13,6 +13,7 @@ SRCS(
 PEERDIR(
     contrib/ydb/core/base
     contrib/ydb/core/driver_lib/cli_config_base
+    contrib/ydb/core/driver_lib/service_initializer
     contrib/ydb/core/protos
     contrib/ydb/library/yaml_config
     contrib/ydb/public/lib/deprecated/kicli

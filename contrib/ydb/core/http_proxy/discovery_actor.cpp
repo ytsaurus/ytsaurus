@@ -167,24 +167,17 @@ namespace NKikimr::NHttpProxy {
         std::shared_ptr<NYdb::ICredentialsProvider> CredentialsProvider;
         NKikimrConfig::TServerlessProxyConfig Config;
         TMaybe<TString> CaCert;
-        // Several serverless databases share one endpoint. A discovery actor keeps the
-        // database path from the request that created it and writes that path into every
-        // ListEndpoints call, so the cache key has to include the database.
-        std::map<std::pair<TString, TString>, TActorId> DiscoveryActors;
+        std::map<TString, TActorId> DiscoveryActors;
     };
 
 
     void TDiscoveryProxyActor::Handle(TEvServerlessProxy::TEvListEndpointsRequest::TPtr& ev, const TActorContext& ctx) {
-        const std::pair<TString, TString> key{ev->Get()->Endpoint, ev->Get()->Database};
-        auto it = DiscoveryActors.find(key);
-        if (it == DiscoveryActors.end()) {
-            TDiscoverySettings settings{key.first, CaCert, key.second};
-            it = DiscoveryActors.emplace(
-                key,
-                ctx.Register(CreateDiscoveryActor(CredentialsProvider, std::move(settings)))
-            ).first;
+        auto& endpoint = ev->Get()->Endpoint;
+        if (DiscoveryActors.find(endpoint) == DiscoveryActors.end()) {
+            TDiscoverySettings settings{endpoint, CaCert, ev->Get()->Database};
+            DiscoveryActors[endpoint] = ctx.Register(CreateDiscoveryActor(CredentialsProvider, std::move(settings)));
         }
-        ctx.Send(ev->Forward(it->second));
+        ctx.Send(ev->Forward(DiscoveryActors[endpoint]));
     }
 
 

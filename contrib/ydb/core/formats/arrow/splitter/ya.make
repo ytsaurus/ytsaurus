@@ -6,6 +6,7 @@ SRCS(
 )
 
 PEERDIR(
+    contrib/ydb/library/conclusion/verify
     contrib/libs/apache/arrow
     contrib/ydb/library/actors/core
     contrib/ydb/library/conclusion

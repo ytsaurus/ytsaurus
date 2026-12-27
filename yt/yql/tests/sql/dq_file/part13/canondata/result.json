@@ -148,9 +148,7 @@
     ],
     "test.TestDqFile_dq-join_cbo_native_3_tables-.test[Plan]": [
         {
-            "checksum": "f623ab6f2baf660c6fa3ea3cb4603f2c",
-            "size": 13308,
-            "uri": "https://{canondata_backend}/1781765/6d9243fc5f0b7d1bf9f1b4fcfc89f302e8e9ef59/resource.tar.gz#test.test_dq-join_cbo_native_3_tables--Plan_/plan.txt"
+            "uri": "file://test.test_dq-join_cbo_native_3_tables--Plan_/plan.txt"
         }
     ],
     "test.TestDqFile_flatten_by-flatten_corr_name_column-default.txt.test[Plan]": [

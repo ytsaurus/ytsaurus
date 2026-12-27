@@ -14,6 +14,7 @@ PEERDIR(
     contrib/ydb/core/base
     contrib/ydb/core/persqueue/events
     contrib/ydb/core/grpc_services/cancelation/protos
+    contrib/ydb/core/grpc_services/local_rpc
     contrib/ydb/core/kqp/common/simple
     contrib/ydb/core/protos
     contrib/ydb/library/wilson_ids

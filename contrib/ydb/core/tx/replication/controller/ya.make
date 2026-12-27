@@ -10,8 +10,10 @@ PEERDIR(
     contrib/ydb/services/scheme_secret
     contrib/ydb/core/persqueue/public/schema
     contrib/ydb/core/protos
+    contrib/ydb/core/scheme
     contrib/ydb/core/tablet
     contrib/ydb/core/tablet_flat
+    contrib/ydb/core/tx/replication/checksum
     contrib/ydb/core/tx/replication/common
     contrib/ydb/core/tx/replication/controller/protos
     contrib/ydb/core/tx/replication/ydb_proxy
@@ -21,8 +23,10 @@ PEERDIR(
     contrib/ydb/core/util
     contrib/ydb/core/ydb_convert
     contrib/ydb/library/naming_conventions
+    contrib/ydb/library/yql/public/ydb_issue
     contrib/ydb/public/api/protos
     contrib/ydb/public/sdk/cpp/src/client/proto
+    contrib/ydb/public/sdk/cpp/src/library/persqueue/topic_parser_public
     contrib/ydb/services/metadata
     yql/essentials/public/issue
     library/cpp/json
@@ -44,7 +48,11 @@ SRCS(
     nodes_manager.cpp
     partition_split_merge_transitions.cpp
     private_events.cpp
+    replica_checksum_table.cpp
+    replica_checksum_table_proto.cpp
     replication.cpp
+    schema_sync.cpp
+    schema_sync_reporter.cpp
     resource_id_resolver.cpp
     dst_schema_changer.cpp
     secret_resolver.cpp
@@ -52,6 +60,7 @@ SRCS(
     stream_consumer_remover.cpp
     stream_creator.cpp
     stream_remover.cpp
+    schema_poller.cpp
     sys_params.cpp
     target_base.cpp
     target_discoverer.cpp
@@ -75,7 +84,9 @@ SRCS(
     tx_heartbeat.cpp
     tx_index_build.cpp
     tx_init.cpp
+    tx_checksum.cpp
     tx_schema_change.cpp
+    tx_schema_sync_round.cpp
     tx_init_schema.cpp
     tx_resolve_resource_id_result.cpp
     tx_resolve_secret_result.cpp
@@ -94,6 +105,7 @@ RECURSE_FOR_TESTS(
     ut_dst_creator
     ut_replication
     ut_schema_change
+    ut_schema_sync
     ut_stream_creator
     ut_target_discoverer
     ut_worker_lifecycle
