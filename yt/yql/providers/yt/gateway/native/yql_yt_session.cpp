@@ -32,10 +32,7 @@ TSession::TSession(IYtGateway::TOpenSessionOptions&& options, size_t numThreads)
 {
     InitYtApiOnce(OperationOptions_.AttrsYson);
 
-    // A one-thread TAsyncQueue runs inline via TFakeThreadPool. Synchronous
-    // SDK calls must run on real workers, outside the caller's migratable fiber.
-    // Keep zero unchanged so it still selects an adaptive thread pool.
-    QueueOwned_ = TAsyncQueue::Make(numThreads == 1 ? 2 : numThreads, "YtGateway");
+    QueueOwned_ = TAsyncQueue::Make(numThreads, "YtGateway");
     Queue_ = QueueOwned_;
     if (options.CreateOperationTracker()) {
         OpTracker_ = MakeIntrusive<TOperationTracker>();

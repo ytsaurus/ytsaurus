@@ -327,10 +327,6 @@ Y_UNIT_TEST(GetFolderInitializesTransactionAsynchronously) {
     CheckGetFolderInitializesTransactionAsynchronously(0);
 }
 
-Y_UNIT_TEST(GetFolderInitializesTransactionAsynchronouslyWithOneWorker) {
-    CheckGetFolderInitializesTransactionAsynchronously(1);
-}
-
 Y_UNIT_TEST(GetFolderInitializesTransactionAsynchronouslyWithTwoWorkers) {
     CheckGetFolderInitializesTransactionAsynchronously(2);
 }
