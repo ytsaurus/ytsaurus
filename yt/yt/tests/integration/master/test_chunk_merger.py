@@ -144,6 +144,48 @@ class TestChunkMerger(YTEnvSetup):
             write_table("<append=true>//tmp/t", YsonMap({"a": YsonMap({"a": "aba", "b": "caba"}), "b": "caba"}))
         _wait_for_merge("//tmp/t", "auto")
 
+    @authors("aleksandra-zh")
+    @pytest.mark.parametrize("optimize_for", ["scan", "lookup"])
+    def test_shallow_merge_preserves_max_uncompressed_block_size(self, optimize_for):
+        sync_create_cells(1)
+        set("//sys/@config/tablet_manager/enable_unversioned_chunk_constraint_validation", True)
+        schema = make_schema([
+            {"name": "key", "type": "int64", "sort_order": "ascending"},
+            {"name": "value", "type": "string"},
+        ], unique_keys=True)
+        create("table", "//tmp/t", attributes={
+            "schema": schema,
+            "optimize_for": optimize_for,
+            "compression_codec": "lz4",
+        })
+        self._remove_merge_quotas("//tmp/t")
+        for key in range(2):
+            write_table("<append=true>//tmp/t", [{"key": key, "value": "a" * (32 * 1024)}])
+
+        mount_limit = 1024
+        chunk_ids = get("//tmp/t/@chunk_ids")
+        max_block_size = max(get(f"#{chunk_id}/@max_block_size") for chunk_id in chunk_ids)
+        for chunk_id in chunk_ids:
+            assert get(f"#{chunk_id}/@compressed_data_size") < mount_limit
+            assert get(f"#{chunk_id}/@max_block_size") > mount_limit
+
+        def check_mount(table):
+            alter_table(table, dynamic=True)
+            set(f"{table}/@max_unversioned_block_size", mount_limit)
+            with raises_yt_error("chunks with too large block size"):
+                sync_mount_table(table)
+            set(f"{table}/@max_unversioned_block_size", max_block_size)
+            sync_mount_table(table)
+            sync_unmount_table(table)
+
+        copy("//tmp/t", "//tmp/before_merge")
+        check_mount("//tmp/before_merge")
+
+        _wait_for_merge("//tmp/t", "shallow")
+        merged_chunk_id = get_singular_chunk_id("//tmp/t")
+        assert get(f"#{merged_chunk_id}/@max_block_size") == max_block_size
+        check_mount("//tmp/t")
+
     @authors("aleksandra-zh", "danilalexeev")
     def test_merge_attributes(self):
         create("table", "//tmp/t")

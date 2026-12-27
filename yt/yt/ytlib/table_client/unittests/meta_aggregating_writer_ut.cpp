@@ -11,6 +11,7 @@
 #include <yt/yt/ytlib/chunk_client/deferred_chunk_meta.h>
 
 #include <yt/yt/ytlib/table_client/cached_versioned_chunk_meta.h>
+#include <yt/yt/ytlib/table_client/chunk_meta_extensions.h>
 #include <yt/yt/ytlib/table_client/chunk_state.h>
 #include <yt/yt/ytlib/table_client/config.h>
 #include <yt/yt/ytlib/table_client/helpers.h>
@@ -262,6 +263,82 @@ TEST(TMetaAggregatingMemoryWriterTest, AccumulatedCompressedSizeRounding)
     EXPECT_EQ(2 * (diskSpace - 1), statistics.compressed_data_size());
     EXPECT_EQ(2 * diskSpace, statistics.regular_disk_space());
 }
+
+class TMetaAggregatingWriterBlockSizeTest
+    : public ::testing::TestWithParam<std::tuple<EOptimizeFor, bool>>
+{ };
+
+TEST_P(TMetaAggregatingWriterBlockSizeTest, UncompressedBlockSize)
+{
+    auto [optimizeFor, writeBlocks] = GetParam();
+    auto schema = New<TTableSchema>(std::vector<TColumnSchema>{
+        TColumnSchema("value", EValueType::String),
+    });
+    auto inputOptions = New<TChunkWriterOptions>();
+    inputOptions->OptimizeFor = optimizeFor;
+    inputOptions->CompressionCodec = NCompression::ECodec::Lz4;
+    inputOptions->Postprocess();
+
+    auto outputSink = New<TMemoryWriter>();
+    auto options = New<TMetaAggregatingWriterOptions>();
+    options->TableSchema = schema;
+    options->CompressionCodec = inputOptions->CompressionCodec;
+    auto writer = CreateMetaAggregatingWriter(outputSink, options);
+    WaitFor(writer->Open())
+        .ThrowOnError();
+
+    i64 expectedMaxBlockSize = 0;
+    for (auto valueSize : {8192, 16384, 4096}) {
+        auto inputSink = New<TMemoryWriter>();
+        auto inputWriter = CreateSchemalessChunkWriter(
+            New<TChunkWriterConfig>(),
+            inputOptions,
+            schema,
+            /*nameTable*/ nullptr,
+            inputSink,
+            /*writeBlocksOptions*/ {},
+            /*dataSink*/ std::nullopt);
+        TUnversionedRowsBuilder builder;
+        builder.AddRow(std::string(valueSize, 'a'));
+        Y_UNUSED(inputWriter->Write(builder.Build()));
+        WaitFor(inputWriter->Close())
+            .ThrowOnError();
+
+        auto inputMeta = New<TDeferredChunkMeta>();
+        inputMeta->CopyFrom(*inputSink->GetChunkMeta());
+        auto miscExt = GetProtoExtension<NChunkClient::NProto::TMiscExt>(inputMeta->extensions());
+        auto blockMetaExt = GetProtoExtension<NProto::TDataBlockMetaExt>(inputMeta->extensions());
+        i64 maxUncompressedBlockSize = 0;
+        for (const auto& block : blockMetaExt.data_blocks()) {
+            maxUncompressedBlockSize = std::max<i64>(maxUncompressedBlockSize, block.uncompressed_size());
+        }
+        ASSERT_EQ(maxUncompressedBlockSize, miscExt.max_data_block_size());
+        for (const auto& block : inputSink->GetBlocks()) {
+            ASSERT_LT(block.Size(), maxUncompressedBlockSize);
+        }
+        expectedMaxBlockSize = std::max(expectedMaxBlockSize, maxUncompressedBlockSize);
+
+        writer->AbsorbMeta(inputMeta, inputSink->GetChunkId());
+        if (writeBlocks) {
+            EXPECT_TRUE(writer->WriteBlocks(/*options*/ {}, /*workloadDescriptor*/ {}, inputSink->GetBlocks()));
+        } else {
+            for (const auto& block : inputSink->GetBlocks()) {
+                EXPECT_TRUE(writer->WriteBlock(/*options*/ {}, /*workloadDescriptor*/ {}, block));
+            }
+        }
+    }
+
+    WaitFor(writer->Close(/*options*/ {}))
+        .ThrowOnError();
+    auto miscExt = GetProtoExtension<NChunkClient::NProto::TMiscExt>(outputSink->GetChunkMeta()->extensions());
+    EXPECT_EQ(expectedMaxBlockSize, miscExt.max_data_block_size());
+}
+
+INSTANTIATE_TEST_SUITE_P(Test,
+    TMetaAggregatingWriterBlockSizeTest,
+    ::testing::Combine(
+        ::testing::Values(EOptimizeFor::Scan, EOptimizeFor::Lookup),
+        ::testing::Bool()));
 
 TEST_P(TMetaAggregatingWriterTest, ReadAll)
 {
