@@ -24,7 +24,10 @@ public:
     {
     public:
         const NYTree::IAttributeDictionary* GetAttributes();
+        i64 GetPriority();
         i64 GetRevision();
+        TInstant GetLastHeartbeatTime();
+        TInstant GetLastAttributesUpdateTime();
 
     private:
         const TMemberPtr Member_;
