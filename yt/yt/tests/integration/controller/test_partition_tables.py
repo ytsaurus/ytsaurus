@@ -197,10 +197,10 @@ class TestPartitionTablesCommand(TestPartitionTablesBase):
 
         with raises_yt_error("Maximum partition count exceeded"):
             partition_tables([f"{table}[#0,#0:#0]"], enable_cookies=True, max_partition_count=1)
+        with raises_yt_error("Maximum partition count exceeded"):
+            partition_tables([f"{table}[#2:,#1:#1,#0]"], enable_cookies=True, max_partition_count=2)
         with raises_yt_error("nonnegative row index"):
-            partition_tables([f"{table}[\"a\":\"b\"]"], enable_cookies=True)
-        with raises_yt_error("Row ranges for a single input path must form a contiguous interval"):
-            partition_tables([f"{table}[#2:,#1:#1,#0]"], enable_cookies=True)
+            partition_tables([f"{table}[#0:,\"a\":\"b\"]"], enable_cookies=True)
         with raises_yt_error("key guarantee"):
             partition_tables([table], enable_cookies=True, enable_key_guarantee=True)
         with raises_yt_error("requires ordered or unordered mode"):
@@ -945,7 +945,10 @@ class TestTableRowRangePartitionBudget(YTEnvSetup):
     ENABLE_MULTIDAEMON = True
     NUM_MASTERS = 1
     NUM_NODES = 1
-    DELTA_DRIVER_CONFIG = {"max_chunk_specs_per_table_row_range_partition_request": 5}
+    DELTA_DRIVER_CONFIG = {
+        "max_chunk_specs_per_table_row_range_partition_request": 5,
+        "table_reader": {"max_chunks_per_fetch": 2},
+    }
 
     @authors("achains")
     def test_chunk_spec_budget(self):
@@ -962,6 +965,7 @@ class TestTableRowRangePartitionBudget(YTEnvSetup):
         for paths in (
             [f"{table}[#0:#6]"],
             [f"{table}[#0:#3,#0:#3]"],
+            [f"{table}[#0:#2,#4:#6,#0:#2]"],
             [f"{table}[#0:#3]", f"{table}[#0:#3]"],
             [f"{table}{{value}}[#0:#3,#0:#3]"],
         ):
@@ -974,11 +978,37 @@ class TestTableRowRangePartitionBudget(YTEnvSetup):
         partition_rows = [read_table_partition(part["cookie"]) for part in partitions]
         assert [sorted_dicts(part_rows) for part_rows in partition_rows] == [rows[:2], rows[:3], []]
 
+        partitions = partition_tables([f"{table}[#4:#6,#0:#3]"], enable_cookies=True)
+        assert [sorted_dicts(read_table_partition(part["cookie"])) for part in partitions] == [
+            rows[4:],
+            rows[:3],
+        ]
+
 
 class OrderedPartitionSmallChunksBase(TestPartitionTablesBase):
     ENABLE_MULTIDAEMON = True
     NUM_NODES = 3
     ENABLE_RPC_PROXY = True
+
+    @authors("achains")
+    @pytest.mark.parametrize("partition_mode", ["ordered", "unordered"])
+    def test_disjoint_row_range_cookies(self, partition_mode: str) -> None:
+        """Preserve input order for disjoint and empty ranges within one chunk."""
+        table = "//tmp/t"
+        rows = [{"value": index} for index in range(3)]
+        create("table", table)
+        write_table(table, rows)
+
+        partitions = partition_tables(
+            [f"{table}[#2:,#1:#1,#0]"],
+            partition_mode=partition_mode,
+            enable_cookies=True,
+        )
+        assert [part["aggregate_statistics"]["chunk_count"] for part in partitions] == [1, 0, 1]
+        for partition, expected in zip(partitions, [rows[2:], [], rows[:1]]):
+            assert read_table_partition(partition["cookie"]) == expected
+            assert read_table(partition["table_ranges"][0]) == expected
+            assert partition["aggregate_statistics"]["row_count"] == len(expected)
 
     @authors("achains")
     def test_ordered_row_range_cookies(self):
@@ -998,8 +1028,8 @@ class OrderedPartitionSmallChunksBase(TestPartitionTablesBase):
             f"{table}{{a}}[#2:#5,#1:#3,#20:#20,#0]",
             other,
             f"{table}{{b}}[#4:,#1:#5,#2:#3]",
-            f"{table}{{a}}[#2:#5]",
-            f"{table}{{a}}[#10:]",
+            f"{table}{{a}}[#2:#5,#0,#3:#4,#0]",
+            f"{table}{{a}}[#10:,#5,#0]",
             to_yson_type(other, attributes={"ranges": []}),
         ]
         expected = [
@@ -1012,7 +1042,12 @@ class OrderedPartitionSmallChunksBase(TestPartitionTablesBase):
             (2, [{"b": "1"}, {"b": "2"}, {"b": "3"}, {"b": "4"}]),
             (2, [{"b": "2"}]),
             (3, [{"a": 2}, {"a": 3}, {"a": 4}]),
+            (3, [{"a": 0}]),
+            (3, [{"a": 3}]),
+            (3, [{"a": 0}]),
             (4, []),
+            (4, [{"a": 5}]),
+            (4, [{"a": 0}]),
         ]
         partitions = partition_tables(paths, partition_mode="ordered", enable_cookies=True)
         assert len(partitions) == len(expected)

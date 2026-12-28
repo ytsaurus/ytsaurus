@@ -19,13 +19,13 @@ struct TTableChunkRowRange
     NChunkClient::TInputChunkSlicePtr CreateChunkSlice(const NChunkClient::TInputChunkSlice& source) const;
 };
 
-//! Indexes the occurrences returned by a single covering fetch for a static table.
+//! Indexes non-overlapping chunk fragments fetched for row ranges of a static table.
 class TTableRowRangeIndex
 {
 public:
     explicit TTableRowRangeIndex(const std::vector<NChunkClient::NProto::TChunkSpec>& chunkSpecs);
 
-    //! Counts the chunk occurrences intersecting the interval without materializing its slices.
+    //! Counts the chunk fragments intersecting the interval without materializing its slices.
     ssize_t GetChunkCount(i64 lowerRowIndex, std::optional<i64> upperRowIndex) const;
 
     //! Intersects a table-relative half-open interval with the indexed chunks, in table order.

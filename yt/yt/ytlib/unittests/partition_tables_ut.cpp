@@ -7,6 +7,8 @@
 
 #include <yt/yt/ytlib/table_client/chunk_slice_fetcher.h>
 
+#include <yt/yt/client/ypath/rich.h>
+
 #include <yt/yt/core/test_framework/framework.h>
 
 #include <library/cpp/yt/string/format.h>
@@ -57,6 +59,27 @@ TEST(TMultiTablePartitionerTest, SortedPartitioningIsUnsupported)
                 /*user*/ "test_user",
                 /*logger*/ {}),
             "Sorted partitioning is not supported yet");
+    }
+}
+
+TEST(TMultiTablePartitionerTest, CoveringRowRanges)
+{
+    const std::pair<TStringBuf, TStringBuf> cases[] = {
+        {"//t", "//t"},
+        {"//t[#1000000:#1000100,#0:#100]", "//t[#0:#100,#1000000:#1000100]"},
+        {"//t[#20:#30,#0:#10,#10:#20]", "//t[#0:#30]"},
+        {"//t[#0:#10,#5:#15]", "//t[#0:#15]"},
+        {"//t[#0:#100,#10:#20,#30:#40]", "//t[#0:#100]"},
+        {"//t[#20:#30,#0:#10,#20:#30,#15:#15]", "//t[#0:#10,#20:#30]"},
+        {"//t[#5:#5,#10:#10]", "<ranges=[]>//t"},
+        {"//t[#40:#50,#30:,#20:#35,:#10]", "//t[:#10,#20:]"},
+    };
+
+    for (const auto& [input, expected] : cases) {
+        auto path = NYPath::TRichYPath::Parse(input);
+        auto coveringRanges = GetCoveringRowRanges(path, path.GetNewRanges());
+        auto expectedRanges = NYPath::TRichYPath::Parse(expected).GetNewRanges();
+        EXPECT_EQ(expectedRanges, coveringRanges) << std::string(input);
     }
 }
 
