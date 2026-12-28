@@ -597,6 +597,167 @@ TEST(TFleaDeltaTest, InvalidPatch)
     }
 }
 
+TEST(TFleaDeltaTest, ShortReplacementsAcrossDenseThreshold)
+{
+    std::string base;
+    for (int i = 0; i < 4096; ++i) {
+        base += '\xff';
+        base += static_cast<char>(i / 64);
+        base += static_cast<char>(i % 64);
+    }
+    auto value = base;
+    for (size_t i = 0; i < value.size(); i += 3) {
+        value[i] = '\xfe';
+    }
+
+    // Only two bytes match between replacements, too few for a Dense copy.
+    auto check = [] (std::string_view before, std::string_view after, size_t prefixSize = 0) {
+        const auto patch = ComputePatch(before, after);
+        ASSERT_TRUE(patch);
+        EXPECT_LT(patch->size(), (after.size() - prefixSize) / 3);
+        EXPECT_EQ(ApplyPatch(before, patch), after);
+    };
+    check(base.substr(0, 12_KB - 1), value.substr(0, 12_KB - 1));
+    check(base, value);
+    check(base, value + 'x');
+    const std::string prefix(128_KB, 'p');
+    check(prefix + base, prefix + value, prefix.size());
+    value.insert(value.size() / 2, 1, 'x');
+    check(base, value);
+}
+
+TEST(TFleaDeltaTest, RepeatedWordsBeyondLiteralLimit)
+{
+    // The replacements exceed 16 KiB, but only 32 distinct words recur.
+    std::string base;
+    std::string value;
+    for (int i = 0; i < 8192; ++i) {
+        const auto first = 128 + 3 * (i % 32);
+        base.append(3, '\xff');
+        value += static_cast<char>(first);
+        value += static_cast<char>(first + 1);
+        value += static_cast<char>(first + 2);
+        base += static_cast<char>(i >> 7);
+        base += static_cast<char>(i & 127);
+        value.append(base, base.size() - 2, 2);
+    }
+    value += '\xfd';
+
+    const auto patch = ComputePatch(base, value);
+    ASSERT_TRUE(patch);
+    EXPECT_LT(patch->size(), value.size() / 3);
+    EXPECT_EQ(ApplyPatch(base, patch), value);
+}
+
+TEST(TFleaDeltaTest, SparseEditsWithShifts)
+{
+    TFastRng64 rng(310);
+    std::string base(192_KB, 0);
+    for (auto& ch : base) {
+        ch = static_cast<char>(rng.GenRand());
+    }
+
+    std::string value;
+    for (size_t i = 0; i < base.size(); i += 192) {
+        auto record = base.substr(i, 192);
+        record[0] ^= 1;
+        record[4] ^= 1;
+        record.insert(96, 1, '!');
+        value += record;
+    }
+
+    auto check = [&] (size_t limit) {
+        const auto patch = ComputePatch(base, value);
+        ASSERT_TRUE(patch);
+        EXPECT_LT(patch->size(), limit);
+        EXPECT_EQ(ApplyPatch(base, patch), value);
+    };
+    // Only three bytes match between the replacements in each record.
+    check(6_KB);
+
+    // One long insertion among small edits, followed by an unchanged suffix.
+    value.resize(256 * 193);
+    value.append(base, 256 * 192);
+    value.insert(96, 512, 'x');
+    check(2_KB);
+
+    // A long unchanged suffix follows irregular deletions, with one edit at the end.
+    value.clear();
+    size_t pos = 0;
+    for (int i = 0; i < 540; ++i) {
+        const auto keep = 12 + rng.GenRand() % 49;
+        value.append(base, pos + 24, keep);
+        pos += 24 + keep;
+    }
+    value.append(base, pos);
+    value.back() ^= 1;
+    check(2_KB);
+
+    // Repeated deletions are cheap to encode even in long edit lists.
+    base.resize(72 * 1800);
+    value.clear();
+    for (size_t i = 0; i < base.size(); i += 72) {
+        value.append(base, i + 24, 48);
+    }
+    check(2_KB);
+}
+
+TEST(TFleaDeltaTest, DenseEdits)
+{
+    TFastRng64 rng(312);
+    std::string base(2_MB, 0);
+    for (auto& ch : base) {
+        ch = static_cast<char>(rng.GenRand());
+    }
+    auto value = base;
+    for (size_t i = 0; i < value.size(); i += 21) {
+        value[i] ^= 1;
+    }
+    value.append(8192, 'x');
+    auto patch = ComputePatch(base, value);
+    ASSERT_TRUE(patch);
+    ASSERT_LT(patch->size(), value.size() / 4);
+    ASSERT_EQ(NDetail::FrameMode((*patch)[1]), NDetail::EMode::Structured);
+    EXPECT_EQ(static_cast<ui8>((*patch)[2]), NDetail::DenseMarker);
+    EXPECT_EQ(ApplyPatch(base, patch, value.size()), value);
+    TBuffer result;
+    ApplyPatchToBuffer(base, patch, &result, value.size());
+    EXPECT_EQ(std::string_view(result.Data(), result.Size()), value);
+    CheckDecodeError(base, patch, value.size() - 1);
+    CheckDecodeError(value, patch);
+    const auto body = patch->substr(1, patch->size() - 1 - sizeof(ui64));
+    CheckDecodeError(base, MakeFrame(base, body + "x"));
+    CheckDecodeError(base, MakeFrame(base, body.substr(0, body.size() - 1)));
+}
+
+TEST(TFleaDeltaTest, DenseLiteralBlocks)
+{
+    TFastRng64 rng(729);
+    std::string value(256_KB + 1, 0);
+    for (auto& ch : value) {
+        ch = static_cast<char>(rng.GenRand());
+    }
+    value += value;
+    const auto patch = ComputePatch("base", value);
+    ASSERT_TRUE(patch);
+    EXPECT_LT(patch->size(), 300_KB);
+    EXPECT_EQ(ApplyPatch("base", patch), value);
+}
+
+TEST(TFleaDeltaTest, InvalidDenseCommands)
+{
+    constexpr std::string_view Base = "abcdefghijkl";
+    // Redirect a valid base copy to a position before the start of the output.
+    std::string body("\x01\xfe\x0c\x01\0\0\0\0\0\x08\0\0", 12);
+    EXPECT_EQ(ApplyPatch(Base, MakeFrame(Base, body)), Base);
+    body.back() = '\x21';
+    CheckDecodeError(Base, MakeFrame(Base, body));
+
+    // The first frequency exceeds the size of the decoding table.
+    constexpr std::string_view BadTable("\x01\xfe\xc0\x01\x30\0\0\x02\x81\x08", 10);
+    CheckDecodeError("base", MakeFrame("base", BadTable));
+}
+
 TEST(TFleaDeltaTest, LongGapsRepeatedEditsAndShortTails)
 {
     TFastRng64 rng(311);

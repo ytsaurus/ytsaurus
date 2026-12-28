@@ -5,6 +5,7 @@
 #include <util/system/byteorder.h>
 #include <util/system/unaligned_mem.h>
 
+#include <algorithm>
 #include <array>
 #include <bit>
 #include <cstdlib>
@@ -229,7 +230,11 @@ public:
         Require(length || !aligned);
         const ui32 word = length && length <= 4 ? LoadSmallWord(bytes, length) : 0;
         const TEntry entry{edit, word};
-        const ui32 reuse = length <= 4 ? Recent_.Find(entry) : TRecentEdits::Capacity;
+        // A missing bit rules out a repeat without scanning the last 32 commands.
+        const auto key = ((word ^ static_cast<ui32>(edit.Drop)) * 0x9e3779b1u) >> 26;
+        const auto mask = ui64{1} << key;
+        const ui32 reuse = length <= 4 && (Seen_ & mask) ? Recent_.Find(entry) : TRecentEdits::Capacity;
+        Seen_ |= mask;
         const bool repeated = reuse < TRecentEdits::Capacity;
         if (repeated && Recent_.At(reuse).Keep == edit.Keep) {
             Ops[Context[Previous_]].Put(Out_, RepeatEdit * Widths);
@@ -323,6 +328,7 @@ private:
     }
 
     TBitWriter Out_;
+    ui64 Seen_ = 0;
     TRecentEdits Recent_;
     int LastJump_ = 0;
     ui32 Previous_ = First;
@@ -344,7 +350,7 @@ public:
         Require(count && count <= MaxEdits);
         ui32 src = 0;
         for (ui32 i = 0; i < count; ++i) {
-            const auto bits = In_.Look();
+            auto bits = In_.Look();
             const auto op = Ops[Context[Previous_]].Lookup(bits);
             const ui32 form = op.Value / Widths;
             Previous_ = form;
@@ -352,7 +358,7 @@ public:
             if (form <= Word4) {
                 const ui32 size = form + 1;
                 Require(keep + size <= base.size() - src);
-                const auto word = ReadWord(base.substr(src + keep), form);
+                const auto word = ReadWord(base.substr(src + keep), form, bits);
                 auto* dst = out.AppendEdit(base.substr(src), keep, size);
                 WriteUnaligned<ui32>(dst, HostToLittle(word));
                 Recent_.Save({{keep, static_cast<int>(size), size}, word});
@@ -393,21 +399,26 @@ public:
 
 private:
     // Read each short Huffman code and its payload from the same word.
-    Y_FORCE_INLINE ui32 ReadGap(ui64 bits, ui32 length, ui32 width)
+    Y_FORCE_INLINE ui32 ReadGap(ui64& bits, ui32 length, ui32 width)
     {
         if (width == Widths - 1) {
             In_.Advance(length);
-            return LargeGap + In_.ReadLong();
+            const auto gap = LargeGap + In_.ReadLong();
+            bits = In_.Look();
+            return gap;
         }
         const ui32 extra = width > 1 ? width - 1 : 0;
         In_.Advance(length + extra);
         const ui32 high = 1u << extra;
-        return width ? high | ((bits >> length) & (high - 1)) : 0;
+        const auto gap = width ? high | ((bits >> length) & (high - 1)) : 0;
+        bits >>= length + extra;
+        return gap;
     }
 
-    Y_FORCE_INLINE ui32 ReadWord(std::string_view base, ui32 form)
+    Y_FORCE_INLINE ui32 ReadWord(std::string_view base, ui32 form, ui64 bits)
     {
-        const auto bits = In_.Look();
+        // A short gap consumes at most 18 of the 57 available bits.
+        // A word delta uses at most 8 bits for the code and 31 for its payload.
         const auto code = Delta[form].Lookup(bits);
         const ui32 n = code.Value;
         Require(n < 8 * (form + 1));
@@ -470,17 +481,44 @@ private:
 
 ////////////////////////////////////////////////////////////////////////////////
 
+bool ShouldTryDense(const TEdits& edits, size_t quickSize, size_t valueSize)
+{
+    if (quickSize >= valueSize / 8 || edits.size() > 3 * QuickEditBudget / 2) {
+        return true;
+    }
+    // A long literal can justify rebuilding the index only if it is substantial
+    // relative to the value. Skip the scan when the entire patch is smaller.
+    const auto minGap = std::max<size_t>(512, valueSize / 256);
+    if (quickSize >= minGap && std::any_of(edits.begin(), edits.end(), [=] (const TEdit& edit) {
+            return edit.Add >= minGap;
+        })) {
+        return true;
+    }
+    if (edits.size() <= QuickEditBudget) {
+        return false;
+    }
+    // Just over budget, skip the second pass if Dense cannot copy most runs.
+    const auto shortRuns = std::count_if(edits.begin(), edits.end(), [] (const TEdit& edit) {
+        return edit.Keep < MinDenseCopy;
+    });
+    return 3 * shortRuns < 2 * std::ssize(edits);
+}
+
 } // namespace
 
 ////////////////////////////////////////////////////////////////////////////////
 
-std::string EncodeQuick(std::string_view base, std::string_view value, ui32 maxProbes)
+std::string EncodeQuick(std::string_view base, std::string_view value, ui32 maxProbes, bool allowDense)
 {
     // A sparser index on large bases trades short matches for fewer hash table writes.
     const ui32 stride = base.size() >= 16_KB ? 6 : 3;
-    const auto edits = FindEdits(base, value, stride, /*mergeDense*/ false, maxProbes);
+    // Embedded array commands must remain Quick. Only top-level frames
+    // can switch to a block representation when the edit budget runs out.
+    const bool bounded = allowDense && value.size() >= 12_KB;
+    const auto mode = bounded ? EMatchMode::BoundedQuick : EMatchMode::Quick;
+    const auto edits = FindEdits(base, value, stride, mode, maxProbes);
     if (edits.empty()) {
-        return {};
+        return bounded ? EncodeDense(base, value) : std::string{};
     }
     auto word = TryEncodeWord(base, value, edits);
     if (!word.empty()) {
@@ -496,7 +534,14 @@ std::string EncodeQuick(std::string_view base, std::string_view value, ui32 maxP
         src += edit.Drop;
         dst += edit.Add;
     }
-    return std::move(writer).Finish();
+    auto quick = std::move(writer).Finish();
+    if (bounded && ShouldTryDense(edits, quick.size(), value.size())) {
+        auto dense = EncodeDense(base, value);
+        if (dense.size() < quick.size()) {
+            return dense;
+        }
+    }
+    return quick;
 }
 
 void DecodeQuick(std::string_view base, std::string_view patch, TOutput& out)

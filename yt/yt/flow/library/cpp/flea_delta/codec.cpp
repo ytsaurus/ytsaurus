@@ -151,9 +151,11 @@ std::string EncodeBody(std::string_view base, std::string_view value, const TEnc
     }
 
     if (!base.empty() && limit > 1) {
-        consider(fast
-                ? NDetail::EncodeQuick(base, value, options.MaxMatchProbes)
-                : NDetail::EncodeBytes(base, value, limit, options));
+        if (fast) {
+            consider(NDetail::EncodeQuick(base, value, options.MaxMatchProbes, /*allowDense*/ true));
+        } else {
+            consider(NDetail::EncodeBytes(base, value, limit, options));
+        }
     }
     return body;
 }
@@ -220,7 +222,9 @@ void DecodeBody(std::string_view base, std::string_view patch, std::string_view 
     switch (FrameMode(body.front())) {
         case EMode::Structured:
             NDetail::Require(body.size() >= 3);
-            if (static_cast<ui8>(body[1]) == NDetail::SeriesMarker) {
+            if (static_cast<ui8>(body[1]) == NDetail::DenseMarker) {
+                DecodeDense(base, patch.substr(3), out);
+            } else if (static_cast<ui8>(body[1]) == NDetail::SeriesMarker) {
                 DecodeSeries(base, patch.substr(3), out);
             } else {
                 out.Reserve(std::min<size_t>(base.size() + std::min<size_t>(2 * body.size(), 16_KB), 256_KB));

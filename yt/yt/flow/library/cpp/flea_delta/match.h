@@ -14,7 +14,16 @@ namespace NYT::NFleaDelta::NDetail {
 
 ////////////////////////////////////////////////////////////////////////////////
 
+inline constexpr ui32 QuickEditBudget = 512;
+inline constexpr ui32 MinDenseCopy = 4;
 inline constexpr ui32 MaxEdits = 1u << 16;
+
+enum class EMatchMode
+{
+    Compact,
+    Quick,
+    BoundedQuick,
+};
 
 struct TEdit
 {
@@ -26,7 +35,7 @@ struct TEdit
 using TEdits = TSmallVec<TEdit>;
 
 // Copy Keep bytes, move the base cursor by Drop, insert Add bytes. Copy the final suffix implicitly.
-TEdits FindEdits(std::string_view base, std::string_view value, ui32 stride, bool mergeDense, ui32 maxProbes);
+TEdits FindEdits(std::string_view base, std::string_view value, ui32 stride, EMatchMode mode, ui32 maxProbes);
 
 std::string TryEncodeWord(std::string_view base, std::string_view value, const TEdits& edits);
 

@@ -368,7 +368,7 @@ static bool WriteEdits(
 bool EncodeEmbedded(std::string_view base, std::string_view value, size_t limit, TRangeWriter& stream, ui32 maxProbes)
 {
     const auto attempt = [&] (TRangeWriter& trial, ui32 stride) {
-        const auto edits = FindEdits(base, value, stride, /*mergeDense*/ true, maxProbes);
+        const auto edits = FindEdits(base, value, stride, EMatchMode::Compact, maxProbes);
         return !edits.empty() && WriteEdits(base, value, edits, limit, trial);
     };
     if (value.size() < 64 || base.size() != value.size()) {
@@ -395,7 +395,7 @@ std::string TryEncodeWord(std::string_view base, std::string_view value, const T
 
 static std::string EncodeEdits(std::string_view base, std::string_view value, size_t limit, ui32 stride, ui32 maxProbes)
 {
-    const auto edits = FindEdits(base, value, stride, /*mergeDense*/ true, maxProbes);
+    const auto edits = FindEdits(base, value, stride, EMatchMode::Compact, maxProbes);
     if (edits.empty()) {
         return {};
     }

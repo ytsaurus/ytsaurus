@@ -1,9 +1,12 @@
 #include "match.h"
 
+#include <util/generic/size_literals.h>
+
 #include <util/system/byteorder.h>
 #include <util/system/unaligned_mem.h>
 
 #include <algorithm>
+#include <array>
 #include <cstdlib>
 #include <limits>
 #include <memory>
@@ -20,6 +23,7 @@ namespace {
 
 ////////////////////////////////////////////////////////////////////////////////
 
+constexpr ui32 MaxQuickGap = 4_KB;
 constexpr ui32 KeySize = sizeof(ui32);
 constexpr ui32 MaxEntries = 1u << 20;
 
@@ -61,7 +65,7 @@ public:
     {
     }
 
-    TEdits Run(ui32 stride)
+    TEdits Run(ui32 stride, bool bounded)
     {
         TEdits result;
         const bool aligned = stride == 0;
@@ -70,6 +74,8 @@ public:
         ui32 src = 0;
         ui32 dst = 0;
         int lastJump = 0;
+        ui32 limit = bounded ? QuickEditBudget : MaxEdits;
+        ui32 literals = 0;
         while (true) {
             const ui32 keep = Prefix(Base_.data() + src, Value_.data() + dst, std::min(Base_.size() - src, Value_.size() - dst));
             src += keep;
@@ -77,10 +83,22 @@ public:
             if (src == Base_.size() && dst == Value_.size()) {
                 return result;
             }
-            if (result.size() == MaxEdits) {
-                return {};
+            if (result.size() == limit) {
+                limit = limit == QuickEditBudget ? ExtendQuickSearch(result, dst, literals) : 0;
+                if (!limit) {
+                    return {};
+                }
             }
-            auto edit = aligned ? Replace(src) : Find(src, dst, lastJump);
+            auto edit = aligned ? Replace(src) : Find(src, dst, lastJump, bounded);
+            if (PreferLocal_ && edit.Add <= KeySize && edit.Drop == static_cast<int>(edit.Add)) {
+                // Quick can encode a recurring replacement as a single repeat command.
+                limit = std::min(limit + 1, MaxEdits);
+            } else if (bounded) {
+                literals += edit.Add;
+                if (edit.Add >= MaxQuickGap || (literals >= 16_KB && literals > (dst + edit.Add) / 2)) {
+                    return {};
+                }
+            }
             edit.Keep = keep;
             result.push_back(edit);
             if (edit.Drop && edit.Drop != static_cast<int>(edit.Add)) {
@@ -92,6 +110,94 @@ public:
     }
 
 private:
+    bool HasChangesAt(size_t distanceFromEnd, size_t length) const
+    {
+        return distanceFromEnd > Base_.size() ||
+            Base_.substr(Base_.size() - distanceFromEnd, length) != Value_.substr(Value_.size() - distanceFromEnd, length);
+    }
+
+    bool HasCompressibleLiterals(const TEdits& edits, ui32 minCount) const
+    {
+        // Sample one byte per insertion. Random bytes rarely repeat, while
+        // almost constant replacements are cheap to encode in Quick.
+        std::array<ui16, 256> counts{};
+        ui32 pos = 0;
+        for (const auto& edit : edits) {
+            pos += edit.Keep;
+            if (edit.Add) {
+                ++counts[static_cast<ui8>(Value_[pos])];
+                pos += edit.Add;
+            }
+        }
+        const auto peak = *std::max_element(counts.begin(), counts.end());
+        return peak >= minCount && peak < QuickEditBudget / 2;
+    }
+
+    ui32 ExtendQuickSearch(const TEdits& edits, ui32 dst, ui32 literalBytes)
+    {
+        // A long common prefix says nothing about the density of later edits.
+        const auto span = dst - edits.front().Keep;
+        const auto remaining = Value_.size() - dst;
+        const bool sparse = literalBytes <= span / 8;
+        if (sparse && remaining < span) {
+            return 8192;
+        }
+
+        ui32 replacements = 0;
+        ui32 jumps = 0;
+        ui32 backwardCopies = 0;
+        ui32 shortRuns = 0;
+        ui64 keepLengths = 0;
+        for (const auto& edit : edits) {
+            replacements += edit.Add <= KeySize && edit.Drop == static_cast<int>(edit.Add);
+            jumps += std::abs(edit.Drop - static_cast<int>(edit.Add)) > 16;
+            backwardCopies += edit.Drop < 0;
+            shortRuns += edit.Keep < MinDenseCopy;
+            keepLengths |= ui64{1} << std::min(edit.Keep, 63u);
+        }
+
+        const bool mostlyWords = replacements >= 3 * QuickEditBudget / 4;
+        if (!sparse) {
+            // Keep full probes on short tails to recover alignment after a shift.
+            PreferLocal_ = mostlyWords && remaining > span / 4;
+            return 2048;
+        }
+
+        // Dense packs nearby replacements together. Check that edits continue
+        // beyond the sample before abandoning Quick on a long unchanged tail.
+        const bool fragmented = !mostlyWords && shortRuns >= QuickEditBudget / 2;
+        if (fragmented && literalBytes >= 3 * QuickEditBudget && remaining >= 2 * span &&
+            HasChangesAt(remaining - span, 1_KB) && HasCompressibleLiterals(edits, QuickEditBudget / 16))
+        {
+            return 0;
+        }
+
+        // Repeated edits are cheap to encode even in long lists.
+        if (std::popcount(keepLengths) < 16) {
+            return 8192;
+        }
+
+        const bool mixed = jumps >= QuickEditBudget / 8 && jumps + replacements >= 3 * QuickEditBudget / 4;
+        // Dense handles fragmented moves well. Backward jumps distinguish them
+        // from deletions, and short matches rule out simple block permutations.
+        if (!mostlyWords && backwardCopies >= QuickEditBudget / 16 && shortRuns >= QuickEditBudget / 8 &&
+            remaining >= 2 * span && HasChangesAt(remaining - span, 1_KB))
+        {
+            const bool scattered = jumps >= QuickEditBudget / 4 && jumps >= shortRuns && literalBytes <= MaxQuickGap;
+            if (scattered || (mixed && HasCompressibleLiterals(edits, QuickEditBudget / 8))) {
+                return 0;
+            }
+        }
+
+        // Check for an unchanged suffix where Quick would reach its next limit.
+        if (remaining >= 8 * span && mixed && !mostlyWords && HasChangesAt(remaining - 2 * span, 64)) {
+            return 0;
+        }
+
+        const bool manyJumps = jumps >= QuickEditBudget / 4 && literalBytes <= 8 * jumps;
+        return manyJumps || (fragmented && remaining >= 4 * span) ? 3 * QuickEditBudget : 8192;
+    }
+
     ui32 Hash(ui32 word) const
     {
         return (word * 0x9e3779b1u) >> Shift_;
@@ -144,7 +250,7 @@ private:
         return {0, static_cast<int>(size), size};
     }
 
-    TEdit Find(ui32 src, ui32 dst, int lastJump)
+    TEdit Find(ui32 src, ui32 dst, int lastJump, bool bounded)
     {
         const ui32 n = Base_.size();
         const ui32 m = Value_.size();
@@ -157,7 +263,7 @@ private:
             const ui32 len = Prefix(Base_.data() + a, Value_.data() + b, std::min({n - a, m - b, 512u}));
             const int jump = static_cast<int>(a) - static_cast<int>(src + b - dst);
             const bool tail = a + len == n && b + len == m;
-            if (!len || (jump && len < KeySize && !tail)) {
+            if (!len || (jump && !tail && len < (PreferLocal_ ? 2u : KeySize))) {
                 return false;
             }
 
@@ -182,7 +288,7 @@ private:
 
         for (ui32 i = 1; i <= 4 && src + i < n && dst + i < m; ++i) {
             if (Base_[src + i] == Value_[dst + i]) {
-                if (consider(src + i, dst + i)) {
+                if (PreferLocal_ || consider(src + i, dst + i)) {
                     return {0, static_cast<int>(i), i};
                 }
                 break;
@@ -192,13 +298,16 @@ private:
         const int threshold = n - src == m - dst ? 24 : 128;
         if (best < threshold && dst + KeySize <= m && n >= KeySize) {
             constexpr int GoodMatch = 256;
-            for (ui32 b = dst; b + KeySize <= m && b <= dst + add + 2 && best <= GoodMatch; ++b) {
+            const ui32 last = bounded ? std::min(m - KeySize, dst + MaxQuickGap - 1) : m - KeySize;
+            for (ui32 b = dst; b <= last && b <= dst + add + 2 && best <= GoodMatch; ++b) {
                 const auto key = ReadUnaligned<ui32>(Value_.data() + b);
                 const ui32 aligned = src + b - dst;
                 const int delta = static_cast<int>(n - src) - static_cast<int>(m - dst);
                 const auto probe = [&] (int displacement) {
                     const ui32 a = aligned + displacement;
-                    if (a <= n - KeySize && ReadUnaligned<ui32>(Base_.data() + a) == key) {
+                    // Between short replacements, two equal bytes can be enough
+                    // to recover the alignment after an insertion or deletion.
+                    if (a <= n - KeySize && (PreferLocal_ || ReadUnaligned<ui32>(Base_.data() + a) == key)) {
                         consider(a, b);
                     }
                 };
@@ -240,6 +349,7 @@ private:
     const std::string_view Base_;
     const std::string_view Value_;
     const ui32 MaxProbes_;
+    bool PreferLocal_ = false;
     ui32 Shift_ = 0;
     ui32 Stride_ = 1;
     std::unique_ptr<TLink[]> Index_;
@@ -304,13 +414,13 @@ ui32 DeltaCost(std::string_view base, std::string_view value)
     return total;
 }
 
-TEdits FindEdits(std::string_view base, std::string_view value, ui32 stride, bool mergeDense, ui32 maxProbes)
+TEdits FindEdits(std::string_view base, std::string_view value, ui32 stride, EMatchMode mode, ui32 maxProbes)
 {
     const bool small = base.size() <= static_cast<size_t>(stride) * std::numeric_limits<ui16>::max();
     auto edits = small
-        ? TMatcher<ui16>(base, value, maxProbes).Run(stride)
-        : TMatcher<ui32>(base, value, maxProbes).Run(stride);
-    if (mergeDense) {
+        ? TMatcher<ui16>(base, value, maxProbes).Run(stride, mode == EMatchMode::BoundedQuick)
+        : TMatcher<ui32>(base, value, maxProbes).Run(stride, mode == EMatchMode::BoundedQuick);
+    if (mode == EMatchMode::Compact) {
         MergeDense(base, value, edits);
     }
     return edits;

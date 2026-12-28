@@ -8,6 +8,7 @@ SRCS(
     checksum_avx2.cpp
     codec.cpp
     columns.cpp
+    dense.cpp
     fields.cpp
     match.cpp
     output.cpp
