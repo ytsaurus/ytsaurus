@@ -43,9 +43,9 @@ struct TYtflowInputKeyCallable
     static constexpr TStringBuf Name = "YtflowInputKey";
 };
 
-struct TYtflowInputMaxHopStartTimeCallable
+struct TYtflowInputTimeCallable
     : TCallableDescriptor<EYtflowCallablePatternSharing::Shareable> {
-    static constexpr TStringBuf Name = "YtflowInputMaxHopStartTime";
+    static constexpr TStringBuf Name = "YtflowInputTime";
 };
 
 struct TFilePathCallable
@@ -89,7 +89,7 @@ bool MatchYtflowInputCallable(
         MatchCallable<TYtflowInputStateCallable>(callableName, sharing) ||
         MatchCallable<TYtflowInputWatermarkCallable>(callableName, sharing) ||
         MatchCallable<TYtflowInputKeyCallable>(callableName, sharing) ||
-        MatchCallable<TYtflowInputMaxHopStartTimeCallable>(callableName, sharing);
+        MatchCallable<TYtflowInputTimeCallable>(callableName, sharing);
 }
 
 } // namespace

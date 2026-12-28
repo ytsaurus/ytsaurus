@@ -92,6 +92,12 @@ void AddHoppingComputationPatternResources(
     NYT::NFlow::TPipelineSpecPtr pipelineSpec,
     TBuildPipelineSpecContext& ctx);
 
+void AddStatefulAggregateComputationPatternResources(
+    const TString& computationName,
+    NYT::NFlow::TComputationSpecPtr computationSpec,
+    NYT::NFlow::TPipelineSpecPtr pipelineSpec,
+    TBuildPipelineSpecContext& ctx);
+
 } // namespace NPrivate
 
 } // namespace NYql::NYtflow

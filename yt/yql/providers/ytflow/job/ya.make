@@ -48,7 +48,9 @@ SRCS(
     yql_ytflow_logbroker_source_transformer.cpp
     yql_ytflow_timing_guard.cpp
     yql_ytflow_utils.cpp
+    yql_ytflow_stateful_aggregate.cpp
     GLOBAL yql_ytflow_hopping_aggregate.cpp
+    GLOBAL yql_ytflow_session_aggregate.cpp
     GLOBAL yql_ytflow_resources.cpp
     GLOBAL yql_ytflow_source_map.cpp
     GLOBAL yql_ytflow_swift_map.cpp

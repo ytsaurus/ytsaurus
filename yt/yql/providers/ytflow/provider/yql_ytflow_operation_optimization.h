@@ -5,6 +5,8 @@
 
 namespace NYql {
 
+struct TTypeAnnotationContext;
+
 struct IYtflowOperationOptimization
 {
     virtual ~IYtflowOperationOptimization() = default;
@@ -12,6 +14,7 @@ struct IYtflowOperationOptimization
     virtual NNodes::TYtflowOpBase ApplyLambda(
         const NNodes::TYtflowOpBase& operation,
         const NNodes::TCoLambda& lambda,
+        TTypeAnnotationContext& types,
         TExprContext& ctx) const = 0;
 };
 

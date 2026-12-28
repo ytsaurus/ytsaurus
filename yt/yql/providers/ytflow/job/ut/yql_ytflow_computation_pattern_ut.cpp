@@ -31,6 +31,7 @@
 #include <atomic>
 #include <barrier>
 #include <future>
+#include <iterator>
 #include <optional>
 
 namespace NYql::NYtflow {
@@ -269,22 +270,35 @@ void WriteMapLambda(TTempFileHandle& file)
     });
 }
 
-void WriteUpdateStateLambda(TTempFileHandle& file)
+NKikimr::NMiniKQL::TRuntimeNode MakeTimerList(
+    NKikimr::NMiniKQL::TProgramBuilder& programBuilder,
+    const TVector<ui64>& timestamps)
 {
     using namespace NKikimr::NMiniKQL;
 
-    NTest::WriteRuntimeNode(file, [](TProgramBuilder& programBuilder) {
+    auto* timerInfoType = programBuilder.NewTupleType({
+        programBuilder.NewDataType(NUdf::TDataType<ui64>::Id),
+        programBuilder.NewDataType(NUdf::TDataType<ui64>::Id),
+    });
+    TVector<TRuntimeNode> timers;
+    for (auto timestamp : timestamps) {
+        auto value = programBuilder.NewDataLiteral<ui64>(timestamp);
+        timers.push_back(programBuilder.NewTuple({value, value}));
+    }
+    return programBuilder.NewList(timerInfoType, timers);
+}
+
+void WriteUpdateStateLambda(TTempFileHandle& file, const TVector<ui64>& timerTimestamps = {})
+{
+    using namespace NKikimr::NMiniKQL;
+
+    NTest::WriteRuntimeNode(file, [&](TProgramBuilder& programBuilder) {
         const auto& env = programBuilder.GetTypeEnvironment();
         auto* itemType = programBuilder.NewStructType({
             {"value", programBuilder.NewDataType(NUdf::TDataType<ui64>::Id)},
         });
         auto* stateType = programBuilder.NewListType(
             programBuilder.NewDataType(NUdf::TDataType<ui64>::Id));
-        auto* timerInfoType = programBuilder.NewTupleType({
-            programBuilder.NewDataType(NUdf::TDataType<ui64>::Id),
-            programBuilder.NewDataType(NUdf::TDataType<ui64>::Id),
-        });
-
         TCallableBuilder streamBuilder(
             env,
             "YtflowInputStream",
@@ -299,18 +313,18 @@ void WriteUpdateStateLambda(TTempFileHandle& file)
         auto watermark = TRuntimeNode(watermarkBuilder.Build(), /*isImmediate*/ false);
         auto output = programBuilder.NewTuple({
             state,
-            programBuilder.NewEmptyList(timerInfoType),
+            MakeTimerList(programBuilder, timerTimestamps),
         });
 
         return programBuilder.Seq({stream, watermark, output}, output.GetStaticType());
     });
 }
 
-void WritePostprocessLambda(TTempFileHandle& file, bool includeKey = true)
+void WritePostprocessLambda(TTempFileHandle& file, bool includeKey, const TVector<ui64>& timerTimestamps)
 {
     using namespace NKikimr::NMiniKQL;
 
-    NTest::WriteRuntimeNode(file, [includeKey](TProgramBuilder& programBuilder) {
+    NTest::WriteRuntimeNode(file, [&](TProgramBuilder& programBuilder) {
         const auto& env = programBuilder.GetTypeEnvironment();
         auto* dataType = programBuilder.NewDataType(NUdf::TDataType<ui64>::Id);
         auto* stateType = programBuilder.NewListType(dataType);
@@ -318,14 +332,14 @@ void WritePostprocessLambda(TTempFileHandle& file, bool includeKey = true)
 
         TCallableBuilder keyBuilder(env, "YtflowInputKey", dataType);
         TCallableBuilder stateBuilder(env, "YtflowInputState", stateType);
-        TCallableBuilder maxHopStartTimeBuilder(
+        TCallableBuilder timeBuilder(
             env,
-            "YtflowInputMaxHopStartTime",
+            "YtflowInputTime",
             dataType);
         auto key = TRuntimeNode(keyBuilder.Build(), /*isImmediate*/ false);
         auto state = TRuntimeNode(stateBuilder.Build(), /*isImmediate*/ false);
-        auto maxHopStartTime = TRuntimeNode(
-            maxHopStartTimeBuilder.Build(),
+        auto time = TRuntimeNode(
+            timeBuilder.Build(),
             /*isImmediate*/ false);
         auto messages = programBuilder.Iterator(
             programBuilder.NewEmptyList(itemType),
@@ -334,12 +348,13 @@ void WritePostprocessLambda(TTempFileHandle& file, bool includeKey = true)
             messages,
             state,
             programBuilder.NewDataLiteral<bool>(false),
+            MakeTimerList(programBuilder, timerTimestamps),
         });
         if (!includeKey) {
-            return programBuilder.Seq({maxHopStartTime, output}, output.GetStaticType());
+            return programBuilder.Seq({time, output}, output.GetStaticType());
         }
         return programBuilder.Seq(
-            {key, maxHopStartTime, output},
+            {key, time, output},
             output.GetStaticType());
     });
 }
@@ -469,13 +484,16 @@ private:
 
 class THoppingComputationPatternTestBuilder {
 public:
-    explicit THoppingComputationPatternTestBuilder(TString optLLVM, bool includeKey = true)
+    explicit THoppingComputationPatternTestBuilder(
+        TString optLLVM,
+        bool includeKey = true,
+        const TVector<ui64>& timerTimestamps = {})
         : OptLLVM_(std::move(optLLVM))
         , IncludeKey_(includeKey)
         , Schema(MakeMapSchema())
     {
-        WriteUpdateStateLambda(UpdateStateLambdaFile);
-        WritePostprocessLambda(PostprocessLambdaFile, IncludeKey_);
+        WriteUpdateStateLambda(UpdateStateLambdaFile, timerTimestamps);
+        WritePostprocessLambda(PostprocessLambdaFile, IncludeKey_, timerTimestamps);
     }
 
     TIntrusivePtr<TComputationPatternHolder> BuildUpdateStatePattern(
@@ -524,7 +542,7 @@ public:
         std::optional<TString> lambdaFile = std::nullopt,
         TVector<TString> udfPaths = {}) const
     {
-        return CreatePostprocessComputationGraphWithCodecs(
+        return CreateHoppingPostprocessComputationGraphWithCodecs(
             lambdaFile
                 ? std::move(*lambdaFile)
                 : TString(PostprocessLambdaFile.GetName()),
@@ -556,13 +574,14 @@ public:
                 ? NYT::NFlow::MakeKey(ui64{0}, ui64{7})
                 : NYT::NFlow::MakeKey(ui64{0}),
             updateStateOutput.State,
-            /*maxHopStartTime*/ 0);
+            /*inputTime*/ 0);
         auto postprocessOutput = postprocessGraph.GetOutput();
         postprocessGraph.ResetInput();
 
         ASSERT_TRUE(postprocessOutput.Messages.empty());
         ASSERT_EQ(updateStateOutput.State, postprocessOutput.State);
         ASSERT_FALSE(postprocessOutput.CleanupState);
+        ASSERT_TRUE(postprocessOutput.TimerInfos.empty());
     }
 
 private:
@@ -1286,10 +1305,10 @@ TEST(TYtflowShareableNodeTest, InputKeyIsGraphLocal)
         CheckScalarExternalNodeIsGraphLocal("YtflowInputKey"));
 }
 
-TEST(TYtflowShareableNodeTest, InputMaxHopStartTimeIsGraphLocal)
+TEST(TYtflowShareableNodeTest, InputTimeIsGraphLocal)
 {
     ASSERT_NO_FATAL_FAILURE(
-        CheckScalarExternalNodeIsGraphLocal("YtflowInputMaxHopStartTime"));
+        CheckScalarExternalNodeIsGraphLocal("YtflowInputTime"));
 }
 
 TEST(TYtflowShareableNodeTest, ChunkedForwardListStateIsGraphLocal)
@@ -1354,7 +1373,7 @@ TEST(TShareableFileNodeTest, AllowedCallablesAreSuitableAndCloneable)
     ASSERT_NO_FATAL_FAILURE(checkInput("YtflowInputWatermark", /*stream*/ false));
     ASSERT_NO_FATAL_FAILURE(checkInput("YtflowInputKey", /*stream*/ false));
     ASSERT_NO_FATAL_FAILURE(checkInput(
-        "YtflowInputMaxHopStartTime",
+        "YtflowInputTime",
         /*stream*/ false));
 
     TTempFileHandle chunkedLambda;
@@ -1654,6 +1673,33 @@ TEST_P(THoppingComputationPatternTest, WholeStreamPostprocessDoesNotRequireInput
         .FunctionRegistryHolder = registryHolder,
     });
     builder.Execute(*updateStateGraph, *sharedPostprocessGraph);
+}
+
+TEST_P(THoppingComputationPatternTest, TimerTimestampsDiscardMicrosecondFractions)
+{
+    const TVector<ui64> timestamps = {
+        0, 1, 999999, 1'000'000, 1000001, 1999999, 2'000'000,
+    };
+    const TVector<ui64> expectedSeconds = {0, 0, 0, 1, 1, 1, 2};
+    THoppingComputationPatternTestBuilder builder(GetOptLLVM(), /*includeKey*/ true, timestamps);
+    auto updateStateGraph = builder.BuildUpdateStateGraph();
+    auto postprocessGraph = builder.BuildPostprocessGraph();
+
+    updateStateGraph->SetInput({}, std::nullopt, /*inputWatermark*/ 0);
+    auto updated = updateStateGraph->GetOutput();
+    updateStateGraph->ResetInput();
+    postprocessGraph->SetInput(NYT::NFlow::MakeKey(ui64{0}, ui64{7}), updated.State, /*inputTime*/ 0);
+    auto postprocessed = postprocessGraph->GetOutput();
+    postprocessGraph->ResetInput();
+
+    for (const auto* timers : {&updated.TimerInfos, &postprocessed.TimerInfos}) {
+        ASSERT_EQ(timers->size(), timestamps.size());
+        for (ssize_t index = 0; index < std::ssize(timestamps); ++index) {
+            SCOPED_TRACE(timestamps[index]);
+            EXPECT_EQ((*timers)[index].TriggerTimestamp, expectedSeconds[index]);
+            EXPECT_EQ((*timers)[index].EventTimestamp, expectedSeconds[index]);
+        }
+    }
 }
 
 INSTANTIATE_TEST_SUITE_P(

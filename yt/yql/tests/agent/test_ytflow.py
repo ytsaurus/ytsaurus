@@ -1300,158 +1300,6 @@ select * from `{input_table_path}`;
 
         self._assert_yt_table_content(out_table_path, input_data)
 
-    @authors("ngc224")
-    @pytest.mark.timeout(180)
-    @pytest.mark.parametrize("multiply_rows", [False, True])
-    @with_ytflow_default_settings(
-        _FiniteStreams="false",
-        _YtUseSourceWatermark="true",
-    )
-    def test_hopping_aggregate_skips_late_data(
-        self, query_tracker, yql_agent, run_query, multiply_rows
-    ):
-        input_table_path = self._create_yt_table(dict(
-            schema=self._make_queue_schema([
-                {"name": "key", "type": "string"},
-                {"name": "ts", "type": "uint32"},
-                {"name": "value", "type": "int64"},
-                {"name": "flow_queue_meta", "type": "any"},
-            ]),
-        ))
-
-        output_table_path = self._create_yt_table(dict(
-            schema=self._make_queue_schema([
-                {"name": "window_start", "type": "timestamp"},
-                {"name": "key", "type": "string"},
-                {"name": "sum_values", "type": "int64"},
-            ]),
-        ))
-
-        def data_row(timestamp, value, event_timestamp, key="foo"):
-            return {
-                "key": key,
-                "ts": timestamp,
-                "value": value,
-                "flow_queue_meta": {"event_timestamp": event_timestamp},
-            }
-
-        def heartbeat(timestamp):
-            return {"flow_queue_meta": {
-                "event_watermark": timestamp,
-                "pure_heartbeat": True,
-            }}
-
-        self._write_yt_table(input_table_path, [
-            data_row(timestamp=6, value=1, event_timestamp=6),
-            data_row(timestamp=8, value=10, event_timestamp=8),
-            heartbeat(timestamp=8),
-        ])
-
-        expected_rows = [
-            {
-                "window_start": ts(4),
-                "key": "foo",
-                "sum_values": 1,
-            },
-            {
-                "window_start": ts(6),
-                "key": "foo",
-                "sum_values": 131,
-            },
-            {
-                "window_start": ts(8),
-                "key": "foo",
-                "sum_values": 60,
-            },
-            {
-                "window_start": ts(10),
-                "key": "foo",
-                "sum_values": 30,
-            },
-            {
-                "window_start": ts(10),
-                "key": "non_expired",
-                "sum_values": 100000,
-            },
-            {
-                "window_start": ts(12),
-                "key": "non_expired",
-                "sum_values": 100000,
-            },
-        ]
-
-        source = f"`{input_table_path}`"
-        stream = ""
-
-        if multiply_rows:
-            stream = f"""
-$rows = SELECT
-    key,
-    ts,
-    AsList(value, value) AS copies
-FROM {source};
-
-$stream = SELECT
-    key,
-    ts,
-    value
-FROM $rows
-FLATTEN LIST BY copies AS value;
-"""
-
-            source = "$stream"
-            for row in expected_rows:
-                row["sum_values"] *= 2
-
-        first_window_closed = False
-
-        def output_ready(client, current_state):
-            nonlocal first_window_closed
-
-            rows = self._read_yt_table(output_table_path)
-            first_window_seen = any(
-                row["window_start"] == ts(4)
-                for row in rows
-            )
-
-            if not first_window_closed and first_window_seen:
-                self._write_yt_table(input_table_path, [
-                    data_row(timestamp=7, value=100, event_timestamp=9),
-                    data_row(timestamp=4, value=1000, event_timestamp=9, key="expired"),
-                    data_row(timestamp=9, value=20, event_timestamp=9),
-                    data_row(timestamp=5, value=10000, event_timestamp=9),
-                    data_row(timestamp=13, value=100000, event_timestamp=13, key="non_expired"),
-                    data_row(timestamp=11, value=30, event_timestamp=11),
-                    heartbeat(timestamp=16),
-                ])
-
-                first_window_closed = True
-
-            # Aggregate partitions flush independently; wait for every expected window.
-            seen_windows = {(row["window_start"], row["key"]) for row in rows}
-            return all(
-                (row["window_start"], row["key"]) in seen_windows
-                for row in expected_rows
-            )
-
-        run_query(f"""
-{stream}
-insert into `{output_table_path}`
-select
-    HOP_START() as window_start,
-    key,
-    sum(value) as sum_values
-from {source}
-group by
-    key,
-    HOP(Datetime::FromSeconds(Unwrap(ts)), "PT2S", "PT4S", "PT0S");
-""",
-            target_state=PipelineState.Working,
-            success_condition=output_ready,
-        )
-
-        self._assert_yt_table_content(output_table_path, expected_rows)
-
     @authors("spreis")
     @pytest.mark.timeout(300)
     def test_pattern_pipeline_spec_update(
@@ -2065,6 +1913,255 @@ select DateTime::Format('{datetime_format}')(DateTime::FromSeconds(value)) as ti
 
         expected_data = [{"time": datetime.fromtimestamp(timestamp, timezone.utc).strftime(datetime_format)} for timestamp in input_timestamps]
         self._assert_yt_table_content(out_table_path, expected_data)
+
+
+class TestYtflowAggregation(TestYtflowBase):
+    NUM_TEST_PARTITIONS = 8
+
+    def _create_aggregation_tables(self):
+        input_table_path = self._create_yt_table(dict(
+            schema=self._make_queue_schema([
+                {"name": "key", "type": "string"},
+                {"name": "ts", "type": "uint32"},
+                {"name": "value", "type": "int64"},
+                {"name": "flow_queue_meta", "type": "any"},
+            ]),
+        ))
+        output_table_path = self._create_yt_table(dict(
+            schema=self._make_queue_schema([
+                {"name": "window_start", "type": "timestamp"},
+                {"name": "key", "type": "string"},
+                {"name": "sum_values", "type": "int64"},
+            ]),
+        ))
+        return input_table_path, output_table_path
+
+    @staticmethod
+    def _data_row(timestamp, value, event_timestamp, key="foo"):
+        return {
+            "key": key,
+            "ts": timestamp,
+            "value": value,
+            "flow_queue_meta": {"event_timestamp": event_timestamp},
+        }
+
+    @staticmethod
+    def _heartbeat(timestamp):
+        return {"flow_queue_meta": {
+            "event_watermark": timestamp,
+            "pure_heartbeat": True,
+        }}
+
+    def _write_after_first_window(self, input_table_path, output_table_path, late_rows, expected_rows):
+        first_window_closed = False
+
+        def output_ready(client, current_state):
+            nonlocal first_window_closed
+
+            rows = self._read_yt_table(output_table_path)
+            seen_windows = {(row["window_start"], row["key"]) for row in rows}
+            first_window = expected_rows[0]
+            if not first_window_closed and (first_window["window_start"], first_window["key"]) in seen_windows:
+                self._write_yt_table(input_table_path, late_rows)
+                first_window_closed = True
+
+            # Aggregate partitions flush independently; wait for every expected window.
+            return all(
+                (row["window_start"], row["key"]) in seen_windows
+                for row in expected_rows
+            )
+
+        return output_ready
+
+    @authors("ngc224")
+    @pytest.mark.timeout(180)
+    @pytest.mark.parametrize("multiply_rows", [False, True])
+    @with_ytflow_default_settings(
+        _FiniteStreams="false",
+        _YtUseSourceWatermark="true",
+    )
+    def test_hopping_aggregate_skips_late_data(
+        self, query_tracker, yql_agent, run_query, multiply_rows
+    ):
+        input_table_path, output_table_path = self._create_aggregation_tables()
+
+        self._write_yt_table(input_table_path, [
+            self._data_row(timestamp=6, value=1, event_timestamp=6),
+            self._data_row(timestamp=8, value=10, event_timestamp=8),
+            self._heartbeat(timestamp=8),
+        ])
+
+        late_rows = [
+            self._data_row(timestamp=7, value=100, event_timestamp=9),
+            self._data_row(timestamp=4, value=1000, event_timestamp=9, key="expired"),
+            self._data_row(timestamp=9, value=20, event_timestamp=9),
+            self._data_row(timestamp=5, value=10000, event_timestamp=9),
+            self._data_row(timestamp=13, value=100000, event_timestamp=13, key="non_expired"),
+            self._data_row(timestamp=11, value=30, event_timestamp=11),
+            self._heartbeat(timestamp=16),
+        ]
+
+        expected_rows = [
+            {
+                "window_start": ts(4),
+                "key": "foo",
+                "sum_values": 1,
+            },
+            {
+                "window_start": ts(6),
+                "key": "foo",
+                "sum_values": 131,
+            },
+            {
+                "window_start": ts(8),
+                "key": "foo",
+                "sum_values": 60,
+            },
+            {
+                "window_start": ts(10),
+                "key": "foo",
+                "sum_values": 30,
+            },
+            {
+                "window_start": ts(10),
+                "key": "non_expired",
+                "sum_values": 100000,
+            },
+            {
+                "window_start": ts(12),
+                "key": "non_expired",
+                "sum_values": 100000,
+            },
+        ]
+
+        source = f"`{input_table_path}`"
+        stream = ""
+
+        if multiply_rows:
+            stream = f"""
+$rows = SELECT
+    key,
+    ts,
+    AsList(value, value) AS copies
+FROM {source};
+
+$stream = SELECT
+    key,
+    ts,
+    value
+FROM $rows
+FLATTEN LIST BY copies AS value;
+"""
+
+            source = "$stream"
+            for row in expected_rows:
+                row["sum_values"] *= 2
+
+        run_query(f"""
+{stream}
+insert into `{output_table_path}`
+select
+    HOP_START() as window_start,
+    key,
+    sum(value) as sum_values
+from {source}
+group by
+    key,
+    HOP(Datetime::FromSeconds(Unwrap(ts)), "PT2S", "PT4S", "PT0S");
+""",
+            target_state=PipelineState.Working,
+            success_condition=self._write_after_first_window(
+                input_table_path, output_table_path, late_rows, expected_rows
+            ),
+        )
+
+        self._assert_yt_table_content(output_table_path, expected_rows)
+
+    @authors("artemmashin")
+    @pytest.mark.timeout(180)
+    @with_ytflow_default_settings(
+        _FiniteStreams="false",
+        _YtUseSourceWatermark="true",
+    )
+    def test_session_aggregate_skips_late_data(self, query_tracker, yql_agent, run_query):
+        input_table_path, output_table_path = self._create_aggregation_tables()
+
+        self._write_yt_table(input_table_path, [
+            self._data_row(timestamp=2, value=1, event_timestamp=2, key="closed"),
+            self._data_row(timestamp=6, value=1, event_timestamp=6),
+            self._data_row(timestamp=8, value=10, event_timestamp=8),
+            self._heartbeat(timestamp=8),
+        ])
+
+        late_rows = [
+            # This event joins the active session despite preceding the watermark.
+            self._data_row(timestamp=7, value=100, event_timestamp=9),
+            # A fresh session ending exactly at the watermark must be rejected.
+            self._data_row(timestamp=4, value=1000, event_timestamp=9, key="expired"),
+            self._data_row(timestamp=9, value=20, event_timestamp=9),
+            # These events cannot revive closed sessions or create expired ones.
+            self._data_row(timestamp=2, value=1000, event_timestamp=9, key="closed"),
+            self._data_row(timestamp=1, value=10000, event_timestamp=9),
+            self._data_row(timestamp=13, value=100000, event_timestamp=13, key="non_expired"),
+            self._data_row(timestamp=11, value=30, event_timestamp=11),
+            self._heartbeat(timestamp=20),
+        ]
+
+        expected_rows = [
+            {
+                "window_start": ts(2),
+                "key": "closed",
+                "sum_values": 1,
+            },
+            {
+                "window_start": ts(6),
+                "key": "foo",
+                "sum_values": 161,
+            },
+            {
+                "window_start": ts(13),
+                "key": "non_expired",
+                "sum_values": 100000,
+            },
+        ]
+
+        run_query(f"""
+insert into `{output_table_path}`
+select
+    SessionStart() as window_start,
+    key,
+    sum(value) as sum_values
+from `{input_table_path}`
+group by
+    key,
+    SessionWindow(Datetime::FromSeconds(ts), Interval("PT4S"));
+""",
+            target_state=PipelineState.Working,
+            success_condition=self._write_after_first_window(
+                input_table_path, output_table_path, late_rows, expected_rows
+            ),
+        )
+
+        self._assert_yt_table_content(output_table_path, expected_rows)
+
+    @authors("artemmashin")
+    @pytest.mark.timeout(180)
+    def test_session_aggregate_rejects_null_timestamp(self, query_tracker, yql_agent, run_query):
+        input_table_path, output_table_path = self._create_aggregation_tables()
+        self._write_yt_table(input_table_path, [{"key": "foo", "ts": yson.YsonEntity(), "value": 1}])
+
+        with raises_yt_error("Failed to unwrap empty optional"):
+            run_query(f"""
+insert into `{output_table_path}`
+select
+    SessionStart() as window_start,
+    key,
+    sum(value) as sum_values
+from `{input_table_path}`
+group by
+    key,
+    SessionWindow(Datetime::FromSeconds(ts), Interval("PT4S"));
+""")
 
 
 class _YtflowRemoteClusterBase(TestYtflowBase):

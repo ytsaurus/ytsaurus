@@ -15,6 +15,8 @@
 #include <yt/yt/flow/library/cpp/common/key.h>
 #include <yt/yt/flow/library/cpp/common/message.h>
 
+#include <util/datetime/base.h>
+
 #include <util/generic/hash.h>
 #include <util/generic/string.h>
 #include <util/system/guard.h>
@@ -28,16 +30,15 @@ namespace NYql::NYtflow::NPrivate {
 
 constexpr TStringBuf YtflowInputKeyCallableName = "YtflowInputKey";
 constexpr TStringBuf YtflowInputStateCallableName = "YtflowInputState";
-constexpr TStringBuf YtflowInputMaxHopStartTimeCallableName = "YtflowInputMaxHopStartTime";
+constexpr TStringBuf YtflowInputTimeCallableName = "YtflowInputTime";
 
-class TPostprocessComputationGraphWithCodecs
+class TPostprocessComputationGraphWithCodecsBase
     : public TComputationGraphWithCodecsBase
     , public IPostprocessComputationGraphWithCodecs
 {
 public:
-    TPostprocessComputationGraphWithCodecs(
+    TPostprocessComputationGraphWithCodecsBase(
         TString lambdaFile,
-        THashMap<ui32, TOutputInfo> outputInfosByOutputIndex,
         TVector<TString> udfPaths,
         TLangVersion langVersion,
         TString optLLVM,
@@ -61,6 +62,9 @@ public:
         , OutputCodecVCpuTimeCounter(Profiler.TimeCounter("/custom/output_codec/vcpu_time"))
         , OutputCodecCpuVCpuTimeCounter(
             OutputCodecCpuTimeCounter, OutputCodecVCpuTimeCounter, CpuToVcpuFactor)
+    { }
+
+    void Init(THashMap<ui32, TOutputInfo> outputInfosByOutputIndex)
     {
         auto guard = Guard(Alloc);
 
@@ -73,7 +77,7 @@ public:
     void SetInput(
         const NYT::NFlow::TKey& key,
         TString state,
-        ui64 maxHopStartTime) override
+        ui64 inputTime) final
     {
         auto guard = Guard(Alloc);
 
@@ -92,12 +96,12 @@ public:
             ComputationGraph->GetContext(),
             StateInputCodec->Convert(stateValue));
 
-        MaxHopStartTimeNode->SetValue(
+        TimeNode->SetValue(
             ComputationGraph->GetContext(),
-            NYql::NUdf::TUnboxedValuePod(maxHopStartTime));
+            NYql::NUdf::TUnboxedValuePod(inputTime));
     }
 
-    TPostprocessOutput GetOutput() override
+    TPostprocessOutput GetOutput() final
     {
         auto guard = Guard(Alloc);
 
@@ -107,11 +111,21 @@ public:
         auto streamValue = outputValue.GetElement(0);
         auto stateValue = outputValue.GetElement(1);
         auto cleanupStateValue = outputValue.GetElement(2);
+        auto timersValue = outputValue.GetElement(3);
 
         TPostprocessOutput output;
         output.CleanupState = cleanupStateValue.Get<bool>();
 
-        FetchMessages(streamValue, output.Messages);
+        auto timers = timersValue.GetListIterator();
+        NKikimr::NUdf::TUnboxedValue timer;
+        while (timers.Next(timer)) {
+            output.TimerInfos.push_back({
+                .TriggerTimestamp = TDuration::MicroSeconds(timer.GetElement(0).Get<ui64>()).Seconds(),
+                .EventTimestamp = TDuration::MicroSeconds(timer.GetElement(1).Get<ui64>()).Seconds(),
+            });
+        }
+
+        FetchMessages(std::move(streamValue), output.Messages);
 
         {
             auto outputCodecGuard = TSimpleTimingGuard(OutputCodecCpuVCpuTimeCounter);
@@ -128,9 +142,18 @@ public:
         return output;
     }
 
-    void ResetInput() override {
+    void ResetInput() final {
         CheckConsumedLinear();
     }
+
+protected:
+    virtual const NKikimr::NMiniKQL::TType* GetOutputItemType(
+        const NKikimr::NMiniKQL::TType* streamItemType) const = 0;
+
+    virtual void WriteMessages(
+        NUdf::TUnboxedValue item,
+        TOutputMessageWriter* writer,
+        TVector<NYT::NFlow::TMessage>& messages) const = 0;
 
 private:
     NYql::NUdf::TUnboxedValue ConvertKey(
@@ -158,7 +181,7 @@ private:
                 break;
             }
 
-            OutputMessageWriter->Write(std::move(item), messages);
+            WriteMessages(std::move(item), OutputMessageWriter.Get(), messages);
         }
     }
 
@@ -170,7 +193,7 @@ private:
         auto outputElements = static_cast<
             const NKikimr::NMiniKQL::TTupleType*>(OutputType)->GetElements();
         MKQL_ENSURE(
-            outputElements.size() == 3,
+            outputElements.size() == 4,
             "Unexpected output type element count: " << outputElements.size());
 
         const auto* streamType = outputElements.at(0);
@@ -197,7 +220,7 @@ private:
             NYql::NYtflow::NCodec::TConvertOptions().WithAllowExtraYtFields(true));
 
         OutputMessageWriter = MakeHolder<TOutputMessageWriter>(
-            streamItemType,
+            GetOutputItemType(streamItemType),
             std::move(outputInfosByOutputIndex),
             Profiler);
 
@@ -214,8 +237,7 @@ private:
             KeyNode = it->second;
         }
         StateNode = YtflowInputNodes.at(TString(YtflowInputStateCallableName));
-        MaxHopStartTimeNode = YtflowInputNodes.at(
-            TString(YtflowInputMaxHopStartTimeCallableName));
+        TimeNode = YtflowInputNodes.at(TString(YtflowInputTimeCallableName));
     }
 
 private:
@@ -236,14 +258,73 @@ private:
 
     NKikimr::NMiniKQL::IComputationExternalNode* KeyNode = nullptr;
     NKikimr::NMiniKQL::IComputationExternalNode* StateNode = nullptr;
-    NKikimr::NMiniKQL::IComputationExternalNode* MaxHopStartTimeNode = nullptr;
+    NKikimr::NMiniKQL::IComputationExternalNode* TimeNode = nullptr;
+};
+
+class THoppingPostprocessComputationGraphWithCodecs final
+    : public TPostprocessComputationGraphWithCodecsBase
+{
+public:
+    using TPostprocessComputationGraphWithCodecsBase::TPostprocessComputationGraphWithCodecsBase;
+
+private:
+    const NKikimr::NMiniKQL::TType* GetOutputItemType(
+        const NKikimr::NMiniKQL::TType* streamItemType) const override
+    {
+        return streamItemType;
+    }
+
+    void WriteMessages(
+        NUdf::TUnboxedValue item,
+        TOutputMessageWriter* writer,
+        TVector<NYT::NFlow::TMessage>& messages) const override
+    {
+        writer->Write(std::move(item), messages);
+    }
+};
+
+class TSessionPostprocessComputationGraphWithCodecs final
+    : public TPostprocessComputationGraphWithCodecsBase
+{
+public:
+    using TPostprocessComputationGraphWithCodecsBase::TPostprocessComputationGraphWithCodecsBase;
+
+private:
+    const NKikimr::NMiniKQL::TType* GetOutputItemType(
+        const NKikimr::NMiniKQL::TType* streamItemType) const override
+    {
+        using namespace NKikimr::NMiniKQL;
+
+        MKQL_ENSURE(streamItemType->IsTuple(), "Expected output row and event timestamp");
+
+        const auto elements = static_cast<const TTupleType*>(streamItemType)->GetElements();
+        MKQL_ENSURE(elements.size() == 2, "Expected output row and event timestamp");
+
+        const auto* timestampType = elements[1];
+        MKQL_ENSURE(
+            timestampType->IsData() &&
+                static_cast<const TDataType*>(timestampType)->GetSchemeType() == NUdf::TDataType<NUdf::TTimestamp>::Id,
+            "Unexpected output event timestamp type");
+
+        return elements[0];
+    }
+
+    void WriteMessages(
+        NUdf::TUnboxedValue item,
+        TOutputMessageWriter* writer,
+        TVector<NYT::NFlow::TMessage>& messages) const override
+    {
+        const auto eventTimestampMicroseconds = item.GetElement(1).Get<ui64>();
+        const auto eventTimestamp = TDuration::MicroSeconds(eventTimestampMicroseconds).Seconds();
+        writer->Write(item.GetElement(0), NYT::NFlow::TSystemTimestamp(eventTimestamp), messages);
+    }
 };
 
 } // namespace NYql::NYtflow::NPrivate
 
 namespace NYql::NYtflow {
 
-THolder<IPostprocessComputationGraphWithCodecs> CreatePostprocessComputationGraphWithCodecs(
+THolder<IPostprocessComputationGraphWithCodecs> CreateHoppingPostprocessComputationGraphWithCodecs(
     TString lambdaFile,
     THashMap<ui32, TOutputInfo> outputInfosByOutputIndex,
     TVector<TString> udfPaths,
@@ -254,9 +335,8 @@ THolder<IPostprocessComputationGraphWithCodecs> CreatePostprocessComputationGrap
     NYT::NFlow::IPayloadConverterCachePtr converterCache,
     TComputationGraphResources resources)
 {
-    return MakeHolder<NPrivate::TPostprocessComputationGraphWithCodecs>(
+    auto graph = MakeHolder<NPrivate::THoppingPostprocessComputationGraphWithCodecs>(
         std::move(lambdaFile),
-        std::move(outputInfosByOutputIndex),
         std::move(udfPaths),
         langVersion,
         std::move(optLLVM),
@@ -264,6 +344,32 @@ THolder<IPostprocessComputationGraphWithCodecs> CreatePostprocessComputationGrap
         std::move(profiler),
         std::move(converterCache),
         std::move(resources));
+    graph->Init(std::move(outputInfosByOutputIndex));
+    return graph;
+}
+
+THolder<IPostprocessComputationGraphWithCodecs> CreateSessionPostprocessComputationGraphWithCodecs(
+    TString lambdaFile,
+    THashMap<ui32, TOutputInfo> outputInfosByOutputIndex,
+    TVector<TString> udfPaths,
+    TLangVersion langVersion,
+    TString optLLVM,
+    NYql::TRuntimeSettings::TConstPtr runtimeSettings,
+    NYT::NProfiling::TProfiler profiler,
+    NYT::NFlow::IPayloadConverterCachePtr converterCache,
+    TComputationGraphResources resources)
+{
+    auto graph = MakeHolder<NPrivate::TSessionPostprocessComputationGraphWithCodecs>(
+        std::move(lambdaFile),
+        std::move(udfPaths),
+        langVersion,
+        std::move(optLLVM),
+        std::move(runtimeSettings),
+        std::move(profiler),
+        std::move(converterCache),
+        std::move(resources));
+    graph->Init(std::move(outputInfosByOutputIndex));
+    return graph;
 }
 
 } // namespace NYql::NYtflow

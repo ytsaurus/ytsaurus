@@ -36,6 +36,10 @@ public:
     }
 
 private:
+    bool HasFastListLength() const override {
+        return false;
+    }
+
     TUnboxedValue GetListIterator() const override {
         MKQL_ENSURE(!HasListIterator, "Only one pass over input is supported");
         HasListIterator = true;

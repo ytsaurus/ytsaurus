@@ -761,6 +761,7 @@ public:
             auto newOperation = operationOptimization->ApplyLambda(
                 operation,
                 TCoLambda(newLambda),
+                *State_->Types,
                 ctx).Ptr();
 
             TVector<TExprBase> worlds{operation.World()};
@@ -871,6 +872,7 @@ public:
             auto newOperation = operationOptimization->ApplyLambda(
                 operation,
                 TCoLambda(newLambda),
+                *State_->Types,
                 ctx).Ptr();
 
             FillRemaps(operation.Raw(), indexRemaps, newOperation, parentsMap, remaps, ctx);

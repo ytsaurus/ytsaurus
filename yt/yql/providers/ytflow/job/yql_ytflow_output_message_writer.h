@@ -39,6 +39,11 @@ public:
         NUdf::TUnboxedValue unboxedValue,
         TVector<NYT::NFlow::TMessage>& messages);
 
+    void Write(
+        NUdf::TUnboxedValue unboxedValue,
+        NYT::NFlow::TSystemTimestamp eventTimestamp,
+        TVector<NYT::NFlow::TMessage>& messages);
+
 private:
     struct TOutput
     {

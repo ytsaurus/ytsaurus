@@ -179,7 +179,7 @@ TEST(TYtflowPhysicalFinalizing, FusesMapOverHoppingAggregate)
 
     auto postprocess = result.PostprocessLambda();
     ASSERT_EQ(3, postprocess.Args().Size());
-    ASSERT_EQ(3, postprocess.Body().Ref().ChildrenSize());
+    ASSERT_EQ(4, postprocess.Body().Ref().ChildrenSize());
 
     auto switchNode = TCoSwitch(postprocess.Body().Ref().Child(0));
     auto stream = switchNode.Input().Cast<TCoNth>();
@@ -187,10 +187,13 @@ TEST(TYtflowPhysicalFinalizing, FusesMapOverHoppingAggregate)
 
     auto state = TCoNth(postprocess.Body().Ref().Child(1));
     auto cleanup = TCoNth(postprocess.Body().Ref().Child(2));
+    auto timers = TCoNth(postprocess.Body().Ref().Child(3));
     EXPECT_EQ("1", state.Index().Value());
     EXPECT_EQ("2", cleanup.Index().Value());
+    EXPECT_EQ("3", timers.Index().Value());
     EXPECT_EQ(stream.Tuple().Raw(), state.Tuple().Raw());
     EXPECT_EQ(stream.Tuple().Raw(), cleanup.Tuple().Raw());
+    EXPECT_EQ(stream.Tuple().Raw(), timers.Tuple().Raw());
     EXPECT_EQ(postprocess.Args().Arg(1).Raw(), state.Tuple().Ref().Child(1));
     EXPECT_EQ("false", TCoBool(cleanup.Tuple().Ref().Child(2))
         .Literal().Value());

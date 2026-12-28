@@ -2,6 +2,7 @@
 
 #include "yql_ytflow_computation_graph_with_codecs_base.h"
 #include "yql_ytflow_utils.h"
+#include "yql_ytflow_update_state_computation_graph_with_codecs.h"
 
 #include <yql/essentials/public/langver/yql_langver.h>
 #include <yql/essentials/minikql/runtime_settings/runtime_settings.h>
@@ -24,6 +25,7 @@ struct TPostprocessOutput {
     TVector<NYT::NFlow::TMessage> Messages;
     TString State;
     bool CleanupState;
+    TVector<TTimerInfo> TimerInfos;
 };
 
 
@@ -35,7 +37,7 @@ public:
     virtual void SetInput(
         const NYT::NFlow::TKey& key,
         TString state,
-        ui64 maxHopStartTime) = 0;
+        ui64 inputTime) = 0;
 
     virtual TPostprocessOutput GetOutput() = 0;
 
@@ -43,7 +45,7 @@ public:
 };
 
 
-THolder<IPostprocessComputationGraphWithCodecs> CreatePostprocessComputationGraphWithCodecs(
+THolder<IPostprocessComputationGraphWithCodecs> CreateHoppingPostprocessComputationGraphWithCodecs(
     TString lambdaFile,
     THashMap<ui32, TOutputInfo> outputInfosByOutputIndex,
     TVector<TString> udfPaths,
@@ -53,5 +55,18 @@ THolder<IPostprocessComputationGraphWithCodecs> CreatePostprocessComputationGrap
     NYT::NProfiling::TProfiler profiler,
     NYT::NFlow::IPayloadConverterCachePtr converterCache,
     TComputationGraphResources resources = {});
+
+THolder<IPostprocessComputationGraphWithCodecs> CreateSessionPostprocessComputationGraphWithCodecs(
+    TString lambdaFile,
+    THashMap<ui32, TOutputInfo> outputInfosByOutputIndex,
+    TVector<TString> udfPaths,
+    TLangVersion langVersion,
+    TString optLLVM,
+    NYql::TRuntimeSettings::TConstPtr runtimeSettings,
+    NYT::NProfiling::TProfiler profiler,
+    NYT::NFlow::IPayloadConverterCachePtr converterCache,
+    TComputationGraphResources resources = {});
+
+using TPostprocessGraphFactory = decltype(&CreateHoppingPostprocessComputationGraphWithCodecs);
 
 } // namespace NYql::NYtflow

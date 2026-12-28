@@ -98,6 +98,7 @@ public:
                 TYtflowExtend::CallableName(),
                 TYtflowMap::CallableName(),
                 TYtflowHoppingAggregate::CallableName(),
+                TYtflowSessionAggregate::CallableName(),
             },
             RequireAllOf({TYtflowOpBase::idx_World, TYtflowOpBase::idx_Sources}),
             HANDLER(OpBase));
