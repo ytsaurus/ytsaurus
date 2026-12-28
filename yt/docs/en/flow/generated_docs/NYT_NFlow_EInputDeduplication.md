@@ -6,7 +6,7 @@
 || Possible values | **Description** ||
 || `input_messages` | A row per processed message in the `input_messages` or `compact_input_messages` table. ||
 || `frontier_shadow` | `input_messages` decides which messages to process. Flow compares its decisions with frontiers on eligible streams and counts disagreements. ||
-|| `frontier` | Flow uses frontiers only on streams where all producers support them and set `disable_frontier_deduplication` to `%false`. Other streams use `input_messages`. ||
+|| `frontier` | Flow automatically uses frontiers for every input stream whose producers all support them. Other streams use `input_messages`. ||
 || `frontier_fallback` | Flow checks saved frontiers and the `input_messages` or `compact_input_messages` table for duplicates. It writes new markers only to that table. ||
 |#
 

@@ -16,7 +16,7 @@ using namespace testing;
 ////////////////////////////////////////////////////////////////////////////////
 
 //! A swift source feeds a transform, a swift map and the consumer; the consumer also reads both of them.
-TPipelineSpecPtr MakePipelineSpec(TStringBuf consumerOptions, TStringBuf readerOptions = "", TStringBuf mapperOptions = "")
+TPipelineSpecPtr MakePipelineSpec(TStringBuf consumerOptions, TStringBuf mapperOptions = "")
 {
     auto yson = Format(R"##(
         {
@@ -28,13 +28,11 @@ TPipelineSpecPtr MakePipelineSpec(TStringBuf consumerOptions, TStringBuf readerO
                     };
                     output_stream_ids = [ events ];
                     streams_dependency = { events = [ random ]; };
-                    %v
                 };
                 transform = {
                     computation_class_name = "NYT::NFlow::TPassthroughComputation";
                     group_by_schema = [];
                     input_stream_ids = [ events ];
-                    disable_frontier_deduplication = %%false;
                     output_stream_ids = [ transformed ];
                     streams_dependency = { transformed = [ events ]; };
                 };
@@ -42,7 +40,6 @@ TPipelineSpecPtr MakePipelineSpec(TStringBuf consumerOptions, TStringBuf readerO
                     computation_class_name = "NYT::NFlow::TSwiftPassthroughComputation";
                     group_by_schema = [];
                     input_stream_ids = [ events ];
-                    disable_frontier_deduplication = %%false;
                     output_stream_ids = [ mapped ];
                     streams_dependency = { mapped = [ events ]; };
                     %v
@@ -61,7 +58,6 @@ TPipelineSpecPtr MakePipelineSpec(TStringBuf consumerOptions, TStringBuf readerO
             };
         }
     )##",
-        readerOptions,
         mapperOptions,
         consumerOptions);
     return ConvertTo<TPipelineSpecPtr>(TYsonStringBuf(yson));
@@ -75,25 +71,15 @@ THashSet<TStreamId> GetFrontierStreams(const TPipelineSpecPtr& spec, TStringBuf 
 
 ////////////////////////////////////////////////////////////////////////////////
 
-TEST(TFrontierDeduplicationSpecTest, DirectEdgesFromSourceOrderedProducersAreEligible)
+TEST(TFrontierDeduplicationSpecTest, FrontierModesSelectAllEligibleInputsPerConsumer)
 {
-    auto spec = MakePipelineSpec("input_deduplication = frontier_shadow;", "disable_frontier_deduplication = %false;");
-    EXPECT_NO_THROW(ValidatePipelineSpec(spec, {}));
-    EXPECT_EQ(GetFrontierStreams(spec, "consumer"), (THashSet<TStreamId>{TStreamId("events"), TStreamId("transformed")}));
-    EXPECT_TRUE(GetFrontierStreams(spec, "transform").empty());
-}
-
-TEST(TFrontierDeduplicationSpecTest, EnforcingModeSkipsDefaultProducer)
-{
-    auto spec = MakePipelineSpec("input_deduplication = frontier;");
-    EXPECT_NO_THROW(ValidatePipelineSpec(spec, {}));
-    EXPECT_EQ(GetFrontierStreams(spec, "consumer"), (THashSet<TStreamId>{TStreamId("transformed")}));
-}
-
-TEST(TFrontierDeduplicationSpecTest, DisabledProducerFallsBack)
-{
-    auto spec = MakePipelineSpec("input_deduplication = frontier_shadow;", "disable_frontier_deduplication = %true;");
-    EXPECT_EQ(GetFrontierStreams(spec, "consumer"), (THashSet<TStreamId>{TStreamId("transformed")}));
+    for (const auto* mode : {"frontier", "frontier_shadow", "frontier_fallback"}) {
+        SCOPED_TRACE(mode);
+        auto spec = MakePipelineSpec(Format("input_deduplication = %v;", mode));
+        EXPECT_NO_THROW(ValidatePipelineSpec(spec, {}));
+        EXPECT_EQ(GetFrontierStreams(spec, "consumer"), (THashSet<TStreamId>{TStreamId("events"), TStreamId("transformed")}));
+        EXPECT_TRUE(GetFrontierStreams(spec, "transform").empty());
+    }
 }
 
 TEST(TFrontierDeduplicationSpecTest, DefaultModeHasNoFrontierStreams)
@@ -111,7 +97,7 @@ TEST(TFrontierDeduplicationSpecTest, RejectsAtLeastOnceTransform)
 
 TEST(TFrontierDeduplicationSpecTest, RejectsNonTransform)
 {
-    auto spec = MakePipelineSpec("", "", "input_deduplication = frontier_shadow;");
+    auto spec = MakePipelineSpec("", "input_deduplication = frontier_shadow;");
     EXPECT_THROW_THAT(
         ValidatePipelineSpec(spec, {}),
         testing::AllOf(HasSubstr("input_deduplication"), HasSubstr("mapper")));

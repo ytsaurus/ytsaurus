@@ -474,7 +474,7 @@ protected:
     }
 };
 
-TEST_F(TSwiftStableBatchMetaSetterTest, NonSequenceSuffixesAllowedUntilProducerOptsIn)
+TEST_F(TSwiftStableBatchMetaSetterTest, SwiftSourcesAcceptAllSingleParentSuffixes)
 {
     auto parent = MakeParent("p1", 100, 90, 95);
     for (bool stableBatch : {false, true}) {
@@ -489,14 +489,8 @@ TEST_F(TSwiftStableBatchMetaSetterTest, NonSequenceSuffixesAllowedUntilProducerO
             return root->CollectResult().OutputMessages.size();
         };
 
-        auto custom = TOutputMessageIdSuffix::FromUserDefined("k");
-        auto hash = TOutputMessageIdSuffix::FromPayloadHash();
-        EXPECT_EQ(addMessage(custom), 1u);
-        EXPECT_EQ(addMessage(hash), 1u);
-
-        spec->DisableFrontierDeduplication = false;
-        EXPECT_THROW_WITH_SUBSTRING(addMessage(custom), "disable_frontier_deduplication");
-        EXPECT_THROW_WITH_SUBSTRING(addMessage(hash), "disable_frontier_deduplication");
+        EXPECT_EQ(addMessage(TOutputMessageIdSuffix::FromUserDefined("k")), 1u);
+        EXPECT_EQ(addMessage(TOutputMessageIdSuffix::FromPayloadHash()), 1u);
         EXPECT_EQ(addMessage(TOutputMessageIdSuffix::FromSequenceNumber()), 1u);
     }
 }

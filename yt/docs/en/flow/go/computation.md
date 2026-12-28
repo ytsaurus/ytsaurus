@@ -490,7 +490,7 @@ out.AddMessage(keyedMessage, flow.AddMessageOptions{
 - `flow.PayloadHashMessageIDSuffix()` uses a 128-bit CityHash of the canonical payload wire representation. Equal payloads with the same parent and stream get the same message ID; a hash collision is theoretically possible.
 - `flow.UserDefinedMessageIDSuffix(value)` rejects an empty value. The caller is responsible for keeping the value stable and unique among distinct logical messages with the same parent and stream.
 
-Payload hashes and user-defined suffixes are supported only by Swift computations. They make message identity independent of emission order, but don’t remove the [Swift determinism requirement](../../flow/concepts/swift.md#determinism): the same message ID must still denote the same logical output.
+Only Swift computations support payload hashes and user-defined suffixes. These suffixes can preserve message identity when the emission order changes. Check the [replay guarantees](../../flow/concepts/swift.md#determinism) before choosing a suffix. To process at least one of several alternative outputs, explicitly set `input_deduplication = input_messages` on the downstream transform.
 
 The `StreamID` field of `flow.TimerRequest` selects the timer stream; an empty value means the pipeline’s only timer stream.
 

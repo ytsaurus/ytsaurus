@@ -627,7 +627,6 @@ TRootOutputCollector::TRootOutputCollector(
     , MetaSetter_(std::move(metaSetter))
     , SupportsDistribute_(supportsDistribute)
     , FailureHandlerMode_(failureHandlerMode)
-    , FrontierDeduplicationAllowed_(Spec_ && Spec_->AllowsFrontierDeduplicationOfOutputs())
 { }
 
 IOutputCollectorPtr TRootOutputCollector::SetParents(
@@ -651,18 +650,7 @@ void TRootOutputCollector::AddMessage(
         return;
     }
 
-    // The meta setter rejects suffixes the computation cannot use at all, as in transforms.
     auto setterResult = MetaSetter_->Fill(message, parents, messageIdSuffix);
-
-    // Frontiers require stable keys, count and order on replay. Other suffix modes permit these to vary.
-    const auto suffixMode = messageIdSuffix.GetMode();
-    const auto* suffixName = suffixMode == TOutputMessageIdSuffix::EMode::PayloadHash ? "payload_hash" : "user_defined";
-    THROW_ERROR_EXCEPTION_IF(
-        FrontierDeduplicationAllowed_ && suffixMode != TOutputMessageIdSuffix::EMode::SequenceNumber,
-        "Output message ID suffix %Qv requires \"disable_frontier_deduplication\" in the computation spec",
-        suffixName)
-        .With("computation_class_name", Spec_->ComputationClassName)
-        .With("stream_id", message.StreamId);
 
     if (distribute) {
         LineageAccumulator_.Add(message, setterResult.ActualParentMessageIds);

@@ -288,9 +288,6 @@ private:
     //! Whether messages with |distribute| = false remain available for watermark handling.
     const bool SupportsDistribute_;
     const EFailureHandlerMode FailureHandlerMode_;
-    //! Whether consumers may deduplicate the outputs by per-source frontiers, which requires
-    //! sequence-number id suffixes.
-    const bool FrontierDeduplicationAllowed_;
     TLineageAccumulator LineageAccumulator_;
     TTransformResult Result_;
 };

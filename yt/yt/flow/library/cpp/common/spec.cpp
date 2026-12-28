@@ -568,11 +568,6 @@ void TComputationSpec::ValidateRangePartitioning() const
     }
 }
 
-bool TComputationSpec::AllowsFrontierDeduplicationOfOutputs() const
-{
-    return !DisableFrontierDeduplication && TRegistry::Get()->EmitsOriginOrderedOutput(ComputationClassName);
-}
-
 void TComputationSpec::Register(TRegistrar registrar)
 {
     registrar.Parameter("computation_class_name", &TThis::ComputationClassName);
@@ -656,8 +651,6 @@ void TComputationSpec::Register(TRegistrar registrar)
 
     registrar.Parameter("use_compact_input_messages", &TThis::UseCompactInputMessages)
         .Default();
-    registrar.Parameter("disable_frontier_deduplication", &TThis::DisableFrontierDeduplication)
-        .Default(true);
     registrar.Parameter("input_deduplication", &TThis::InputDeduplication)
         .Default(EInputDeduplication::InputMessages);
 
@@ -979,7 +972,7 @@ TExtendedPipelineSpecPtr BuildExtendedPipelineSpec(const TPipelineSpecPtr& spec)
     // each source in message id order; anything else, swift maps included, falls back to input_messages.
     THashMap<TStreamId, bool> frontierEligibleStreams;
     for (const auto& [computationId, computationSpec] : spec->Computations) {
-        const bool eligible = computationSpec->AllowsFrontierDeduplicationOfOutputs();
+        const bool eligible = TRegistry::Get()->EmitsOriginOrderedOutput(computationSpec->ComputationClassName);
         for (const auto& streamId : computationSpec->OutputStreamIds) {
             auto it = frontierEligibleStreams.emplace(streamId, eligible).first;
             it->second = it->second && eligible;
