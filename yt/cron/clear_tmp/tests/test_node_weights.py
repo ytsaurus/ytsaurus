@@ -29,6 +29,8 @@ class TestAccountNodeRatio(TestCase):
             with self.subTest(extra=extra), patch("sys.argv", args + extra), \
                     patch("clear_tmp_impl.configure_logger"), patch("clear_tmp_impl.yt.YtClient") as client, \
                     patch("clear_tmp_impl.report_counters") as report:
+                client.return_value.COMMAND_PARAMS = {}
+                client.return_value.config = {"proxy": {"url": "localhost"}}
                 client.return_value.get.return_value = 10
                 client.return_value.exists.return_value = False
                 main()
