@@ -605,9 +605,9 @@
     ],
     "test.TestYtFile_column_order-select_plain_nosimple-default.txt.test[Plan]": [
         {
-            "checksum": "286925ba95dad2fa0123c588d5563b86",
-            "size": 8936,
-            "uri": "https://{canondata_backend}/21537087/16d00f590b7b8eda45442461205ba61915dbc0a9/resource.tar.gz#test.test_column_order-select_plain_nosimple-default.txt-Plan_/plan.txt"
+            "checksum": "1f473f2c0ddda9d570fbf089fe3e01ef",
+            "size": 10885,
+            "uri": "https://{canondata_backend}/1942100/e8f6f2652a7bd950acf9626b5981e35f1aa5c5a4/resource.tar.gz#test.TestYtFile_column_order-select_plain_nosimple-default.txt.test_Plan_/plan.txt"
         }
     ],
     "test.TestYtFile_column_order-select_plain_nosimple-default.txt.test[Results]": [
@@ -1033,9 +1033,9 @@
     ],
     "test.TestYtFile_join-cbo_4tables_version1-.test[Plan]": [
         {
-            "checksum": "5c117eabebc14c46862d3bd4f4af12d2",
-            "size": 8863,
-            "uri": "https://{canondata_backend}/21537087/16d00f590b7b8eda45442461205ba61915dbc0a9/resource.tar.gz#test.test_join-cbo_4tables_version1--Plan_/plan.txt"
+            "checksum": "410f3c480601057abf4541f10ec5dcc3",
+            "size": 11685,
+            "uri": "https://{canondata_backend}/1942100/e8f6f2652a7bd950acf9626b5981e35f1aa5c5a4/resource.tar.gz#test.TestYtFile_join-cbo_4tables_version1-.test_Plan_/plan.txt"
         }
     ],
     "test.TestYtFile_join-cbo_4tables_version1-.test[Results]": [
@@ -1597,9 +1597,9 @@
     ],
     "test.TestYtFile_optimizers-fuse_map_mapreduce_multi_input-.test[Plan]": [
         {
-            "checksum": "f570368dd66d08eaa4b31f2dd567b484",
-            "size": 9264,
-            "uri": "https://{canondata_backend}/21537087/16d00f590b7b8eda45442461205ba61915dbc0a9/resource.tar.gz#test.test_optimizers-fuse_map_mapreduce_multi_input--Plan_/plan.txt"
+            "checksum": "8cf645600cf64f7fb62bd4702693dd56",
+            "size": 8689,
+            "uri": "https://{canondata_backend}/1942100/e8f6f2652a7bd950acf9626b5981e35f1aa5c5a4/resource.tar.gz#test.TestYtFile_optimizers-fuse_map_mapreduce_multi_input-.test_Plan_/plan.txt"
         }
     ],
     "test.TestYtFile_optimizers-fuse_map_mapreduce_multi_input-.test[Results]": [
@@ -2304,9 +2304,9 @@
     ],
     "test.TestYtFile_type_v3-tzdates-default.test[Plan]": [
         {
-            "checksum": "b3d7cffa496ad9a58474bc30bc97ca20",
-            "size": 9498,
-            "uri": "https://{canondata_backend}/21537087/16d00f590b7b8eda45442461205ba61915dbc0a9/resource.tar.gz#test.test_type_v3-tzdates-default-Plan_/plan.txt"
+            "checksum": "89d6646bd3d02b8f2389bad1d7a60a10",
+            "size": 9666,
+            "uri": "https://{canondata_backend}/1942100/e8f6f2652a7bd950acf9626b5981e35f1aa5c5a4/resource.tar.gz#test.TestYtFile_type_v3-tzdates-default.test_Plan_/plan.txt"
         }
     ],
     "test.TestYtFile_type_v3-tzdates-default.test[Results]": [
