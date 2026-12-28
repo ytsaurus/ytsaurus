@@ -72,7 +72,12 @@ TClickHouseJobSizeSpec CreateClickHouseJobSizeSpec(
         // This allows configuring the size of the first subquery via query settings.
         // We can logically use this setting, since each thread subquery forms its own
         // secondary query when reading in order.
-        auto startDataWeightPerJob = std::max(executionSettings->MinDataWeightPerSecondaryQuery, subqueryConfig->MinDataWeightPerThread);
+        auto startDataWeightPerJob = std::max({
+            static_cast<i64>(1),
+            executionSettings->MinDataWeightPerSecondaryQuery,
+            subqueryConfig->MinDataWeightPerThread,
+            subqueryConfig->MinSliceDataWeight,
+        });
         for (auto dataWeight = startDataWeightPerJob; dataWeight < dataWeightPerJob; dataWeight *= *jobSizeTrackerOptions.LimitProgressionRatio) {
             ++jobSizeTrackerOptions.LimitProgressionLength;
         }
