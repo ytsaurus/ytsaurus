@@ -1,3 +1,5 @@
+from itertools import islice
+
 from .helpers import YTToolBase
 
 import yt.wrapper as yt
@@ -44,30 +46,17 @@ class ReadStaticTable(YTToolBase):
         yt_client = self.runner.helper_get_yt_client(cluster, request_context)
 
         table = yt.YPath(table)
-        if "ranges" in table.attributes:
-            try:
-                table_attributes = yt_client.get(table, attributes=["row_count"]).attributes
-                table_content = yt_client.read_table(
-                    table,
-                )
-            except Exception as e:
-                self.helper_process_common_exception(e)
-            table_content = list(table_content)[offset:offset + limit]
-        else:
+        has_ranges = "ranges" in table.attributes
+        if not has_ranges:
             table.attributes["ranges"] = [
                 {"lower_limit": {"row_index": offset}, "upper_limit": {"row_index": offset + limit}}
             ]
-            try:
-                table_attributes = yt_client.get(table, attributes=["row_count"]).attributes
-                table_content = yt_client.read_table(
-                    table,
-                )
-            except Exception as e:
-                self.helper_process_common_exception(e)
 
-        return {
-            "total_rows": table_attributes["row_count"],
-            "limit": limit,
-            "offset": offset,
-            "table_content": list(table_content)
-        }
+        try:
+            attributes = yt_client.get(table, attributes=["row_count"]).attributes
+            rows = yt_client.read_table(table)
+            if has_ranges:
+                rows = islice(rows, offset, offset + limit)
+            return self.runner.return_table(rows, total_rows=attributes["row_count"], limit=limit, offset=offset)
+        except Exception as e:
+            self.helper_process_common_exception(e)

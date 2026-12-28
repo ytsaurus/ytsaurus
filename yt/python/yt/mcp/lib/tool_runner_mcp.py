@@ -104,28 +104,28 @@ class YTToolRunnerMCP:
     def return_text(self, text):
         return TextContent(type="text", text=text)
 
-    def _simplify_structured(self, data):
+    def return_table(self, rows, *, total_rows, limit, offset):
+        return {"total_rows": total_rows, "limit": limit, "offset": offset, "table_content": list(rows)}
+
+    @staticmethod
+    def _structured_rows(data):
         if isinstance(data, yt.yson.yson_types.YsonList):
-            data = [{"item_value": row["$value"], "item_attributes": row["$attributes"]} if "$value" in row else row for row in yt.yson.convert.yson_to_json(data)]
-        elif isinstance(data, typing.Generator):
-            return self._simplify_structured(list(data))
-
-        try:
-            data = json.dumps(data)
-        except TypeError:
-            # TODO: convert to dict
-            data = repr(data)
-
-        return data
+            for item in data:
+                row = yt.yson.convert.yson_to_json(item)
+                if isinstance(row, dict) and "$value" in row and "$attributes" in row:
+                    row = {"item_value": row["$value"], "item_attributes": row["$attributes"]}
+                yield row
+        else:
+            yield from data
 
     def return_structured(self, data, *, metadata=None):
-        if isinstance(data, (yt.format.RowsIterator, typing.Iterator)):
-            data = list(data)
-        elif isinstance(data, (ResponseStream, EmptyResponseStream)):
+        if isinstance(data, (ResponseStream, EmptyResponseStream)):
             data = data.read().decode("utf-8", errors="replace")
+        elif isinstance(data, (yt.format.RowsIterator, typing.Iterator, yt.yson.yson_types.YsonList)):
+            data = list(self._structured_rows(data))
         if metadata is not None:
             data = {"meta": metadata, "rows": data}
-        return TextContent(type="text", text=json.dumps(self._simplify_structured(data)))
+        return TextContent(type="text", text=json.dumps(data, default=repr))
 
     def _add_tool_to_mcp(self, mcp: FastMCP, tool: "yt.mcp.lib.tools.helpers.YTToolBase"):
         tool_description, tool_params = tool._get_tool_description()
