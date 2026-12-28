@@ -97,6 +97,24 @@ TEST(TTableRowRangeIndexTest, EmptyRangesAndGaps)
     ExpectChunkRange(ranges[1], 2, 0, 3);
 }
 
+TEST(TTableRowRangeIndexTest, DisjointFragmentsOfSameChunk)
+{
+    auto first = MakeChunkSpec(100, 50);
+    auto last = first;
+    first.mutable_upper_limit()->set_row_index(10);
+    last.mutable_lower_limit()->set_row_index(40);
+    TTableRowRangeIndex index({last, first});
+
+    EXPECT_EQ(0, index.GetChunkCount(110, 140));
+    EXPECT_TRUE(index.Slice(110, 140).empty());
+
+    auto fragments = index.Slice(105, 145);
+    ASSERT_EQ(2u, fragments.size());
+    EXPECT_EQ(2, index.GetChunkCount(105, 145));
+    ExpectChunkRange(fragments[0], 1, 5, 10);
+    ExpectChunkRange(fragments[1], 0, 40, 45);
+}
+
 TEST(TTableRowRangeIndexTest, ClipFetchedRangeWithColumnProjection)
 {
     auto spec = MakeChunkSpec(100, 80);

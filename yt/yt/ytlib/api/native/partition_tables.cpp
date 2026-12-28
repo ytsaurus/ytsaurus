@@ -106,9 +106,9 @@ static NTableClient::NProto::TTablePartitionCookie GetTablePartitionCookie(
 
 ////////////////////////////////////////////////////////////////////////////////
 
-namespace {
-
-std::optional<TReadRange> GetCoveringRowRange(const TRichYPath& path, const std::vector<TReadRange>& ranges)
+std::vector<TReadRange> GetCoveringRowRanges(
+    const TRichYPath& path,
+    const std::vector<TReadRange>& ranges)
 {
     std::vector<const TReadRange*> nonemptyRanges;
     nonemptyRanges.reserve(ranges.size());
@@ -131,26 +131,26 @@ std::optional<TReadRange> GetCoveringRowRange(const TRichYPath& path, const std:
     }
 
     if (nonemptyRanges.empty()) {
-        return std::nullopt;
+        return {};
     }
+
     std::ranges::sort(nonemptyRanges, {}, [] (const TReadRange* range) {
         return range->LowerLimit().GetRowIndex().value_or(0);
     });
 
-    auto coveringRange = *nonemptyRanges.front();
+    std::vector<TReadRange> coveringRanges;
+    coveringRanges.push_back(*nonemptyRanges.front());
     for (const auto* range : nonemptyRanges | std::views::drop(1)) {
+        auto& coveringRange = coveringRanges.back();
         auto coveringUpper = coveringRange.UpperLimit().GetRowIndex();
         if (!coveringUpper) {
             break;
         }
 
         i64 lower = range->LowerLimit().GetRowIndex().value_or(0);
-        // TODO(achains): Support fetching disjoint row ranges without fetching the chunks between them.
         if (lower > *coveringUpper) {
-            THROW_ERROR_EXCEPTION("Row ranges for a single input path must form a contiguous interval")
-                .With("path", path.GetPath())
-                .With("gap_lower_row_index", *coveringUpper)
-                .With("gap_upper_row_index", lower);
+            coveringRanges.push_back(*range);
+            continue;
         }
 
         auto upper = range->UpperLimit().GetRowIndex();
@@ -158,8 +158,15 @@ std::optional<TReadRange> GetCoveringRowRange(const TRichYPath& path, const std:
             coveringRange.UpperLimit() = range->UpperLimit();
         }
     }
-    return coveringRange;
+
+    return coveringRanges;
 }
+
+////////////////////////////////////////////////////////////////////////////////
+
+namespace {
+
+////////////////////////////////////////////////////////////////////////////////
 
 class TProjectedTableSlices
 {
@@ -563,15 +570,15 @@ TMultiTablePartitions TMultiTablePartitioner::PartitionByRowRanges()
                 .With("partition_count", partitionCount);
         }
 
-        auto coveringRange = GetCoveringRowRange(path, ranges);
+        auto coveringRanges = GetCoveringRowRanges(path, ranges);
         std::vector<TChunkSpec> specs;
-        if (coveringRange && attributes.ChunkCount > 0) {
+        if (!coveringRanges.empty() && attributes.ChunkCount > 0) {
             specs = FetchInputTableChunkSpecs(
                 Client_,
                 connection->GetNodeDirectory(),
                 userObject,
                 attributes,
-                {*coveringRange},
+                coveringRanges,
                 Options_.FetchChunkSpecConfig,
                 {
                     TProtoExtensionTag<NTableClient::NProto::TBoundaryKeysExt>::Value,

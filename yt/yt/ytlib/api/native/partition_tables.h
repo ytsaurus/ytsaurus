@@ -18,6 +18,13 @@ namespace NYT::NApi::NNative {
 
 ////////////////////////////////////////////////////////////////////////////////
 
+//! Returns the maximal contiguous intervals in the union of the input row ranges.
+std::vector<NChunkClient::TReadRange> GetCoveringRowRanges(
+    const NYPath::TRichYPath& path,
+    const std::vector<NChunkClient::TReadRange>& ranges);
+
+////////////////////////////////////////////////////////////////////////////////
+
 class TMultiTablePartitioner
 {
 public:
