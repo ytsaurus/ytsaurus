@@ -614,6 +614,15 @@ TFuture<TSharedRange<TRowModification>> TSecondaryIndexModifier::ProduceProjecti
     int columnCount = std::ssize(PositionToIdMapping_);
     auto evaluator = ColumnEvaluatorCache_->Find(ResultingSchema_);
 
+    std::vector<int> evaluatedPositions;
+    for (const auto& column : indexSchema->Columns()) {
+        if (auto position = ResultingRowMapping_[NameTable_->GetId(column.Name())];
+            position >= FirstEvaluatedColumnPosition_)
+        {
+            evaluatedPositions.push_back(position);
+        }
+    }
+
     for (const auto& modification : MergedModifications_) {
         auto deltaRow = RowBuffer_->AllocateUnversioned(columnCount);
         for (int position = 0; position < columnCount; ++position) {
@@ -624,7 +633,7 @@ TFuture<TSharedRange<TRowModification>> TSecondaryIndexModifier::ProduceProjecti
                 deltaRow[position] = RowBuffer_->CaptureValue(value);
             }
         }
-        for (int position = FirstEvaluatedColumnPosition_; position < columnCount; ++position) {
+        for (int position : evaluatedPositions) {
             evaluator->EvaluateKey(deltaRow, RowBuffer_, position, /*preserveColumnId*/ true);
         }
 
