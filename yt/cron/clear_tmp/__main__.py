@@ -47,8 +47,8 @@ def make_retries_config():
     })
 
 
-def configure_proxy_timeouts(config):
-    update_inplace(config, {
+def configure_client(yt_client: yt.YtClient) -> None:
+    update_inplace(yt_client.config, {
         "proxy": {
             "request_timeout": 2 * MINUTE,
             "heavy_request_timeout": 2 * MINUTE,
@@ -56,13 +56,15 @@ def configure_proxy_timeouts(config):
         },
         "batch_requests_retries": make_retries_config(),
     })
+    # Searches copy these parameters into their batch clients, including opaque-node reads.
+    yt.config.set_command_param("suppress_expiration_timeout_renewal", True, yt_client)
 
 
 @contextmanager
 def set_command_params(yt_client, params):
     previous_params = yt.config.get_option("COMMAND_PARAMS", yt_client)
     try:
-        yt.config.set_option("COMMAND_PARAMS", params, yt_client)
+        yt.config.set_option("COMMAND_PARAMS", dict(previous_params, **params), yt_client)
         yield
     finally:
         yt.config.set_option("COMMAND_PARAMS", previous_params, yt_client)
@@ -444,9 +446,8 @@ def main():
 
     token = None if args.token_env_variable is None else os.environ.get(args.token_env_variable)
 
-    config = yt.default_config.get_config_from_env()
-    configure_proxy_timeouts(config)
-    yt_client = yt.YtClient(config=config, token=token)
+    yt_client = yt.YtClient(config=yt.default_config.get_config_from_env(), token=token)
+    configure_client(yt_client)
 
     if args.account is not None:
         account_disk_space = yt_client.get(f"//sys/accounts/{args.account}/@resource_limits/disk_space")
