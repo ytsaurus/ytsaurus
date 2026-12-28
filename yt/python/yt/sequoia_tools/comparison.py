@@ -23,9 +23,9 @@ _DIFFERENCE_SCHEMA = [
     {"name": "actual_count", "type": "int64"},
 ]
 
-_QUEUE_TABLES = ("acls", "node_id_to_path", "path_to_node_id")
+QUEUE_TABLES = ("acls", "node_id_to_path", "path_to_node_id")
 
-COMPARISONS_ROOT = "//sys/admin/snapshots/sequoia-comparisons"
+COMPARISONS_ROOT = "//sys/admin/snapshots/sequoia_comparisons"
 
 
 def _canonical(row):
@@ -82,16 +82,22 @@ def _compare_rows(key, rows, context):
     }
 
 
-def _compare_tables(
+def compare_tables(
     app: SequoiaTool,
     backup_root: str,
     reconstructed_root: str,
-    ground_dir: str,
-    differences_dir: str,
+    output_root: str,
     pool: str | None,
     apply_queue_deltas: bool,
-) -> None:
+) -> dict[str, int]:
+    """Write the Ground tables, differences and summary into an existing directory."""
     client = app.remote_client
+    ground_dir = yt.ypath_join(output_root, "ground")
+    differences_dir = yt.ypath_join(output_root, "differences")
+    client.create("map_node", ground_dir)
+    client.create("map_node", differences_dir)
+    client.set(output_root + "/@apply_queue_deltas", apply_queue_deltas)
+
     ground_cluster = app.config_provider.get_ground_config().cluster
     spec = {"pool": pool} if pool else {}
     reduce_inputs = {}
@@ -116,7 +122,7 @@ def _compare_tables(
             logger.info("Comparing %s", name)
             differences = yt.ypath_join(differences_dir, name)
             inputs = [expected, actual]
-            if apply_queue_deltas and name in _QUEUE_TABLES:
+            if apply_queue_deltas and name in QUEUE_TABLES:
                 inputs.append(expected + "_delta")
             client.create(
                 "table", differences, attributes={"schema": _DIFFERENCE_SCHEMA}
@@ -130,6 +136,13 @@ def _compare_tables(
                 sync=False,
             )
             reductions.enter_context(wait_for_operation(operation))
+
+    counts = {
+        name: client.get(yt.ypath_join(differences_dir, name) + "/@row_count")
+        for name in RECONSTRUCTION_TABLES
+    }
+    client.set(output_root + "/@summary", counts)
+    return counts
 
 
 def compare_ground(
@@ -154,23 +167,5 @@ def compare_ground(
         )
         return {}
 
-    client = app.remote_client
-    ground_dir = yt.ypath_join(output_root, "ground")
-    differences_dir = yt.ypath_join(output_root, "differences")
-    client.create(
-        "map_node", output_root, recursive=True,
-        attributes={"apply_queue_deltas": apply_queue_deltas},
-    )
-    client.create("map_node", ground_dir)
-    client.create("map_node", differences_dir)
-
-    _compare_tables(
-        app, backup_root, reconstructed_root, ground_dir, differences_dir, pool, apply_queue_deltas
-    )
-
-    counts = {
-        name: client.get(yt.ypath_join(differences_dir, name) + "/@row_count")
-        for name in RECONSTRUCTION_TABLES
-    }
-    client.set(output_root + "/@summary", counts)
-    return counts
+    app.remote_client.create("map_node", output_root, recursive=True)
+    return compare_tables(app, backup_root, reconstructed_root, output_root, pool, apply_queue_deltas)
