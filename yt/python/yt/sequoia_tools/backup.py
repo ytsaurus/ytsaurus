@@ -3,6 +3,7 @@
 from contextlib import ExitStack
 from copy import deepcopy
 import logging
+import time
 import uuid
 
 import yt.wrapper as yt
@@ -14,6 +15,8 @@ from .utils import create_operation_client, log_dry_run, wait_for_operation
 logger = logging.getLogger(__name__)
 
 BACKUP_ROOT = "//sys/admin/snapshots/sequoia"
+_FLUSH_TIMEOUT_SECONDS = 25 * 60
+_FLUSH_POLL_PERIOD_SECONDS = 30
 
 # Physical outputs of the Sequoia reconstructor.
 RECONSTRUCTION_TABLES = (
@@ -47,6 +50,29 @@ def _pin_unmounted_tables(client: yt.YtClient, source_root: str) -> dict[str, st
         # Require its reply before announcing that the source can be remounted.
         client.get(source + "/@unflushed_timestamp")
         sources[name] = source
+    return sources
+
+
+def _pin_mounted_tables(client: yt.YtClient, source_root: str, timestamp: int) -> dict[str, str]:
+    pending = {name: yt.ypath_join(source_root, name) for name in RECONSTRUCTION_TABLES}
+    sources = {}
+    deadline = time.monotonic() + _FLUSH_TIMEOUT_SECONDS
+    logger.info("Waiting for Ground tables to flush through %s", timestamp)
+    while pending:
+        for name, path in list(pending.items()):
+            if client.get(path + "/@unflushed_timestamp") <= timestamp:
+                continue
+
+            # Pin each table as it flushes. Merge checks the timestamp against the locked input.
+            lock = client.lock(path, mode="snapshot")
+            sources[name] = f"#{lock['node_id']}"
+            del pending[name]
+
+        if pending:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError(f"Ground tables did not flush through {timestamp}: {', '.join(pending)}")
+            time.sleep(min(remaining, _FLUSH_POLL_PERIOD_SECONDS))
     return sources
 
 
@@ -85,10 +111,12 @@ def _start_static_table_export(
 
 def backup_ground(
     app: SequoiaTool,
-    ground_reign: int,
+    ground_reign: int | None,
     destination: str | None = None,
+    capture: dict | None = None,
+    expiration_time: str | None = None,
 ) -> str:
-    """Publish a directory of sorted static tables on Ground."""
+    """Publish sorted static Ground tables, optionally as of a paired cutoff."""
     source_root = (
         app.config_provider.get_ground_config().sequoia_root_cypress_path
     )
@@ -103,21 +131,28 @@ def backup_ground(
         )
         return destination
 
+    attributes = {"ground_reign": ground_reign, "source_root": source_root}
+    if expiration_time is not None:
+        attributes["expiration_time"] = expiration_time
+    timestamp = None
+    if capture is not None:
+        timestamp = capture["ground_timestamp"]
+        attributes["capture"] = capture
+
     client = app.ground_client
     with client.Transaction():
-        client.create("map_node", destination, recursive=True, attributes={
-            "ground_reign": ground_reign,
-            "source_root": source_root,
-        })
-        sources = _pin_unmounted_tables(client, source_root)
-        logger.info(
-            "All snapshot locks are acquired. Tables can now be remounted."
-        )
+        client.create("map_node", destination, recursive=True, attributes=attributes)
+        if capture is None:
+            sources = _pin_unmounted_tables(client, source_root)
+            logger.info("All snapshot locks are acquired. Tables can now be remounted.")
+        else:
+            sources = _pin_mounted_tables(client, source_root, timestamp)
+
         with ExitStack() as exports:
             for name, source in sources.items():
                 operation = _start_static_table_export(
                     create_operation_client(client), source,
-                    yt.ypath_join(destination, name)
+                    yt.ypath_join(destination, name), timestamp,
                 )
                 exports.enter_context(wait_for_operation(operation))
     return destination
