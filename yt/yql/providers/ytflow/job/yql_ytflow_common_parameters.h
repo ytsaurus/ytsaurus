@@ -8,6 +8,7 @@
 #include <util/generic/vector.h>
 
 #include <yt/yt/flow/library/cpp/computation/computation_base.h>
+#include <yt/yt/flow/library/cpp/computation/transform_computation.h>
 
 namespace NYql::NYtflow {
 
@@ -32,6 +33,18 @@ struct TCommonMapParameters
     ESourceType SourceType;
 
     REGISTER_YSON_STRUCT(TCommonMapParameters);
+
+    static void Register(TRegistrar registrar);
+};
+
+struct TCommonAggregateParameters
+    : public NYT::NFlow::TTransformComputation::TParameters
+    , public TCommonOperationParameters
+{
+    TString UpdateStateLambdaFile;
+    TString PostprocessLambdaFile;
+
+    REGISTER_YSON_STRUCT(TCommonAggregateParameters);
 
     static void Register(TRegistrar registrar);
 };

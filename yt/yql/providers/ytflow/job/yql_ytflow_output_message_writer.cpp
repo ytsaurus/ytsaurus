@@ -77,6 +77,14 @@ void TOutputMessageWriter::Write(
     NUdf::TUnboxedValue unboxedValue,
     TVector<NYT::NFlow::TMessage>& messages)
 {
+    Write(std::move(unboxedValue), NYT::NFlow::ZeroSystemTimestamp, messages);
+}
+
+void TOutputMessageWriter::Write(
+    NUdf::TUnboxedValue unboxedValue,
+    NYT::NFlow::TSystemTimestamp eventTimestamp,
+    TVector<NYT::NFlow::TMessage>& messages)
+{
     ui32 outputIndex = 0;
     NUdf::TUnboxedValue resultValue;
     if (IsVariantOutput) {
@@ -102,7 +110,8 @@ void TOutputMessageWriter::Write(
 
     // Flow identifies the stream by its schema pointer during serialization.
     for (const auto& [streamId, schema] : output.Info) {
-        messages.emplace_back(NYT::NFlow::TMessageMeta{.StreamId = streamId}, payload, schema);
+        auto& message = messages.emplace_back(NYT::NFlow::TMessageMeta{.StreamId = streamId}, payload, schema);
+        message.EventTimestamp = eventTimestamp;
     }
 
     output.RowBuffer->Clear();

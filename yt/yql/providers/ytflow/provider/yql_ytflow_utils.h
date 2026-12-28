@@ -121,6 +121,19 @@ TExprNode::TPtr BuildOperationSource(
     TExprContext& ctx,
     const TTypeAnnotationContext& typeCtx);
 
+struct TAggregateCombineOutput {
+    TExprNode::TPtr Lambda;
+    const TTypeAnnotationNode* KeyType = nullptr;
+    const TStructExprType* RowType = nullptr;
+};
+
+TAggregateCombineOutput BuildAggregateCombineOutput(
+    TPositionHandle pos,
+    const TVector<NNodes::TCoAtom>& keys,
+    const TStructExprType& rowType,
+    const TTypeAnnotationNode& savedStateType,
+    TExprContext& ctx);
+
 const TStructExprType* FilterMembers(
     const TStructExprType* structType,
     const TVector<TStringBuf>& members,

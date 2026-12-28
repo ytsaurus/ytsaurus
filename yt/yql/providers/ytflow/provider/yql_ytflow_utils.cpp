@@ -1,4 +1,5 @@
 #include "yql_ytflow_utils.h"
+#include "yql_ytflow_constants.h"
 
 #include <yql/essentials/ast/yql_ast.h>
 
@@ -23,6 +24,8 @@
 #include <util/string/join.h>
 
 #include <google/protobuf/any.pb.h>
+
+#include <iterator>
 
 
 namespace NYql {
@@ -426,6 +429,78 @@ TExprNode::TPtr BuildOperationSource(
     syncList.emplace(world, syncList.size());
 
     return source;
+}
+
+TAggregateCombineOutput BuildAggregateCombineOutput(
+    TPositionHandle pos,
+    const TVector<TCoAtom>& keys,
+    const TStructExprType& rowType,
+    const TTypeAnnotationNode& savedStateType,
+    TExprContext& ctx)
+{
+    auto keyArgument = ctx.NewArgument(pos, "key");
+    auto savedStateArgument = ctx.NewArgument(pos, "savedState");
+
+    TVector<TExprBase> outputItems;
+    TVector<const TTypeAnnotationNode*> keyTypes;
+    TVector<const TItemExprType*> itemTypes;
+
+    for (ssize_t index = 0; index < std::ssize(keys); ++index) {
+        const auto& key = keys[index];
+        const auto* keyType = rowType.FindItemType(key);
+        YQL_ENSURE(keyType);
+
+        TExprBase value(keyArgument);
+        if (keys.size() > 1) {
+            value = Build<TCoNth>(ctx, pos)
+                .Tuple(keyArgument)
+                .Index()
+                    .Value(index)
+                    .Build()
+                .Done();
+        }
+
+        outputItems.push_back(Build<TCoNameValueTuple>(ctx, pos)
+            .Name(key)
+            .Value(value)
+            .Done());
+
+        keyTypes.push_back(keyType);
+        itemTypes.push_back(ctx.MakeType<TItemExprType>(key, keyType));
+    }
+
+    outputItems.push_back(Build<TCoNameValueTuple>(ctx, pos)
+        .Name()
+            .Value(YTFLOW_COMBINED_STATE_FIELD)
+            .Build()
+        .Value(savedStateArgument)
+        .Done());
+
+    auto lambda = Build<TCoLambda>(ctx, pos)
+        .Args({keyArgument, savedStateArgument})
+        .Body<TCoAsStruct>()
+            .Add(outputItems)
+            .Build()
+        .Done().Ptr();
+
+    itemTypes.push_back(ctx.MakeType<TItemExprType>(
+        YTFLOW_COMBINED_STATE_FIELD,
+        &savedStateType));
+
+    const TTypeAnnotationNode* keyType;
+    if (keyTypes.empty()) {
+        keyType = ctx.MakeType<TDataExprType>(EDataSlot::Uint32);
+    } else if (keyTypes.size() == 1) {
+        keyType = keyTypes.front();
+    } else {
+        keyType = ctx.MakeType<TTupleExprType>(keyTypes);
+    }
+
+    return TAggregateCombineOutput{
+        std::move(lambda),
+        keyType,
+        ctx.MakeType<TStructExprType>(itemTypes),
+    };
 }
 
 const TStructExprType* FilterMembers(

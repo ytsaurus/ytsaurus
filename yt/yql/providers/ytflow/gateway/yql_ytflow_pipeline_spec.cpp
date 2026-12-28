@@ -352,6 +352,15 @@ void AddHoppingComputationPatternResources(
     NYT::NFlow::TPipelineSpecPtr pipelineSpec,
     TBuildPipelineSpecContext& ctx)
 {
+    AddStatefulAggregateComputationPatternResources(computationName, computationSpec, pipelineSpec, ctx);
+}
+
+void AddStatefulAggregateComputationPatternResources(
+    const TString& computationName,
+    NYT::NFlow::TComputationSpecPtr computationSpec,
+    NYT::NFlow::TPipelineSpecPtr pipelineSpec,
+    TBuildPipelineSpecContext& ctx)
+{
     if (!ctx.EnableComputationPatternResources) {
         return;
     }
@@ -1345,7 +1354,7 @@ void ProcessHoppingAggregate(
             {
                 {"YtflowInputKey", Nothing()},
                 {"YtflowInputState", ETypeAnnotationKind::List},
-                {"YtflowInputMaxHopStartTime", ETypeAnnotationKind::Data}
+                {"YtflowInputTime", ETypeAnnotationKind::Data}
             },
             lambdaBuilder,
             compiler,
@@ -1354,6 +1363,92 @@ void ProcessHoppingAggregate(
     }
 
     AddHoppingComputationPatternResources(
+        computationName,
+        computationSpec,
+        pipelineSpec,
+        ctx);
+}
+
+void ProcessSessionAggregate(
+    TYtflowSessionAggregate sessionAggregate,
+    TString computationName,
+    NYT::NFlow::TComputationSpecPtr computationSpec,
+    NYT::NFlow::TPipelineSpecPtr pipelineSpec,
+    const THashMap<TString, TString>& outputIndicesByOutputStreamId,
+    TBuildPipelineSpecContext& ctx)
+{
+    ProcessOpBase(
+        sessionAggregate,
+        computationName,
+        computationSpec,
+        pipelineSpec,
+        outputIndicesByOutputStreamId,
+        ctx);
+
+    auto keys = ParseTupleOfAtoms(
+        sessionAggregate.Keys().Ref());
+
+    ProcessTransformBase(
+        sessionAggregate,
+        computationName,
+        computationSpec,
+        pipelineSpec,
+        keys,
+        ctx);
+
+    computationSpec->ComputationClassName = "NYql::NYtflow::TSessionAggregate";
+
+    computationSpec->AllowTimerSelfDependency = true;
+    computationSpec->StreamsDependency["timer"] = computationSpec->InputStreamIds;
+    computationSpec->StreamsDependency["timer"].insert("timer");
+
+    auto timer = NYT::New<NYT::NFlow::TTimerSpec>();
+
+    // The default uses all StreamsDependency["timer"],
+    // which would create a cyclic watermark dependency.
+    timer->Streams = computationSpec->InputStreamIds;
+    computationSpec->TimerStreams["timer"] = std::move(timer);
+
+    {
+        NKikimr::NMiniKQL::TScopedAlloc scopedAlloc(__LOCATION__);
+        TYtflowLambdaBuilder lambdaBuilder(
+            ctx.FunctionRegistry,
+            scopedAlloc);
+
+        NYql::NCommon::TMkqlCommonCallableCompiler compiler;
+        RegisterYtflowMkqlCompiler(
+            compiler, *ctx.RunOptions.Types(), *ctx.RunOptions.Config());
+
+        AddLambdaFiles(
+            "update_state_lambda_file",
+            computationName + "_update_state_lambda",
+            sessionAggregate.UpdateStateLambda(),
+            {
+                {"YtflowInputStream", ETypeAnnotationKind::Stream},
+                {"YtflowInputState", ETypeAnnotationKind::List},
+                {"YtflowInputWatermark", ETypeAnnotationKind::Data}
+            },
+            lambdaBuilder,
+            compiler,
+            computationSpec,
+            ctx);
+
+        AddLambdaFiles(
+            "postprocess_lambda_file",
+            computationName + "_postprocess_lambda",
+            sessionAggregate.PostprocessLambda(),
+            {
+                {"YtflowInputKey", Nothing()},
+                {"YtflowInputState", ETypeAnnotationKind::List},
+                {"YtflowInputTime", ETypeAnnotationKind::Data}
+            },
+            lambdaBuilder,
+            compiler,
+            computationSpec,
+            ctx);
+    }
+
+    AddStatefulAggregateComputationPatternResources(
         computationName,
         computationSpec,
         pipelineSpec,
@@ -1542,6 +1637,9 @@ TBuildPipelineSpecResult BuildPipelineSpec(
                 ctx);
 
             supportsComputationPatternResource = true;
+        } else if (auto maybeSessionAggregate = operation.Maybe<TYtflowSessionAggregate>()) {
+            NPrivate::ProcessSessionAggregate(maybeSessionAggregate.Cast(), computationName,
+                computationSpec, pipelineSpec, outputIndicesByOutputStreamId, ctx);
         } else if (auto maybeHoppingAggregate = operation.Maybe<TYtflowHoppingAggregate>()) {
             NPrivate::ProcessHoppingAggregate(
                 maybeHoppingAggregate.Cast(),

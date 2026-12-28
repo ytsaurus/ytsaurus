@@ -52,6 +52,7 @@ public:
         ADD_HANDLER(TYtflowLookupJoin, HandleLookupJoin);
         ADD_HANDLER(TYtflowChunkedForwardList, HandleChunkedForwardList);
         ADD_HANDLER(TYtflowHoppingAggregate, HandleHoppingAggregate);
+        ADD_HANDLER(TYtflowSessionAggregate, HandleSessionAggregate);
 
 #undef ADD_HANDLER
     }
@@ -881,21 +882,10 @@ private:
 
         auto keys = ParseTupleOfAtoms(*keysNode);
 
-        TVector<TString> unknownKeys;
-        for (const auto& key : keys) {
-            if (!sourceStructType->FindItem(key)) {
-                unknownKeys.push_back(key);
-            }
-        }
-
-        if (!unknownKeys.empty()) {
-            ctx.AddError(TIssue(
-                ctx.GetPosition(input->Pos()),
-                TStringBuilder()
-                    << "Unknown key columns: "
-                    << JoinSeq(", ", unknownKeys)));
-
-            return TStatus::Error;
+        if (auto status = ValidateAggregateKeys(input->Pos(), *sourceStructType, keys, ctx);
+            status != TStatus::Ok
+        ) {
+            return status;
         }
 
         auto* hopNode = input->Child(TYtflowHoppingAggregate::idx_Hop);
@@ -987,30 +977,229 @@ private:
             return TStatus::Error;
         }
 
-        auto* savedStateTypeNode = input->Child(TYtflowHoppingAggregate::idx_SavedStateType);
-        if (!EnsureType(*savedStateTypeNode, ctx)) {
+        const auto* savedStateType = ValidateAggregateStateType(
+            *input->Child(TYtflowHoppingAggregate::idx_SavedStateType), 2, ctx);
+
+        if (!savedStateType) {
             return TStatus::Error;
         }
 
-        auto* savedStateType = savedStateTypeNode->GetTypeAnn()
+        const auto* postprocessTimeType = savedStateType->GetItemType()
+            ->Cast<TTupleExprType>()->GetItems()[0];
+
+        const TTypeAnnotationNode* outputItemType = nullptr;
+        auto status = AnnotateStatefulAggregateLambdas(
+            input->Pos(),
+            ctx,
+            sourceStructType,
+            keys,
+            savedStateType,
+            postprocessTimeType,
+            input->ChildRef(TYtflowHoppingAggregate::idx_UpdateStateLambda),
+            input->ChildRef(TYtflowHoppingAggregate::idx_PostprocessLambda),
+            &outputItemType);
+
+        if (status != TStatus::Ok) {
+            return status;
+        }
+
+        return SetStatefulAggregateOutputType(*input, *outputItemType, ctx);
+    }
+
+    TStatus HandleSessionAggregate(const TExprNode::TPtr& input, TExprContext& ctx) {
+        if (!EnsureArgsCount(*input, 7, ctx)) {
+            return TStatus::Error;
+        }
+
+        TVector<const TTypeAnnotationNode*> sourceItemTypes;
+
+        if (auto status = ValidateOpBase(input, ctx, sourceItemTypes);
+            status != TStatus::Ok
+        ) {
+            return status;
+        }
+
+        if (sourceItemTypes.size() != 1) {
+            ctx.AddError(TIssue(
+                ctx.GetPosition(input->Pos()),
+                TStringBuilder()
+                    << TYtflowSessionAggregate::CallableName()
+                    << " doesn't support multiple inputs"));
+
+            return TStatus::Error;
+        }
+
+        if (!EnsureStructType(input->Pos(), *sourceItemTypes.front(), ctx)) {
+            return TStatus::Error;
+        }
+
+        auto* sourceStructType = sourceItemTypes.front()->Cast<TStructExprType>();
+
+        auto* keysNode = input->Child(TYtflowSessionAggregate::idx_Keys);
+        if (!EnsureTupleOfAtoms(*keysNode, ctx)) {
+            return TStatus::Error;
+        }
+
+        auto keys = ParseTupleOfAtoms(*keysNode);
+
+        if (keys.empty()) {
+            ctx.AddError(TIssue(
+                ctx.GetPosition(input->Pos()),
+                "Whole stream session aggregate is not supported yet"));
+
+            return TStatus::Error;
+        }
+
+        if (auto status = ValidateAggregateKeys(input->Pos(), *sourceStructType, keys, ctx);
+            status != TStatus::Ok
+        ) {
+            return status;
+        }
+
+        const auto* savedStateType = ValidateAggregateStateType(
+            *input->Child(TYtflowSessionAggregate::idx_SavedStateType),
+            4,
+            ctx);
+        if (!savedStateType) {
+            return TStatus::Error;
+        }
+
+        // The saved state is a list of tuples with the following fields:
+        // (startTimestamp, endTimestamp, savedPayload, timerTriggerTimestamp).
+        const auto& savedStateItemTypes = savedStateType->GetItemType()
+            ->Cast<TTupleExprType>()->GetItems();
+        const auto* sessionStartType = savedStateItemTypes[0];
+        const auto* sessionEndType = savedStateItemTypes[1];
+        const auto* wakeupTimeType = savedStateItemTypes[3];
+
+        if (!EnsureSpecificDataType(
+            input->Pos(),
+            *sessionStartType,
+            EDataSlot::Timestamp,
+            ctx
+        )) {
+            return TStatus::Error;
+        }
+
+        if (!EnsureSpecificDataType(
+            input->Pos(),
+            *sessionEndType,
+            EDataSlot::Timestamp,
+            ctx
+        )) {
+            return TStatus::Error;
+        }
+
+        if (!EnsureSpecificDataType(
+            input->Pos(),
+            *wakeupTimeType,
+            EDataSlot::Timestamp,
+            ctx
+        )) {
+            return TStatus::Error;
+        }
+
+        auto& postprocessLambda = input->ChildRef(TYtflowSessionAggregate::idx_PostprocessLambda);
+        const TTypeAnnotationNode* outputItemType = nullptr;
+        auto status = AnnotateStatefulAggregateLambdas(
+            input->Pos(),
+            ctx,
+            sourceStructType,
+            keys,
+            savedStateType,
+            sessionStartType,
+            input->ChildRef(TYtflowSessionAggregate::idx_UpdateStateLambda),
+            postprocessLambda,
+            &outputItemType);
+
+        if (status != TStatus::Ok) {
+            return status;
+        }
+
+        if (!EnsureTupleTypeSize(postprocessLambda->Pos(), outputItemType, 2, ctx)) {
+            return TStatus::Error;
+        }
+
+        const auto& items = outputItemType->Cast<TTupleExprType>()->GetItems();
+        if (!EnsureSpecificDataType(postprocessLambda->Pos(), *items[1], EDataSlot::Timestamp, ctx)) {
+            return TStatus::Error;
+        }
+
+        return SetStatefulAggregateOutputType(*input, *items[0], ctx);
+    }
+
+    TStatus ValidateAggregateKeys(
+        TPositionHandle pos,
+        const TStructExprType& sourceStructType,
+        const TVector<TString>& keys,
+        TExprContext& ctx)
+    {
+        TVector<TString> unknownKeys;
+        for (const auto& key : keys) {
+            if (!sourceStructType.FindItem(key)) {
+                unknownKeys.push_back(key);
+            }
+        }
+
+        if (!unknownKeys.empty()) {
+            ctx.AddError(TIssue(
+                ctx.GetPosition(pos),
+                TStringBuilder()
+                    << "Unknown key columns: "
+                    << JoinSeq(", ", unknownKeys)));
+
+            return TStatus::Error;
+        }
+
+        for (const auto& key : keys) {
+            const auto* type = sourceStructType.FindItemType(key);
+            if (RemoveOptionalType(type)->GetKind() != ETypeAnnotationKind::Data) {
+                ctx.AddError(TIssue(
+                    ctx.GetPosition(pos),
+                    "Aggregate requires scalar keys"));
+
+                return TStatus::Error;
+            }
+        }
+
+        return TStatus::Ok;
+    }
+
+    const TListExprType* ValidateAggregateStateType(
+        const TExprNode& savedStateTypeNode,
+        int itemSize,
+        TExprContext& ctx)
+    {
+        if (!EnsureType(savedStateTypeNode, ctx)) {
+            return nullptr;
+        }
+
+        const auto* savedStateType = savedStateTypeNode.GetTypeAnn()
             ->Cast<TTypeExprType>()->GetType();
 
-        if (!EnsureListType(savedStateTypeNode->Pos(), *savedStateType, ctx)) {
-            return TStatus::Error;
+        if (!EnsureListType(savedStateTypeNode.Pos(), *savedStateType, ctx)) {
+            return nullptr;
         }
 
-        auto* savedStateItemType = savedStateType
-            ->Cast<TListExprType>()->GetItemType();
-
-        if (!EnsureTupleTypeSize(savedStateTypeNode->Pos(), savedStateItemType, 2, ctx)) {
-            return TStatus::Error;
+        const auto* listType = savedStateType->Cast<TListExprType>();
+        if (!EnsureTupleTypeSize(savedStateTypeNode.Pos(), listType->GetItemType(), itemSize, ctx)) {
+            return nullptr;
         }
 
-        auto* savedStateTupleType = savedStateItemType->Cast<TTupleExprType>();
+        return listType;
+    }
 
-        auto* columnType = savedStateTupleType->GetItems()[0];
-
-        auto& updateStateLambda = input->ChildRef(TYtflowHoppingAggregate::idx_UpdateStateLambda);
+    TStatus AnnotateStatefulAggregateLambdas(
+        TPositionHandle pos,
+        TExprContext& ctx,
+        const TStructExprType* sourceStructType,
+        const TVector<TString>& keys,
+        const TTypeAnnotationNode* savedStateType,
+        const TTypeAnnotationNode* postprocessTimeType,
+        TExprNode::TPtr& updateStateLambda,
+        TExprNode::TPtr& postprocessLambda,
+        const TTypeAnnotationNode** outputItemType)
+    {
         if (auto status = ConvertToLambda(updateStateLambda, ctx, 3, 3);
             status != TStatus::Ok
         ) {
@@ -1043,7 +1232,7 @@ private:
         auto expectedUpdateStateTupleItems = std::vector<const TTypeAnnotationNode*>{
             savedStateType,
             ctx.MakeType<TListExprType>(
-                ctx.MakeType<TTupleExprType>(std::move(timerTimestampsTupleItems)))
+                ctx.MakeType<TTupleExprType>(timerTimestampsTupleItems))
             };
 
         auto expectedUpdateStateLambdaType = ctx.MakeType<TTupleExprType>(
@@ -1051,7 +1240,7 @@ private:
 
         if (updateStateLambda->GetTypeAnn() != expectedUpdateStateLambdaType) {
             ctx.AddError(TIssue(
-                ctx.GetPosition(input->Pos()),
+                ctx.GetPosition(pos),
                 TStringBuilder()
                     << "Unexpected update state lambda output type: "
                     << ToString(*updateStateLambda->GetTypeAnn()) << " (got) != "
@@ -1060,7 +1249,6 @@ private:
             return TStatus::Error;
         }
 
-        auto& postprocessLambda = input->ChildRef(TYtflowHoppingAggregate::idx_PostprocessLambda);
         if (auto status = ConvertToLambda(postprocessLambda, ctx, 3, 3);
             status != TStatus::Ok
         ) {
@@ -1081,7 +1269,7 @@ private:
 
         if (!UpdateLambdaAllArgumentsTypes(
             postprocessLambda,
-            {keysType, savedStateType, columnType},
+            {keysType, savedStateType, postprocessTimeType},
             ctx
         )) {
             return TStatus::Error;
@@ -1093,33 +1281,44 @@ private:
 
         auto postprocessType = postprocessLambda->GetTypeAnn();
 
-        if (!EnsureTupleTypeSize(input->Pos(), postprocessType, 3, ctx)) {
+        if (!EnsureTupleTypeSize(pos, postprocessType, 4, ctx)) {
             return TStatus::Error;
         }
 
         auto* postprocessTupleType = postprocessType->Cast<TTupleExprType>();
 
-        auto* postprocessedFramesType = postprocessTupleType->GetItems()[0];
-        auto* remainingFramesType = postprocessTupleType->GetItems()[1];
+        auto* outputStreamType = postprocessTupleType->GetItems()[0];
+        auto* remainingStateType = postprocessTupleType->GetItems()[1];
         auto* cleanupStateFlagType = postprocessTupleType->GetItems()[2];
+        auto* timersType = postprocessTupleType->GetItems()[3];
 
-        if (!EnsureStreamType(input->Pos(), *postprocessedFramesType, ctx)) {
+        const TTypeAnnotationNode* expectedTimersType = ctx.MakeType<TListExprType>(
+            ctx.MakeType<TTupleExprType>(timerTimestampsTupleItems));
+
+        if (timersType != expectedTimersType) {
+            ctx.AddError(TIssue(ctx.GetPosition(pos),
+                TStringBuilder() << "Unexpected postprocess timers type: " << ToString(*timersType)
+                    << " (got) != " << ToString(*expectedTimersType) << " (expected)"));
             return TStatus::Error;
         }
 
-        if (remainingFramesType != savedStateType) {
+        if (!EnsureStreamType(pos, *outputStreamType, ctx)) {
+            return TStatus::Error;
+        }
+
+        if (remainingStateType != savedStateType) {
             ctx.AddError(TIssue(
-                ctx.GetPosition(input->Pos()),
+                ctx.GetPosition(pos),
                 TStringBuilder()
-                    << "Unexpected postprocess lambda remaining frames type: "
-                    << ToString(*remainingFramesType) << " (got) != "
+                    << "Unexpected postprocess lambda remaining state type: "
+                    << ToString(*remainingStateType) << " (got) != "
                     << ToString(*savedStateType) << " (expected)"));
 
             return TStatus::Error;
         }
 
         if (!EnsureSpecificDataType(
-            input->Pos(),
+            pos,
             *cleanupStateFlagType,
             EDataSlot::Bool,
             ctx
@@ -1127,21 +1326,27 @@ private:
             return TStatus::Error;
         }
 
-        auto* postprocessedFramesItemType = postprocessedFramesType
-            ->Cast<TStreamExprType>()->GetItemType();
+        *outputItemType = outputStreamType->Cast<TStreamExprType>()->GetItemType();
+        return TStatus::Ok;
+    }
 
-        if (!EnsureYtflowOutputItemType(input->Pos(), *postprocessedFramesItemType, ctx)) {
+    TStatus SetStatefulAggregateOutputType(
+        TExprNode& input,
+        const TTypeAnnotationNode& outputRowType,
+        TExprContext& ctx)
+    {
+        if (!EnsureYtflowOutputItemType(input.Pos(), outputRowType, ctx)) {
             return TStatus::Error;
         }
 
-        input->SetTypeAnn(ctx.MakeType<TTupleExprType>(TTypeAnnotationNode::TListType{
-            input->Child(TYtflowOpBase::idx_World)->GetTypeAnn(),
-            ctx.MakeType<TListExprType>(postprocessedFramesItemType)
+        input.SetTypeAnn(ctx.MakeType<TTupleExprType>(TTypeAnnotationNode::TListType{
+            input.Child(TYtflowOpBase::idx_World)->GetTypeAnn(),
+            ctx.MakeType<TListExprType>(&outputRowType)
         }));
 
         // TODO(ngc224): find out why input requires this restriction.
-        // Without this the following error occurs: Rewrite error, missing Multi(0:{},1:{}) constraint in node YtflowHoppingAggregate!
-        input->AddConstraint(ctx.MakeConstraint<TMultiConstraintNode>(
+        // Without this, rewriting the aggregate fails with a missing Multi(0:{},1:{}) constraint.
+        input.AddConstraint(ctx.MakeConstraint<TMultiConstraintNode>(
             NSorted::TSimpleMap<ui32, TConstraintSet>{
                 { 0, {} },
                 { 1, {} }

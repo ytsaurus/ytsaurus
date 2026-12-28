@@ -48,6 +48,8 @@ SRCS(
     yql_ytflow_provider.cpp
     yql_ytflow_recapture.cpp
     yql_ytflow_join_utils.cpp
+    yql_ytflow_lambda_utils.cpp
+    yql_ytflow_session_aggregate.cpp
     yql_ytflow_swift_map.cpp
     yql_ytflow_utils.cpp
 )

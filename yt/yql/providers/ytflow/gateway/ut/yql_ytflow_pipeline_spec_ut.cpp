@@ -10,7 +10,11 @@
 
 #include <yt/yql/providers/ytflow/provider/yql_ytflow_configuration.h>
 #include <yt/yql/providers/ytflow/provider/yql_ytflow_constants.h>
+#include <yt/yql/providers/ytflow/provider/yql_ytflow_lambda_utils.h>
 
+#include <yql/essentials/core/type_ann/type_ann_expr.h>
+
+#include <yql/essentials/core/yql_expr_type_annotation.h>
 #include <yql/essentials/core/yql_opt_utils.h>
 
 #include <yql/essentials/minikql/invoke_builtins/mkql_builtins.h>
@@ -251,6 +255,53 @@ protected:
         return sinkNode;
     }
 
+    TExprNode::TPtr MakeSession(const TExprNode::TPtr& source)
+    {
+        TTypeAnnotationContext types;
+        auto timestamp = Ctx_.MakeType<TDataExprType>(EDataSlot::Timestamp);
+        auto state = Ctx_.MakeType<TListExprType>(Ctx_.MakeType<TTupleExprType>(TTypeAnnotationNode::TListType{
+            timestamp, timestamp, Ctx_.MakeType<TDataExprType>(EDataSlot::Uint64), timestamp,
+        }));
+
+        auto update = BuildLambdaFromSExprFactory(R"((
+            (let factory (lambda '() (lambda '(stream saved watermark)
+                '(saved (List (ListType (TupleType (DataType 'Timestamp) (DataType 'Timestamp))))))))
+            (return factory)
+        ))", {}, Pos_, Ctx_, types);
+
+        auto postprocess = BuildLambdaFromSExprFactory(R"((
+            (let factory (lambda '(rowType) (lambda '(key saved timer)
+                '((Iterator (List (ListType (TupleType rowType (DataType 'Timestamp))))) saved (Bool 'false)
+                  (List (ListType (TupleType (DataType 'Timestamp) (DataType 'Timestamp))))))))
+            (return factory)
+        ))", {ExpandType(Pos_, *RowType_, Ctx_)}, Pos_, Ctx_, types);
+
+        YQL_ENSURE(UpdateLambdaAllArgumentsTypes(update, {Ctx_.MakeType<TStreamExprType>(RowType_), state, timestamp}, Ctx_));
+
+        YQL_ENSURE(UpdateLambdaAllArgumentsTypes(postprocess, {
+            Ctx_.MakeType<TDataExprType>(EDataSlot::String), state, timestamp}, Ctx_));
+
+        YQL_ENSURE(InstantAnnotateTypes(update, Ctx_, false, types));
+        YQL_ENSURE(InstantAnnotateTypes(postprocess, Ctx_, false, types));
+
+        return Build<TYtflowSessionAggregate>(Ctx_, Pos_)
+            .World(Ctx_.NewWorld(Pos_))
+            .Sources()
+                .Add(TExprBase(source))
+                .Build()
+            .Settings()
+                .Build()
+            .Keys()
+                .Add<TCoAtom>()
+                    .Value("payload")
+                    .Build()
+                .Build()
+            .UpdateStateLambda(std::move(update))
+            .PostprocessLambda(std::move(postprocess))
+            .SavedStateType(ExpandType(Pos_, *state, Ctx_))
+            .Done().Ptr();
+    }
+
     NYT::NFlow::TPipelineSpecPtr BuildSpec(TExprNode::TListType roots)
     {
         TTypeAnnotationContext types;
@@ -278,7 +329,13 @@ protected:
         TUserDataTable userDataBlocks;
         TBuildPipelineSpecContext buildCtx(prepareCtx, computationCounters, registry.Get(), userDataBlocks, {});
 
-        return BuildPipelineSpec(Ctx_.NewList(Pos_, std::move(roots)), buildCtx).PipelineSpec;
+        auto spec = BuildPipelineSpec(
+            Ctx_.NewList(Pos_, std::move(roots)),
+            buildCtx).PipelineSpec;
+
+        spec->Postprocess();
+
+        return spec;
     }
 
     TString BuildSpecError(TExprNode::TListType roots)
@@ -860,6 +917,46 @@ TEST_F(TPipelineStreamsTest, SharedOutputCreatesOneStreamForTwoConsumers)
     AssertSharedStream(BuildSpec({first, second}));
 }
 
+TEST_F(TPipelineStreamsTest, SessionAggregateHasOnlyOrdinaryKeysAndEventTimeTimer)
+{
+    auto source = MakeSourceMap("primary", "//tmp/consumer");
+    auto session = MakeSession(MakeOutput(source));
+    auto sink = MakeQueueSink(MakeOutput(session), "primary", "");
+    auto spec = BuildSpec({sink});
+
+    int count = 0;
+    for (const auto& [_, computation] : spec->Computations) {
+        if (computation->ComputationClassName != "NYql::NYtflow::TSessionAggregate") {
+            continue;
+        }
+
+        ++count;
+        ASSERT_EQ(computation->GroupBySchema->GetColumnCount(), 2);
+        EXPECT_EQ(computation->GroupBySchema->Columns()[0].Name(), "hash");
+        EXPECT_EQ(computation->GroupBySchema->Columns()[1].Name(), "payload");
+
+        ASSERT_EQ(computation->TimerStreams.size(), 1u);
+        EXPECT_TRUE(computation->TimerStreams.at("timer")->DeduplicateEqualTimestamps);
+        EXPECT_TRUE(computation->AllowTimerSelfDependency);
+
+        auto expectedParents = computation->InputStreamIds;
+        expectedParents.insert("timer");
+        EXPECT_EQ(computation->StreamsDependency.at("timer"), expectedParents);
+
+        const auto& timer = computation->TimerStreams.at("timer");
+        ASSERT_TRUE(timer->Streams);
+        EXPECT_EQ(*timer->Streams, computation->InputStreamIds);
+        EXPECT_FALSE(timer->Streams->contains("timer"));
+
+        EXPECT_TRUE(computation->Parameters->FindChild("update_state_lambda_file"));
+        EXPECT_TRUE(computation->Parameters->FindChild("postprocess_lambda_file"));
+    }
+
+    EXPECT_EQ(count, 1);
+
+    EXPECT_NO_THROW(NYT::NFlow::ValidatePipelineSpec(spec, {}));
+}
+
 TEST_F(TPipelineStreamsTest, DistinctOutputsWithSameOperationAndIndexShareStream)
 {
     auto operation = MakeSourceMap();
@@ -1320,6 +1417,31 @@ TEST(TComputationPatternResourcePlanning, DisabledHoppingAggregatePatternResourc
             computationSpec->Parameters->GetChildValueOrThrow<TString>(
                 "postprocess_lambda_file"));
     });
+}
+
+TEST(TSessionAggregateResourcePlanning, UsesSharedStatefulResourceContract)
+{
+    TUserDataTable blocks;
+    for (bool enabled : {false, true}) {
+        WithBuildPipelineSpecContext(enabled, blocks, [&] (auto& ctx) {
+            auto pipeline = NYT::New<NYT::NFlow::TPipelineSpec>();
+            auto computation = NYT::New<NYT::NFlow::TComputationSpec>();
+            computation->Parameters->AddChild("update_state_lambda_file", NYT::NYTree::ConvertToNode("update"));
+            computation->Parameters->AddChild("postprocess_lambda_file", NYT::NYTree::ConvertToNode("postprocess"));
+            const TString name = "computation_YtflowSessionAggregate_0";
+            AddStatefulAggregateComputationPatternResources(name, computation, pipeline, ctx);
+            EXPECT_EQ(pipeline->Resources.size(), enabled ? 3u : 0u);
+            EXPECT_EQ(computation->RequiredResourceIds.size(), enabled ? 3u : 0u);
+            if (enabled) {
+                AssertPatternRequirements(computation,
+                    NYT::NFlow::TResourceId(name + "-update_state-computation-pattern"),
+                    "update_state_computation_pattern", 3, 2);
+                AssertPatternRequirements(computation,
+                    NYT::NFlow::TResourceId(name + "-postprocess-computation-pattern"),
+                    "postprocess_computation_pattern", 3, 2);
+            }
+        });
+    }
 }
 
 TEST(TComputationPatternResourcePlanning, HoppingAggregateGetsSharedRegistryAndTwoPatterns)
