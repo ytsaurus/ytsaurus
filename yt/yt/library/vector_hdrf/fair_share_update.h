@@ -12,6 +12,7 @@
 #include <yt/yt/core/profiling/timing.h>
 
 #include <library/cpp/yt/containers/enum_indexed_array.h>
+
 #include <library/cpp/yt/misc/property.h>
 
 namespace NYT::NVectorHdrf {

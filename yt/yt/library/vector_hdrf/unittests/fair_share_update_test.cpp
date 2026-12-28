@@ -124,7 +124,7 @@ TOperationElementMockPtr TFairShareUpdateTest::CreateGangOperation(
     return operation;
 }
 
-TJobResources TFairShareUpdateTest::CreateTotalResourceLimitsWith100CPU()
+TJobResources TFairShareUpdateTest::CreateTotalResourceLimitsWith100Cpu()
 {
     TJobResources totalResourceLimits;
     totalResourceLimits.SetUserSlots(100);

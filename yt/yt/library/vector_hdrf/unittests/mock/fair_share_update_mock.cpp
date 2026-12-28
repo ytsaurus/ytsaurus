@@ -297,7 +297,7 @@ TInstant TOperationElementMock::GetOperationStartTime() const
     return StartTime_;
 }
 
-void TOperationElementMock::SetStartTime(const TInstant startTime)
+void TOperationElementMock::SetStartTime(TInstant startTime)
 {
     StartTime_ = startTime;
 }

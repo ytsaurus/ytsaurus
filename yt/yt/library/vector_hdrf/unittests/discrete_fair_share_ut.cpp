@@ -91,7 +91,7 @@ TEST_F(TFairShareUpdateTest, DiscreteFairShareRedistributesBetweenPools)
 {
     // Budgets 35/65 CPU round to 0/60; pooling their remainders yields 40/60.
     // A's 60-CPU tail must be discarded while its first 40-CPU step still fits.
-    auto totalResourceLimits = CreateTotalResourceLimitsWith100CPU();
+    auto totalResourceLimits = CreateTotalResourceLimitsWith100Cpu();
     auto root = CreateRootElement();
 
     auto poolA = CreateSimplePool("A", /*strongGuaranteeCpu*/ 35.0);
@@ -139,7 +139,7 @@ TEST_F(TFairShareUpdateTest, DiscreteFairShareUnblocksFifoPool)
 {
     // The 60-CPU pool rounds the first gang down from 60 CPU and 6 slots to zero.
     // Only the root can fund the second gang's 30 slots using idle cluster capacity.
-    auto totalResourceLimits = CreateTotalResourceLimitsWith100CPU();
+    auto totalResourceLimits = CreateTotalResourceLimitsWith100Cpu();
     auto root = CreateRootElement();
     auto pool = CreateSimplePool("fifo", /*strongGuaranteeCpu*/ 60.0);
     pool->SetMode(ESchedulingMode::Fifo);
@@ -186,7 +186,7 @@ TEST_F(TFairShareUpdateTest, DiscreteFairShareUsesFifoOrder)
 {
     // After rounding, both the next 40-CPU step and a running gang's 50-CPU step fit.
     // The operation earlier in FIFO order gets its second step.
-    auto totalResourceLimits = CreateTotalResourceLimitsWith100CPU();
+    auto totalResourceLimits = CreateTotalResourceLimitsWith100Cpu();
     auto root = CreateRootElement();
     auto pool = CreateSimplePool("fifo");
     pool->SetMode(ESchedulingMode::Fifo);
@@ -234,7 +234,7 @@ TEST_F(TFairShareUpdateTest, DiscreteFairShareUnblocksSiblingPool)
 {
     // Of 100 CPU, running gangs use 60 in A and 20 in B; A has a guarantee of 60.
     // A's pending gang of 25 blocks B's gang of 10, which discrete redistribution then admits.
-    auto totalResourceLimits = CreateTotalResourceLimitsWith100CPU();
+    auto totalResourceLimits = CreateTotalResourceLimitsWith100Cpu();
     auto root = CreateRootElement();
 
     auto poolA = CreateSimplePool("A", /*strongGuaranteeCpu*/ 60.0);
@@ -288,7 +288,7 @@ TEST_F(TFairShareUpdateTest, DiscreteFairShareUnblocksSiblingPool)
 TEST_F(TFairShareUpdateTest, DiscreteFairSharePreservesFullySatisfiedDemand)
 {
     // Legacy steps grant both gangs 30 CPU; discrete redistribution must preserve this result.
-    auto totalResourceLimits = CreateTotalResourceLimitsWith100CPU();
+    auto totalResourceLimits = CreateTotalResourceLimitsWith100Cpu();
     auto root = CreateRootElement();
     auto pool = CreateSimplePool("pool");
     pool->AttachParent(root.Get());
@@ -333,7 +333,7 @@ TEST_P(TDiscreteFairShareTest, InitialDiscreteFairShare)
 {
     // Round discrete operations under a limited pool while preserving its continuous competitor.
     const auto& [improved, mode] = GetParam();
-    auto totalResourceLimits = CreateTotalResourceLimitsWith100CPU();
+    auto totalResourceLimits = CreateTotalResourceLimitsWith100Cpu();
     auto root = CreateRootElement();
     auto poolA = CreateBurstPool("A", /*flowCpu*/ 10.0, /*burstCpu*/ 10.0, /*strongGuaranteeCpu*/ 50.0);
     poolA->SetResourceLimits(CreateCpuResourceLimits(60.0));
@@ -430,7 +430,7 @@ TEST_P(TDiscreteFairShareIntegralTest, DiscreteFairShareIntegralCredit)
     // With a 20-CPU limit, the pool gets either zero or 15 CPU in whole steps.
     // Both updates charge the 10 CPU of integral share from the continuous calculation.
     const auto& [improved, type] = GetParam();
-    auto totalResourceLimits = CreateTotalResourceLimitsWith100CPU();
+    auto totalResourceLimits = CreateTotalResourceLimitsWith100Cpu();
     auto root = CreateRootElement();
     auto pool = type == EIntegralGuaranteeType::Burst
         ? CreateBurstPool("Pool", /*flowCpu*/ 10.0, /*burstCpu*/ 10.0, /*strongGuaranteeCpu*/ 10.0)
@@ -492,7 +492,7 @@ TEST_F(TFairShareUpdateTest, DiscreteFairShareKeepsAncestorFundingSeparate)
 {
     // The pool funds one 15-CPU gang from its 20 CPU. The root funds the other
     // with the remaining 5 CPU and 10 CPU from the sibling pool.
-    auto capacity = CreateTotalResourceLimitsWith100CPU();
+    auto capacity = CreateTotalResourceLimitsWith100Cpu();
     auto root = CreateRootElement();
     auto pool = CreateBurstPool("pool", /*flowCpu*/ 10.0, /*burstCpu*/ 10.0, /*strongGuaranteeCpu*/ 10.0);
     pool->InitAccumulatedResourceVolume(TResourceVolume(capacity * 0.1, TDuration::Minutes(10)));
@@ -543,7 +543,7 @@ TEST_P(TDiscreteFairSharePrecisionTest, DiscreteFairShareRoundingUsesSmallEpsilo
     // A gang falls short of one GPU by more than small epsilon but less than adaptive epsilon.
     // Initial rounding leaves the whole step for redistribution, which admits it within the pool limit tolerance.
     bool improved = GetParam();
-    auto totalResourceLimits = CreateTotalResourceLimitsWith100CPU();
+    auto totalResourceLimits = CreateTotalResourceLimitsWith100Cpu();
     totalResourceLimits.SetGpu(100);
     auto poolLimits = totalResourceLimits;
     poolLimits.SetGpu(1);
@@ -583,7 +583,7 @@ TEST_F(TFairShareUpdateTest, DiscreteFairShareLeafPriority)
 {
     // An 80-CPU budget fits just one of the 50, 50 and 40 CPU gangs.
     // The smaller gang can win only by having a larger usage deficit.
-    auto capacity = CreateTotalResourceLimitsWith100CPU();
+    auto capacity = CreateTotalResourceLimitsWith100Cpu();
     auto root = CreateRootElement();
     auto pool = CreateSimplePool("leaf");
     pool->SetResourceLimits(CreateCpuResourceLimits(80.0));
@@ -628,7 +628,7 @@ TEST_F(TFairShareUpdateTest, DiscreteFairSharePrefersRelativeGuaranteeDeficit)
 {
     // A lacks 10 of its 20 guaranteed CPU, B lacks 16 of 40. Only one gang fits.
     // A wins as a leaf and loses its guarantee priority when a subpool is added.
-    auto capacity = CreateTotalResourceLimitsWith100CPU();
+    auto capacity = CreateTotalResourceLimitsWith100Cpu();
     auto root = CreateRootElement();
     auto poolA = CreateBurstPool("A", /*flowCpu*/ 20.0, /*burstCpu*/ 20.0);
     poolA->InitAccumulatedResourceVolume(TResourceVolume(capacity * 0.2, TDuration::Minutes(10)));
@@ -719,7 +719,7 @@ TEST_P(TDiscreteFairShareRestoreTest, DiscreteFairShareRestoresSkippedCandidateA
 {
     // With 22 CPU the subtree skips A's first step (40, 5) or the whole pool (40, 45).
     // B takes 20 CPU. The root adds 38, so A's restored 40 must beat B's next 30.
-    auto capacity = CreateTotalResourceLimitsWith100CPU();
+    auto capacity = CreateTotalResourceLimitsWith100Cpu();
     auto root = CreateRootElement();
     auto subtree = CreateSimplePool("subtree");
     subtree->AttachParent(root.Get());

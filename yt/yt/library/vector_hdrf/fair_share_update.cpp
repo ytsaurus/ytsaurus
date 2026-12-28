@@ -61,8 +61,8 @@ void TSchedulableAttributes::SetDetailedFairShare(const TResourceVector& totalFa
 
 // Take both shares by value since either may alias a field of FairShare that we overwrite.
 void TSchedulableAttributes::SetDiscreteDetailedFairShare(
-    const TResourceVector baseFairShare,
-    const TResourceVector totalFairShare)
+    TResourceVector baseFairShare,
+    TResourceVector totalFairShare)
 {
     YT_VERIFY(Dominates(baseFairShare, TResourceVector::Zero()));
     YT_VERIFY(Dominates(totalFairShare, baseFairShare));
