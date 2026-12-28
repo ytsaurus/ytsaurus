@@ -179,8 +179,11 @@ public:
     void SetReachable(TCypressNode* node) override
     {
         const auto& Logger = CypressServerLogger;
-        YT_TLOG_ALERT_IF(node->GetReachable(), "Node is already reachable")
-            .With("NodeId", node->GetVersionedId());
+        if (node->GetReachable()) [[unlikely]] {
+            YT_TLOG_ALERT("Node is already reachable")
+                .With("NodeId", node->GetVersionedId());
+            return;
+        }
 
         node->SetReachable(true);
 
@@ -195,8 +198,11 @@ public:
     void SetUnreachable(TCypressNode* node) override
     {
         const auto& Logger = CypressServerLogger;
-        YT_TLOG_ALERT_IF(!node->GetReachable(), "Node is already unreachable")
-            .With("NodeId", node->GetVersionedId());
+        if (!node->GetReachable()) [[unlikely]] {
+            YT_TLOG_ALERT("Node is already unreachable")
+                .With("NodeId", node->GetVersionedId());
+            return;
+        }
 
         node->SetReachable(false);
 
