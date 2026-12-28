@@ -23,10 +23,15 @@ _DIFFERENCE_SCHEMA = [
     {"name": "actual_count", "type": "int64"},
 ]
 
+_QUEUE_TABLES = ("acls", "node_id_to_path", "path_to_node_id")
+
 COMPARISONS_ROOT = "//sys/admin/snapshots/sequoia-comparisons"
 
 
 def _canonical(row):
+    if row is None:
+        return None
+
     # Table readers can omit null columns. Binary YSON preserves scalar types
     # and list order.
     null = yson.YsonEntity()
@@ -38,31 +43,36 @@ def _canonical(row):
 
 @yt.with_context
 def _compare_rows(key, rows, context):
-    sides = [None, None]
-    counts = [0, 0]
+    inputs = [None, None, None]
+    counts = [0, 0, 0]
     for row in rows:
         index = context.table_index
+        inputs[index] = row
         counts[index] += 1
-        sides[index] = row
 
     if max(counts) > 1:
         yield {
             b"key": dict(key),
             b"kind": b"duplicate",
             b"expected_count": counts[0],
-            b"actual_count": counts[1],
+            b"actual_count": max(counts[1], counts[2]),
         }
         return
 
-    expected, actual = sides
+    expected, actual, delta = inputs
+    if delta is not None:
+        actual = dict(delta)
+        if actual.pop(b"action") == b"delete":
+            actual = None
+
+    if _canonical(expected) == _canonical(actual):
+        return
     if actual is None:
         kind = b"missing"
     elif expected is None:
         kind = b"extra"
-    elif _canonical(expected) != _canonical(actual):
-        kind = b"changed"
     else:
-        return
+        kind = b"changed"
 
     yield {
         b"key": dict(key),
@@ -79,6 +89,7 @@ def _compare_tables(
     ground_dir: str,
     differences_dir: str,
     pool: str | None,
+    apply_queue_deltas: bool,
 ) -> None:
     client = app.remote_client
     ground_cluster = app.config_provider.get_ground_config().cluster
@@ -104,11 +115,14 @@ def _compare_tables(
         for name, (table_client, expected, actual) in reduce_inputs.items():
             logger.info("Comparing %s", name)
             differences = yt.ypath_join(differences_dir, name)
+            inputs = [expected, actual]
+            if apply_queue_deltas and name in _QUEUE_TABLES:
+                inputs.append(expected + "_delta")
             client.create(
                 "table", differences, attributes={"schema": _DIFFERENCE_SCHEMA}
             )
             operation = table_client.run_reduce(
-                _compare_rows, [expected, actual], differences,
+                _compare_rows, inputs, differences,
                 reduce_by=client.get(actual + "/@sorted_by"),
                 enable_key_guarantee=True,
                 format=yt.YsonFormat(encoding=None),
@@ -124,6 +138,7 @@ def compare_ground(
     reconstructed_root: str,
     output_root: str | None,
     pool: str | None,
+    apply_queue_deltas: bool = False,
 ) -> dict[str, int]:
     if output_root is None:
         output_root = yt.ypath_join(COMPARISONS_ROOT, str(uuid.uuid4()))
@@ -131,9 +146,10 @@ def compare_ground(
     logger.info("Comparison output: %s", output_root)
 
     if app.options.dry_run:
+        overlay = "apply pending queue updates and " if apply_queue_deltas else ""
         log_dry_run(
-            f"Would copy {backup_root} and compare it with "
-            f"{reconstructed_root} under {output_root}",
+            f"Would copy {backup_root} to {output_root}, then "
+            f"{overlay}compare it with {reconstructed_root}",
             logger,
         )
         return {}
@@ -141,12 +157,15 @@ def compare_ground(
     client = app.remote_client
     ground_dir = yt.ypath_join(output_root, "ground")
     differences_dir = yt.ypath_join(output_root, "differences")
-    client.create("map_node", output_root, recursive=True)
+    client.create(
+        "map_node", output_root, recursive=True,
+        attributes={"apply_queue_deltas": apply_queue_deltas},
+    )
     client.create("map_node", ground_dir)
     client.create("map_node", differences_dir)
 
     _compare_tables(
-        app, backup_root, reconstructed_root, ground_dir, differences_dir, pool
+        app, backup_root, reconstructed_root, ground_dir, differences_dir, pool, apply_queue_deltas
     )
 
     counts = {
