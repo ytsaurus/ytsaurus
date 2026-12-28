@@ -34,6 +34,16 @@ If, in the input stream, message A precedes message B, and they have derived mes
 
 then A' will be processed before B'.
 
+This guarantee doesn’t apply if a Swift computation violates the [deterministic replay requirement](../../../flow/concepts/swift.md#determinism).
+
+{% cut "How replay can disrupt message order" %}
+
+Suppose a Swift source looks up the key in a reference table. Initially, only B' gets key `K`, and the downstream computation commits the result of processing B' before a failure. On replay, the updated table assigns key `K` to A' as well. This computation may process A' after B' even if stable user-defined suffixes preserve each message’s `message_id`.
+
+With [frontier deduplication](../../../flow/concepts/guarantees.md#input-dedup), each partition of this computation tracks a separate frontier for each source and stream pair. Message IDs must increase strictly within each pair. Suppose A' and B' have the same system timestamp and A' has a smaller `message_id`. A partition whose frontier has reached B' may discard A' as a duplicate even if it never processed A'.
+
+{% endcut %}
+
 ## Partition prioritization within a single stream {#partition-prioritization}
 
 Within a single source stream, partitions are prioritized by the `WriteTimestamp` of their messages: partitions with earlier messages are processed first. This prioritization is implemented through the processing order of output messages in subsequent computations.

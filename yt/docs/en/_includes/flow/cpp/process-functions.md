@@ -114,7 +114,7 @@ output->AddMessage(
 - `FromPayloadHash()` uses a 128-bit CityHash of the canonical payload wire representation. Equal payloads with the same parent and stream get the same message ID; a hash collision is theoretically possible.
 - `FromUserDefined(...)` accepts a non-empty user-defined suffix. Flow encodes it as a separate lexicographic component, so it cannot impersonate a sequence-number suffix. The caller is responsible for keeping it stable and unique among distinct logical messages with the same parent and stream.
 
-Payload hashes and user-defined suffixes are supported only by Swift computations. They let message identity be independent of emission order, but they don’t remove the [Swift determinism requirement](../../../flow/concepts/swift.md#determinism): the same message ID must still denote the same logical output.
+Only Swift computations support payload hashes and user-defined suffixes. These suffixes can preserve message identity when the emission order changes. Check the [replay guarantees](../../../flow/concepts/swift.md#determinism) before choosing a suffix. To process at least one of several alternative outputs, explicitly set `input_deduplication = input_messages` on the downstream transform.
 
 {% note warning %}
 

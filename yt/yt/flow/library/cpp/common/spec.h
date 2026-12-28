@@ -720,9 +720,6 @@ struct TComputationSpec
 
     bool AllowTimerSelfDependency{};
     std::optional<bool> UseCompactInputMessages;
-    //! Forbids consumers to deduplicate this computation's outputs by per-source frontiers; required
-    //! to emit output message id suffixes other than sequence numbers.
-    bool DisableFrontierDeduplication{};
     //! Input deduplication of a transform; frontier modes apply to eligible input streams only.
     EInputDeduplication InputDeduplication{};
 
@@ -735,8 +732,6 @@ struct TComputationSpec
     std::optional<TPivotFinderSpec> ResolvePivotFinder(const TPartitioningSpecPtr& partitioning) const;
     bool UsesRangePartitioning() const;
     void ValidateRangePartitioning() const;
-
-    bool AllowsFrontierDeduplicationOfOutputs() const;
 
     REGISTER_YSON_STRUCT(TComputationSpec);
 
@@ -817,7 +812,7 @@ struct TExtendedComputationSpec
 {
     THashSet<TStreamId> AllStreamIds;
     THashMap<TStreamId, THashSet<TComputationId>> Subscribers;
-    //! Input streams deduplicated by frontiers: every producer emits source-ordered output and allows it.
+    //! Input streams whose producers all distribute messages in ID order per source.
     //! Filled only for computations with frontier input deduplication.
     THashSet<TStreamId> FrontierDeduplicationInputStreamIds;
 
