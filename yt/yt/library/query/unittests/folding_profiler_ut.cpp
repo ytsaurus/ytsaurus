@@ -59,13 +59,9 @@ protected:
 
     llvm::FoldingSetNodeID ProfileQuery(const TQueryPtr& query)
     {
-        auto registry = TJoinProfilerRegistry(
-            /*executePlan*/ {},
-            /*consumeSubqueryStatistics*/ {},
-            /*memoryChunkProvider*/ nullptr,
-            /*logger*/ {});
+        auto registry = CreateNullJoinProfilerRegistry();
         for (int index = 0; index < std::ssize(query->JoinClauses); ++index) {
-            registry.InsertJoinProfilerOrThrow(index, MakeNullJoinSubqueryProfiler());
+            registry->InsertJoinProfilerOrThrow(index, MakeNullJoinSubqueryProfiler());
         }
         llvm::FoldingSetNodeID id;
         TCGVariables variables;
@@ -181,11 +177,7 @@ protected:
             front,
             &id,
             &variables,
-            TJoinProfilerRegistry(
-                /*executePlan*/ {},
-                /*consumeSubqueryStatistics*/ {},
-                /*memoryChunkProvider*/ nullptr,
-                /*logger*/ {}),
+            CreateNullJoinProfilerRegistry(),
             {.ExecutionBackend = GetParam()});
         return id;
     }

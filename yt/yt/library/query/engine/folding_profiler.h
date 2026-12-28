@@ -47,7 +47,7 @@ TCGQueryGenerator Profile(
     const TConstBaseQueryPtr& query,
     llvm::FoldingSetNodeID* id,
     TCGVariables* variables,
-    const TJoinProfilerRegistry& joinProfilerRegistry,
+    const TJoinProfilerRegistryPtr& joinProfilerRegistry,
     const TQueryFoldingProfilerOptions& options = {},
     const TConstFunctionProfilerMapPtr& functionProfilers = GetBuiltinFunctionProfilers().Get(),
     const TConstAggregateProfilerMapPtr& aggregateProfilers = GetBuiltinAggregateProfilers().Get(),

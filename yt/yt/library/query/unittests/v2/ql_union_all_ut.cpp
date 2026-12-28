@@ -58,11 +58,7 @@ TEST_F(TQueryEvaluateTest, UnionAllSelectsSecondColumn)
         fragment->Query,
         CreateUnorderedSchemafulReader(std::move(getNextReader), /*concurrency*/ 2),
         pipe->GetWriter(),
-        /*joinProfilerRegistry*/ TJoinProfilerRegistry(
-            /*executePlan*/ {},
-            /*consumeSubqueryStatistics*/ {},
-            /*memoryChunkProvider*/ nullptr,
-            /*logger*/ {}),
+        CreateNullJoinProfilerRegistry(),
         FunctionProfilers_,
         AggregateProfilers_,
         NWebAssembly::GetBuiltinSdk(),
