@@ -22,6 +22,9 @@ DEFINE_REFCOUNTED_TYPE(IGrpcChannel)
 ////////////////////////////////////////////////////////////////////////////////
 
 //! Creates a channel implemented via GRPC.
+//! Requests with streaming enabled receive each gRPC response message as a
+//! serialized protobuf in the response attachments stream. The final response
+//! body is empty. Client streaming is not supported.
 IGrpcChannelPtr CreateGrpcChannel(TChannelConfigPtr config);
 
 //! Creates a factory for creating GRPC channels; #config provides the

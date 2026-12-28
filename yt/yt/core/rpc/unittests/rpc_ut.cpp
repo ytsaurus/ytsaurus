@@ -264,6 +264,35 @@ TYPED_TEST(TNotGrpcTest, SendSimple)
     EXPECT_EQ(true, rsp->retry());
 }
 
+TYPED_TEST(TAttachmentsTest, StreamingReply)
+{
+    TTestProxy proxy(this->CreateChannel());
+    for (int replyCount : {0, 1, 5, 32}) {
+        auto request = proxy.StreamingReply();
+        request->set_reply_count(replyCount);
+        request->SetTimeout(TDuration::Seconds(5));
+        // Each reply fills the window, so receiving another requires feedback.
+        request->ServerAttachmentsStreamingParameters().WindowSize = 1;
+        auto result = request->Invoke();
+        auto stream = request->GetResponseAttachmentsStream();
+
+        for (int index = 0; index < replyCount; ++index) {
+            auto data = WaitFor(stream->Read())
+                .ValueOrThrow();
+            ASSERT_TRUE(data);
+            NTestRpc::TRspStreamingReply reply;
+            ASSERT_TRUE(TryDeserializeProto(&reply, data));
+            EXPECT_EQ(reply.reply_index(), index);
+            if (index == 0 && replyCount > 2) {
+                EXPECT_FALSE(result.IsSet());
+            }
+        }
+        EXPECT_FALSE(WaitFor(stream->Read()).ValueOrThrow());
+        WaitFor(result)
+            .ThrowOnError();
+    }
+}
+
 TYPED_TEST(TNotGrpcTest, StreamingEcho)
 {
     TTestProxy proxy(this->CreateChannel());
@@ -338,7 +367,7 @@ TYPED_TEST(TNotGrpcTest, StreamingEcho)
     }
 }
 
-TYPED_TEST(TNotGrpcTest, ClientStreamsAborted)
+TYPED_TEST(TAttachmentsTest, ClientStreamsAborted)
 {
     TTestProxy proxy(this->CreateChannel());
     auto req = proxy.StreamingEcho();
@@ -358,7 +387,7 @@ TYPED_TEST(TNotGrpcTest, ClientStreamsAborted)
     }, TErrorException);
 }
 
-TYPED_TEST(TNotGrpcTest, ServerStreamsAborted)
+TYPED_TEST(TAttachmentsTest, ServerStreamsAborted)
 {
     TTestProxy proxy(this->CreateChannel());
     auto req = proxy.ServerStreamsAborted();
@@ -650,7 +679,7 @@ TYPED_TEST(TAttachmentsTest, RegularAttachments)
     EXPECT_EQ("TTestProxy_", StringFromRef(attachments[2]));
 }
 
-TYPED_TEST(TNotGrpcTest, DirectPlacementAttachments)
+TYPED_TEST(TAttachmentsTest, DirectPlacementAttachments)
 {
     TTestProxy proxy(this->CreateChannel());
     auto req = proxy.DirectPlacementAttachments();
@@ -668,9 +697,9 @@ TYPED_TEST(TNotGrpcTest, DirectPlacementAttachments)
     EXPECT_TRUE(rspOrError.IsOK());
     const auto& rsp = rspOrError.Value();
 
-    // The bus transports under test are not DPT-capable, so the attachments are
-    // delivered inline: no transfer is exposed and the attachments are immediately
-    // available. (Actual zero-copy DPT is exercised over RDMA-capable transports.)
+    // These transports do not support DPT, so attachments are delivered inline:
+    // no transfer is exposed and attachments are immediately available.
+    // Actual zero-copy DPT is exercised over RDMA-capable transports.
     EXPECT_FALSE(rsp->TryGetResponseAttachmentsTransfer());
 
     const auto& attachments = rsp->Attachments();
@@ -791,7 +820,7 @@ TYPED_TEST(TNotGrpcTest, Compression)
     }
 }
 
-TYPED_TEST(TNotGrpcTest, RequestBytesThrottling)
+TYPED_TEST(TAttachmentsTest, RequestBytesThrottling)
 {
     auto configText = std::string(R"({
         services = {
@@ -933,7 +962,7 @@ TYPED_TEST(TRpcTest, SlowCall)
     EXPECT_TRUE(rspOrError.IsOK());
 }
 
-TYPED_TEST(TNotGrpcTest, RequestQueueSizeLimit)
+TYPED_TEST(TAttachmentsTest, RequestQueueSizeLimit)
 {
     MaybeInitLatch();
 
@@ -1095,7 +1124,7 @@ TYPED_TEST(TNotGrpcTest, MemoryOvercommit)
     }
 }
 
-TYPED_TEST(TNotGrpcTest, RequestQueueByteSizeLimit)
+TYPED_TEST(TAttachmentsTest, RequestQueueByteSizeLimit)
 {
     const auto requestCodecId = NCompression::ECodec::Zstd_2;
 
@@ -1221,7 +1250,7 @@ TYPED_TEST(TRpcTest, ManuallyCanceledByServer)
     EXPECT_EQ(NYT::EErrorCode::Canceled, rspOrError.GetCode());
 }
 
-TYPED_TEST(TNotGrpcTest, ProtocolVersionMismatch)
+TYPED_TEST(TAttachmentsTest, ProtocolVersionMismatch)
 {
     TTestIncorrectProtocolVersionProxy proxy(this->CreateChannel());
     auto req = proxy.SomeCall();

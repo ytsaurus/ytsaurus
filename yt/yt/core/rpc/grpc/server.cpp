@@ -10,6 +10,7 @@
 #include <yt/yt/core/rpc/dispatcher.h>
 #include <yt/yt/core/rpc/message.h>
 #include <yt/yt/core/rpc/server_detail.h>
+#include <yt/yt/core/rpc/stream.h>
 
 #include <yt/yt_proto/yt/core/rpc/proto/rpc.pb.h>
 
@@ -37,6 +38,7 @@
 #include <contrib/libs/grpc/src/core/lib/experiments/experiments.h>
 
 #include <array>
+#include <queue>
 
 namespace NYT::NRpc::NGrpc {
 
@@ -59,6 +61,7 @@ DEFINE_ENUM(EServerCallStage,
     (ReceivingRequest)
     (SendingInitialMetadata)
     (WaitingForService)
+    (SendingStreamingReply)
     (SendingResponse)
     (WaitingForClose)
     (Done)
@@ -305,9 +308,20 @@ private:
         TFuture<void> Send(TSharedRefArray message, const NBus::TSendOptions& /*options*/) override
         {
             if (auto handler = Handler_.Lock()) {
-                handler->OnResponseMessage(std::move(message));
+                switch (GetMessageType(message)) {
+                    case EMessageType::Response:
+                        handler->OnResponseMessage(std::move(message));
+                        return OKFuture;
+
+                    case EMessageType::StreamingPayload:
+                        return handler->OnStreamingPayload(std::move(message));
+
+                    default:
+                        return MakeFuture(TError(NRpc::EErrorCode::StreamingNotSupported,
+                            "Only response streaming is supported in RPC over GRPC"));
+                }
             }
-            return {};
+            return MakeFuture(TError(NYT::EErrorCode::Canceled, "GRPC call has finished"));
         }
 
         void SetTosLevel(TTosLevel /*tosLevel*/) override
@@ -399,6 +413,10 @@ private:
                             OnResponseSent(success);
                             break;
 
+                        case EServerCallStage::SendingStreamingReply:
+                            OnStreamingReplySent(success);
+                            break;
+
                         default:
                             YT_ABORT();
                     }
@@ -425,6 +443,15 @@ private:
         EServerCallStage Stage_ = EServerCallStage::Accept;
         bool CancelRequested_ = false;
         TSharedRefArray ResponseMessage_;
+
+        struct TStreamingReply
+        {
+            TSharedRef Data;
+            TPromise<void> Sent;
+        };
+        std::queue<TStreamingReply> StreamingReplies_;
+        bool StreamingResponse_ = false;
+        ssize_t StreamingReadPosition_ = 0;
 
         std::string PeerAddressString_;
         TNetworkAddress PeerAddress_;
@@ -1103,12 +1130,8 @@ private:
 
             {
                 auto guard = Guard(SpinLock_);
-                if (ResponseMessage_) {
-                    SendResponse(guard);
-                } else {
-                    Stage_ = EServerCallStage::WaitingForService;
-                    CheckCanceled(guard);
-                }
+                Stage_ = EServerCallStage::WaitingForService;
+                TrySendReply(guard);
             }
         }
 
@@ -1120,7 +1143,93 @@ private:
             ResponseMessage_ = std::move(message);
 
             if (Stage_ == EServerCallStage::WaitingForService) {
+                TrySendReply(guard);
+            }
+        }
+
+        TFuture<void> OnStreamingPayload(TSharedRefArray message)
+        {
+            NRpc::NProto::TStreamingPayloadHeader header;
+            if (!TryParseStreamingPayloadHeader(message, &header)) {
+                return MakeFuture(TError(NRpc::EErrorCode::ProtocolError, "Malformed streaming response header"));
+            }
+            if (header.codec() != static_cast<int>(NCompression::ECodec::None)) {
+                return MakeFuture(TError(NRpc::EErrorCode::StreamingNotSupported,
+                    "Streaming attachment compression is not supported in RPC over GRPC"));
+            }
+
+            std::vector<TFuture<void>> sent;
+            auto guard = Guard(SpinLock_);
+            if (CancelRequested_ || Stage_ == EServerCallStage::Done) {
+                return MakeFuture(TError(NYT::EErrorCode::Canceled, "GRPC call has finished"));
+            }
+            StreamingResponse_ = true;
+            for (int index = 1; index < std::ssize(message); ++index) {
+                auto promise = NewPromise<void>();
+                sent.push_back(promise.ToFuture());
+                StreamingReplies_.push({message[index], std::move(promise)});
+            }
+            if (Stage_ == EServerCallStage::WaitingForService) {
+                TrySendReply(guard);
+            }
+            return AllSucceeded(std::move(sent));
+        }
+
+        void TrySendReply(TGuard<TSpinLock>& guard)
+        {
+            if (CancelRequested_) {
+                CheckCanceled(guard);
+                return;
+            }
+            if (!StreamingReplies_.empty()) {
+                Stage_ = EServerCallStage::SendingStreamingReply;
+                const auto& data = StreamingReplies_.front().Data;
+                if (!data) {
+                    // Acknowledge the service's stream closure after all writes
+                    // complete. The final RPC response will send gRPC status.
+                    guard.Release();
+                    OnStreamingReplySent(/*success*/ true);
+                    return;
+                }
+                ResponseBodyBuffer_ = MessageWithAttachmentsToByteBuffer({.Message = data});
+                guard.Release();
+
+                std::array<grpc_op, 1> ops;
+                ops[0].op = GRPC_OP_SEND_MESSAGE;
+                ops[0].flags = 0;
+                ops[0].reserved = nullptr;
+                ops[0].data.send_message.send_message = ResponseBodyBuffer_.Unwrap();
+                StartBatch(ops, EServerCallCookie::Normal);
+            } else if (ResponseMessage_) {
                 SendResponse(guard);
+            }
+        }
+
+        void OnStreamingReplySent(bool success)
+        {
+            auto this_ = MakeStrong(this);
+            auto guard = Guard(SpinLock_);
+            auto reply = std::move(StreamingReplies_.front());
+            StreamingReplies_.pop();
+            StreamingReadPosition_ += GetStreamingAttachmentSize(reply.Data);
+            auto position = StreamingReadPosition_;
+            success = success && !CancelRequested_;
+            Stage_ = EServerCallStage::WaitingForService;
+            guard.Release();
+
+            if (success) {
+                // gRPC manages network flow control; completing a write releases
+                // the corresponding space in the service's attachment window.
+                Service_->HandleStreamingFeedback(RequestId_, {.ReadPosition = position});
+                reply.Sent.TrySet();
+            } else {
+                reply.Sent.TrySet(TError(NYT::EErrorCode::Canceled, "Failed to send streaming reply"));
+                OnCanceled();
+            }
+
+            auto nextGuard = Guard(SpinLock_);
+            if (Stage_ == EServerCallStage::WaitingForService) {
+                TrySendReply(nextGuard);
             }
         }
 
@@ -1148,7 +1257,7 @@ private:
                 ErrorMessage_ = ToString(error);
                 ErrorMessageSlice_.Reset(grpc_slice_from_static_string(ErrorMessage_.c_str()));
                 TrailingMetadataBuilder_.Add(ErrorMetadataKey, SerializeError(error));
-            } else {
+            } else if (!StreamingResponse_) {
                 YT_VERIFY(ResponseMessage_.Size() >= 2);
 
                 TMessageWithAttachments messageWithAttachments;
@@ -1238,7 +1347,12 @@ private:
         {
             if (CancelRequested_ && Stage_ == EServerCallStage::WaitingForService) {
                 Stage_ = EServerCallStage::Done;
+                auto replies = std::move(StreamingReplies_);
                 guard.Release();
+                while (!replies.empty()) {
+                    replies.front().Sent.TrySet(TError(NYT::EErrorCode::Canceled, "GRPC call has finished"));
+                    replies.pop();
+                }
                 Unref();
             }
         }
