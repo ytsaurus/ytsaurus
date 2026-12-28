@@ -37,9 +37,24 @@ const IAttributeDictionary* TMember::TAttributeReader::GetAttributes()
     return Member_->Attributes_.Get();
 }
 
+i64 TMember::TAttributeReader::GetPriority()
+{
+    return Member_->Priority_;
+}
+
 i64 TMember::TAttributeReader::GetRevision()
 {
     return Member_->Revision_;
+}
+
+TInstant TMember::TAttributeReader::GetLastHeartbeatTime()
+{
+    return Member_->LastHeartbeatTime_;
+}
+
+TInstant TMember::TAttributeReader::GetLastAttributesUpdateTime()
+{
+    return Member_->LastAttributesUpdateTime_;
 }
 
 TMember::TAttributeWriter::TAttributeWriter(TMemberPtr member)
