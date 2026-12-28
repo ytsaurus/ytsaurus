@@ -297,4 +297,6 @@ message TTaskResult {
     optional string Costs = 10;
     optional bool KeepRunning = 11 [default = false];
     optional bool RequiresPruning = 12 [default = false];
+    // QT revision covered by the progress snapshot, independent of Revision.
+    optional uint64 ProgressRevision = 13;
 }
