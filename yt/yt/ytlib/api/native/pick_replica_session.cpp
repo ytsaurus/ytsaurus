@@ -280,8 +280,8 @@ TPickReplicaSession::TResult TPickReplicaSession::Execute(
     TError error;
     for (int retryCount = 0; retryCount <= retryCountLimit; ++retryCount) {
         std::string cluster;
+        TReplicaSynchronicityList replicas;
         try {
-            TReplicaSynchronicityList replicas;
             std::tie(cluster, replicas) = PickClusterAndReplicas(PickViableClusters(config));
 
             YT_TLOG_DEBUG("Fallback to replicas")
@@ -301,10 +301,20 @@ TPickReplicaSession::TResult TPickReplicaSession::Execute(
                 .With(ex);
 
             error = ex.Error();
-            error.Add("replica_cluster", cluster);
+            if (!cluster.empty()) {
+                error.Add("replica_cluster", cluster);
+            }
+
+            if (replicas.empty()) {
+                break;
+            }
+
             if (auto banDirective = TReplicaBanDirective::FromError(error);
                 banDirective.Mode == EBanMode::Replica &&
-                banDirective.ReplicaId)
+                banDirective.ReplicaId &&
+                std::ranges::any_of(replicas, [&] (const TReplicaSynchronicity& replica) {
+                    return replica.ReplicaInfo->ReplicaId == banDirective.ReplicaId;
+                }))
             {
                 if (auto it = replicaIdToTableIndex.find(banDirective.ReplicaId)) {
                     BannedReplicaTrackers_[it->second]->BanReplica(banDirective.ReplicaId, error.Truncate());
