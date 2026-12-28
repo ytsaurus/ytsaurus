@@ -150,6 +150,7 @@ END()
 
 RECURSE(
     project_settings
+    progress_merger
     cbo
     credentials
     dq_expr_nodes
