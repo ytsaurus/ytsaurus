@@ -11,6 +11,8 @@
 
 #include <library/cpp/yt/yson_string/string.h>
 
+#include <variant>
+
 namespace NYT::NFlow::NProto::NCompanion {
 
 class TCompanionResourceInstanceReference;
@@ -274,6 +276,96 @@ struct TCompanionResourceExecuteResponse
 };
 
 DEFINE_REFCOUNTED_TYPE(TCompanionResourceExecuteResponse);
+
+////////////////////////////////////////////////////////////////////////////////
+
+struct TOrderedSourcePartitionQuery
+{
+    int PartitionIndex = 0;
+    bool Finite = false;
+    std::optional<std::string> ReadStartToken;
+};
+
+struct TOrderedSourcePartitionInfo
+{
+    i64 ConsumerOffset = 0;
+    i64 AvailableFrom = 0;
+    //! Exclusive end offset. For a finite read, absent until the end is confirmed.
+    std::optional<i64> EndOffset;
+    //! Required for finite reads. Echo the query token when supplied, even if it is empty.
+    std::optional<std::string> ReadStartToken;
+};
+
+struct TOrderedSourceReadRequest
+{
+    int PartitionIndex = 0;
+    i64 FromOffset = 0;
+    std::optional<i64> UntilOffsetExclusive;
+    int MaxRows = 0;
+    //! Soft limit on the total serialized payload size. The server includes the record
+    //! that exceeds this limit if the entire response, including the schema and record
+    //! metadata, still fits within the hard RPC size limit.
+    i64 MaxBytes = 0;
+};
+
+template <class TPayloadType>
+struct TOrderedSourceRecord
+{
+    i64 Offset = 0;
+    TSystemTimestamp WriteTimestamp{};
+    TSystemTimestamp EventTimestamp{};
+    std::optional<ui64> WriteTimeMilliseconds;
+    std::optional<TSystemTimestamp> EventWatermark;
+    //! Absent for a pure heartbeat.
+    std::optional<TPayloadType> Payload;
+};
+
+struct TCompanionOrderedSourceExecuteRequest
+    : public TRefCounted
+{
+    struct TListPartitions
+    { };
+
+    struct TAdvanceConsumer
+    {
+        int PartitionIndex = 0;
+        i64 TargetOffset = 0;
+    };
+
+    std::string ConnectorClass;
+    //! Serialized YSON map. The client sends an empty map if omitted.
+    NYson::TYsonString Parameters;
+    std::vector<std::string> SourceIdentity;
+    std::variant<TListPartitions, TOrderedSourcePartitionQuery, TOrderedSourceReadRequest, TAdvanceConsumer> Operation;
+};
+
+DEFINE_REFCOUNTED_TYPE(TCompanionOrderedSourceExecuteRequest);
+
+struct TCompanionOrderedSourceExecuteResponse
+    : public TRefCounted
+{
+    struct TListPartitions
+    {
+        std::vector<int> PartitionIndexes;
+    };
+
+    struct TRead
+    {
+        //! The caller can reuse the schema and decode only the rows it consumes.
+        NYson::TYsonString Schema;
+        std::vector<TOrderedSourceRecord<std::string>> Records;
+    };
+
+    struct TAdvanceConsumer
+    {
+        i64 ConfirmedOffset = 0;
+    };
+
+    bool ReplayStable = false;
+    std::variant<TError, TListPartitions, TOrderedSourcePartitionInfo, TRead, TAdvanceConsumer> Result;
+};
+
+DEFINE_REFCOUNTED_TYPE(TCompanionOrderedSourceExecuteResponse);
 
 ////////////////////////////////////////////////////////////////////////////////
 

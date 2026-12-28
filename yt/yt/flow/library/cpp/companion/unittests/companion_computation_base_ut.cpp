@@ -85,6 +85,12 @@ public:
         return MakeFuture(TCompanionJobList{});
     }
 
+    TFuture<TCompanionOrderedSourceExecuteResponsePtr> OrderedSourceExecute(
+        const TCompanionOrderedSourceExecuteRequestPtr& /*request*/) override
+    {
+        YT_UNIMPLEMENTED();
+    }
+
     TFuture<TCompanionResourceExecuteResponsePtr> ResourceExecute(
         const TResourceId& /*resourceId*/,
         ECompanionResourceCommand /*command*/,

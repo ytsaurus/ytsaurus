@@ -274,6 +274,9 @@ class CompanionServiceServicer:
             response.error.message = f"Error processing ResourceExecute: {e}"
             return response
 
+    def OrderedSourceExecute(self, request, context):
+        context.abort(grpc.StatusCode.UNIMPLEMENTED, "OrderedSourceExecute is not supported by the Python companion")
+
     def shutdown(self):
         """Releases the resources this serving generation hosts."""
         self._processor.shutdown()

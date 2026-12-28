@@ -153,6 +153,8 @@ public:
         : TServiceBase(GetSyncInvoker(), TCompanionProxy::GetDescriptor(), NLogging::TLogger("AttemptTest"))
     {
         RegisterMethod(RPC_SERVICE_METHOD_DESC(CompanionInfo));
+        RegisterMethod(RPC_SERVICE_METHOD_DESC(ResourceExecute));
+        RegisterMethod(RPC_SERVICE_METHOD_DESC(OrderedSourceExecute));
         RegisterMethod(RPC_SERVICE_METHOD_DESC(ProcessBatch));
         RegisterMethod(RPC_SERVICE_METHOD_DESC(ProcessBatchWithCallbacks)
                 .SetStreamingEnabled(true)
@@ -167,6 +169,47 @@ private:
         EXPECT_EQ(context->GetTimeout(), TDuration::Seconds(5));
         response->set_status(NProto::NCompanion::RS_OK);
         response->set_payload("{supports_throttler_callbacks=%true;}");
+        context->Reply();
+    }
+
+    DECLARE_RPC_SERVICE_METHOD(NProto::NCompanion, ResourceExecute)
+    {
+        if (request->resource_id() == "unavailable") {
+            context->Reply(TError(NRpc::EErrorCode::Unavailable, "Simulated transport failure"));
+            return;
+        }
+
+        auto* requestId = response->mutable_request_id();
+        *requestId = request->request_id();
+        requestId->set_first(requestId->first() ^ 1);
+        response->set_status(NProto::NCompanion::RES_OK);
+        context->Reply();
+    }
+
+    DECLARE_RPC_SERVICE_METHOD(NProto::NCompanion, OrderedSourceExecute)
+    {
+        auto* requestId = response->mutable_request_id();
+        *requestId = request->request_id();
+        if (request->connector_class() == "wrong_first") {
+            requestId->set_first(requestId->first() ^ 1);
+        } else if (request->connector_class() == "wrong_second") {
+            requestId->set_second(requestId->second() ^ 1);
+        }
+
+        if (request->has_list_partitions()) {
+            response->mutable_list_partitions()->add_partition_indexes(3);
+            context->Reply();
+            return;
+        }
+
+        // The second row is malformed: neither a payload nor a heartbeat.
+        for (int offset = 0; offset < 2; ++offset) {
+            auto* row = response->mutable_read()->add_records();
+            row->set_offset(offset);
+            row->set_write_timestamp(100);
+            row->set_event_timestamp(100);
+            row->set_heartbeat(offset == 0);
+        }
         context->Reply();
     }
 
@@ -308,6 +351,79 @@ private:
     const NRpc::IServerPtr Server_ = NRpc::NBus::CreateBusServer(
         NBus::NTcp::CreateBusServer(NBus::NTcp::TBusServerConfig::CreateUds(SocketPath_)));
 };
+
+TEST_F(TCompanionAttemptTest, AbsentReplayStableGivesNoGuarantee)
+{
+    auto client = CreateClient(/*retries*/ 0, TDuration::Seconds(5));
+    auto request = New<TCompanionOrderedSourceExecuteRequest>();
+    request->ConnectorClass = "test";
+    request->Operation = TCompanionOrderedSourceExecuteRequest::TListPartitions{};
+    auto response = NConcurrency::WaitFor(client->OrderedSourceExecute(request))
+        .ValueOrThrow();
+    const auto& result = std::get<TCompanionOrderedSourceExecuteResponse::TListPartitions>(response->Result);
+    EXPECT_THAT(result.PartitionIndexes, testing::ElementsAre(3));
+    EXPECT_FALSE(response->ReplayStable);
+}
+
+TEST_F(TCompanionAttemptTest, ResourceTransportFailureThrowsAfterRetries)
+{
+    auto client = CreateClient(/*retries*/ 1, TDuration::Seconds(5));
+    EXPECT_THROW_WITH_SUBSTRING(
+        static_cast<void>(client->ResourceExecute(TResourceId("unavailable"), ECompanionResourceCommand::Unload, {})),
+        "Simulated transport failure");
+}
+
+TEST_F(TCompanionAttemptTest, MismatchedResourceRequestIdFailsFuture)
+{
+    auto client = CreateClient(/*retries*/ 0, TDuration::Seconds(5));
+    auto futureResponse = client->ResourceExecute(TResourceId("test"), ECompanionResourceCommand::Unload, {});
+    auto replyOrError = NConcurrency::WaitFor(futureResponse);
+    ASSERT_FALSE(replyOrError.IsOK());
+    auto expected = replyOrError.Attributes().Get<TGuid>("expected_request_id");
+    auto actual = replyOrError.Attributes().Get<TGuid>("actual_request_id");
+    EXPECT_NE(expected, actual);
+    EXPECT_EQ(replyOrError.GetMessage(), Format("Companion reply has a mismatched request ID: expected %v, actual %v", expected, actual));
+}
+
+TEST_F(TCompanionAttemptTest, RejectsMismatchedOrderedSourceRequestIds)
+{
+    auto client = CreateClient(/*retries*/ 0, TDuration::Seconds(5));
+    auto request = New<TCompanionOrderedSourceExecuteRequest>();
+    request->Operation = TCompanionOrderedSourceExecuteRequest::TListPartitions{};
+    for (auto connectorClass : {"wrong_first", "wrong_second"}) {
+        request->ConnectorClass = connectorClass;
+        auto replyOrError = NConcurrency::WaitFor(client->OrderedSourceExecute(request));
+        EXPECT_THROW_WITH_SUBSTRING(replyOrError.ThrowOnError(), "mismatched request ID");
+    }
+
+    request->ConnectorClass = "test";
+    NConcurrency::WaitFor(client->OrderedSourceExecute(request))
+        .ThrowOnError();
+}
+
+TEST_F(TCompanionAttemptTest, RejectsInvalidOrderedSourceReplies)
+{
+    auto client = CreateClient(/*retries*/ 0, TDuration::Seconds(5));
+    auto request = New<TCompanionOrderedSourceExecuteRequest>();
+    request->ConnectorClass = "test";
+    request->Operation = TCompanionOrderedSourceExecuteRequest::TAdvanceConsumer{};
+    EXPECT_THROW_WITH_SUBSTRING(
+        NConcurrency::WaitFor(client->OrderedSourceExecute(request))
+            .ThrowOnError(),
+        "does not match the requested operation");
+
+    request->Operation = TOrderedSourceReadRequest{.MaxRows = 1, .MaxBytes = 1024};
+    EXPECT_THROW_WITH_SUBSTRING(
+        NConcurrency::WaitFor(client->OrderedSourceExecute(request))
+            .ThrowOnError(),
+        "too many records: limit 1, actual 2");
+
+    request->Operation = TOrderedSourceReadRequest{.MaxRows = 2, .MaxBytes = 1024};
+    EXPECT_THROW_WITH_SUBSTRING(
+        NConcurrency::WaitFor(client->OrderedSourceExecute(request))
+            .ThrowOnError(),
+        "either a payload or a pure heartbeat");
+}
 
 TEST_F(TCompanionAttemptTest, ControlRequestsRemainLiveWhileBatchIsBlocked)
 {

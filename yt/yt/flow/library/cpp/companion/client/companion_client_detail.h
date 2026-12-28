@@ -56,6 +56,9 @@ public:
         ECompanionResourceCommand command,
         const NYson::TYsonString& argument) override;
 
+    TFuture<TCompanionOrderedSourceExecuteResponsePtr> OrderedSourceExecute(
+        const TCompanionOrderedSourceExecuteRequestPtr& request) override;
+
 private:
     template <typename TResponse>
     TResponse ExecuteWithRetry(

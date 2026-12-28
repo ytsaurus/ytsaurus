@@ -1081,6 +1081,18 @@ func resourceProcessBatchRequest(t *testing.T, configurationGeneration uint64) *
 	return req
 }
 
+func TestUnsupportedOrderedSourceKeepsCompanionAvailable(t *testing.T) {
+	_, client := startTestServer(t, echoComputation())
+	_, err := client.OrderedSourceExecute(context.Background(), &companion.TReqOrderedSourceExecute{
+		RequestId:      misc.NewProtoFromGUID(testRequestID),
+		ConnectorClass: proto.String("yt_queue"),
+		Parameters:     []byte("{}"),
+		Operation:      &companion.TReqOrderedSourceExecute_ListPartitions{ListPartitions: &companion.TReqOrderedSourceExecute_TListPartitions{}},
+	})
+	require.Equal(t, codes.Unimplemented, status.Code(err))
+	companionInfoOf(t, client)
+}
+
 func startTestServer(
 	t *testing.T,
 	computations ...*Computation,

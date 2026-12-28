@@ -18,6 +18,34 @@ The computation id must match the spec. The spec's `processing_function` still s
 
 Pass the populated pipeline to `NYT::NFlow::NCompanionServer::RunCompanionMain(argc, argv, std::move(pipeline))`, declared in `companion_main.h`. The executable's `ya.make` must depend on `yt/yt/flow/library/cpp/companion/server`; add the dependencies required by your functions and resources. The maintained build file above contains the complete dependency list for its example.
 
+### Register an ordered source {#ordered-source}
+
+`AddSource` registers a computation. To serve `OrderedSourceExecute` requests, register a factory in the separate ordered source registry with `AddOrderedSource`. The example assumes that `TEventsSource` implements `IHostedOrderedSource` and accepts a `TOrderedSourceContext`. Add the factory before calling `RunCompanionMain`:
+
+```cpp
+using namespace NYT::NFlow::NCompanionServer;
+
+pipeline.AddOrderedSource("events", BIND([] (const TOrderedSourceContext& context) -> IHostedOrderedSourcePtr {
+    return NYT::New<TEventsSource>(context);
+}));
+```
+
+On the client side, set `ConnectorClass` to the same name. For example, to list partitions through a local `ICompanionClient`:
+
+```cpp
+using namespace NYT::NFlow::NCompanion;
+
+auto request = NYT::New<TCompanionOrderedSourceExecuteRequest>();
+request->ConnectorClass = "events";
+request->Operation = TCompanionOrderedSourceExecuteRequest::TListPartitions{};
+auto response = NYT::NConcurrency::WaitFor(client->OrderedSourceExecute(request))
+    .ValueOrThrow();
+```
+
+Check `response->Result` for a `TError` before using the partition list.
+
+Each valid request invokes the factory to create a fresh instance. Calls can run concurrently. If your source needs an identity or configuration, pass them in each request. Set `SourceIdentity` to the source identity and `Parameters` to a serialized YSON map. If you omit `Parameters`, the C++ client sends an empty map (`{}`). The server rejects other YSON types before calling the factory.
+
 ## Connect the executable to Flow {#wiring}
 
 1. Make the executable and its runtime dependencies available in each job environment that starts the companion. For a [Vanilla launch](../devops/vanilla/initial-deploy.md), use `vanilla.worker.local_files` or `vanilla.controller.local_files` to upload a local executable to the task sandbox.

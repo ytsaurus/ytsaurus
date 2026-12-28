@@ -25,6 +25,8 @@
 
 #include <yt/yt/core/yson/protobuf_helpers.h>
 
+#include <library/cpp/yt/misc/variant.h>
+
 #include <library/cpp/yt/yson_string/convert.h>
 
 #include <algorithm>
@@ -169,10 +171,18 @@ void ReportMetrics(
     reporter->SetMemoryUsage(static_cast<size_t>(response->metrics().allocated_bytes()));
 }
 
-void VerifyRequestResponseIds(const NYT::NProto::TGuid& reqReqId, const NYT::NProto::TGuid& rspReqId)
+void ValidateRequestResponseIds(const NYT::NProto::TGuid& requestId, const NYT::NProto::TGuid& responseId)
 {
-    YT_VERIFY(reqReqId.first() == rspReqId.first());
-    YT_VERIFY(reqReqId.second() == rspReqId.second());
+    auto expected = FromProto<TGuid>(requestId);
+    auto actual = FromProto<TGuid>(responseId);
+
+    if (expected != actual) {
+        THROW_ERROR_EXCEPTION("Companion reply has a mismatched request ID: expected %v, actual %v",
+            expected,
+            actual)
+            .With("expected_request_id", expected)
+            .With("actual_request_id", actual);
+    }
 }
 
 TCompanionResourceExecuteResponsePtr ParseResourceExecuteResponse(
@@ -185,6 +195,75 @@ TCompanionResourceExecuteResponsePtr ParseResourceExecuteResponse(
     }
     if (protoResponse.has_result()) {
         FromProto(&response->Result, protoResponse.result());
+    }
+    return response;
+}
+
+TCompanionOrderedSourceExecuteResponsePtr ParseOrderedSourceExecuteResponse(
+    NProto::NCompanion::TRspOrderedSourceExecute* protoResponse,
+    int maxRows)
+{
+    using NProto::NCompanion::TRspOrderedSourceExecute;
+    using TResponse = TCompanionOrderedSourceExecuteResponse;
+
+    auto response = New<TResponse>();
+    response->ReplayStable = protoResponse->replay_stable();
+    switch (protoResponse->result_case()) {
+        case TRspOrderedSourceExecute::kError:
+            response->Result = FromProto<TError>(protoResponse->error());
+            break;
+
+        case TRspOrderedSourceExecute::kListPartitions:
+            response->Result = TResponse::TListPartitions{
+                .PartitionIndexes = FromProto<std::vector<int>>(protoResponse->list_partitions().partition_indexes()),
+            };
+            break;
+
+        case TRspOrderedSourceExecute::kDescribePartition: {
+            const auto& description = protoResponse->describe_partition();
+            response->Result = TOrderedSourcePartitionInfo{
+                .ConsumerOffset = description.consumer_offset(),
+                .AvailableFrom = description.available_from(),
+                .EndOffset = YT_OPTIONAL_FROM_PROTO(description, end_offset),
+                .ReadStartToken = YT_OPTIONAL_FROM_PROTO(description, read_start_token, std::string),
+            };
+            break;
+        }
+
+        case TRspOrderedSourceExecute::kRead: {
+            auto* read = protoResponse->mutable_read();
+
+            THROW_ERROR_EXCEPTION_IF(read->records_size() > maxRows, "Companion source read returned too many records: limit %v, actual %v", maxRows, read->records_size());
+
+            auto& batch = response->Result.emplace<TResponse::TRead>();
+            if (read->has_schema()) {
+                FromProto(&batch.Schema, std::move(*read->mutable_schema()));
+            }
+            batch.Records.reserve(read->records_size());
+            for (auto& record : *read->mutable_records()) {
+                THROW_ERROR_EXCEPTION_UNLESS(record.heartbeat() != record.has_payload(), "Companion source record must carry either a payload or a pure heartbeat")
+                    .With("offset", record.offset());
+                auto& row = batch.Records.emplace_back();
+                row.Offset = record.offset();
+                row.WriteTimestamp = TSystemTimestamp(record.write_timestamp());
+                row.EventTimestamp = TSystemTimestamp(record.event_timestamp());
+                row.WriteTimeMilliseconds = YT_OPTIONAL_FROM_PROTO(record, write_time_milliseconds);
+                row.EventWatermark = YT_OPTIONAL_FROM_PROTO(record, event_watermark, TSystemTimestamp);
+                if (record.has_payload()) {
+                    row.Payload = FromProto<std::string>(std::move(*record.mutable_payload()));
+                }
+            }
+            break;
+        }
+
+        case TRspOrderedSourceExecute::kAdvanceConsumer:
+            response->Result = TResponse::TAdvanceConsumer{
+                .ConfirmedOffset = protoResponse->advance_consumer().confirmed_offset(),
+            };
+            break;
+
+        default:
+            THROW_ERROR_EXCEPTION("Missing companion source result");
     }
     return response;
 }
@@ -379,7 +458,7 @@ TCompanionResponsePtr TCompanionClient::DoProcessWithCompanionSync(
     });
     auto response = ExecuteWithRetry(processBatch, "DoProcess");
 
-    VerifyRequestResponseIds(request->request_id(), response->request_id());
+    ValidateRequestResponseIds(request->request_id(), response->request_id());
     // Metrics.
     ReportMetrics(response, reporter);
 
@@ -560,7 +639,7 @@ TFuture<void> TCompanionClient::RemoveJob(const TJobId& jobId)
     // A rejection must not read as an acknowledgement: the caller stops
     // retrying once this future is set.
     return request->Invoke().Apply(BIND([reqReqId, jobId] (const TCompanionProxy::TRspRemoveJobPtr& response) {
-        VerifyRequestResponseIds(reqReqId, response->request_id());
+        ValidateRequestResponseIds(reqReqId, response->request_id());
         auto responseStatus = static_cast<ECompanionResponseStatus>(response->status());
         if (responseStatus != ECompanionResponseStatus::Ok) {
             THROW_ERROR_EXCEPTION("Companion failed to remove job")
@@ -579,7 +658,7 @@ TFuture<TCompanionJobList> TCompanionClient::ListJobs()
     ToProto(request->mutable_request_id(), TGuid::Create());
     auto reqReqId = request->request_id();
     return request->Invoke().Apply(BIND([reqReqId] (const TCompanionProxy::TRspListJobsPtr& response) {
-        VerifyRequestResponseIds(reqReqId, response->request_id());
+        ValidateRequestResponseIds(reqReqId, response->request_id());
         auto responseStatus = static_cast<ECompanionResponseStatus>(response->status());
         if (responseStatus != ECompanionResponseStatus::Ok) {
             THROW_ERROR_EXCEPTION("Companion failed to list jobs")
@@ -607,18 +686,86 @@ TFuture<TCompanionResourceExecuteResponsePtr> TCompanionClient::ResourceExecute(
     if (argument) {
         request->set_argument(ToProto(argument));
     }
-    auto reqReqId = request->request_id();
+    auto requestId = request->request_id();
     auto response = ExecuteWithRetry(BIND([request, this_ = MakeStrong(this)] {
         return NConcurrency::WaitFor(request->Invoke());
     }),
         "ResourceExecute");
-    VerifyRequestResponseIds(reqReqId, response->request_id());
+
+    try {
+        ValidateRequestResponseIds(requestId, response->request_id());
+    } catch (const TErrorException& ex) {
+        return MakeFuture<TCompanionResourceExecuteResponsePtr>(ex.Error());
+    }
+
     auto executeResponse = ParseResourceExecuteResponse(*response);
     YT_TLOG_DEBUG("Received resource execute response from companion")
         .With("ResourceId", resourceId)
         .With("Command", command)
         .With("Status", executeResponse->Status);
+
     return MakeFuture(std::move(executeResponse));
+}
+
+////////////////////////////////////////////////////////////////////////////////
+
+TFuture<TCompanionOrderedSourceExecuteResponsePtr> TCompanionClient::OrderedSourceExecute(
+    const TCompanionOrderedSourceExecuteRequestPtr& sourceRequest)
+{
+    using NProto::NCompanion::TRspOrderedSourceExecute;
+    using TRequest = TCompanionOrderedSourceExecuteRequest;
+
+    auto request = CompanionProxy_.OrderedSourceExecute();
+    request->SetTimeout(Timeout_);
+    ToProto(request->mutable_request_id(), TGuid::Create());
+    request->set_connector_class(sourceRequest->ConnectorClass);
+    request->set_parameters(sourceRequest->Parameters ? ToProto(sourceRequest->Parameters) : "{}");
+    ToProto(request->mutable_source_identity(), sourceRequest->SourceIdentity);
+    auto expectedResult = Visit(
+        sourceRequest->Operation,
+        [&] (TRequest::TListPartitions) {
+            request->mutable_list_partitions();
+            return TRspOrderedSourceExecute::kListPartitions;
+        },
+        [&] (const TOrderedSourcePartitionQuery& query) {
+            auto* describe = request->mutable_describe_partition();
+            describe->set_partition_index(query.PartitionIndex);
+            describe->set_finite(query.Finite);
+            if (query.ReadStartToken) {
+                describe->set_read_start_token(*query.ReadStartToken);
+            }
+            return TRspOrderedSourceExecute::kDescribePartition;
+        },
+        [&] (const TOrderedSourceReadRequest& input) {
+            request->SetResponseHeavy(true);
+            auto* read = request->mutable_read();
+            read->set_partition_index(input.PartitionIndex);
+            read->set_from_offset(input.FromOffset);
+            if (input.UntilOffsetExclusive) {
+                read->set_until_offset_exclusive(*input.UntilOffsetExclusive);
+            }
+            read->set_max_rows(input.MaxRows);
+            read->set_max_bytes(input.MaxBytes);
+            return TRspOrderedSourceExecute::kRead;
+        },
+        [&] (const TRequest::TAdvanceConsumer& input) {
+            auto* advance = request->mutable_advance_consumer();
+            advance->set_partition_index(input.PartitionIndex);
+            advance->set_target_offset(input.TargetOffset);
+            return TRspOrderedSourceExecute::kAdvanceConsumer;
+        });
+
+    auto requestId = request->request_id();
+    auto maxRows = request->read().max_rows();
+    return request->Invoke()
+        .AsUnique()
+        .Apply(BIND([requestId, expectedResult, maxRows] (TCompanionProxy::TRspOrderedSourceExecutePtr&& response) {
+            THROW_ERROR_EXCEPTION_IF(response->ByteSizeLong() > NProto::NCompanion::TReqOrderedSourceExecute::MAX_BYTES, "Companion source reply exceeds the wire size limit");
+            THROW_ERROR_EXCEPTION_UNLESS(response->IsInitialized(), "Companion source reply is missing required fields");
+            ValidateRequestResponseIds(requestId, response->request_id());
+            THROW_ERROR_EXCEPTION_UNLESS(response->has_error() || response->result_case() == expectedResult, "Companion source reply does not match the requested operation");
+            return ParseOrderedSourceExecuteResponse(response.Get(), maxRows);
+        }));
 }
 
 ////////////////////////////////////////////////////////////////////////////////

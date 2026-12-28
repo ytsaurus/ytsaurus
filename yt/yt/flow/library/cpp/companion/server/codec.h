@@ -2,6 +2,8 @@
 
 #include "public.h"
 
+#include "ordered_source.h"
+
 #include <yt/yt/flow/library/cpp/common/message.h>
 #include <yt/yt/flow/library/cpp/common/timer.h>
 #include <yt/yt/flow/library/cpp/common/visit.h>
@@ -79,6 +81,18 @@ void SerializeProcessBatchResponse(
     const std::vector<NCompanion::TStateHolder<TPayload>>& externalStates,
     const TStreamSpecsPtr& messageStreamSpecs,
     std::vector<TSharedRef>* attachments);
+
+////////////////////////////////////////////////////////////////////////////////
+
+//! Includes the record that crosses the soft payload limit if the reply still fits |wireLimit|.
+void SerializeOrderedSourceRead(
+    NProto::NCompanion::TRspOrderedSourceExecute* response,
+    const TOrderedSourceReadRequest& request,
+    const TOrderedSourceReadBatch& batch,
+    size_t wireLimit = NProto::NCompanion::TReqOrderedSourceExecute::MAX_BYTES);
+
+//! Replaces an oversized reply, including a connector error, with a bounded error.
+void LimitConnectorResponseSize(NProto::NCompanion::TRspOrderedSourceExecute* response, size_t limit);
 
 ////////////////////////////////////////////////////////////////////////////////
 

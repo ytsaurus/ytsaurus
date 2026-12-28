@@ -19,6 +19,7 @@ service CompanionService {
     rpc RemoveJob(TReqRemoveJob) returns (TRspRemoveJob);
     rpc ListJobs(TReqListJobs) returns (TRspListJobs);
     rpc ResourceExecute(TReqResourceExecute) returns (TRspResourceExecute);
+    rpc OrderedSourceExecute(TReqOrderedSourceExecute) returns (TRspOrderedSourceExecute);
     rpc GetJfr(TReqGetJfr) returns (TRspGetJfr);
 }
 
@@ -388,6 +389,104 @@ message TRspResourceExecute
     optional NYT.NProto.TError error = 3;
     // Per-command result. YSON.
     optional bytes result = 4;
+}
+
+////////////////////////////////////////////////////////////////////////////////
+
+// Operations on registered ordered sources run independently of companion computation jobs.
+message TReqOrderedSourceExecute
+{
+    enum ELimit
+    {
+        MAX_ROWS = 10000;
+        // Bound the serialized message while assembling a read response. Allow 16 MiB for
+        // the schema and encoding overhead above YT's 128 MiB MaxClientVersionedRowDataWeight.
+        MAX_BYTES = 150994944;
+    }
+
+    message TListPartitions { }
+    message TDescribePartition
+    {
+        required int32 partition_index = 1;
+        optional bool finite = 2;
+        optional string read_start_token = 3; // Echo the first successful finite description's token.
+    }
+    message TRead
+    {
+        required int32 partition_index = 1;
+        required int64 from_offset = 2;
+        optional int64 until_offset_exclusive = 3;
+        required int32 max_rows = 4;
+        required int64 max_bytes = 5;
+    }
+    message TAdvanceConsumer
+    {
+        required int32 partition_index = 1;
+        required int64 target_offset = 2; // Exclusive, persisted by Flow.
+    }
+
+    required NYT.NProto.TGuid request_id = 1;
+    required string connector_class = 2;
+    required bytes parameters = 3; // YSON map.
+    repeated string source_identity = 4;
+    oneof operation {
+        TListPartitions list_partitions = 5;
+        TDescribePartition describe_partition = 6;
+        TRead read = 7;
+        TAdvanceConsumer advance_consumer = 8;
+    }
+}
+
+message TConnectorSourceRecord
+{
+    required int64 offset = 1;
+    required uint64 write_timestamp = 2; // Unix seconds.
+    required uint64 event_timestamp = 3; // Unix seconds.
+    optional uint64 write_time_milliseconds = 4;
+    optional uint64 event_watermark = 5;
+    optional bool heartbeat = 6;
+    optional bytes payload = 7; // Compact Flow payload. Absent for pure heartbeats.
+}
+
+// The worker applies the same idle and availability rules as for in-process ordered sources.
+// It timestamps unavailability when it observes source errors that have persisted past the threshold.
+message TRspOrderedSourceExecute
+{
+    message TListPartitions
+    {
+        repeated int32 partition_indexes = 1;
+    }
+    // When a fresh end_offset confirms that a streaming partition has no backlog, the worker
+    // uses the local start time of this DescribePartition call for idle detection.
+    // A heartbeat or an empty Read alone cannot confirm that the partition is caught up.
+    message TDescribePartition
+    {
+        required int64 consumer_offset = 1;
+        required int64 available_from = 2;
+        optional int64 end_offset = 3; // For a finite read, absent until its bound can be confirmed.
+        optional string read_start_token = 4;
+    }
+    message TRead
+    {
+        optional bytes schema = 1; // YSON table schema shared by all payloads.
+        repeated TConnectorSourceRecord records = 2;
+    }
+    message TAdvanceConsumer
+    {
+        required int64 confirmed_offset = 1;
+    }
+
+    required NYT.NProto.TGuid request_id = 1;
+    oneof result {
+        NYT.NProto.TError error = 2;
+        TListPartitions list_partitions = 3;
+        TDescribePartition describe_partition = 4;
+        TRead read = 5;
+        TAdvanceConsumer advance_consumer = 6;
+    }
+    // The selected connector guarantees identical records and metadata at available offsets
+    // across restarts and batch boundaries. An absent field gives no such guarantee.
+    optional bool replay_stable = 7;
 }
 
 ////////////////////////////////////////////////////////////////////////////////
