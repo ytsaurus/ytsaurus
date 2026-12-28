@@ -51,7 +51,6 @@
 
 #include <yt/yt/core/misc/collection_helpers.h>
 #include <yt/yt/core/misc/configurable_singleton_def.h>
-#include <yt/yt/core/misc/mpsc_stack.h>
 #include <yt/yt/core/misc/protobuf_helpers.h>
 
 #include <yt/yt/core/rpc/helpers.h>
@@ -769,8 +768,6 @@ private:
             options,
             requestFeatureFlags);
 
-        auto subqueryResults = New<TMpscStack<TQueryStatistics>>();
-
         auto singletonsConfig = TSingletonManager::GetDynamicConfig();
         auto queryEngineConfig = singletonsConfig
             ? singletonsConfig->GetSingletonConfig<TQueryEngineDynamicConfig>()
@@ -779,21 +776,15 @@ private:
             ? queryEngineConfig->AllowHeavyRangeInferenceInJoins.value_or(false)
             : false;
 
-        auto joinProfilerRegistry = TJoinProfilerRegistry(
+        auto joinProfilerRegistry = New<TJoinProfilerRegistry>(
             executePlanCallback,
-            [subqueryResults] (TQueryStatistics statistics) mutable {
-                subqueryResults->Enqueue(std::move(statistics));
-            },
             MemoryChunkProvider_,
             Logger);
         for (int joinIndex = 0; joinIndex < std::ssize(query->JoinClauses); ++joinIndex) {
             const auto& joinClause = query->JoinClauses[joinIndex];
-            joinProfilerRegistry.InsertJoinProfilerOrThrow(joinIndex, CreateJoinSubqueryProfiler(
+            joinProfilerRegistry->InsertJoinProfilerOrThrow(joinIndex, CreateJoinSubqueryProfiler(
                 joinClause,
                 executePlanCallback,
-                [subqueryResults] (TQueryStatistics statistics) mutable {
-                    subqueryResults->Enqueue(std::move(statistics));
-                },
                 [] { return std::nullopt; },
                 MemoryChunkProvider_,
                 options.UseOrderByInJoinSubqueries,
@@ -815,9 +806,8 @@ private:
             requestFeatureFlags,
             MakeFuture(MostFreshFeatureFlags()));
 
-        TQueryStatistics dequeuedStatistics;
-        while (subqueryResults->TryDequeue(&dequeuedStatistics)) {
-            statistics.AddInnerStatistics(std::move(dequeuedStatistics));
+        for (auto& subqueryStatistics : WaitForStatistics(joinProfilerRegistry->GetStatistics())) {
+            statistics.AddInnerStatistics(std::move(subqueryStatistics));
         }
 
         return statistics;
@@ -858,8 +848,6 @@ private:
             externalCGInfo,
             options,
             requestFeatureFlags);
-
-        auto topQuerySubqueryResults = New<TMpscStack<TQueryStatistics>>();
 
         auto [frontQuery, bottomQueryPattern] = GetDistributedQueryPattern(query);
 
@@ -924,15 +912,12 @@ private:
                 YT_TLOG_DEBUG("Evaluating top query")
                     .With("TopQueryId", frontQuery->Id);
 
-                auto joinProfilerRegistry = TJoinProfilerRegistry(
+                auto joinProfilerRegistry = New<TJoinProfilerRegistry>(
                     executePlanCallback,
-                    [topQuerySubqueryResults] (TQueryStatistics statistics) mutable {
-                        topQuerySubqueryResults->Enqueue(std::move(statistics));
-                    },
                     MemoryChunkProvider_,
                     Logger);
 
-                return Evaluator_->Run(
+                auto statistics = Evaluator_->Run(
                     frontQuery,
                     reader,
                     writer,
@@ -944,6 +929,12 @@ private:
                     options,
                     requestFeatureFlags,
                     responseFeatureFlags);
+
+                for (auto& subqueryStatistics : WaitForStatistics(joinProfilerRegistry->GetStatistics())) {
+                    statistics.AddInnerStatistics(std::move(subqueryStatistics));
+                }
+
+                return statistics;
             };
         };
 
@@ -980,7 +971,7 @@ private:
                             middleQuery,
                             reader,
                             pipe->GetWriter(),
-                            TJoinProfilerRegistry({}, {}, MemoryChunkProvider_, Logger),
+                            CreateNullJoinProfilerRegistry(),
                             functionGenerators,
                             aggregateGenerators,
                             sdk,
@@ -1016,11 +1007,6 @@ private:
                     std::move(evaluateBottom),
                     getEvaluateTop(frontQuery),
                     subplanHolders);
-            }
-
-            TQueryStatistics dequeuedTopSubqueryStatistics;
-            while (topQuerySubqueryResults->TryDequeue(&dequeuedTopSubqueryStatistics)) {
-                statistics.AddInnerStatistics(std::move(dequeuedTopSubqueryStatistics));
             }
 
             if (TQueryStatistics::IsDepthAggregate(options.StatisticsAggregation)) {

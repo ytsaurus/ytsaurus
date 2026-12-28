@@ -551,11 +551,7 @@ TEST_F(TQueryEvaluateTest, NestedSubquerySyntaxVersion3FromSubqueryProjectionInd
             fragment->Query,
             subqueryPipe->GetReader(),
             pipe->GetWriter(),
-            /*joinProfilerRegistry*/ TJoinProfilerRegistry(
-                /*executePlan*/ {},
-                /*consumeSubqueryStatistics*/ {},
-                /*memoryChunkProvider*/ nullptr,
-                /*logger*/ {}),
+            CreateNullJoinProfilerRegistry(),
             FunctionProfilers_,
             AggregateProfilers_,
             NWebAssembly::GetBuiltinSdk(),

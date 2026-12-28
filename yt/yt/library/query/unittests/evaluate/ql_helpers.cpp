@@ -109,7 +109,7 @@ void ProfileForBothExecutionBackends(
     const TConstBaseQueryPtr& query,
     llvm::FoldingSetNodeID* id,
     TCGVariables* variables,
-    TJoinProfilerRegistry joinProfilerRegistry)
+    const TJoinProfilerRegistryPtr& joinProfilerRegistry)
 {
     Profile(query, id, variables, joinProfilerRegistry, {.ExecutionBackend = EExecutionBackend::Native})();
 
@@ -143,6 +143,11 @@ IJoinProfilerPtr MakeNullJoinSubqueryProfiler()
         IJoinRowsProducerPtr Profile() override
         {
             return nullptr;
+        }
+
+        std::vector<TFuture<TQueryStatistics>> GetStatisticsFutures() const override
+        {
+            return {};
         }
     };
 

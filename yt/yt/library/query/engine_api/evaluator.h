@@ -20,7 +20,7 @@ struct IEvaluator
         const TConstBaseQueryPtr& query,
         const ISchemafulUnversionedReaderPtr& reader,
         const IUnversionedRowsetWriterPtr& writer,
-        const TJoinProfilerRegistry& joinProfilerRegistry,
+        const TJoinProfilerRegistryPtr& joinProfilerRegistry,
         const TConstFunctionProfilerMapPtr& functionProfilers,
         const TConstAggregateProfilerMapPtr& aggregateProfilers,
         const NWebAssembly::TModuleBytecode& sdk,

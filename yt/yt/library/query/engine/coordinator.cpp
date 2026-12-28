@@ -738,11 +738,16 @@ TQueryStatistics CoordinateAndExecuteWithShuffle(
     auto statistics = WaitForFast(statisticsFuture)
         .ValueOrThrow();
 
-    statistics.InnerStatistics = WaitForFast(AllSucceeded(middleSubqueryStatistics))
+    auto middleStatistics = WaitForFast(AllSucceeded(middleSubqueryStatistics))
         .ValueOrThrow();
 
-    statistics.InnerStatistics.front().InnerStatistics = WaitForFast(AllSucceeded(bottomSubqueryStatistics))
+    middleStatistics.front().InnerStatistics = WaitForFast(AllSucceeded(bottomSubqueryStatistics))
         .ValueOrThrow();
+
+    statistics.InnerStatistics.insert(
+        statistics.InnerStatistics.end(),
+        std::make_move_iterator(middleStatistics.begin()),
+        std::make_move_iterator(middleStatistics.end()));
 
     statistics.GroupedRowCount.SetTotal(std::accumulate(
         statistics.InnerStatistics.begin(),
