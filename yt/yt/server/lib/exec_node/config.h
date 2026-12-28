@@ -760,6 +760,9 @@ struct TNbdConfig
     bool ReadWriteEnabled;
     TNbdClientConfigPtr Client;
     NNbd::TNbdServerConfigPtr Server;
+    //! Read-only Cypress layers pick up reader settings on a volume cache miss.
+    //! Existing volumes keep their settings.
+    NChunkClient::TReplicationReaderConfigPtr Reader;
     i64 BlockCacheCompressedDataCapacity;
 
     //! Optional write-back cache for each chunk-backed RW NBD device.
@@ -989,8 +992,6 @@ struct TExecNodeDynamicConfig
 
     TJobInputCacheDynamicConfigPtr JobInputCache;
 
-    // NB(yuryalekseev): At the moment dynamic NBD config is used only to create
-    // NBD server during startup or to dynamically enable/disable creation of NBD volumes.
     TNbdConfigPtr Nbd;
 
     NSignature::TSignatureComponentsConfigPtr SignatureComponents;
