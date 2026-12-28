@@ -20,9 +20,9 @@ auto restored = ApplyPatch(base, patch, maxDecodedSize);
   codes for repeated commands and values. It detects parallel arrays of
   fixed-width values indexed by a packed key vector, and runs or regular
   strides of 32-bit changes. Neither requires a descriptor. A descriptor can
-  also identify shifts shared by packed arrays with other layouts. Fast copies
-  matches from the base. A new repeating pattern absent from the base can cost nearly
-  its full length, unless it is a run of one byte.
+  also identify shifts shared by packed arrays with other layouts. For values of
+  at least 12 KiB, Fast can use Dense blocks to copy matches from either the
+  base or the already decoded part of the value.
 - `Compact` prioritizes size. It considers the wire structure even without a
   descriptor, reuses edit positions across columns and range-codes changes
   to numbers, fields and byte strings. It can cost more CPU in both directions.
@@ -74,7 +74,7 @@ incompatible even if their version byte is the same. Do not mix them.
 | Marker bit | Representation |
 |---|---|
 | `0x00` | Literal value |
-| `0x01` | Parallel array edits or a series of word changes |
+| `0x01` | Parallel array edits, a series of word changes or Dense blocks |
 | `0x02` | Repeated-byte insertion |
 | `0x04` | Quick byte edits with repeated commands and values |
 | `0x08` | Single word delta |
@@ -87,9 +87,13 @@ A structured payload starts with one command byte. Values 0x80–0xa3 encode
 the initial skip and array operation. For two 32-bit columns, a zero bit
 selects a single row update with unchanged keys. The row index and both
 word edits follow. A one bit selects the general edit list. The escape byte
-0xff introduces a count and a bit stream of word changes. The decoder bounds
-the number of commands, checks offsets and run lengths, and verifies the
-final padding.
+0xff introduces a count and a bit stream of word changes.
+
+The escape byte 0xfe introduces the decoded size followed by Dense blocks.
+Each block stores the command count, literal byte count and extra-bit stream
+size in bytes. Four streams encode literal gaps, copy lengths, copy offsets
+and literal bytes. The extra bits follow these streams. The decoder checks
+command counts, offsets, lengths and padding.
 
 All representations use `XXH3_64bits_withSeed(frame, seed)`. The seed is
 `XXH3_64bits(base) XOR 0x466c656144656c74`, which identifies this layout.

@@ -74,8 +74,12 @@ inline constexpr ui64 FrameSeed = 0x466c656144656c74ULL;
 
 ui64 ComputeChecksum(std::string_view base, std::string_view frame);
 
-// The second byte stores either the first array command or the series marker.
+// The second byte distinguishes dense edits, series and array commands.
+inline constexpr ui8 DenseMarker = 0xfe;
 inline constexpr ui8 SeriesMarker = 0xff;
+
+std::string EncodeDense(std::string_view base, std::string_view value);
+void DecodeDense(std::string_view base, std::string_view padded, TOutput& out);
 
 std::string EncodeSeries(std::string_view base, std::string_view value);
 void DecodeSeries(std::string_view base, std::string_view padded, TOutput& out);
@@ -83,7 +87,7 @@ std::string EncodeArrays(std::string_view base, std::string_view value, ui32 pro
 void DecodeArrays(std::string_view base, std::string_view padded, TOutput& out);
 
 bool HasColumns(std::string_view wire, const google::protobuf::Descriptor* descriptor);
-std::string EncodeQuick(std::string_view base, std::string_view value, ui32 maxProbes);
+std::string EncodeQuick(std::string_view base, std::string_view value, ui32 maxProbes, bool allowDense = false);
 void DecodeQuick(std::string_view base, std::string_view patch, TOutput& out);
 
 std::string EncodeBytes(std::string_view base, std::string_view value, size_t limit, const TEncoderOptions& options = {});
