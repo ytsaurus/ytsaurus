@@ -4,7 +4,6 @@
 
 ##  Конференции, публикации
 
-https://www.youtube.com/live/XPth7B-rivg?t=4853s
 ### 2026: Объединяем OLTP и OLAP в динтаблицах YTsaurus
 - **Мероприятие:** [Database Internals Meetup #12](https://databaseinternals.timepad.ru/event/4166793/)
 - **Материалы:** [YouTube](https://www.youtube.com/live/XPth7B-rivg?t=4853s)
