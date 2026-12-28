@@ -18,6 +18,34 @@ C++ companion SDK выполняет [process-функции](process-functions.
 
 Передайте заполненный пайплайн в `NYT::NFlow::NCompanionServer::RunCompanionMain(argc, argv, std::move(pipeline))` из `companion_main.h`. В `ya.make` исполняемого файла нужна зависимость от `yt/yt/flow/library/cpp/companion/server`; добавьте зависимости своих функций и ресурсов. В сборочном файле тестового companion выше приведён полный список зависимостей для этого примера.
 
+### Регистрация упорядоченного источника {#ordered-source}
+
+Метод `AddSource` регистрирует компьютейшен. Для обработки запросов `OrderedSourceExecute` зарегистрируйте фабрику в отдельном реестре упорядоченных источников с помощью `AddOrderedSource`. В примере класс `TEventsSource` реализует интерфейс `IHostedOrderedSource` и принимает в конструкторе `TOrderedSourceContext`. Добавьте фабрику до вызова `RunCompanionMain`:
+
+```cpp
+using namespace NYT::NFlow::NCompanionServer;
+
+pipeline.AddOrderedSource("events", BIND([] (const TOrderedSourceContext& context) -> IHostedOrderedSourcePtr {
+    return NYT::New<TEventsSource>(context);
+}));
+```
+
+На стороне клиента укажите то же имя в поле `ConnectorClass`. Например, так можно запросить список партиций через локальный `ICompanionClient`:
+
+```cpp
+using namespace NYT::NFlow::NCompanion;
+
+auto request = NYT::New<TCompanionOrderedSourceExecuteRequest>();
+request->ConnectorClass = "events";
+request->Operation = TCompanionOrderedSourceExecuteRequest::TListPartitions{};
+auto response = NYT::NConcurrency::WaitFor(client->OrderedSourceExecute(request))
+    .ValueOrThrow();
+```
+
+Перед использованием списка партиций проверьте, нет ли в `response->Result` ошибки `TError`.
+
+Для каждого корректного запроса сервер вызывает фабрику и создаёт новый экземпляр источника. Вызовы могут выполняться параллельно. Если источнику нужны идентификатор или настройки, передавайте их в каждом запросе. Укажите идентификатор в поле `SourceIdentity`, а настройки — в поле `Parameters` в виде сериализованного YSON-словаря. Если не задать `Parameters`, клиент C++ отправит пустой словарь (`{}`). Сервер отклоняет значения других типов YSON до вызова фабрики.
+
 ## Подключение исполняемого файла к Flow {#wiring}
 
 1. Разместите исполняемый файл и его зависимости в окружении каждой джобы, которая запускает компаньона. При [запуске в Vanilla](../devops/vanilla/initial-deploy.md) укажите локальный файл в `vanilla.worker.local_files` или `vanilla.controller.local_files`, чтобы доставить его в сэндбокс задачи.

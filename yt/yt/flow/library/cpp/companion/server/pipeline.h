@@ -2,6 +2,8 @@
 
 #include "public.h"
 
+#include "ordered_source.h"
+
 #include <yt/yt/flow/library/cpp/common/registry.h>
 
 #include <yt/yt/flow/library/cpp/companion/client/companion_model.h>
@@ -35,6 +37,12 @@ public:
         class TDynamicParameters = TEmptyProcessFunctionParameters>
     void AddSource(TComputationId computationId);
 
+    //! Registers a factory whose connector class is named by ordered source RPCs.
+    //! The factory may be invoked concurrently.
+    void AddOrderedSource(std::string connectorClass, TOrderedSourceFactory factory);
+
+    const TOrderedSourceFactory* FindOrderedSourceFactory(const std::string& connectorClass) const;
+
     //! Declares a hosted companion resource class and registers it in the
     //! resource registry, replacing YT_FLOW_DEFINE_RESOURCE in companion
     //! binaries. Resource ids are not declared here: the "init" command names
@@ -62,6 +70,7 @@ private:
 
     THashMap<TComputationId, ECompanionComputationType> Computations_;
     THashSet<std::string> ResourceClassNames_;
+    THashMap<std::string, TOrderedSourceFactory> OrderedSourceFactories_;
 };
 
 } // namespace NYT::NFlow::NCompanionServer

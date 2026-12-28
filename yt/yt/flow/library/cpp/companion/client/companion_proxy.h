@@ -38,6 +38,8 @@ public:
 
     DEFINE_RPC_PROXY_METHOD(NProto::NCompanion, ResourceExecute);
 
+    DEFINE_RPC_PROXY_METHOD(NProto::NCompanion, OrderedSourceExecute);
+
     DEFINE_RPC_PROXY_METHOD(NProto::NCompanion, GetJfr);
 };
 

@@ -95,6 +95,12 @@ public:
         YT_UNIMPLEMENTED();
     }
 
+    TFuture<TCompanionOrderedSourceExecuteResponsePtr> OrderedSourceExecute(
+        const TCompanionOrderedSourceExecuteRequestPtr& /*request*/) override
+    {
+        YT_UNIMPLEMENTED();
+    }
+
     TFuture<TCompanionResourceExecuteResponsePtr> ResourceExecute(
         const TResourceId& /*resourceId*/,
         ECompanionResourceCommand /*command*/,

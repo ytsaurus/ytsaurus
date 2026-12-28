@@ -757,6 +757,14 @@ func (s *companionService) ResourceExecute(
 	return rsp, nil
 }
 
+// OrderedSourceExecute is implemented by companions hosting ordered sources.
+func (s *companionService) OrderedSourceExecute(
+	_ context.Context,
+	_ *companion.TReqOrderedSourceExecute,
+) (rsp *companion.TRspOrderedSourceExecute, err error) {
+	return nil, status.Error(codes.Unimplemented, "ordered sources are not supported by the Go companion")
+}
+
 // GetJfr collects a Java Flight Recorder profile, which only the Java companion can do.
 func (s *companionService) GetJfr(
 	_ context.Context,
