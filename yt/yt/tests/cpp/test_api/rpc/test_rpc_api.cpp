@@ -305,7 +305,7 @@ TEST_F(TModifyRowsTest, IgnoringSeqNumbers)
     WriteSimpleRow(0, 12, 2);
     WriteSimpleRow(1, 13, -1);
     WriteSimpleRow(0, 14);
-    WriteSimpleRow(1, 15, 100500);
+    WriteSimpleRow(1, 15, 100'500);
     SyncCommit();
 
     ValidateTableContent({{0, 14}, {1, 15}});
@@ -1798,7 +1798,7 @@ protected:
 
 TEST_F(TTableReaderTimingStatisticsTest, RemoteStatistics)
 {
-    auto path = CreateTable(/*rowCount*/ 10000, /*valueSize*/ 10);
+    auto path = CreateTable(/*rowCount*/ 10'000, /*valueSize*/ 10);
 
     auto reader = WaitFor(Client_->CreateTableReader(path))
         .ValueOrThrow();
@@ -1825,7 +1825,7 @@ TEST_F(TTableReaderTimingStatisticsTest, RemoteStatistics)
 TEST_F(TTableReaderTimingStatisticsTest, WriteStall)
 {
     // The table is larger than the default streaming window, so a slow client stalls the proxy.
-    auto path = CreateTable(/*rowCount*/ 24000, /*valueSize*/ 1000);
+    auto path = CreateTable(/*rowCount*/ 24'000, /*valueSize*/ 1000);
 
     auto reader = WaitFor(Client_->CreateTableReader(path))
         .ValueOrThrow();
