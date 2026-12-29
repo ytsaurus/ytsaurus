@@ -81,7 +81,7 @@ TIntrusivePtr<T> CloneKeepingUnrecognized(const TIntrusivePtr<T>& value)
 {
     auto result = New<T>();
     result->SetUnrecognizedStrategy(EUnrecognizedStrategy::KeepRecursive);
-    result->Load(ConvertToNode(value));
+    result->Load(NYson::ConvertToYsonString(value));
     return result;
 }
 

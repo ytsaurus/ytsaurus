@@ -741,9 +741,9 @@ void FillWorkerDescription(
     TWorkerDescription& description,
     std::vector<TMessage>& messages)
 {
-    description.Load(ConvertTo<IMapNodePtr>(worker)); // All fields of TWorker are included in TWorkerDescription now.
-    description.Address = worker->RpcAddress;         // Compatibility for UI.
-    description.Groups = worker->Groups;              // Compatibility for UI.
+    description.Load(ConvertToYsonString(worker)); // All fields of TWorker are included in TWorkerDescription now.
+    description.Address = worker->RpcAddress;      // Compatibility for UI.
+    description.Groups = worker->Groups;           // Compatibility for UI.
 
     // Process pre-computed partition descriptions.
     for (const auto& partitionDesc : partitionDescriptions) {

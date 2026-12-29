@@ -614,7 +614,7 @@ private:
         THashSet<std::string> nativeClusterAddresses;
 
         auto peerConfig = New<TPeerConnectionConfig>();
-        peerConfig->Load(ConvertToNode(Config_), /*postprocess*/ false);
+        peerConfig->Load(ConvertToYsonString(Config_), /*postprocess*/ false);
         peerConfig->CellId = entry->Descriptor->CellId;
         peerConfig->Addresses.emplace();
 

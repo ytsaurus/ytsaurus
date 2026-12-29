@@ -575,7 +575,7 @@ public:
             YQL_LOG(INFO) << Format("Default YQL version for API and CLI is set (Version: %v)", versionStringBuf);
 
             auto initialDynamicConfig = New<TYqlPluginDynamicConfig>();
-            initialDynamicConfig->Load(NYTree::ConvertToNode(options.InitialDynamicConfig));
+            initialDynamicConfig->Load(options.InitialDynamicConfig);
             YT_VERIFY(initialDynamicConfig->MaxSupportedYqlVersion);
 
             OnDynamicConfigChanged(std::move(initialDynamicConfig));
