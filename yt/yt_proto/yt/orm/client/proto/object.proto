@@ -861,16 +861,17 @@ message TReferenceOption
         DP_ALLOW = 3;
     }
 
-    // Mirrors NObjects::EValidationMode. Parent key hints remain active in all modes.
+    // Mirrors NObjects::EConstraintMode. Parent key hints remain active in all modes.
     // Validate new links and recheck existing links when a parent key component changes.
-    enum EValidationMode
+    enum EConstraintMode
     {
-        VM_NONE = 0;
-        VM_REPORT = 1;
-        // Validate existing links before enabling VM_THROW, including via a config override.
-        // Switching modes does not recheck stored links. A view JOIN can return a missing
-        // member if the parent key hint is incorrect.
-        VM_THROW = 2;
+        CM_DISABLE = 0;
+        CM_REPORT = 1;
+        CM_ENFORCE = 2;
+        // Enforce writes and trust parent keys on reads. Before enabling this mode,
+        // enforce on all writers and validate existing links. Switching modes does
+        // not recheck stored links.
+        CM_TRUST = 3;
     }
 
     enum EReferenceMode
@@ -902,7 +903,7 @@ message TReferenceOption
     // Optional scalar paths on the owner, in foreign parent key order. Already available
     // values are used as lookup hints for every referenced object.
     repeated string parent_key_paths = 20;
-    optional EValidationMode parent_key_validation_mode = 21;
+    optional EConstraintMode parent_key_validation_mode = 21;
 
     oneof key_storage
     {
@@ -962,7 +963,7 @@ message TReferencesOption
         // Optional scalar paths on the owner, in foreign parent key order. Already available
         // values are used as lookup hints for every referenced object.
         repeated string parent_key_paths = 27;
-        optional TReferenceOption.EValidationMode parent_key_validation_mode = 28;
+        optional TReferenceOption.EConstraintMode parent_key_validation_mode = 28;
 
         oneof key_storage
         {
