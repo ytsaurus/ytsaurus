@@ -279,6 +279,7 @@ DEFINE_ENUM(EMasterReign,
     ((RemoveEnableRecursiveNodeRemovalLocking)                      (3418))  // aleksandra-zh
     ((IgnoreRepeatedNodeReachabilityUpdates)                        (3419))  // evanevannnn
     ((PluginNodes)                                                  (3420))  // aleksandra-zh
+    ((ReplicateChunksToS3)                                          (3421))  // ponasenko-rs
 );
 
 static_assert(TEnumTraits<EMasterReign>::IsMonotonic, "Master reign enum is not monotonic");

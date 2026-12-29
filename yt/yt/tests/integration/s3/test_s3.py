@@ -69,7 +69,7 @@ TRANSLATE_TABLE = bytes([ASCII_LETTERS_BYTES[b % len(ASCII_LETTERS_BYTES)] for b
 
 class TestS3MediumBase(YTEnvSetup):
     # TODO(achulkov2): Switch to multidaemon?
-    NUM_MASTERS = 1
+    NUM_MASTERS = 2
     NUM_NODES = 3
 
     NUM_SCHEDULERS = 1
@@ -169,6 +169,7 @@ class TestS3MediumBase(YTEnvSetup):
 
     DELTA_DYNAMIC_MASTER_CONFIG = {
         "chunk_manager": {
+            "allow_offshore_media": True,
             "chunk_merger": {
                 "enable": True,
                 "max_chunk_count": 5,
@@ -177,7 +178,10 @@ class TestS3MediumBase(YTEnvSetup):
                 "session_finalization_period": 100,
                 "shallow_merge_validation_probability": 100,
             },
-            "allow_offshore_media": True,
+            "consistent_replica_placement": {
+                "enable": True,
+                "token_redistribution_period": 500,
+            },
         }
     }
 
@@ -620,7 +624,36 @@ class TestS3Medium(TestS3MediumBase):
                         f"Condition {condition}={expected_value} is not satisfied for medium {medium}, equal to {value} instead"
                     )
                     return False
+
+        if len(replication_statuses) != len(conditions_per_medium):
+            print_debug(
+                f"Chunk has replication on {sorted(replication_statuses)}, expected {sorted(conditions_per_medium)}"
+            )
+            return False
+
         return True
+
+    def _create_crp_table(self, table_path):
+        schema = [
+            {"name": "key", "type": "string", "sort_order": "ascending"},
+            {"name": "value", "type": "string"},
+        ]
+
+        attributes = {
+            "dynamic": True,
+            "enable_consistent_chunk_replica_placement": True,
+            "schema": schema,
+        }
+
+        create("table", table_path, attributes=attributes)
+
+        sync_mount_table(table_path)
+        insert_rows(table_path, [{"key": "k1", "value": "v1"}])
+        sync_unmount_table(table_path)
+
+        chunk_id = get_singular_chunk_id(table_path)
+
+        assert get(f"#{chunk_id}/@consistent_replica_placement_hash") != 0
 
     @authors("achulkov2")
     def test_multiple_media(self):
@@ -634,13 +667,50 @@ class TestS3Medium(TestS3MediumBase):
         with pytest.raises(YtError, match="Cannot change media if offshore media is involved"):
             set("//tmp/t/@media", t_media)
 
-    @authors("achulkov2")
-    def test_medium_switch(self):
-        create("table", "//tmp/t", attributes={"primary_medium": self.get_s3_medium_name()})
+    @authors("ponasenko-rs")
+    @pytest.mark.parametrize("use_followers_for_replicator", [True, False])
+    def test_replication_to_s3(self, use_followers_for_replicator):
+        set(
+            "//sys/@config/incumbent_manager/scheduler/incumbents/chunk_replicator/use_followers",
+            use_followers_for_replicator,
+        )
+
+        create("table", "//tmp/t", attributes={"primary_medium": "default"})
         write_table("//tmp/t", {"a": "b"})
 
-        with pytest.raises(YtError, match="Cannot change media if offshore media is involved"):
-            set("//tmp/t/@primary_medium", "default")
+        set("//tmp/t/@primary_medium", self.get_s3_medium_name())
+
+        wait(
+            lambda: self._check_replication(
+                get_singular_chunk_id("//tmp/t"),
+                {
+                    self.get_s3_medium_name(): {
+                        "underreplicated": False,
+                    },
+                },
+            )
+        )
+        assert read_table("//tmp/t") == [{"a": "b"}]
+
+    @authors("ponasenko-rs")
+    def test_crp_pull_replication(self):
+        set("//sys/@config/chunk_manager/consistent_replica_placement/enable_pull_replication", True)
+        self._create_crp_table("//tmp/t")
+        assert read_table("//tmp/t") == [{"key": "k1", "value": "v1"}]
+
+        set("//tmp/t/@primary_medium", self.get_s3_medium_name())
+
+        wait(
+            lambda: self._check_replication(
+                get_singular_chunk_id("//tmp/t"),
+                {
+                    self.get_s3_medium_name(): {
+                        "underreplicated": False,
+                    },
+                },
+            )
+        )
+        assert read_table("//tmp/t") == [{"key": "k1", "value": "v1"}]
 
     @authors("achulkov2")
     def test_table_and_chunk_attributes(self):

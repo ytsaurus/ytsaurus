@@ -1686,17 +1686,6 @@ bool TNontemplateCypressNodeProxyBase::ValidatePrimaryMediumChange(
 
     ValidateNoTransaction();
 
-    if (newPrimaryMedium.IsOffshore()) {
-        THROW_ERROR_EXCEPTION("Cannot change media to offshore");
-    }
-
-    if (oldPrimaryMediumIndex) {
-        const auto* oldPrimaryMedium = Bootstrap_->GetChunkManager()->FindMediumByIndex(*oldPrimaryMediumIndex);
-        if (IsObjectAlive(oldPrimaryMedium) && oldPrimaryMedium->IsOffshore()) {
-            THROW_ERROR_EXCEPTION("Cannot change media if offshore media is involved");
-        }
-    }
-
     auto tweakReplicationOnPrimaryMediumChange = [] (
         int newPrimaryMediumIndex,
         std::optional<int> oldPrimaryMediumIndex,

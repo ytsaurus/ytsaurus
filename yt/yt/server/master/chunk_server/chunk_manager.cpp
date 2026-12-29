@@ -437,6 +437,7 @@ public:
         RegisterMethod(BIND_NO_PROPAGATE(&TChunkManager::HydraTopUpSequoiaChunkPurgatory, Unretained(this)));
         RegisterMethod(BIND_NO_PROPAGATE(&TChunkManager::HydraScheduleMultipleChunkSeals, Unretained(this)));
         RegisterMethod(BIND_NO_PROPAGATE(&TChunkManager::HydraTrimChunkProlongationQueue, Unretained(this)));
+        RegisterMethod(BIND_NO_PROPAGATE(&TChunkManager::HydraAddOffshoreReplicas, Unretained(this)));
 
         RegisterLoader(
             "ChunkManager.Keys",
@@ -5929,6 +5930,31 @@ private:
         TRspConfirmChunk* response)
     {
         ExecuteConfirmChunkSubrequest(request, response);
+    }
+
+    void HydraAddOffshoreReplicas(NProto::TReqAddOffshoreReplicas* request)
+    {
+        auto chunkId = FromProto<TChunkId>(request->chunk_id());
+        auto* chunk = FindChunk(chunkId);
+        if (!IsObjectAlive(chunk)) {
+            return;
+        }
+
+        auto replicas = FromProto<TChunkReplicaWithLocationList>(request->replicas());
+
+        for (const auto& replica : replicas) {
+            YT_VERIFY(replica.GetNodeId() == OffshoreNodeId);
+            auto mediumIndex = replica.GetMediumIndex();
+            auto* medium = FindMediumByIndex(mediumIndex);
+            if (!IsObjectAlive(medium) || !medium->IsOffshore()) {
+                continue;
+            }
+            TAugmentedStoredChunkReplicaPtr storedReplica(
+                medium,
+                replica.GetReplicaIndex());
+            chunk->AddReplica(storedReplica, medium, /*approved*/ true);
+            ScheduleChunkRefresh(chunk);
+        }
     }
 
     void HydraSealChunk(
