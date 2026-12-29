@@ -8,7 +8,7 @@ from yt import yson
 import cyson
 
 from yql_utils import KSV_ATTR, execute_sql, get_supported_providers, get_test_prefix, log, replace_vals, is_xfail, \
-    yql_binary_path, normalize_yson, normalize_plan_ids, normalize_source_code_path, get_tables, \
+    yql_binary_path, normalize_yson, normalize_plan_ids, normalize_source_code_path, get_langver_attrs, get_tables, \
     get_files, get_http_files, get_yt_files, get_pragmas, is_canonize_yt, skip_test_if_required, do_custom_error_check, \
     get_gateway_cfg_patch, normalize_result, dump_table_yson, is_unordered_result_bytes
 
@@ -90,6 +90,7 @@ def run_test(provider, prepare, suite, case, cfg, tmpdir, tmpdir_module, mongo, 
         yql_api,
         program=sql_query,
         langver=langver,
+        attrs=get_langver_attrs(config),
         input_tables=in_tables,
         output_tables=out_tables,
         files=files,
@@ -153,6 +154,7 @@ def run_test(provider, prepare, suite, case, cfg, tmpdir, tmpdir_module, mongo, 
     file_res, file_tables_res = execute_sql(
         yqlrun,
         program=sql_query,
+        attrs=get_langver_attrs(config),
         input_tables=in_tables,
         output_tables=out_tables,
         files=files,
