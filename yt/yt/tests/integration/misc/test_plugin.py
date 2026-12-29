@@ -1,4 +1,4 @@
-from yt_env_setup import YTEnvSetup, Restarter, MASTERS_SERVICE
+from yt_env_setup import YTEnvSetup, Restarter, MASTERS_SERVICE, search_binary_path
 
 from yt_commands import (
     abort_all_user_transactions, abort_transaction, authors, build_master_snapshots, commit_transaction,
@@ -15,7 +15,6 @@ import yt.packages.requests as requests
 import yt.yson as yson
 
 import pytest
-import yatest.common
 
 from io import BytesIO
 from threading import Event
@@ -72,8 +71,7 @@ class PluginTestBase(YTEnvSetup):
         """Keep the plugin server running until all removal events drain."""
         self.plugin_component = PluginComponent()
         self.plugin_component.FAIL_FIRST_EVENTS = self.FAIL_FIRST_PLUGIN_EVENTS
-        self.plugin_component.PATH = os.path.dirname(yatest.common.binary_path(
-            "yt/yt/tests/integration/test_plugin_server/ytserver-test-plugin"))
+        self.plugin_component.PATH = os.path.dirname(search_binary_path("ytserver-test-plugin"))
         self.plugin_component.prepare(self.Env, {"count": 1})
         try:
             self.plugin_component.run()
