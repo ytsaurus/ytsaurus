@@ -2022,6 +2022,40 @@ class TestReadInOrder(ClickHouseTestBase):
             self._check_read_in_order_modes(log_table, expected_read_in_order_modes)
 
     @with_tablet_cell
+    @authors("ivanzhukov")
+    @pytest.mark.parametrize("instance_count, optimize_read_in_order", [(1, 1), (2, 0)])
+    def test_read_in_order_with_fill(self, instance_count, optimize_read_in_order):
+        table_path = f"{self.tmp_path}/t"
+        schema = [
+            {"name": "key", "type": "int64", "sort_order": "ascending", "required": True},
+            {"name": "value", "type": "int64", "required": True},
+        ]
+        create("table", table_path, attributes={"schema": schema})
+        for start in range(0, 100, 20):
+            rows = [{"key": key, "value": key} for key in range(start + 1, start + 20, 2)]
+            write_table(f"<append=%true>{table_path}", rows)
+
+        # Filling each range independently loses real values when concatenating ordered
+        # ranges and duplicates keys when merging results from multiple instances.
+        config_patch = {"yt": {"subquery": {"min_data_weight_per_thread": 30, "min_slice_data_weight": 1}}}
+        with Clique(instance_count, config_patch=config_patch, export_query_log=True) as clique:
+            result, query_id = self.make_query(
+                clique,
+                f'select key, value from "{table_path}" order by key with fill from 0 to 100 limit 100',
+                settings={
+                    "chyt.execution.enable_optimize_read_in_order": optimize_read_in_order,
+                    "chyt.execution.optimize_query_processing_stage": 1,
+                    "chyt.execution.input_streams_per_secondary_query": 8,
+                },
+            )
+            assert result == [{"key": key, "value": key if key % 2 else 0} for key in range(100)]
+
+            initial_query, *secondary_queries = clique.wait_and_get_query_log_rows(query_id)
+            expected_mode = "forward" if optimize_read_in_order else "none"
+            assert initial_query["chyt_query_runtime_variables"]["read_in_order_mode"] == expected_mode
+            assert len(secondary_queries) > 1
+
+    @with_tablet_cell
     @authors("ivanzhukov", "ivanzhukov")
     def test_read_in_order_not_applicable_but_sorted(self):
         table_path = f"{self.tmp_path}/t"
