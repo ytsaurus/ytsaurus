@@ -322,6 +322,7 @@ CRATE_FEATURES(
     experimental-inspect
     extension-module
     macros
+    py-clone
     pyo3-macros
 )
 
