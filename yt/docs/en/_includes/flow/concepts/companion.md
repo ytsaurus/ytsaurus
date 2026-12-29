@@ -30,7 +30,7 @@ The companion returns its output in groups; each group carries [lineage](../../.
 
 In Unix-socket mode, the worker or controller creates the socket in a directory with permissions `0700` inside the job sandbox. The socket isolates jobs that run under different UIDs or have separate filesystem views. Jobs that share a UID and can see the same filesystem can access each other’s sockets.
 
-![](../../../flow/_images/companion_v1.svg)
+![](../../../flow/_images/companion_v1.svg){inline=false}
 
 Flow starts a companion when a standalone worker or controller loads its `CompanionManager` resource. Flow sends computation batches to worker companions. The Python, Java/Kotlin, and C++ SDKs can host [resources](../../../flow/concepts/glossary.md#resource) in either role. Go companions run only on workers.
 
