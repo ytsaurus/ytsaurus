@@ -153,6 +153,10 @@ func (t WireType) MarshalYSON(w *yson.Writer) error {
 	return nil
 }
 
+// OtherColumnsName is the name of the column that holds a YSON map of the table columns missing from the schema.
+// It must be the last column of the schema and have type TypeYSON32.
+const OtherColumnsName = "$other_columns"
+
 // Schema describes wire format for the single value.
 type Schema struct {
 	Type     WireType `yson:"wire_type"`

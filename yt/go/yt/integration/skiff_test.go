@@ -324,6 +324,7 @@ func TestReadTableSkiff(t *testing.T) {
 		{Name: "SkiffReadTableMap", Test: suite.TestSkiffReadTableMap},
 		{Name: "SkiffReadTableMapWithComplexTypes", Test: suite.TestSkiffReadTableMapWithComplexTypes},
 		{Name: "SkiffReadTableMapWeakSchema", Test: suite.TestSkiffReadTableMapWeakSchema},
+		{Name: "SkiffReadTableOtherColumns", Test: suite.TestSkiffReadTableOtherColumns},
 		{Name: "SkiffReadTableCompatibleStructs", Test: suite.TestSkiffReadTableCompatibleStructs},
 		{Name: "SkiffReadTableIncompatibleStructs", Test: suite.TestSkiffReadTableIncompatibleStructs},
 		{Name: "SkiffReadTableIntegerOverflow", Test: suite.TestSkiffReadTableIntegerOverflow},
@@ -425,6 +426,36 @@ func (s *Suite) TestSkiffReadTableMapWeakSchema(ctx context.Context, t *testing.
 	for i := range skiffReadRows {
 		requireMapsEqual(t, ysonReadRows[i], skiffReadRows[i])
 	}
+}
+
+func (s *Suite) TestSkiffReadTableOtherColumns(ctx context.Context, t *testing.T, yc yt.Client) {
+	t.Parallel()
+
+	testTable := s.TmpPath()
+	_, err := yt.CreateTable(ctx, yc, testTable)
+	require.NoError(t, err)
+	mustWriteRowsYSON(ctx, t, s.YT, testTable, []map[string]any{
+		{"id": 1, "name": "first"},
+		{"id": 2, "size": nil, "tags": []string{"a", "b"}},
+		{"name": "third"},
+	})
+
+	skiffSchema := skiff.MustInferSchema(&struct {
+		ID *int64 `yson:"id"`
+	}{})
+	format := skiff.Format{Name: "skiff", TableSchemas: []any{&skiffSchema}}
+	path := testTable.Rich()
+
+	readRows := mustReadRowsFormat[map[string]any](ctx, t, yc, path, format)
+	require.Equal(t, []map[string]any{{"id": int64(1)}, {"id": int64(2)}, {"id": nil}}, readRows)
+
+	skiffSchema.Children = append(skiffSchema.Children, skiff.Schema{Type: skiff.TypeYSON32, Name: skiff.OtherColumnsName})
+	readRows = mustReadRowsFormat[map[string]any](ctx, t, yc, path, format)
+	require.Equal(t, []map[string]any{
+		{"id": int64(1), skiff.OtherColumnsName: map[string]any{"name": "first"}},
+		{"id": int64(2), skiff.OtherColumnsName: map[string]any{"size": nil, "tags": []any{"a", "b"}}},
+		{"id": nil, skiff.OtherColumnsName: map[string]any{"name": "third"}},
+	}, readRows)
 }
 
 func (s *Suite) TestSkiffReadTableCompatibleStructs(ctx context.Context, t *testing.T, yc yt.Client) {
