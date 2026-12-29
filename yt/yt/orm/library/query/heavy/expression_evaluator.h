@@ -18,6 +18,8 @@ namespace NYT::NOrm::NQuery {
 struct IExpressionEvaluator
     : public TRefCounted
 {
+    virtual NTableClient::EValueType GetResultType() const = 0;
+
     virtual TErrorOr<NQueryClient::TValue> Evaluate(
         const std::vector<TNonOwningAttributePayload>& attributePayloads,
         const NTableClient::TRowBufferPtr& rowBuffer Y_LIFETIME_BOUND) const = 0;

@@ -40,6 +40,7 @@ TEST(TExpressionEvaluatorTest, OrmSimple)
     auto evaluator = CreateOrmExpressionEvaluator(
         NQueryClient::ParseSource("double([/meta/x]) + 5 * double([/meta/y])", NQueryClient::EParseMode::Expression),
         {"/meta"});
+    EXPECT_EQ(evaluator->GetResultType(), EValueType::Double);
     auto value = evaluator->Evaluate(
         BuildYsonStringFluently().BeginMap()
             .Item("x").Value(1.0)
@@ -282,6 +283,8 @@ TEST(TExpressionEvaluatorTest, GenerateCode)
     auto plus = createEvaluator("int64([/value]) + 1");
     auto in = createEvaluator("if(int64([/value]) IN (1, 2), 'one', 'other')");
     auto runningSum = createEvaluator("running_sum(int64([/value]))");
+    EXPECT_EQ(plus->GetResultType(), EValueType::Int64);
+    EXPECT_EQ(in->GetResultType(), EValueType::String);
 
     std::vector<TFuture<void>> generated;
     invoker->Suspend().BlockingGet()
