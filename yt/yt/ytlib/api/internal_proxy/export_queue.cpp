@@ -168,7 +168,6 @@ namespace {
 
 using TChunkSpecPtrs = std::vector<const TChunkSpec*>;
 
-//! Number of rows in the chunk described by #chunkSpec.
 i64 GetChunkRowCount(const TChunkSpec& chunkSpec)
 {
     return GetProtoExtension<TMiscExt>(chunkSpec.chunk_meta().extensions()).row_count();
@@ -244,11 +243,11 @@ private:
     ITransactionPtr Transaction_;
 
     //! Export unix ts of the first exported table that can be created by this handle.
-    ui64 FirstExportUnixTs_;
+    ui64 FirstExportUnixTs_ = 0;
     //! Upper bound on export unix ts of exported tables created by this handle.
     //! NB: We use the host's physical time to compute this value.
     //! This is fine, see the comment for DoRun below.
-    ui64 ExportUnixTsUpperBound_;
+    ui64 ExportUnixTsUpperBound_ = 0;
     //! Corresponds to the queue being exported.
     TUserObject QueueObject_;
     TTableSchemaPtr QueueSchema_;
@@ -321,6 +320,8 @@ private:
             YT_TLOG_INFO("Finished exporting queue into static tables");
         });
 
+        ValidateTableCountLimit();
+
         StartTransaction();
 
         try {
@@ -340,7 +341,7 @@ private:
 
         CommitTransaction();
 
-        return Result_;
+        return std::move(Result_);
     }
 
     void StartTransaction()
@@ -385,6 +386,14 @@ private:
     {
         auto hardLimit = Config_->MaxTableCountPerCall;
         return std::min<i64>(Options_.TableCountLimit.value_or(hardLimit), hardLimit);
+    }
+
+    void ValidateTableCountLimit() const
+    {
+        // NB: Otherwise the call would succeed without exporting anything while still reporting #HasMore.
+        auto tableCountLimit = GetTableCountLimit();
+        THROW_ERROR_EXCEPTION_IF(tableCountLimit <= 0, "Exported table count limit must be positive")
+            .With("table_count_limit", tableCountLimit);
     }
 
     void PrepareTaskParts()
@@ -479,12 +488,10 @@ private:
             .ThrowOnError();
     }
 
-    //! Builds the description of the exported table corresponding to #taskPart.
-    //!
     //! \note A failed task part reports no tablets, since its subtransaction has been aborted.
-    NQueueClient::TQueueExportStaticTable BuildExportedTable(const TTaskPart& taskPart, const TError& error)
+    TQueueExportStaticTable BuildExportedTable(const TTaskPart& taskPart, const TError& error)
     {
-        NQueueClient::TQueueExportStaticTable table{
+        TQueueExportStaticTable table{
             .StartTimestamp = TimestampFromUnixTime(taskPart.UnixTsLowerBound),
             .FinishTimestamp = TimestampFromUnixTime(taskPart.ExportUnixTs),
             .TableName = taskPart.TableName,
