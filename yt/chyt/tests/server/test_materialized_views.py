@@ -1515,7 +1515,7 @@ class TestMaterializedViewsQueue(MaterializedViewsTestBase, ClickHouseTestBase, 
         if dynamic:
             set(target + "/@acl/end", make_ace("allow", Clique.base_config["yt"]["user"], "write"))
             sync_mount_table(target)
-        config_patch = {"yt": {"materialized_views": {"scan_period": 100}}}
+        config_patch = {"yt": {"materialized_views": {"scan_period": 100, "transaction_timeout": 5000}}}
 
         with self._make_clique(1, config_patch=config_patch) as clique:
             clique.make_query(
