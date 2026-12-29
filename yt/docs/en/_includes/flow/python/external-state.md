@@ -84,9 +84,13 @@ except KeyError:
     value = None
 ```
 
-### Writing state with PayloadBuilder {#writing-state}
+### Updating columns {#writing-state}
 
-To modify the state, use the `to_builder()` / `set()` / `finish()` pattern:
+Use `state.update(...)` to save selected columns together and preserve the rest. Pass a mapping, keyword arguments, or both. Keyword arguments take precedence when both provide the same column. See [the Shuffle example](#example).
+
+For `int64` and `uint64` columns, `state.update(...)` accepts integers in the column's range, including `YsonInt64` and `YsonUint64`. Pass `None` to clear a column. Booleans, fractional values, and strings raise `TypeError`. An out-of-range integer raises `OverflowError`. If any supplied value is invalid, the entire row remains unchanged.
+
+For explicit row construction, use `to_builder()` to prefill a `PayloadBuilder` with the current values, set the fields, and pass its finished payload to `state.set()`.
 
 ```python
 state = ctx.external_state("/join-state", message)
@@ -192,9 +196,9 @@ Key fields:
 
 An external state joiner loads the row whose key matches the current message or timer. Declare `NYT::NFlow::TSimpleExternalStateJoiner` under `external_state_joiners`; the state name must start with `/` and must match the name passed to `ctx.joined_external_state`. See the runnable [External State Join pipeline spec]({{source-root}}/yt/yt/flow/examples/python/external_state_join/pipeline.yson) and the [Static Table Join pipeline spec]({{source-root}}/yt/yt/flow/examples/python/static_table_join/pipeline.yson).
 
-The accessor has the same read methods as `ExternalStateAccessor`, but `set()` and `clear()` raise `ReadOnlyExternalStateError`. A missing joined row produces an empty payload with the joined table schema, so `get("column")` returns `None`; the examples skip output for that message. An unknown joiner name raises `ValueError`.
+The accessor has the same read methods as `ExternalStateAccessor`, but `set()`, `update()` and `clear()` raise `ReadOnlyExternalStateError`. A missing joined row produces an empty payload with the joined table schema, so `get_raw("column")` returns `None`; the examples skip output for that message. An unknown joiner name raises `ValueError`.
 
-{% code '/yt/yt/flow/examples/python/external_state_join/__main__.py' lang='python' lines='[BEGIN lookup_join]-[END lookup_join]' %}
+{% code '/yt/yt/flow/examples/python/external_state_join/__main__.py' lang='python' %}
 
 The joiner keeps a per-job TTL cache. Its cache is disabled by default (`ttl = 0`), so keys are loaded again in the next epoch. Configure `dynamic_spec.computations.<computation>.external_state_joiners.<name>.parameters.cache` to reuse rows until their TTL expires. Joined rows are loaded as unmodified state and are never returned to the worker as updates.
 
@@ -206,19 +210,11 @@ You must create the table for External State in advance. The schema of the table
 
 {% if audience == "internal" %}To create the table, we recommend using [YtSync](../../../../ru/pando/index.md).{% endif %}
 
-## Complete example — EventReducer from Shuffle {#example}
+## Update the Shuffle counter {#example}
 
-Example from [shuffle]({{source-root}}/yt/yt/flow/examples/python/shuffle):
+The [Shuffle reducer](../../../flow/python/examples/shuffle.md) updates `count` for the current message key. The read-only mapping view supplies zero for a missing count. `state.update(...)` saves the new value and preserves any other columns in the row.
 
-{% code '/yt/yt/flow/examples/python/shuffle/event_reducer.py' lang='python' lines='[BEGIN event_reducer]-[END event_reducer]' %}
-
-[Full source code]({{source-root}}/yt/yt/flow/examples/python/shuffle/event_reducer.py)
-
-Work pattern:
-1. Get the current state with `ctx.external_state(...)`.
-2. Create a builder with `state.to_builder()`.
-3. Update the required fields with `builder.set(...)`.
-4. Save with `state.set(builder.finish())`.
+{% code '/yt/yt/flow/examples/python/shuffle/__main__.py#shuffle_reducer' lang='python' %}
 
 ## See also {#see-also}
 

@@ -2,7 +2,7 @@
 
 import uuid
 from contextlib import contextmanager
-from typing import Any, Dict, List, Optional, Set
+from typing import Any, Dict, List, Mapping, Optional, Set
 
 from ..computation import Computation, SourceComputation, _classify_callable
 from ..context import RequestContext, _is_proto_message_class
@@ -26,7 +26,7 @@ ALLOW_BATCHING_PARAMETER = "allow_batching_with_relaxed_guarantees"
 
 
 def _patch_binary_values(payload: Payload, fields: dict):
-    """Ensure non-UTF-8 bytes survive Payload.__getitem__ access.
+    """Preserve legacy binary indexing for keyword-based test messages.
 
     ``Payload.__getitem__`` auto-decodes ``bytes`` to ``str`` for STRING
     columns.  This crashes for raw protobuf data that isn't valid UTF-8.
@@ -52,23 +52,21 @@ def _patch_binary_values(payload: Payload, fields: dict):
 class ComputationHarness:
     """Test harness for Flow pipeline business logic.
 
-    Mirrors Java's ``TestComputationHarness`` but uses Pythonic conventions:
-    keyword arguments, context managers, pytest fixtures.
-
     ``external_state_timestamps`` and ``joined_external_state_timestamps`` bind state names
     to timestamp columns. For protobuf states, supply the mapped field number as well.
 
     Example::
 
         harness = ComputationHarness(
-            WordCountMapper(),
+            word_count,
             streams={"words": schema(word="string")},
             key_schema=schema(word="string"),
             internal_states={"word-state"},
         )
+        key = harness.build_key(word="hello")
         msg = harness.build_message("words", key=key, word="hello")
-        with harness.processing([msg]) as r:
-            assert r.internal_state("word-state", key)[b"count"] == 1
+        result = harness.process([msg])
+        assert result.internal_state("word-state", key)["count"] == 1
     """
 
     def __init__(
@@ -88,10 +86,13 @@ class ComputationHarness:
         parameters: Optional[Dict[str, Any]] = None,
         resources: Optional[Dict[str, Any]] = None,
         source: bool = False,
+        mode: Optional[str] = None,
         swift_map: bool = False,
         computation_id: str = "test",
     ):
-        """With ``swift_map=True``, inputs must be messages and timers cannot be set.
+        """Use ``mode="row"`` or ``mode="batch"`` to select how the handler receives inputs.
+
+        With ``swift_map=True``, inputs must be messages and timers cannot be set.
         Each output group needs a parent. Set ``allow_batching_with_relaxed_guarantees`` to allow multiple parents.
         """
         self._computation_id = computation_id
@@ -123,7 +124,6 @@ class ComputationHarness:
         # Companion-hosted resources by the alias the computation looks them up
         # under; stubs are fine, nothing here drives the resource lifecycle.
         self._resources = resources or {}
-        self._source = source
         # None omits input_stream_ids, so min_input_watermark uses every watermark supplied.
         if input_streams is not None:
             unknown = [stream_id for stream_id in input_streams if stream_id not in streams]
@@ -143,7 +143,7 @@ class ComputationHarness:
         self._stream_specs = StreamSpecs(mapping, stream_list)
 
         # Build the computation.
-        proc_fn, fn_type = _classify_callable(function)
+        proc_fn, fn_type = _classify_callable(function, mode=mode)
         if source:
             self._computation = SourceComputation(computation_id, proc_fn, fn_type)
         else:
@@ -158,16 +158,30 @@ class ComputationHarness:
             builder.set(name, value)
         return builder.finish()
 
-    def build_message(self, stream_id: str, *, key=None, event_timestamp=0, **fields) -> ExtendedMessage:
-        """Build an ExtendedMessage for the given stream."""
+    def build_message(
+        self, stream_id: str, *payload_fields: Mapping[str, Any], key=None, event_timestamp=0, **fields
+    ) -> ExtendedMessage:
+        """Build an input message from one positional mapping or from keyword fields.
+
+        A positional mapping uses the stream's wire types, including bytes for binary values.
+        Read such values with ``message.payload.get_raw(name)``. Keyword fields preserve the
+        historical harness behavior for non-UTF-8 strings.
+        """
+        if len(payload_fields) > 1 or (payload_fields and fields):
+            raise TypeError("Pass either one positional payload mapping or keyword fields")
         stream_schema = self._stream_schemas.get(stream_id)
         if stream_schema is None:
             raise ValueError(f"Unknown stream: {stream_id}")
         builder = PayloadBuilder(stream_schema)
-        for name, value in fields.items():
+        values = payload_fields[0] if payload_fields else fields
+        for name, value in values.items():
             builder.set(name, value)
         payload = builder.finish()
-        _patch_binary_values(payload, fields)
+        if payload_fields:
+            stream = self._stream_specs.get_stream(stream_id)
+            payload = stream.from_proto(stream.to_proto(payload))
+        else:
+            _patch_binary_values(payload, fields)
         spec_id = self._stream_specs.get_stream_spec_id(stream_id)
         return ExtendedMessage(
             message_id=str(uuid.uuid4()),
@@ -199,8 +213,7 @@ class ComputationHarness:
 
     # -- Processing --
 
-    @contextmanager
-    def processing(
+    def process(
         self,
         messages=None,
         timers=None,
@@ -211,8 +224,8 @@ class ComputationHarness:
         internal_states=None,
         external_states=None,
         joined_external_states=None,
-    ):
-        """Execute a processing step and yield the response for assertions.
+    ) -> ProcessResponse:
+        """Execute a processing step and return the response for assertions.
 
         Args:
             messages: Input messages (list of ExtendedMessage).
@@ -230,7 +243,7 @@ class ComputationHarness:
                 ``{state_name: {key_payload: value}}`` where value is
                 ExternalState, Payload, ProtoExternalState or a declared protobuf message.
 
-        Yields:
+        Returns:
             ProcessResponse for assertions.
         """
         response_ctx, joined_holders = self._do_process(
@@ -243,7 +256,32 @@ class ComputationHarness:
             external_states=external_states or {},
             joined_external_states=joined_external_states or {},
         )
-        yield ProcessResponse(response_ctx, joined_holders)
+        return ProcessResponse(response_ctx, joined_holders)
+
+    @contextmanager
+    def processing(
+        self,
+        messages=None,
+        timers=None,
+        *,
+        visits=None,
+        watermarks=None,
+        system_watermarks=None,
+        internal_states=None,
+        external_states=None,
+        joined_external_states=None,
+    ):
+        """Yield the result of :meth:`process` for context manager callers."""
+        yield self.process(
+            messages,
+            timers,
+            visits=visits,
+            watermarks=watermarks,
+            system_watermarks=system_watermarks,
+            internal_states=internal_states,
+            external_states=external_states,
+            joined_external_states=joined_external_states,
+        )
 
     # -- Internal --
 
@@ -370,8 +408,8 @@ class ComputationHarness:
         for result in transform_results:
             if result.timers:
                 raise ValueError("timers are not supported in a swift map computation")
-            if not result.parent_ids:
-                raise ValueError("swift map hosting requires at least one parent message per output group")
+            if not any(result.distribute):
+                continue
             if len(result.parent_ids) > 1 and not self._allow_batching:
                 raise ValueError(
                     f"output group merges {len(result.parent_ids)} parents; a swift map job rejects "
@@ -382,7 +420,8 @@ class ComputationHarness:
     @staticmethod
     def _coerce_internal_state(value) -> State:
         if isinstance(value, State):
-            return value
+            # A request loads its own entry from the prior response's wire bytes.
+            return State(reset=value.reset, state=value.state)
         if isinstance(value, bytes):
             return State(reset=False, state=value)
         if isinstance(value, dict):

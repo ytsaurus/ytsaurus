@@ -1,31 +1,32 @@
-"""Entry point for the Python batch compaction companion process."""
-
-import logging
-
 from yt.yt.flow.library.python.companion import Pipeline
 
-from .compaction_mapper import EventCompactor
-from .total_writer import TotalWriter
-
-logging.basicConfig(level=logging.INFO)
-log = logging.getLogger(__name__)
+pipeline = Pipeline()
 
 
-# [BEGIN main]
-def main():
-    log.info("Starting companion execution")
+# [BEGIN event_compactor]
+@pipeline.computation("compactor", mode="batch")
+def compact_events(events, output, ctx):
+    # Insertion order makes the group order deterministic for Swift replay.
+    groups = {}
+    for event in events:
+        groups.setdefault(event.key["word"], []).append(event)
+    for word, group in groups.items():
+        output.for_parents(group).emit(
+            "compacted", {"word": word, "count": sum(event.payload["count"] for event in group)}
+        )
 
-    pipeline = Pipeline()
-    pipeline.add("compactor", EventCompactor())
-    pipeline.add("writer", TotalWriter())
 
-    log.info("Starting pipeline...")
-    pipeline.run()
-    log.info("Pipeline completed")
+# [END event_compactor]
 
 
-# [END main]
+@pipeline.computation("writer")
+def write_total(message, output, ctx):
+    state = ctx.state("total-state", message)
+    data = state.get_or_default({"word": message.payload["word"], "count": 0})
+    data["count"] += message.payload["count"]
+    # Persist a new state even when its first batch contributes zero.
+    state.set(data)
 
 
 if __name__ == "__main__":
-    main()
+    pipeline.run()

@@ -12,9 +12,9 @@
 
 ## Чтение присоединённого стейта {#lookup}
 
-`ctx.joined_external_state("/reference", message)` выбирает строку по ключу сообщения. Возвращаемый аксессор доступен только для чтения. Если строка не найдена, он содержит пустой payload: `get("name")` возвращает `None`, и пример не публикует результат.
+`ctx.joined_external_state("/reference", message)` выбирает строку по ключу сообщения. Возвращаемый аксессор доступен только для чтения. Если строка не найдена, он содержит пустой payload: `get_raw("name")` возвращает `None`, и пример не публикует результат.
 
-{% code '/yt/yt/flow/examples/python/external_state_join/__main__.py' lang='python' lines='[BEGIN lookup_join]-[END lookup_join]' %}
+{% code '/yt/yt/flow/examples/python/external_state_join/__main__.py' lang='python' %}
 
 ## См. также
 

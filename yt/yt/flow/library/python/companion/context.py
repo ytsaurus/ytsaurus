@@ -7,20 +7,25 @@ import copy
 import logging
 import os
 from abc import ABC, abstractmethod
+from collections.abc import Mapping
 from dataclasses import dataclass, field
+from functools import cached_property
 from typing import TYPE_CHECKING, Any, Dict, List, Optional, Set, final
 
 from google.protobuf.message import DecodeError, EncodeError, Message as ProtoMessage
+from yt.yson import YsonBoolean, YsonEntity
 
 from .computation import TransformResult
 from .row import (
     ExtendedMessage,
     MessageBuilder,
     Payload,
+    PayloadBuilder,
     TableSchema,
     Timer,
     Visit,
     EMPTY_SCHEMA,
+    _checked_integer,
 )
 from .state import (
     ExternalState,
@@ -31,12 +36,26 @@ from .state import (
     StatesHolder,
 )
 from .stream import FlowStream, FlowStreamsContext, StreamSpecs
-from .wire_protocol import ColumnValueType
+from .wire_protocol import (
+    MAX_ANY_VALUE_LENGTH,
+    MAX_COMPOSITE_VALUE_LENGTH,
+    MAX_STRING_VALUE_LENGTH,
+    ColumnValueType,
+    UnversionedRow,
+    UnversionedValue,
+    normalize_double,
+)
 
 if TYPE_CHECKING:
     from .http_client import HttpClient
 
 log = logging.getLogger(__name__)
+
+_STRING_LIKE_LIMITS = {
+    ColumnValueType.STRING: MAX_STRING_VALUE_LENGTH,
+    ColumnValueType.ANY: MAX_ANY_VALUE_LENGTH,
+    ColumnValueType.COMPOSITE: MAX_COMPOSITE_VALUE_LENGTH,
+}
 
 
 def _validate_external_state_name(name: str) -> None:
@@ -144,7 +163,7 @@ class StateAccessor:
         return view
 
     def _get_row_key(self):
-        return self._key.row if self._key else None
+        return self._key.row if self._key is not None else None
 
     def _get_state(self) -> Optional[State]:
         """State entry stored under the accessor's key, or None when there is no value."""
@@ -323,27 +342,61 @@ class ExternalStateAccessor(Payload, _TimestampedStateAccessor):
 
     Returned by ``ctx.external_state(name, message)``.  You can read
     column values directly (``state.get("count")``, ``state["count"]``,
-    ``state.to_builder()``) and persist changes with ``state.set(payload)``
-    or ``state.clear()``.
+    ``state.to_builder()``) and persist changes with ``state.update(fields)``,
+    ``state.set(payload)`` or ``state.clear()``.
     """
 
     def __init__(self, states_holder: StatesHolder, key: Payload):
         if states_holder.state_format != StateFormat.SIMPLE_ROW:
             raise ValueError(f"External state {states_holder.name} is not in the row format")
         self._states_holder = states_holder
-        self._row_key = key.row if key else None
-        # Resolve current payload.
-        payload = self._resolve()
-        super().__init__(payload.row, payload.schema)
+        self._row_key = states_holder._row_key(key.row) if key is not None else None
+
+    @property
+    def row(self) -> UnversionedRow:
+        return self._resolve().row
+
+    @property
+    def schema(self) -> TableSchema:
+        return self._resolve().schema
+
+    @cached_property
+    def _empty_payload(self) -> Payload:
+        return PayloadBuilder(self._states_holder.state_schema or EMPTY_SCHEMA).finish()
 
     def _resolve(self) -> Payload:
         if self._row_key is not None:
-            state = self._states_holder.get(self._row_key)
+            state = self._states_holder._get_by_row_key(self._row_key)
             if state is not None and not state.reset and state.state is not None:
                 return state.state
-        from .row import PayloadBuilder
+        return self._empty_payload
 
-        return PayloadBuilder(self._states_holder.state_schema).finish()
+    def get(self, column_name: str, value_type: type = None) -> Any:
+        return self._resolve().get(column_name, value_type)
+
+    def get_by_id(self, column_id: int, value_type: type = None) -> Any:
+        return self._resolve().get_by_id(column_id, value_type)
+
+    def __getitem__(self, column_name: str) -> Any:
+        return self._resolve()[column_name]
+
+    def __contains__(self, column_name: str) -> bool:
+        return column_name in self._resolve()
+
+    def keys(self) -> list:
+        return self._resolve().keys()
+
+    def to_dict(self) -> dict:
+        return self._resolve().to_dict()
+
+    def to_builder(self) -> PayloadBuilder:
+        return self._resolve().to_builder()
+
+    def __repr__(self):
+        return repr(self._resolve())
+
+    def _snapshot(self) -> Payload:
+        return self._resolve()
 
     def get_timestamp(self) -> int:
         """Read the configured column in Unix seconds, or zero for an absent value."""
@@ -352,6 +405,7 @@ class ExternalStateAccessor(Payload, _TimestampedStateAccessor):
 
     def set_timestamp(self, seconds: int) -> None:
         """Write Unix seconds to the configured column. Zero clears only that column."""
+        self._validate_writable()
         timestamp = self._states_holder.require_timestamp()
         value = timestamp.encode(seconds)
         row = self._resolve()
@@ -365,13 +419,69 @@ class ExternalStateAccessor(Payload, _TimestampedStateAccessor):
             raise OverflowError(f"State timestamp out of range for {timestamp.column}")
         updated = row.to_builder().set(timestamp.column, None if seconds == 0 else value).finish()
         self.set(updated)
-        self.row = updated.row
+
+    def update(self, fields: Optional[Mapping[str, Any]] = None, /, **kwargs: Any) -> None:
+        """Write the supplied columns together, preserving the other columns.
+
+        Pass a mapping, keyword arguments, or both. Keyword arguments take precedence.
+        """
+        self._validate_writable()
+        updates = dict(fields) if fields is not None else {}
+        updates.update(kwargs)
+        if not updates:
+            return
+        builder = self._resolve().to_builder()
+        for column, value in updates.items():
+            index = builder.schema.find_column(column)
+            if index is None:
+                raise ValueError(f"Column not found: {column}")
+            kind = builder.schema.get_column_type(index)
+            if value is not None and kind in (ColumnValueType.INT64, ColumnValueType.UINT64):
+                if isinstance(value, (bool, YsonBoolean)) or not isinstance(value, int):
+                    raise TypeError(f"External state column {column!r} requires an integer value")
+                value = _checked_integer(value, kind, column)
+            builder.set(column, value)
+            entry = builder.values[index]
+            kind = entry.type
+            if kind == ColumnValueType.DOUBLE:
+                entry.value = normalize_double(entry.value)
+            elif kind == ColumnValueType.BOOLEAN:
+                if isinstance(value, YsonEntity):
+                    builder.set(column, None)
+                elif isinstance(value, (bool, YsonBoolean)):
+                    entry.value = bool(value)
+                else:
+                    raise TypeError(f"External state column {column!r} requires a boolean value")
+            elif kind.is_string_like_type():
+                data = entry.value
+                if not isinstance(data, bytes):
+                    data = data.encode("utf-8")
+                    if not isinstance(data, bytes):
+                        data = bytes(memoryview(data).cast("B"))
+                if len(data) > _STRING_LIKE_LIMITS[kind]:
+                    raise ValueError(f"Unsupported {kind.name} data length {len(data)} for {column}")
+                entry.value = data
+        self.set(builder.finish())
 
     def set(self, value: Payload):
-        self._states_holder.set(self._row_key, ExternalState(reset=False, state=value))
+        self._validate_writable()
+        if isinstance(value, Payload):
+            value = value._snapshot()
+        self._write_state(ExternalState(reset=False, state=value))
 
     def clear(self):
-        self._states_holder.set(self._row_key, EXTERNAL_STATE_RESET)
+        self._validate_writable()
+        self._write_state(EXTERNAL_STATE_RESET)
+
+    def _write_state(self, value: ExternalState):
+        if self._row_key is None:
+            raise AttributeError("Cannot write external state without a key")
+        # Send back the same key that selected the state, even if the input row changed.
+        key = UnversionedRow([UnversionedValue(*part) for part in self._row_key])
+        self._states_holder._set_by_row_key(self._row_key, key, value)
+
+    def _validate_writable(self):
+        pass
 
 
 class ReadOnlyExternalStateError(RuntimeError):
@@ -382,19 +492,11 @@ class ReadOnlyExternalStateAccessor(ExternalStateAccessor):
     """Read-only accessor for external state joined from another computation.
 
     Returned by ``ctx.joined_external_state(name, message)``.  Reads behave
-    exactly like :class:`ExternalStateAccessor` (``get``, ``__getitem__``,
-    ``get_or_default``, returning an empty Payload with the joined schema when
-    no row was joined), but any write is rejected: joiners never write back.
+    exactly like :class:`ExternalStateAccessor`. Write methods raise
+    :class:`ReadOnlyExternalStateError`.
     """
 
-    def set_timestamp(self, seconds: int) -> None:
-        """Always raise ReadOnlyExternalStateError because joined states cannot be updated."""
-        raise ReadOnlyExternalStateError("joined external state is read-only; joiners never write back")
-
-    def set(self, value: Payload):
-        raise ReadOnlyExternalStateError("joined external state is read-only; joiners never write back")
-
-    def clear(self):
+    def _validate_writable(self):
         raise ReadOnlyExternalStateError("joined external state is read-only; joiners never write back")
 
 

@@ -12,9 +12,9 @@ See the [pipeline spec]({{source-root}}/yt/yt/flow/examples/python/external_stat
 
 ## Read the joined state {#lookup}
 
-`ctx.joined_external_state("/reference", message)` selects the joined row by the message key. The returned accessor is read-only. A missing row is represented by an empty payload, so `get("name")` returns `None` and the example emits nothing.
+`ctx.joined_external_state("/reference", message)` selects the joined row by the message key. The returned accessor is read-only. A missing row is represented by an empty payload, so `get_raw("name")` returns `None` and the example emits nothing.
 
-{% code '/yt/yt/flow/examples/python/external_state_join/__main__.py' lang='python' lines='[BEGIN lookup_join]-[END lookup_join]' %}
+{% code '/yt/yt/flow/examples/python/external_state_join/__main__.py' lang='python' %}
 
 ## See also
 

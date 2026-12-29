@@ -1,35 +1,17 @@
 # Shuffle в {{product-name}} Flow (Python)
 
-Пример [пайплайна](../../../../flow/concepts/glossary.md#pipeline) из двух [компьютейшенов](../../../../flow/concepts/glossary.md#stream-and-computation): source-компьютейшен парсит JSON-данные и отправляет типизированные [сообщения](../../../../flow/concepts/glossary.md#message), transform-компьютейшен ведёт подсчёт событий во внешнем [стейте](../../../../flow/concepts/glossary.md#state).
+[Пайплайн](../../../../flow/concepts/glossary.md#pipeline) Shuffle разбирает события в формате JSON, последовательно распределяет их по четырём ключам и сохраняет во внешнем [стейте](../../../../flow/concepts/glossary.md#state) количество полученных [сообщений](../../../../flow/concepts/glossary.md#message) для каждого `value`.
 
 [Исходный код]({{source-root}}/yt/yt/flow/examples/python/shuffle)
 
-## Структура
+## Структура {#structure} {#struktura} {#klyuchevye-patterny}
 
-- `reader` (source) -- `EventMapper`: парсит JSON из поля `data` и отправляет типизированные сообщения в [стрим](../../../../flow/concepts/glossary.md#stream-and-computation) `event`.
-- `reducer` (transform) -- `EventReducer`: подсчитывает количество событий по ключу с использованием external state.
+1. Функция `map_event` обрабатывает сообщения из очереди в [source](../../../../flow/concepts/glossary.md#source)-компьютейшене `reader`, зарегистрированном с `source=True`. Она читает JSON из `message.payload["data"]` и передаёт словарь в `output.emit()`, чтобы записать типизированное сообщение в [стрим](../../../../flow/concepts/glossary.md#stream-and-computation) `event`.
+1. Четыре компьютейшена из спеки передают сообщения дальше, последовательно распределяя их по `key_a`, `key_b`, `key_c` и `key_d`. Сообщения из каждого промежуточного стрима также поступают в `reducer`, поэтому одно входное событие увеличивает счётчик на четыре.
+1. Функция `reduce_event` обрабатывает сообщения в компьютейшене `reducer`, ключ которого в спеке задан полем `value`. Она читает `count` из строки внешнего стейта, используя ноль по умолчанию, затем увеличивает это поле через `state.update()`. Остальные колонки сохраняют свои значения.
 
-## `__main__.py`
+## `__main__.py` {#pipeline-code} {#__main__py} {#event_mapperpy} {#event_reducerpy}
 
-{% code '/yt/yt/flow/examples/python/shuffle/__main__.py' lang='python' lines='[BEGIN main]-[END main]' %}
-
-## `event_mapper.py`
-
-Source-функция, которая парсит JSON из поля `data` входного сообщения и создаёт типизированное сообщение через `ctx.message_builder()`:
-
-{% code '/yt/yt/flow/examples/python/shuffle/event_mapper.py' lang='python' lines='[BEGIN event_mapper]-[END event_mapper]' %}
-
-## `event_reducer.py`
-
-Transform-функция с external state для подсчёта событий:
-
-{% code '/yt/yt/flow/examples/python/shuffle/event_reducer.py' lang='python' lines='[BEGIN event_reducer]-[END event_reducer]' %}
-
-## Ключевые паттерны
-
-- Пайплайн из нескольких компьютейшенов: source + transform.
-- [Source](../../../../flow/concepts/glossary.md#source)-компьютейшен с `source=True` для чтения из внешнего источника.
-- Парсинг JSON и создание типизированных сообщений через `ctx.message_builder()`.
-- External state с паттерном `to_builder()` / `set()` / `finish()`.
+{% code '/yt/yt/flow/examples/python/shuffle/__main__.py#shuffle_example' lang='python' %}
 
 

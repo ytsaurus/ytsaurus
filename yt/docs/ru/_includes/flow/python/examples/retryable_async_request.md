@@ -1,45 +1,17 @@
 # Retryable Async Request в {{product-name}} Flow (Python)
 
-Расширение примера [AsyncRequest](../../../../flow/python/examples/async_request.md): обработчик запросов поддерживает автоматические повторные попытки через [таймеры](../../../../flow/concepts/glossary.md#timer). При неудаче запрос сохраняется во внутреннем [стейте](../../../../flow/concepts/glossary.md#state) и повторяется через фиксированный интервал, вплоть до `MAX_RETRIES` попыток.
+Пример дополняет [Async Request](../../../../flow/python/examples/async_request.md) повторными попытками по [таймеру](../../../../flow/concepts/glossary.md#timer). Функция `keep_state` по-прежнему отправляет запросы из `event` в `request` и суммирует длину из ответов во внешнем стейте.
 
 [Исходный код]({{source-root}}/yt/yt/flow/examples/python/retryable_async_request)
 
-## Структура
+## Повторные попытки {#structure} {#struktura} {#key-patterns} {#klyuchevye-patterny}
 
-Пайплайн состоит из двух компьютейшенов:
+1. Метод `RequestProcessorFunction.on_message()` читает запрос и выполняет первую попытку. Функция `_is_request_successful()` имитирует сбой по идентификатору запроса и числу неудачных попыток.
+1. При неудаче обработчик увеличивает `failed_attempts`, сохраняет запрос во внутреннем стейте `request-state` и назначает таймер на пять секунд вперёд. Метод `on_timer()` читает сохранённые данные и повторяет попытку. Симуляция даёт успешный результат не позднее третьей попытки.
+1. При успехе обработчик отправляет результат в стрим `response` с помощью `output.emit()` и очищает стейт. Если таймер сработает после очистки, `on_timer()` пропустит повтор.
 
-1. **`state`** (`StateKeeperFunction`) — stateful-компьютейшен: маршрутизирует события в запросы и накапливает суммарную длину ответов во внешнем стейте (аналогично `async_request`).
+## Код пайплайна {#pipeline-code} {#__main__py} {#state_keeper_functionpy} {#request_processor_functionpy}
 
-2. **`processor`** (`RequestProcessorFunction`) — stateful-компьютейшен с логикой повторов:
-   - При первой попытке сохраняет запрос во внутреннем стейте и пытается его обработать.
-   - Если обработка не удалась — увеличивает счётчик неудач, сохраняет стейт и устанавливает таймер (`DELAY_SECONDS = 5`).
-   - По таймеру повторяет попытку (до `MAX_RETRIES = 3`).
-   - При успехе — отправляет ответ и очищает стейт.
+Оба обработчика регистрируются в одном цикле с помощью `pipeline.add()`. Этот способ подходит, если идентификаторы компьютейшенов и соответствующие обработчики уже собраны в последовательность. В примере она связывает обычную функцию `keep_state` с `state` и класс с двумя методами обратного вызова с `processor`.
 
-## `request_processor_function.py`
-
-Ключевой файл примера: реализует логику повторных попыток через `on_timer` и вспомогательный метод `_try_or_retry`.
-
-{% code '/yt/yt/flow/examples/python/retryable_async_request/request_processor_function.py' lang='python' lines='[BEGIN request_processor]-[END request_processor]' %}
-
-## `state_keeper_function.py`
-
-Маршрутизация стримов и накопление результатов во внешнем стейте (идентично `async_request`).
-
-{% code '/yt/yt/flow/examples/python/retryable_async_request/state_keeper_function.py' lang='python' lines='[BEGIN state_keeper]-[END state_keeper]' %}
-
-## `__main__.py`
-
-Точка входа: структура идентична `async_request`, отличается только импортируемыми классами.
-
-{% code '/yt/yt/flow/examples/python/retryable_async_request/__main__.py' lang='python' lines='[BEGIN main]-[END main]' %}
-
-## Ключевые паттерны
-
-- **Retry через таймеры**: `output.add_timer(int(time.time()) + DELAY_SECONDS)` откладывает повторную попытку; `on_timer` читает стейт и повторяет `_try_or_retry` — стандартный паттерн реализации повторов в Flow без внешних очередей.
-- **Счётчик попыток в стейте**: поле `failed_attempts` сохраняется вместе с данными запроса в `ctx.state("request-state", message)`, что гарантирует корректность при рестарте.
-- **Детерминированная симуляция сбоев**: `_is_request_succeed(request_id, failed_attempts)` моделирует нестабильный внешний сервис; в реальном коде заменяется вызовом HTTP-клиента.
-- **Очистка стейта при успехе**: `state.clear()` после успешной обработки предотвращает повторное срабатывание таймера на устаревших данных.
-- **Разделение ответственности**: `StateKeeperFunction` не знает о повторах — вся логика retry инкапсулирована в `RequestProcessorFunction`, что упрощает замену стратегии повторов.
-
-
+{% code '/yt/yt/flow/examples/python/retryable_async_request/__main__.py' lang='python' lines='[BEGIN example]-[END example]' %}

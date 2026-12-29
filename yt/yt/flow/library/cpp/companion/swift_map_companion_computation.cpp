@@ -74,7 +74,12 @@ void TSwiftMapCompanionComputation::DoProcess(IInputContextPtr input, IOutputCol
         THROW_ERROR_EXCEPTION_UNLESS(group.Timers.empty(), "Timers are not supported in swift map computation");
         std::vector<TInputMessageConstPtr> groupParents;
         for (const auto& parentId : group.ParentIds) {
-            groupParents.push_back(GetOrCrash(messageMap, parentId));
+            auto it = messageMap.find(parentId);
+
+            THROW_ERROR_EXCEPTION_UNLESS(it != messageMap.end(), "Parent message %v not found", parentId)
+                .With("parent_id", parentId);
+
+            groupParents.push_back(it->second);
         }
         auto groupOutput = output->SetParents(groupParents, {}, {});
         for (int index = 0; index < std::ssize(group.Messages); ++index) {

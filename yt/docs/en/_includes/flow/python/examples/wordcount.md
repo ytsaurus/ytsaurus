@@ -8,21 +8,16 @@ Use this simple stateful-pipeline example in Python to count how many times each
 
 The pipeline includes a single transform-computation called `mapper`. You use it to read words from the input stream and update the counter in the state.
 
-## `__main__.py`
+## `__main__.py` {#__main__py} {#word_count_mapperpy}
 
-This is the entry point. You create the pipeline and register the only computation.
+The `@pipeline.computation("mapper")` decorator registers `word_count_mapper` under the computation ID used in the spec.
 
-{% code '/yt/yt/flow/examples/python/word_count/__main__.py' lang='python' lines='[BEGIN main]-[END main]' %}
-
-## `word_count_mapper.py`
-
-This `RowFunction` uses `ctx.state()` to work with the YSON-state. For each message key, you store a Map with the `word` and `count` fields.
-
-{% code '/yt/yt/flow/examples/python/word_count/word_count_mapper.py' lang='python' lines='[BEGIN word_count_mapper]-[END word_count_mapper]' %}
+{% code '/yt/yt/flow/examples/python/word_count/__main__.py' lang='python' %}
 
 ## Key patterns
 
-- A simple stateful pipeline with a single computation.
-- Internal YSON-state via `ctx.state()` with `get_or_default` and `set`.
-- The state key is defined by `group_by_schema` from the spec (in this case, by the `word` field).
+1. The computation's `group_by_schema` groups messages by `word`.
+2. `ctx.state("word-state", message)` selects the YSON state for that key. The first message starts the counter at zero.
+3. The handler increments `count` in place. The SDK saves the updated dictionary at the end of the batch.
 
+The [Word Count unit test](../../../../flow/python/testing.md#word-count-harness) imports this handler and checks the counter with `ComputationHarness`.

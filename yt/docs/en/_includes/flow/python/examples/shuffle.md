@@ -1,34 +1,16 @@
 # Shuffle in {{product-name}} Flow (Python)
 
-Use this pipeline example with two computations: the source computation parses JSON data and sends typed messages, and the transform computation counts events in an external state.
+The Shuffle [pipeline](../../../../flow/concepts/glossary.md#pipeline) parses JSON events, redistributes them by four successive keys, and counts the resulting [messages](../../../../flow/concepts/glossary.md#message) by `value` in external [state](../../../../flow/concepts/glossary.md#state).
 
 [Source code]({{source-root}}/yt/yt/flow/examples/python/shuffle)
 
-## Structure
+## Structure {#structure} {#key-patterns}
 
-- `reader` (source) -- `EventMapper`: parses JSON from the `data` field and sends typed messages to the `event` stream.
-- `reducer` (transform) -- `EventReducer`: counts the number of events by key using external state.
+1. `map_event` handles input from the queue as the `reader` [source](../../../../flow/concepts/glossary.md#source) computation, registered with `source=True`. It reads JSON from `message.payload["data"]` and passes a mapping to `output.emit()` to write a typed message to the `event` [stream](../../../../flow/concepts/glossary.md#stream-and-computation).
+1. Four computations configured in the pipeline spec forward the messages, partitioning them in turn by `key_a`, `key_b`, `key_c`, and `key_d`. Each intermediate stream also feeds `reducer`, so one input event contributes four messages to the count.
+1. `reduce_event` handles input to `reducer`, whose key in the spec is `value`. It reads `count` from the external row, defaulting to zero, then calls `state.update()` to increment that field and preserve any other columns.
 
-## `__main__.py`
+## `__main__.py` {#pipeline-code} {#__main__py} {#event_mapperpy} {#event_reducerpy}
 
-{% code '/yt/yt/flow/examples/python/shuffle/__main__.py' lang='python' lines='[BEGIN main]-[END main]' %}
-
-## `event_mapper.py`
-
-The source function parses JSON from the `data` field of the input message and creates a typed message using `ctx.message_builder()`:
-
-{% code '/yt/yt/flow/examples/python/shuffle/event_mapper.py' lang='python' lines='[BEGIN event_mapper]-[END event_mapper]' %}
-
-## `event_reducer.py`
-
-The transform function uses external state to count events:
-
-{% code '/yt/yt/flow/examples/python/shuffle/event_reducer.py' lang='python' lines='[BEGIN event_reducer]-[END event_reducer]' %}
-
-## Key patterns
-
-- A pipeline with multiple computations: source + transform.
-- A [source](../../../../flow/concepts/glossary.md#source) computation with `source=True` to read from an external source.
-- Parsing JSON and creating typed messages using `ctx.message_builder()`.
-- External state with the `to_builder()` / `set()` / `finish()` pattern.
+{% code '/yt/yt/flow/examples/python/shuffle/__main__.py#shuffle_example' lang='python' %}
 

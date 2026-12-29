@@ -24,6 +24,8 @@ from yt.yt.flow.library.python.companion.row import PayloadBuilder
 from yt.yt.flow.library.python.companion.stream import StreamSpecs, StreamIdsMapping
 from yt.yt.flow.library.python.companion.wire_protocol import ColumnValueType, WireProtocolReader, WireProtocolWriter
 
+from struct import error as StructError
+
 ensure_proto_imports()
 from yt.flow.library.cpp.companion.proto import companion_service_pb2 as cs_pb2  # noqa: E402
 from yt.flow.library.cpp.common.proto import message_pb2 as msg_pb2  # noqa: E402
@@ -49,6 +51,45 @@ def wire_state(payload=None, *, reset=False):
 
 def encode(state_holder):
     return external_states_to_proto(state_holder, cs_pb2.TState, cs_pb2.TStateItem)
+
+
+def test_external_state_update_double_matches_wire_round_trip():
+    import yt.yson as yson
+
+    state = cs_pb2.TState(
+        name="/row", schema=yson.dumps([{"name": "count", "type": "int64"}, {"name": "amount", "type": "double"}])
+    )
+    rows = external_states_from_proto([state], "job", "req", KEY_SCHEMA)["/row"]
+    accessor = ExternalStateAccessor(rows, KEY)
+    accessor.update(count=1, amount=2**53 + 1)
+    immediate = ExternalStateAccessor(rows, KEY)["amount"]
+    assert isinstance(immediate, float)
+    assert immediate == 2**53
+
+    state.stateItems.extend(encode(rows).stateItems)
+    restored = external_states_from_proto([state], "job", "req", KEY_SCHEMA)["/row"]
+    assert ExternalStateAccessor(restored, KEY)["amount"] == immediate
+
+    for invalid in ("2.5", 10**400):
+        with pytest.raises(StructError):
+            ExternalStateAccessor(restored, KEY).update(count=2, amount=invalid)
+        assert not restored.has_modified()
+        assert ExternalStateAccessor(restored, KEY).to_dict() == {"count": 1, "amount": immediate}
+
+
+@pytest.mark.parametrize("expected", [True, False])
+def test_external_state_update_boolean_matches_wire_round_trip(expected):
+    import yt.yson as yson
+
+    state = cs_pb2.TState(name="/row", schema=yson.dumps([{"name": "enabled", "type": "boolean"}]))
+    rows = external_states_from_proto([state], "job", "req", KEY_SCHEMA)["/row"]
+    accessor = ExternalStateAccessor(rows, KEY)
+    accessor.update(enabled=yson.YsonBoolean(expected))
+    assert accessor["enabled"] is expected
+
+    state.stateItems.extend(encode(rows).stateItems)
+    restored = external_states_from_proto([state], "job", "req", KEY_SCHEMA)["/row"]
+    assert ExternalStateAccessor(restored, KEY)["enabled"] is expected
 
 
 @pytest.mark.parametrize("decode", [external_states_from_proto, joined_external_states_from_proto])

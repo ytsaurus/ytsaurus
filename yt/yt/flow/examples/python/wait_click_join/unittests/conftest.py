@@ -1,7 +1,7 @@
 import pytest
 
 from yt.yt.flow.library.python.companion.test_harness import ComputationHarness, schema
-from yt.yt.flow.examples.python.wait_click_join.join_process_function import JoinProcessFunction
+from yt.yt.flow.examples.python.wait_click_join.__main__ import JoinProcessFunction
 
 
 @pytest.fixture

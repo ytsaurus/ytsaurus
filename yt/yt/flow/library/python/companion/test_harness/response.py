@@ -73,7 +73,7 @@ class ProcessResponse:
         return msg
 
     def internal_state_raw(self, name: str, key: Payload) -> Optional[State]:
-        """Get the raw State object (for carrying to next processing step)."""
+        """Get the raw state for loading into another processing step."""
         holder = self._ctx.internal_states.get(name)
         if holder is None:
             return None

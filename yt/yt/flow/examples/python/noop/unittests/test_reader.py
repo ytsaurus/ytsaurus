@@ -1,10 +1,15 @@
 from yt.yt.flow.library.python.companion.test_harness import ComputationHarness, schema
-from yt.yt.flow.examples.python.noop.reader import Reader
+from yt.yt.flow.examples.python.noop.__main__ import read_message
 
 
 def test_emits_nothing():
-    harness = ComputationHarness(Reader(), streams={"random": schema(key="string", data="string")}, source=True)
+    harness = ComputationHarness(
+        read_message,
+        streams={"random": schema(key="string", data="string")},
+        source=True,
+        mode="row",
+    )
     msg = harness.build_message("random", key="k", data="d")
 
-    with harness.processing([msg]) as r:
-        assert r.messages == []
+    r = harness.process([msg])
+    assert r.messages == []

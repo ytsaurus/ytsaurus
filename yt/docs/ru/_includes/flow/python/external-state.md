@@ -84,9 +84,13 @@ except KeyError:
     value = None
 ```
 
-### Запись стейта через PayloadBuilder {#writing-state}
+### Обновление колонок {#writing-state}
 
-Для модификации стейта используется паттерн `to_builder()` / `set()` / `finish()`:
+Используйте `state.update(...)`, чтобы записать указанные колонки вместе и сохранить остальные. Передайте словарь, именованные аргументы или оба варианта. Если колонка указана дважды, приоритет у именованного аргумента. См. [пример Shuffle](#example).
+
+Для колонок `int64` и `uint64` метод `state.update(...)` принимает целые числа из диапазона колонки, включая `YsonInt64` и `YsonUint64`. Чтобы очистить колонку, передайте `None`. Логические значения, дробные числа и строки вызывают ошибку `TypeError`. Целое число вне диапазона вызывает ошибку `OverflowError`. При ошибке в любом переданном значении строка целиком остаётся без изменений.
+
+Чтобы явно построить строку, вызовите `to_builder()`. Метод заполнит `PayloadBuilder` текущими значениями. Задайте нужные поля и передайте готовый payload в `state.set()`.
 
 ```python
 state = ctx.external_state("/join-state", message)
@@ -192,9 +196,9 @@ state.clear()
 
 External State Joiner загружает строку, ключ которой совпадает с ключом текущего сообщения или таймера. Объявите `NYT::NFlow::TSimpleExternalStateJoiner` в `external_state_joiners`; имя стейта должно начинаться с `/` и совпадать с аргументом `ctx.joined_external_state`. См. спеки запускаемых примеров [External State Join]({{source-root}}/yt/yt/flow/examples/python/external_state_join/pipeline.yson) и [Static Table Join]({{source-root}}/yt/yt/flow/examples/python/static_table_join/pipeline.yson).
 
-Аксессор поддерживает те же операции чтения, что и `ExternalStateAccessor`, но `set()` и `clear()` выбрасывают `ReadOnlyExternalStateError`. Если строка не найдена, возвращается пустой payload со схемой присоединённой таблицы, поэтому `get("column")` вернёт `None`; обработчики в примерах не создают для такого сообщения выходную запись. Неизвестное имя joiner-а приводит к `ValueError`.
+Аксессор поддерживает те же операции чтения, что и `ExternalStateAccessor`, но `set()`, `update()` и `clear()` выбрасывают `ReadOnlyExternalStateError`. Если строка не найдена, возвращается пустой payload со схемой присоединённой таблицы, поэтому `get_raw("column")` вернёт `None`. Обработчики в примерах не создают для такого сообщения выходную запись. Неизвестное имя joiner-а приводит к `ValueError`.
 
-{% code '/yt/yt/flow/examples/python/external_state_join/__main__.py' lang='python' lines='[BEGIN lookup_join]-[END lookup_join]' %}
+{% code '/yt/yt/flow/examples/python/external_state_join/__main__.py' lang='python' %}
 
 Joiner использует отдельный TTL-кэш в каждой джобе. По умолчанию кэш отключён (`ttl = 0`), и в следующей эпохе ключи загружаются заново. Чтобы повторно использовать строки до истечения TTL, настройте `dynamic_spec.computations.<computation>.external_state_joiners.<name>.parameters.cache`. Присоединённые строки загружаются как неизменённый стейт и не отправляются воркеру как обновления.
 
@@ -206,19 +210,11 @@ Joiner использует отдельный TTL-кэш в каждой джо
 
 {% if audience == "internal" %}Для создания таблицы рекомендуется использовать [YtSync](../../../pando/index.md).{% endif %}
 
-## Полный пример — EventReducer из Shuffle {#example}
+## Обновление счётчика в Shuffle {#example}
 
-Пример из [shuffle]({{source-root}}/yt/yt/flow/examples/python/shuffle):
+В примере [Shuffle](../../../flow/python/examples/shuffle.md) обработчик `reduce_event` обновляет `count` для ключа текущего сообщения. Представление только для чтения подставляет ноль, если счётчика ещё нет. Вызов `state.update(...)` сохраняет новое значение и оставляет остальные колонки строки.
 
-{% code '/yt/yt/flow/examples/python/shuffle/event_reducer.py' lang='python' lines='[BEGIN event_reducer]-[END event_reducer]' %}
-
-[Полный исходный код]({{source-root}}/yt/yt/flow/examples/python/shuffle/event_reducer.py)
-
-Паттерн работы:
-1. Получить текущее состояние через `ctx.external_state(...)`.
-2. Создать builder через `state.to_builder()`.
-3. Обновить нужные поля через `builder.set(...)`.
-4. Сохранить через `state.set(builder.finish())`.
+{% code '/yt/yt/flow/examples/python/shuffle/__main__.py#shuffle_reducer' lang='python' %}
 
 ## См. также {#see-also}
 
