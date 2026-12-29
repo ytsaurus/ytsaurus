@@ -2,6 +2,7 @@ LIBRARY()
 
 PEERDIR(
     contrib/ydb/library/actors/core
+    contrib/ydb/core/blobstorage/groupinfo
     contrib/ydb/core/blobstorage/vdisk/common
 )
 

@@ -7,7 +7,6 @@
 #include <util/generic/typetraits.h>
 #include <util/generic/ylimits.h>
 #include <util/memory/pool.h>
-#include <util/system/compiler.h>
 #include <util/system/sanitizers.h>
 #include <util/system/yassert.h>
 
@@ -1425,7 +1424,7 @@ namespace NKikimr {
         size_t FreePagesCount;
         size_t TotalPagesCount;
         TFreePage* FreePages;
-        Y_NO_UNIQUE_ADDRESS std::conditional_t<HasLeafSplitPolicy, TPageStats, TNoPageStats> PageStats;
+        [[no_unique_address]] std::conditional_t<HasLeafSplitPolicy, TPageStats, TNoPageStats> PageStats;
 
         TEdge Root;
         TLeafBoundary First, Last;

@@ -14,6 +14,7 @@
 #include <contrib/ydb/core/scheme_types/scheme_types.h>
 #include <contrib/ydb/core/formats/factory.h>
 #include <contrib/ydb/public/lib/base/msgbus.h>
+#include <contrib/ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/driver/fwd.h>
 #include <contrib/ydb/core/client/server/grpc_server.h>
 #include <contrib/ydb/core/kqp/common/shutdown/controller.h>
 #include <contrib/ydb/core/base/memory_controller_iface.h>

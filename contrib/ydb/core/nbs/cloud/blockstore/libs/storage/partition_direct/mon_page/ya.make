@@ -21,6 +21,7 @@ PEERDIR(
     contrib/ydb/core/base/services
     contrib/ydb/core/mind/bscontroller
 
+    library/cpp/html/pcdata
     library/cpp/monlib/service/pages
     library/cpp/resource
     library/cpp/string_utils/quote

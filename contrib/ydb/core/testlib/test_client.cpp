@@ -21,6 +21,7 @@
 #include <contrib/ydb/core/cms/console/jaeger_tracing_configurator.h>
 #include <contrib/ydb/core/driver_lib/run/auto_config_initializer.h>
 #include <contrib/ydb/core/driver_lib/run/config_helpers.h>
+#include <contrib/ydb/core/driver_lib/udf_store/init/ydb_udf.h>
 #include <contrib/ydb/core/engine/mkql_engine_flat.h>
 #include <contrib/ydb/core/formats/clickhouse_block.h>
 #include <contrib/ydb/core/fq/libs/checkpoint_storage/storage_service.h>
@@ -146,6 +147,7 @@
 #include <contrib/ydb/services/view/grpc_service.h>
 #include <contrib/ydb/services/workload_manager/actors/workload_manager_state_actor.h>
 #include <contrib/ydb/services/workload_manager/gateway_internal.h>
+#include <contrib/ydb/services/workload_manager/registry/resource_pool_registry.h>
 #include <contrib/ydb/services/workload_manager/service/service.h>
 #include <contrib/ydb/services/ydb/ydb_clickhouse_internal.h>
 #include <contrib/ydb/services/ydb/ydb_dummy.h>
@@ -158,7 +160,6 @@
 #include <contrib/ydb/services/ydb/ydb_scheme.h>
 #include <contrib/ydb/services/ydb/ydb_scripting.h>
 #include <contrib/ydb/services/ydb/ydb_table.h>
-#include <contrib/ydb/services/ydb/ydb_udf.h>
 #include <contrib/ydb/services/ymq/grpc_service.h>
 
 #include <yql/essentials/minikql/invoke_builtins/mkql_builtins.h>
@@ -1449,6 +1450,12 @@ namespace Tests {
             appData.WorkloadManagerGateway = gateway;
             TActorId stateActorId = Runtime->Register(NWorkloadManager::CreateWorkloadManagerStateActor(gateway), nodeIdx, userPoolId, TMailboxType::HTSwap, 0);
             Runtime->RegisterService(NWorkloadManager::MakeWorkloadManagerStateActorId(Runtime->GetNodeId(nodeIdx)), stateActorId, nodeIdx);
+
+            const auto registryId = NWorkloadManager::MakeResourcePoolRegistryId(Runtime->GetNodeId(nodeIdx));
+            if (!Runtime->GetLocalServiceId(registryId, nodeIdx)) {
+                const auto registry = Runtime->Register(NWorkloadManager::CreateResourcePoolRegistry(), nodeIdx, userPoolId, TMailboxType::HTSwap, 0);
+                Runtime->RegisterService(registryId, registry, nodeIdx);
+            }
 
             IActor* workloadManager = NWorkloadManager::CreateService(NWorkloadManager::GetWorkloadManagerCounters(appData.Counters));
             TActorId workloadManagerId = Runtime->Register(workloadManager, nodeIdx, userPoolId, TMailboxType::HTSwap, 0);
