@@ -27,6 +27,18 @@ HOST_FILTER = {
 # ---------------------------------------------------------------------------
 
 _CLUSTER_CONFIGS = {
+    "seneca-bro": dict(
+        yt_proxy="seneca-bro",
+        antiaffinity={"yttabnode": 8, "ytrpcproxy": 8},
+        data_node_network_guarantee=1500,
+        min_sink_vcpu=4000,
+        min_sink_memory=10240,
+        min_sink_network=500 * 1024**2,
+        memory_reserve_mib=2048,
+        use_new_infra_tax=False,
+        raise_network_limits=False,
+        data_centers=[{"yp_cluster": "bro", "walle_project": "yp-iss-bro-yt-seneca-bro"}],
+    ),
     'seneca-klg': dict(
         yt_proxy='seneca-klg',
         antiaffinity={'yttabnode': 8, 'ytrpcproxy': 8},
