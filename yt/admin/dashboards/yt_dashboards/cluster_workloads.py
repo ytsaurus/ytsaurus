@@ -14,7 +14,7 @@ from yt_dashboard_generator.backends.monitoring.sensors import MonitoringExpr
 from yt_dashboard_generator.dashboard import Dashboard, Rowset
 from yt_dashboard_generator.sensor import MultiSensor
 from yt_dashboard_generator.specific_sensors.monitoring import DownsamplingAggregation
-from yt_dashboard_generator.specific_tags.tags import TemplateTag
+from yt_dashboard_generator.specific_tags.tags import DuplicateTag, TemplateTag
 
 ##################################################################
 
@@ -67,9 +67,7 @@ def build_cluster_reference_workload_performance():
     # trend, overshooting the y-axis — the renderer autoscales the axis
     # without the not-yet-final tail region.)
     #
-    # Window for the disk and liveness panels. Every probe cycle measures
-    # these workloads, so the window only needs to exceed the probe period
-    # (up to ~5 minutes in production).
+    # Each disk profile has its own sequence of completed cycles.
     _SMOOTHING_WINDOW = "10m"
 
     # Ratio of two counter rates, each summed over the same trailing window.
@@ -178,11 +176,38 @@ def build_cluster_reference_workload_performance():
         )
     d.add(memory_rowset)
 
-    # Row 2: disk throughput (big-file and many-files).
-    def _disk_rate(counter, type_val):
-        ratio = _rate_ratio(_measurement_rate(counter), _duration_rate_ns(), _SMOOTHING_WINDOW)
-        return _throughput(ratio).value("type", type_val)
+    disk_profiles = (
+        ("benchmark_probe_disk_root_direct", "Root + O_DIRECT"),
+        ("benchmark_probe_disk_non_root", "Non-root + buffered IO"),
+    )
 
+    def _profile(expr, workload, type_val):
+        # Keep the fixed profile and the workload dropdown as intersecting
+        # filters. Select the rollup once, excluding per-model and per-subcluster copies.
+        return (expr
+            .value(DuplicateTag("workload"), workload)
+            .value("type", type_val)
+            .aggr("subcluster", "cpu_model"))
+
+    def _disk_rate(counter, type_val):
+        # Sum work and time separately to keep one line per mode when
+        # several clusters or launcher hosts match the selectors.
+        ratio = _rate_ratio(
+            _measurement_rate(counter).series_sum("type"),
+            _duration_rate_ns().series_sum("type"),
+            _SMOOTHING_WINDOW,
+        )
+        return MultiSensor(*(
+            _profile(_throughput(ratio), workload, type_val).alias(label)
+            for workload, label in disk_profiles
+        ))
+
+    disk_description = (
+        "Root + O_DIRECT writes in /slot/sandbox. Non-root + buffered IO writes "
+        "in /bench on a separate layerless local disk volume. Both modes request "
+        "a flush after each block or small file. Each line divides total work by "
+        "total measured time across selected clusters. Jobs can run on different nodes.\n\n" + _duration_description
+    )
     d.add(Rowset()
         .stack(False)
         .min(0)
@@ -190,47 +215,53 @@ def build_cluster_reference_workload_performance():
             .cell(
                 "Big-file disk write",
                 _disk_rate("bytes_written", "big_file_disk_io").unit("UNIT_BYTES_SI_PER_SECOND"),
-                display_legend=False,
-                description=_duration_description,
+                display_legend=True,
+                description=disk_description,
             )
             .cell(
                 "Many-files files/s",
                 _disk_rate("files_written", "many_files_disk_io"),
                 yaxis_label="files/s",
-                display_legend=False,
-                description=_duration_description,
+                display_legend=True,
+                description=disk_description,
             )
             .cell(
                 "Many-files disk write",
                 _disk_rate("bytes_written", "many_files_disk_io").unit("UNIT_BYTES_SI_PER_SECOND"),
-                display_legend=False,
-                description=_duration_description,
+                display_legend=True,
+                description=disk_description,
             )
     )
 
-    # Row 3: Liveness and average cycle time.
+    def _cycle_metrics(expr):
+        # Filter by both type and workload so historical buffered root cycles
+        # cannot enter either disk series or the CPU profile.
+        profiles = [
+            ("benchmark_probe", "cpu", "CPU"),
+            ("benchmark_probe_memory_bandwidth", "memory_bandwidth", "Memory bandwidth"),
+        ]
+        for workload, label in disk_profiles:
+            profiles.append((workload, "big_file_disk_io|many_files_disk_io", label + " / {{type}}"))
+        return MultiSensor(*(
+            _profile(expr, workload, type_val).alias(label)
+            for workload, type_val, label in profiles
+        ))
+
+    cycles = _measurement_rate("cycles_count").series_sum("type")
+    duration = _duration_rate_ns().series_sum("type")
     d.add(Rowset()
         .stack(False)
         .min(0)
         .row()
             .cell(
                 "Liveness — cycles per second",
-                MultiSensor(
-                    # series_sum("type") collapses the per-cpu_model CPU series
-                    # back into a single line per workload type.
-                    _measurement_rate("cycles_count").all("type").series_sum("type")
-                        .moving_avg(_SMOOTHING_WINDOW).alias("{{type}}"),
-                ),
+                _cycle_metrics(cycles.moving_avg(_SMOOTHING_WINDOW)),
                 yaxis_label="cycles/s",
                 display_legend=True,
             )
             .cell(
                 "Avg cycle time",
-                (_rate_ratio(
-                    _duration_rate_ns().all("type").series_sum("type"),
-                    _measurement_rate("cycles_count").all("type").series_sum("type"),
-                    _SMOOTHING_WINDOW,
-                ) / _NS_PER_MS).alias("{{type}}"),
+                _cycle_metrics(_rate_ratio(duration, cycles, _SMOOTHING_WINDOW) / _NS_PER_MS),
                 yaxis_label="ms/cycle",
                 display_legend=True,
                 description=_duration_description,
@@ -281,8 +312,7 @@ def build_cluster_reference_workload_performance():
 
     d.value("yt_cluster", TemplateTag("yt_cluster"))
     d.value("pool_tree",  TemplateTag("pool_tree"))
-    # Bind the dropdown only to the existing rows. Dashboard end-values would
-    # overwrite the fixed memory-workload selectors in the new row.
+    # The memory panels always show their dedicated workload.
     for rowset in d.rowsets:
         if rowset is not memory_rowset:
             rowset.value("workload", TemplateTag("workload"))
