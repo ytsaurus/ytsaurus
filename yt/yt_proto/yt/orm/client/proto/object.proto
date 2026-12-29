@@ -1058,7 +1058,7 @@ enum EMessageStorageFormat
     MSF_KEEP_STORED = 2;
 }
 
-// Next field 31069.
+// Next field 31070.
 extend google.protobuf.FieldOptions
 {
     optional bool column = 31001;
@@ -1140,6 +1140,10 @@ extend google.protobuf.FieldOptions
     // The field is evaluated at server-side.
     // Respective implementation of TAttributeSchema handlers must be provided.
     optional bool computed = 31020;
+
+    // ORM QL expression over stored attributes of the same object for a computed scalar.
+    // Supplies both the query expression and the object-based value getter.
+    optional string computed_expression = 31069;
 
     // The field must be provided in CreateObject request.
     optional bool mandatory = 31021;

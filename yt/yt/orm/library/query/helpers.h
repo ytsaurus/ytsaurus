@@ -2,6 +2,8 @@
 
 #include "public.h"
 
+#include <yt/yt/core/ypath/public.h>
+
 #include <yt/yt/library/query/base/ast.h>
 
 #include <yt/yt/library/query/misc/objects_holder.h>
@@ -20,6 +22,8 @@ struct TExpressionParsedSource
     : public TObjectsHolder
 {
     explicit TExpressionParsedSource(std::string source);
+
+    std::vector<NYPath::TYPath> CollectReferencedPaths() const;
 
     std::string Source;
     NQueryClient::NAst::TExpressionPtr Expression;

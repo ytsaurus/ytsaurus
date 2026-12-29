@@ -300,6 +300,11 @@ public:
         , EvaluationContext_(CreateEvaluationContext(parsedQuery, Schema_, functions))
     { }
 
+    EValueType GetResultType() const override
+    {
+        return EvaluationContext_->Expression->GetWireType();
+    }
+
     bool UsesFunctionContext() const override
     {
         return EvaluationContext_->Variables.HasFunctionContext();
@@ -382,6 +387,11 @@ public:
         , Profiled_(PrepareCodegen(parsedQuery.Source))
         , Compiled_(Profiled_.Codegen->GetFuture())
     { }
+
+    EValueType GetResultType() const override
+    {
+        return Expression_->GetWireType();
+    }
 
     bool UsesFunctionContext() const override
     {
