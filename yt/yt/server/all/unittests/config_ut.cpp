@@ -33,11 +33,8 @@ TYsonString ReadConfigStr(TStringBuf fileName)
 template <typename T>
 TIntrusivePtr<T> ConvertToViaPullParser(TYsonStringBuf yson)
 {
-    TMemoryInput input(yson.AsStringBuf());
-    TYsonPullParser parser(&input, EYsonType::Node);
-    TYsonPullParserCursor cursor(&parser);
     auto res = New<T>();
-    res->Load(&cursor);
+    res->Load(yson);
     return res;
 }
 

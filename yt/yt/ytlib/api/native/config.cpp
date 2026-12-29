@@ -205,7 +205,7 @@ void TConnectionStaticConfig::OverrideMasterAddresses(const std::vector<std::str
     }
     if (!MasterCache) {
         MasterCache = New<TMasterCacheConnectionConfig>();
-        MasterCache->Load(ConvertToNode(PrimaryMaster));
+        MasterCache->Load(ConvertToYsonString(PrimaryMaster));
     }
     patchMasterConnectionConfig(MasterCache);
     MasterCache->EnableMasterCacheDiscovery = false;

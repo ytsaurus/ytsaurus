@@ -59,7 +59,7 @@ NYT::NBus::NTcp::TBusClientConfigPtr CreateControllerChannelConfig(
 {
     // Mirrors #TTcpBusChannelFactory so that the cluster-wide bus settings still apply.
     auto config = NYT::NBus::NTcp::TBusClientConfig::CreateTcp(address);
-    config->Load(ConvertToNode(busClientConfig), /*postprocess*/ true, /*setDefaults*/ false);
+    config->Load(ConvertToYsonString(busClientConfig), /*postprocess*/ true, /*setDefaults*/ false);
 
     if (certificatePem && config->EncryptionMode != NYT::NBus::EEncryptionMode::Disabled) {
         auto certificateAuthority = New<NCrypto::TPemBlobConfig>();

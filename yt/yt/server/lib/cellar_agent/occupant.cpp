@@ -763,7 +763,7 @@ public:
             if (updateInfo.has_dynamic_options()) {
                 dynamicOptions = New<TDynamicTabletCellOptions>();
                 dynamicOptions->SetUnrecognizedStrategy(EUnrecognizedStrategy::KeepRecursive);
-                dynamicOptions->Load(ConvertTo<INodePtr>(TYsonString(updateInfo.dynamic_options())));
+                dynamicOptions->Load(TYsonStringBuf(updateInfo.dynamic_options()));
 
                 auto unrecognizedOptions = dynamicOptions->GetRecursiveUnrecognized();
                 if (unrecognizedOptions->GetChildCount() > 0) {
