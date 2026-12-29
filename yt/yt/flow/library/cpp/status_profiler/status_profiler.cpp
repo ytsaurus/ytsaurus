@@ -398,6 +398,16 @@ public:
     template <typename TNode>
     TIntrusivePtr<TNode> CreateChild(TStringBuf nodePrefix)
     {
+        THROW_ERROR_EXCEPTION_IF(nodePrefix.empty(), "Status profiler path component must not be empty");
+
+        std::string childPrefix;
+        childPrefix.reserve(Prefix_.size() + nodePrefix.size() + 1);
+        childPrefix += Prefix_;
+        if (!Prefix_.empty() && !Prefix_.ends_with('/') && !nodePrefix.starts_with('/')) {
+            childPrefix += '/';
+        }
+        childPrefix += nodePrefix;
+
         auto guard = Guard(Lock_);
         auto cookie = RegistrationCookieCounter_++;
         auto node = New<TNode>(
@@ -405,7 +415,7 @@ public:
                 auto guard = Guard(Lock_);
                 Children_.erase(cookie);
             },
-            Prefix_ + std::string(nodePrefix),
+            std::move(childPrefix),
             LoggingContext_,
             New<TMuteState>(MuteState_));
         Children_[cookie] = TChildHooks{
