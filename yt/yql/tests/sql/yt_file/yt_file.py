@@ -178,6 +178,7 @@ def run_test(suite, case, cfg, tmpdir, what, yql_http_file_server):
         opt_res, opt_tables_res = execute(
             yqlrun,
             program=res.opt,
+            attrs=yql_utils.get_langver_attrs(config),
             input_tables=in_tables,
             output_tables=out_tables,
             files=files,

@@ -2,6 +2,7 @@
 
 #include <yql/essentials/core/qplayer/storage/file/yql_qstorage_file.h>
 #include <yql/essentials/core/qplayer/storage/memory/yql_qstorage_memory.h>
+#include <yql/essentials/public/langver/yql_langver.h>
 
 #include <library/cpp/yson/node/node.h>
 #include <library/cpp/yson/node/node_io.h>
@@ -160,9 +161,15 @@ void Out<TCountingWatcher>(IOutputStream& out, const TCountingWatcher& cw) {
     cw.Output(&out);
 }
 
-TTaskDataPtr MakeStrictConfigValidationTaskData(bool strict) {
+TTaskDataPtr MakeTestTaskData(const TString& id = "some-id") {
     auto data = std::make_shared<NProto::TTaskData>();
-    data->SetId("some-id");
+    data->SetId(id);
+    data->SetLangVer(*FormatLangVersion(GetMaxReleasedLangVersion()));
+    return data;
+}
+
+TTaskDataPtr MakeStrictConfigValidationTaskData(bool strict) {
+    auto data = MakeTestTaskData();
     data->SetSyntax(NProto::ESyntax::SQLv1);
     data->SetProgram("SELECT 1;");
     data->SetResultFormat(NProto::EDataFormat::YSON_TEXT);
@@ -258,8 +265,7 @@ Y_UNIT_TEST_SUITE(TYqlRunnableTasksTest)
     }
 
     Y_UNIT_TEST(ParseGoodYql) {
-        TTaskDataPtr data = std::make_shared<NProto::TTaskData>();
-        data->SetId("some-id");
+        auto data = MakeTestTaskData();
         data->SetSyntax(NProto::ESyntax::YQL);
         data->SetProgram(
                 R"((
@@ -306,8 +312,7 @@ Y_UNIT_TEST_SUITE(TYqlRunnableTasksTest)
     }
 
     Y_UNIT_TEST(ParseBadYql) {
-        TTaskDataPtr data = std::make_shared<NProto::TTaskData>();
-        data->SetId("some-id");
+        auto data = MakeTestTaskData();
         data->SetSyntax(NProto::ESyntax::YQL);
         data->SetProgram(")(");
         data->SetResultFormat(NProto::EDataFormat::YSON_TEXT);
@@ -360,8 +365,7 @@ Y_UNIT_TEST_SUITE(TYqlRunnableTasksTest)
     }
 
     Y_UNIT_TEST(ParseGoodSql) {
-        TTaskDataPtr data = std::make_shared<NProto::TTaskData>();
-        data->SetId("some-id");
+        auto data = MakeTestTaskData();
         data->SetSyntax(NProto::ESyntax::SQLv1);
         data->SetProgram("SELECT 42;");
         data->SetResultFormat(NProto::EDataFormat::YSON_TEXT);
@@ -394,8 +398,7 @@ Y_UNIT_TEST_SUITE(TYqlRunnableTasksTest)
     }
 
     Y_UNIT_TEST(Compile) {
-        TTaskDataPtr data = std::make_shared<NProto::TTaskData>();
-        data->SetId("some-id");
+        auto data = MakeTestTaskData();
         data->SetSyntax(NProto::ESyntax::YQL);
         data->SetProgram(
                 R"((
@@ -441,8 +444,7 @@ Y_UNIT_TEST_SUITE(TYqlRunnableTasksTest)
     }
 
     Y_UNIT_TEST(Validate) {
-        TTaskDataPtr data = std::make_shared<NProto::TTaskData>();
-        data->SetId("some-id");
+        auto data = MakeTestTaskData();
         data->SetSyntax(NProto::ESyntax::YQL);
         data->SetProgram(
                 R"((
@@ -488,8 +490,7 @@ Y_UNIT_TEST_SUITE(TYqlRunnableTasksTest)
     }
 
     Y_UNIT_TEST(Optimize) {
-        TTaskDataPtr data = std::make_shared<NProto::TTaskData>();
-        data->SetId("some-id");
+        auto data = MakeTestTaskData();
         data->SetSyntax(NProto::ESyntax::YQL);
         data->SetProgram(
                 R"((
@@ -556,8 +557,7 @@ Y_UNIT_TEST_SUITE(TYqlRunnableTasksTest)
     }
 
     Y_UNIT_TEST(Run) {
-        TTaskDataPtr data = std::make_shared<NProto::TTaskData>();
-        data->SetId("some-id");
+        auto data = MakeTestTaskData();
         data->SetSyntax(NProto::ESyntax::YQL);
         data->SetProgram(
                 R"((
@@ -647,8 +647,7 @@ Y_UNIT_TEST_SUITE(TYqlRunnableTasksTest)
         }, /*taskData=*/{}, /*functionRegistryData=*/nullptr, /*qContext=*/{}, directory.Name());
 
         const auto checkCapture = [&](const TString& id, const TString& query, NProto::ETaskStatus status, const TFsPath& captureDir) {
-            auto data = std::make_shared<NProto::TTaskData>();
-            data->SetId(id);
+            auto data = MakeTestTaskData(id);
             data->SetUsername("test");
             data->SetSyntax(NProto::ESyntax::SQLv1);
             data->SetProgram(query);
@@ -674,8 +673,7 @@ Y_UNIT_TEST_SUITE(TYqlRunnableTasksTest)
     }
 
     Y_UNIT_TEST(ExtractParamsFromGoodSQL) {
-        TTaskDataPtr data = std::make_shared<NProto::TTaskData>();
-        data->SetId("some-id");
+        auto data = MakeTestTaskData();
         data->SetSyntax(NProto::ESyntax::SQLv1);
         data->SetProgram(
             "declare $x as int;"
@@ -732,8 +730,7 @@ Y_UNIT_TEST_SUITE(TYqlRunnableTasksTest)
     }
 
     Y_UNIT_TEST(ExtractParamsFromGoodYQL) {
-        TTaskDataPtr data = std::make_shared<NProto::TTaskData>();
-        data->SetId("some-id");
+        auto data = MakeTestTaskData();
         data->SetSyntax(NProto::ESyntax::YQL);
         data->SetProgram(
             R"((
@@ -767,8 +764,7 @@ Y_UNIT_TEST_SUITE(TYqlRunnableTasksTest)
     }
 
     Y_UNIT_TEST(ExtractParamsWithLibs) {
-        TTaskDataPtr data = std::make_shared<NProto::TTaskData>();
-        data->SetId("some-id");
+        auto data = MakeTestTaskData();
         data->SetSyntax(NProto::ESyntax::SQLv1);
 
         // error at compile phase
@@ -802,8 +798,7 @@ select $a($x);
     }
 
     Y_UNIT_TEST(ExtractParamsWithLibsAndPlaceholders) {
-        TTaskDataPtr data = std::make_shared<NProto::TTaskData>();
-        data->SetId("some-id");
+        auto data = MakeTestTaskData();
         data->SetSyntax(NProto::ESyntax::SQLv1);
 
         // error at compile phase
@@ -835,8 +830,7 @@ pragma library("lib1.sql","file{$x}");
     }
 
     Y_UNIT_TEST(ParsePG) {
-        TTaskDataPtr data = std::make_shared<NProto::TTaskData>();
-        data->SetId("some-id");
+        auto data = MakeTestTaskData();
         data->SetSyntax(NProto::ESyntax::PG);
         data->SetProgram("SELECT 1::text");
         data->SetResultFormat(NProto::EDataFormat::YSON_TEXT);

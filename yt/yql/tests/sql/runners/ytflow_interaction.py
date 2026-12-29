@@ -364,6 +364,8 @@ def run_test(provider, prepare, suite, case, cfg, tmpdir, tmpdir_module, mongo, 
             yql_api,
             program=sql_query,
             langver=langver,
+            # Pipeline specs include the pinned language version.
+            attrs={'suppress_langver_warnings': True},
             input_tables=in_tables,
             output_tables=out_tables,
             files=files,

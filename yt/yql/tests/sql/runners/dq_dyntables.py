@@ -2,7 +2,7 @@ import codecs
 import re
 import pytest
 
-from yql_utils import KSV_ATTR, execute_sql, get_supported_providers, log, is_xfail, \
+from yql_utils import get_langver_attrs, KSV_ATTR, execute_sql, get_supported_providers, log, is_xfail, \
     yql_binary_path, get_tables, normalize_result, is_unordered_result_bytes, dump_table_yson, \
     get_files, get_http_files, get_yt_files, get_pragmas, skip_test_if_required
 
@@ -143,6 +143,7 @@ def run_test(provider, prepare, suite, case, cfg, tmpdir, tmpdir_module, mongo, 
     dqs_res, dqs_tables_res = execute_sql(
         yqlrun,
         program=sql_query,
+        attrs=get_langver_attrs(config),
         input_tables=in_tables,
         output_tables=out_tables,
         files=files,
@@ -158,6 +159,7 @@ def run_test(provider, prepare, suite, case, cfg, tmpdir, tmpdir_module, mongo, 
     dqd_res, dqd_tables_res = execute_sql(
         yqlrun,
         program=sql_query,
+        attrs=get_langver_attrs(config),
         input_tables=in_tables,
         output_tables=out_tables,
         files=files,

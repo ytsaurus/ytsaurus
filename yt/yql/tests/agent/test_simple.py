@@ -1,6 +1,6 @@
 from common import TestQueriesYqlBase, TestUpdateYqlAgentDynamicConfigMixin
 
-import yql.library.langver.python as langver
+import yatest.common
 
 from yt.environment.helpers import assert_items_equal
 from yt.environment import YTServerComponentBase
@@ -18,6 +18,7 @@ from yt.wrapper import yson, YtError
 
 import yt_error_codes
 
+import json
 import os
 
 import pytest
@@ -1937,10 +1938,20 @@ class TestAstReturns(TestQueriesYqlSimpleBase):
             assert (re.fullmatch(r"([()]*)|(^\(.*\)$)|(^\(.*\(block '\($)", line.strip()))
 
 
+def _get_langver_catalog():
+    # The agent is built from source, so use the live catalog alongside it.
+    with open(yatest.common.source_path("yql/essentials/data/language/langver.json")) as stream:
+        return json.load(stream)
+
+
 class TestIssues(TestQueriesYqlSimpleBase):
+    def _start_issue_query(self, query):
+        # Keep the default language version's deprecation warning out of the issues under test.
+        return self.start_query("yql", query, settings={"yql_version": _get_langver_catalog()["max_released"]})
+
     @authors("mpereskokova")
     def test_warnings_are_reported_in_issues(self, query_tracker, yql_agent):
-        query = self.start_query("yql", "$unused = 1; select 2 as a;")
+        query = self._start_issue_query("$unused = 1; select 2 as a;")
         query.track()
 
         query_info = query.get()
@@ -1955,7 +1966,7 @@ class TestIssues(TestQueriesYqlSimpleBase):
 
     @authors("mpereskokova")
     def test_no_issues_without_warnings(self, query_tracker, yql_agent):
-        query = self.start_query("yql", "pragma warning('disable', '4527'); $unused = 1; select 2 as a;")
+        query = self._start_issue_query("pragma warning('disable', '4527'); $unused = 1; select 2 as a;")
         query.track()
 
         query_info = query.get()
@@ -2162,18 +2173,8 @@ class TestGetQueryTrackerInfoWithInvalidMaxYqlVersion(TestGetQueryTrackerInfoBas
 
 
 class TestGetQueryTrackerInfoWithVisibleYqlVersionBase(TestGetQueryTrackerInfoBase):
-    _RELEASED_YQL_VERSIONS = None
-
-    @classmethod
-    def _get_released_yql_versions(cls):
-        if cls._RELEASED_YQL_VERSIONS is None:
-            max_released = langver.get_max_released()
-            cls._RELEASED_YQL_VERSIONS = [v for v in langver.get_valid() if v <= max_released]
-        return cls._RELEASED_YQL_VERSIONS
-
-    def _check_specific_qt_info(self, qt_info, all_versions):
+    def _check_specific_qt_info(self, qt_info, expected_yql_versions):
         self._check_qt_info(qt_info)
-        expected_yql_versions = langver.get_valid() if all_versions else self._get_released_yql_versions()
         assert qt_info["engines_info"]["yql"] == \
             {
                 "available_yql_versions": expected_yql_versions,
@@ -2187,12 +2188,16 @@ class TestGetQueryTrackerInfoWithVisibleYqlVersionBase(TestGetQueryTrackerInfoBa
             }
 
     def _test_visible_versions(self, all_versions):
-        self._check_specific_qt_info(get_query_tracker_info(), all_versions)
-        self._check_specific_qt_info(get_query_tracker_info(settings={"yql_agent_stage": "production"}), all_versions)
-        self._check_specific_qt_info(get_query_tracker_info(settings={"some_unused_settings": "some_unused_settings"}), all_versions)
-        self._check_specific_qt_info(get_query_tracker_info(attributes=["engines_info"]), all_versions)
-        self._check_specific_qt_info(get_query_tracker_info(attributes=["engines_info"], settings={"yql_agent_stage": "production"}), all_versions)
-        self._check_specific_qt_info(get_query_tracker_info(attributes=["engines_info"], settings={"some_unused_settings": "some_unused_settings"}), all_versions)
+        catalog = _get_langver_catalog()
+        versions = catalog["valid"]
+        if not all_versions:
+            versions = [v for v in versions if v <= catalog["max_released"]]
+        self._check_specific_qt_info(get_query_tracker_info(), versions)
+        self._check_specific_qt_info(get_query_tracker_info(settings={"yql_agent_stage": "production"}), versions)
+        self._check_specific_qt_info(get_query_tracker_info(settings={"some_unused_settings": "some_unused_settings"}), versions)
+        self._check_specific_qt_info(get_query_tracker_info(attributes=["engines_info"]), versions)
+        self._check_specific_qt_info(get_query_tracker_info(attributes=["engines_info"], settings={"yql_agent_stage": "production"}), versions)
+        self._check_specific_qt_info(get_query_tracker_info(attributes=["engines_info"], settings={"some_unused_settings": "some_unused_settings"}), versions)
         self._test_qt_info_with_incorrect_yqla_stage()
 
 
