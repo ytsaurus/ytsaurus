@@ -6,6 +6,7 @@ from google.protobuf.message import Message as ProtoMessage
 
 from yt.yt.flow.library.python.companion._api import Pipeline
 from yt.yt.flow.library.python.companion.computation import (
+    BatchFunction,
     RowFunction,
     SourceComputation,
 )
@@ -160,6 +161,114 @@ class TestPipelineRegistration:
         comp = pipeline.context.get_computation("imp-comp")
         assert comp is not None
         assert comp.function_type == "Row"
+
+    @pytest.mark.parametrize("registration", ["add", "decorator"])
+    @pytest.mark.parametrize("source", [False, True])
+    def test_explicit_mode_overrides_first_parameter_name(self, registration, source):
+        pipeline = Pipeline()
+
+        def batch(events, output, ctx):
+            pass
+
+        def row(messages, output, ctx):
+            pass
+
+        for mode, handler, function_type in (("batch", batch, "Batch"), ("row", row, "Row")):
+            if registration == "add":
+                pipeline.add(mode, handler, mode=mode, source=source)
+            else:
+                assert pipeline.computation(mode, mode=mode, source=source)(handler) is handler
+            computation = pipeline.context.get_computation(mode)
+            assert computation.function_type == function_type
+            assert computation.is_source is source
+
+    def test_class_with_both_message_callbacks_can_select_mode(self):
+        class Handler:
+            def on_message(self, message, output, ctx):
+                pass
+
+            def on_messages(self, events, output, ctx):
+                pass
+
+        pipeline = Pipeline()
+        handler = Handler()
+        assert pipeline.computation("legacy")(Handler) is Handler
+        pipeline.add("batch", handler, mode="batch")
+        assert pipeline.context.get_computation("legacy").function_type == "Row"
+        assert pipeline.context.get_computation("batch").function_type == "Batch"
+        assert pipeline.context.get_computation("batch").process_function is handler
+
+    def test_legacy_defaults_for_dual_method_protocol_class_and_instance(self):
+        class Handler(BatchFunction):
+            def on_message(self, message, output, ctx):
+                pass
+
+            def on_messages(self, events, output, ctx):
+                pass
+
+        pipeline = Pipeline()
+        pipeline.add("class", Handler)
+        pipeline.add("instance", Handler())
+        pipeline.add("explicit-class", Handler, mode="batch")
+        pipeline.add("explicit-instance", Handler(), mode="row")
+        assert pipeline.context.get_computation("class").function_type == "Row"
+        assert pipeline.context.get_computation("instance").function_type == "Batch"
+        assert pipeline.context.get_computation("explicit-class").function_type == "Batch"
+        assert pipeline.context.get_computation("explicit-instance").function_type == "Row"
+
+    def test_callable_instance_keeps_legacy_call_unless_mode_selects_method(self):
+        calls = []
+
+        class Handler:
+            def __call__(self, messages, output, ctx):
+                calls.append(("call", messages))
+
+            def on_messages(self, events, output, ctx):
+                calls.append(("method", events))
+
+        pipeline = Pipeline()
+        handler = Handler()
+        pipeline.add("implicit", handler)
+        pipeline.add("explicit", handler, mode="batch")
+        events = [Message(message_id="event")]
+        pipeline.context.get_computation("implicit").process_function.on_messages(events, None, None)
+        pipeline.context.get_computation("explicit").process_function.on_messages(events, None, None)
+        assert calls == [("call", events), ("method", events)]
+
+    def test_registration_rejects_incompatible_mode(self):
+        class Handler:
+            def on_message(self, message, output, ctx):
+                pass
+
+        pipeline = Pipeline()
+        with pytest.raises(ValueError, match="mode must be 'row' or 'batch'"):
+            pipeline.add("bad-mode", Handler, mode="Batch")
+        with pytest.raises(ValueError, match="on_messages must be callable"):
+            pipeline.add("missing-method", Handler, mode="batch")
+        assert pipeline.context.get_computation("bad-mode") is None
+        assert pipeline.context.get_computation("missing-method") is None
+
+    def test_registration_rejects_wrong_signature_and_async_handler(self):
+        class BadCallback:
+            def on_message(self, message, output, ctx):
+                pass
+
+            def on_visit(self, visit, output):
+                pass
+
+        def bad_function(message, *, output, ctx):
+            pass
+
+        async def async_handler(message, output, ctx):
+            pass
+
+        pipeline = Pipeline()
+        with pytest.raises(ValueError, match="on_visit must accept three positional arguments"):
+            pipeline.add("bad-callback", BadCallback())
+        with pytest.raises(ValueError, match="must accept three positional arguments"):
+            pipeline.computation("bad-function")(bad_function)
+        with pytest.raises(ValueError, match="must be a synchronous handler"):
+            pipeline.add("async-handler", async_handler)
 
     def test_add_resource_by_class_derives_qualified_name(self):
         pipeline = Pipeline()

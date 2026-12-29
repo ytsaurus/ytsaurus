@@ -65,13 +65,13 @@ state = ctx.state("state-name", timer)
 || `get_or_default(default)` | `dict` | Вернуть текущее значение или `default` (записывается только после изменения) ||
 |#
 
-### Пример из WordCount {#wordcount-example}
+### Пример Word Count {#wordcount-example}
 
-{% code '/yt/yt/flow/examples/python/word_count/word_count_mapper.py' lang='python' lines='[BEGIN word_count_mapper]-[END word_count_mapper]' %}
+{% code '/yt/yt/flow/examples/python/word_count/__main__.py' lang='python' %}
 
-[Полный исходный код]({{source-root}}/yt/yt/flow/examples/python/word_count/word_count_mapper.py)
+[Полный исходный код]({{source-root}}/yt/yt/flow/examples/python/word_count/__main__.py)
 
-Здесь стейт привязан к ключу [сообщения](../../../flow/concepts/glossary.md#message) (определяемому через `group_by_schema` в [спеке](../../../flow/concepts/glossary.md#spec-and-dynamic-spec)). Для каждого уникального слова хранится свой независимый счётчик.
+Здесь стейт привязан к ключу [сообщения](../../../flow/concepts/glossary.md#message) (определяемому через `group_by_schema` в [спеке](../../../flow/concepts/glossary.md#spec-and-dynamic-spec)). Для каждого уникального слова хранится свой независимый счётчик. Обработчик увеличивает счётчик в словаре на месте.
 
 ## RawStateAccessor {#raw-state-accessor}
 
@@ -162,11 +162,11 @@ Proto-определение `TJoinState` находится в директор
 
 `JoinFunction.on_message`:
 
-{% code '/yt/yt/flow/yandex/extensions/logbroker/examples/python/lb_wait_click_join/join_function.py' lang='python' lines='[BEGIN on_message]-[END on_message]' keep-indents %}
+{% code '/yt/yt/flow/yandex/extensions/logbroker/examples/python/lb_wait_click_join/__main__.py' lang='python' lines='[BEGIN on_message]-[END on_message]' keep-indents %}
 
 `JoinFunction.on_timer`:
 
-{% code '/yt/yt/flow/yandex/extensions/logbroker/examples/python/lb_wait_click_join/join_function.py' lang='python' lines='[BEGIN on_timer]-[END on_timer]' keep-indents %}
+{% code '/yt/yt/flow/yandex/extensions/logbroker/examples/python/lb_wait_click_join/__main__.py' lang='python' lines='[BEGIN on_timer]-[END on_timer]' keep-indents %}
 
 {% endif %}
 

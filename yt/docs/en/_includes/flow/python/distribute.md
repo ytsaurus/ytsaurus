@@ -24,39 +24,23 @@ If you don’t set the flag, it defaults to `True`, and the message is published
 
 ## Usage {#usage}
 
-You move the filtering logic to the processing function: instead of a separate filtering step, you emit the message with the required flag.
+In the source handler, pass `distribute=False` for the output you want to filter. For example, if the handler detects a duplicate, emit it on its output stream with the flag.
 
 ```python
-from yt.yt.flow.library.python.companion.computation import AddMessageOptions, RowFunction
-
-
-class HitParsingFunction(RowFunction):
-    def on_message(self, message, output, ctx):
-        builder = ctx.message_builder("hit")
-        builder.set("hit_id", message.payload["hit_id"])
-        builder.set("hit_payload", message.payload["hit_payload"])
-        # Duplicates are emitted but not published further.
-        is_duplicate = message.payload["hit_payload"] == "duplicate_payload"
-        output.add_message(
-            builder.finish(),
-            AddMessageOptions(distribute=not is_duplicate),
-        )
+output.emit("hits", {"data": message.payload.get_raw("data")}, distribute=False)
 ```
+
+The watermark generator still accounts for that message. For an output you want to publish, use the default `distribute=True`. If you already built a `Message` with a builder, you can pass the same flag to `output.add_message(message, distribute=False)`.
 
 ## Registering a source-computation {#registration}
 
-You register a source-computation via `Pipeline.add()` with `source=True`. You no longer need a separate filtering parameter — the decision about publishing is made in the processing function.
+Set `source=True` when registering the function with the decorator or with `pipeline.add(...)`. The following [Shuffle source](../../../flow/python/examples/shuffle.md) publishes every parsed event.
 
-```python
-from yt.yt.flow.library.python.companion import Pipeline
-
-pipeline = Pipeline()
-pipeline.add("hit_reader", HitParsingFunction(), source=True)
-```
+{% code '/yt/yt/flow/examples/python/shuffle/__main__.py#shuffle_reader' lang='python' %}
 
 ## See also
 
 - [Computation (Python)](../../../flow/python/computation.md)
 - [Watermarks](../../../flow/concepts/watermarks.md)
 - [The distribute flag (Java)](../../../flow/java/distribute.md)
-{% if audience == "internal" %}- [Example lb_wait_click_join](../../../yandex-specific/flow/python/examples/lb_wait_click_join.md){% endif %}
+{% if audience == "internal" %}- [Example lb_wait_click_join](../../../flow/python/examples/lb_wait_click_join.md){% endif %}

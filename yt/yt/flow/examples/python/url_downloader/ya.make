@@ -5,7 +5,6 @@ NO_CHECK_IMPORTS()
 PY_SRCS(
     __init__.py
     __main__.py
-    url_download_function.py
 )
 
 PEERDIR(
@@ -16,4 +15,5 @@ END()
 
 RECURSE_FOR_TESTS(
     test
+    unittests
 )

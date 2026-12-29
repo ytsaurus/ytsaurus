@@ -175,25 +175,19 @@ DOCS_INCLUDE_SOURCES(
     yt/yt/flow/examples/kotlin/word_count/wordcount/src/main/kotlin/tech/ytsaurus/flow/examples/wordcount/model/Word.kt
     yt/yt/flow/examples/kotlin/word_count/wordcount/ya.make
     yt/yt/flow/examples/python/async_request/__main__.py
-    yt/yt/flow/examples/python/async_request/request_processor_function.py
-    yt/yt/flow/examples/python/async_request/state_keeper_function.py
+    yt/yt/flow/examples/python/batch_compaction/__main__.py
     yt/yt/flow/examples/python/external_state_join/__main__.py
     yt/yt/flow/examples/python/retryable_async_request/__main__.py
-    yt/yt/flow/examples/python/retryable_async_request/request_processor_function.py
-    yt/yt/flow/examples/python/retryable_async_request/state_keeper_function.py
     yt/yt/flow/examples/python/shuffle/__main__.py
-    yt/yt/flow/examples/python/shuffle/event_mapper.py
-    yt/yt/flow/examples/python/shuffle/event_reducer.py
     yt/yt/flow/examples/python/static_table_join/__main__.py
     yt/yt/flow/examples/python/url_downloader/__main__.py
-    yt/yt/flow/examples/python/url_downloader/url_download_function.py
     yt/yt/flow/examples/python/wait_click_join/__main__.py
-    yt/yt/flow/examples/python/wait_click_join/join_process_function.py
     yt/yt/flow/examples/python/word_count/__main__.py
+    yt/yt/flow/examples/python/word_count/unittests/test_word_count_mapper.py
+    yt/yt/flow/examples/python/word_count/unittests/ya.make
     yt/yt/flow/examples/python/word_count/test/pipeline.yson
     yt/yt/flow/examples/python/word_count/test/test_wordcount.py
     yt/yt/flow/examples/python/word_count/test/ya.make
-    yt/yt/flow/examples/python/word_count/word_count_mapper.py
     yt/yt/flow/tests/process_function_graph/pipeline/main.cpp
     yt/yt/flow/tests/process_function_graph/pipeline/pipeline.yson
     yt/yt/flow/tests/process_function_graph/unittests/graph_ut.cpp

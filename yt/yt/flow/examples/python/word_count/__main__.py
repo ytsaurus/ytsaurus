@@ -1,27 +1,14 @@
-"""Entry point for the Python wordcount companion process."""
-
-import logging
-
 from yt.yt.flow.library.python.companion import Pipeline
 
-from .word_count_mapper import WordCountMapper
-
-logging.basicConfig(level=logging.INFO)
-log = logging.getLogger(__name__)
+pipeline = Pipeline()
 
 
-# [BEGIN main]
-def main():
-    log.info("Starting companion execution")
-
-    pipeline = Pipeline()
-    pipeline.add("mapper", WordCountMapper())
-
-    log.info("Starting pipeline...")
-    pipeline.run()
-    log.info("Pipeline completed")
-# [END main]
+@pipeline.computation("mapper")
+def word_count_mapper(message, output, ctx):
+    state = ctx.state("word-state", message)
+    data = state.get_or_default({"word": message.payload["word"], "count": 0})
+    data["count"] += 1
 
 
 if __name__ == "__main__":
-    main()
+    pipeline.run()

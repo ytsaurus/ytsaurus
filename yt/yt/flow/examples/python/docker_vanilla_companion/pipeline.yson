@@ -75,7 +75,7 @@
             "count" = 1;
             "docker_image" = "registry.example.com/ytflow-python-companion:tag";
             "local_files" = {
-                "main.py" = "/path/to/main.py";
+                "main.py" = "/path/to/__main__.py";
             };
         };
     };

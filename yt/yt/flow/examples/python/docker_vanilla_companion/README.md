@@ -4,7 +4,7 @@ A Python companion that runs in an image the pipeline chooses, instead of the cl
 environment.
 
 `reader` (`TSwiftPassthroughOrderedSourceComputation` over `TQueueSource`) → `mapper`
-(`TTransformCompanionComputation`, `text_mapper.py`) → the `mapped` stream. The mapper copies its
+(`TTransformCompanionComputation`, `__main__.py`) → the `mapped` stream. The mapper copies its
 input columns through and adds `text_upper`, computed in Python.
 
 ## Job image
@@ -46,8 +46,10 @@ which the runner fills from an environment variable of the same name when the sp
 
 ## Run
 
-Fill in the cluster coordinates, pool, queue paths, image and the path to `main.py` in
-`pipeline.yson`, then submit it with the runner:
+Set the cluster coordinates, pool, queue paths, image and the local path to
+`__main__.py` in `pipeline.yson`. The `worker.local_files` mapping uploads it as
+`main.py`, which the worker runs with `python3 main.py`. Submit the pipeline with
+the runner.
 
 ```bash
 flow_server --config pipeline.yson

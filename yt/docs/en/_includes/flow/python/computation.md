@@ -25,9 +25,9 @@ When using a [companion](../../../flow/concepts/glossary.md#companion), you sele
 
 ## Creating a Computation {#computation}
 
-In Python, you create a computation with `Pipeline.add()`, and it registers automatically in `PipelineContext`. See an example from [WordCount](../../../flow/python/examples/wordcount.md):
+Put `@pipeline.computation("mapper")` above the handler to register it. The decorator returns the original handler, which you can import into a unit test. The handler below is part of the [Word Count example](../../../flow/python/examples/wordcount.md).
 
-{% code '/yt/yt/flow/examples/python/word_count/__main__.py' lang='python' lines='[BEGIN main]-[END main]' %}
+{% code '/yt/yt/flow/examples/python/word_count/__main__.py' lang='python' %}
 
 {% note warning %}
 
@@ -62,7 +62,7 @@ For more on specs, see the [Spec, DynamicSpec, and Config](../../../flow/concept
 
 `SourceComputation` is the top node in the [pipeline](../../../flow/concepts/glossary.md#pipeline) graph that reads data from external sources. On the worker side, it corresponds to [TSwiftOrderedSourceComputation](../../../flow/concepts/computation.md#tswiftorderedsourcecomputation) or [TTransformOrderedSourceComputation](../../../flow/concepts/computation.md#ttransformorderedsourcecomputation).
 
-In Python, you create a `SourceComputation` by passing `source=True` to `Pipeline.add()`. You filter [messages](../../../flow/concepts/glossary.md#message) inside the Process Function using the [distribute](../../../flow/python/distribute.md) flag.
+Pass `source=True` to `@pipeline.computation(...)` or `pipeline.add(...)` to register a `SourceComputation`. This setting selects the source adapter independently of the callback mode. You filter [messages](../../../flow/concepts/glossary.md#message) inside the Process Function using the [distribute](../../../flow/python/distribute.md) flag.
 
 For deterministic processing without user state, set `TSwiftOrderedSourceCompanionComputation` in the static spec. If the source uses internal state or nondeterministic logic, use `TTransformOrderedSourceCompanionComputation`: the worker materializes its output and commits that output atomically with state and the source offset. The internal-state key is the source partition key.
 
@@ -75,9 +75,7 @@ For deterministic processing without user state, set `TSwiftOrderedSourceCompani
 
 ### Creating a SourceComputation
 
-```python
-pipeline.add("reader", MyParsingFunction(), source=True)
-```
+{% code '/yt/yt/flow/examples/python/shuffle/__main__.py#shuffle_reader' lang='python' %}
 
 For a passthrough Source, don’t use Python. Instead, specify `NYT::NFlow::TSwiftPassthroughOrderedSourceComputation` in `computation_class_name` in the spec, and leave the computation unregistered in the Python companion. See [Passthrough Computation](../../../flow/concepts/computation.md#passthrough) for more details.
 
@@ -87,13 +85,14 @@ When initializing, the [Worker](../../../flow/concepts/glossary.md#worker) reque
 
 ## Process Function {#process-function}
 
-You implement the business logic for data processing in a Process Function. To do this, choose one of two base classes: [RowFunction]({{source-root}}/yt/yt/flow/library/python/companion/computation.py) or [BatchFunction]({{source-root}}/yt/yt/flow/library/python/companion/computation.py).
+A synchronous function can handle individual messages or batches. Set the mode on the decorator or on `pipeline.add(...)`.
 
-{% note info %}
+- `mode="row"` calls `handler(message, output, ctx)` once per input message.
+- `mode="batch"` calls `handler(events, output, ctx)` with a list of input messages.
 
-Choosing between `RowFunction` and `BatchFunction` depends entirely on your business logic. `RowFunction` doesn’t add extra processing overhead compared to `BatchFunction` because Flow internally transfers data in batches.
+When a plain function is registered without `mode`, the SDK selects batch mode if the first parameter is named `messages`. Other parameter names select row mode. Use an explicit mode for a batch handler with a parameter named `events`.
 
-{% endnote %}
+To handle timers alongside messages, use a class with the corresponding callbacks or subclass [RowFunction or BatchFunction]({{source-root}}/yt/yt/flow/library/python/companion/computation.py). The worker transfers data in batches in both modes.
 
 ### RowFunction {#row-function}
 
@@ -132,23 +131,22 @@ Let’s go line by line:
 
 {% note warning %}
 
-A batch corresponds to one worker request and may contain messages with **different [keys](../../../flow/concepts/glossary.md#key)** (see [Companion](../../../flow/concepts/companion.md#schema)). By default, all messages of the batch become the parents of every output message.
+A batch corresponds to one worker request and may contain messages with **different [keys](../../../flow/concepts/glossary.md#key)**. By default, the SDK passes all events in the batch as candidate parents. The worker determines the actual parents using the output stream's dependencies (`streams_dependency`).
 
-`output.set_parent_ids(ids)` replaces this default: the method takes the `message_id` (a string or a list of strings) of input messages of the current batch and returns a new collector — all output added through it gets exactly these messages as parents. Parents are message ids and are unrelated to keys; pass the `message_id` of the input messages the given output was actually derived from. When the call is mandatory (see [When to set lineage explicitly](../../../flow/concepts/lineage.md#explicit-lineage)):
+Use `output.for_parents(group)` to create a collector scoped to the input events that produced the output. If you have IDs, use `output.set_parent_ids(ids)` with a single `message_id` string or a list of IDs from the current batch. In `RowFunction`, the SDK selects the current input message automatically.
 
-- **Swift**: mandatory when the batch has more than one message — every output message must have exactly one parent (`out = output.set_parent_ids(message.message_id)`), otherwise processing fails with an error. Multiple parents are allowed only with [`allow_batching_with_relaxed_guarantees`](../../../flow/concepts/guarantees.md#swift-allow-batching-with-relaxed-guarantees).
-- **Transform**: optional, but with the "whole batch" default the event timestamp of every output message equals the minimum over the whole batch.
-- In `RowFunction` there is no need to call `set_parent_ids`: the SDK automatically sets the current input message as the parent.
+- **Transform**: The default event timestamp is the minimum among the actual parents. The parent selection affects [lineage](../../../flow/concepts/lineage.md#explicit-lineage) even when you set the event timestamp explicitly.
+- **Swift Map**: By default, each distributed output requires exactly one actual parent message. Multiple actual parent messages are allowed only with [`allow_batching_with_relaxed_guarantees`](../../../flow/concepts/guarantees.md#swift-allow-batching-with-relaxed-guarantees). For a single input, use `output.for_parents([message])` to select it explicitly. Swift Map skips outputs with `distribute=False`. SDK validation still applies.
 
-If you need per-key processing (in Transform, or in Swift with `allow_batching_with_relaxed_guarantees`), group the batch in user code and set the parents of each group:
+For per-key processing in Transform or in Swift Map with relaxed batching, group the batch by key and select the parents for each group.
 
 ```python
 def on_messages(self, messages, output, ctx):
     groups = {}
     for message in messages:
         groups.setdefault(message.key["user_id"], []).append(message)
-    for key, group in groups.items():
-        out = output.set_parent_ids([m.message_id for m in group])
+    for group in groups.values():
+        out = output.for_parents(group)
         ...  # Process the group, emit via out.
 ```
 
@@ -157,6 +155,12 @@ In a Swift computation the grouping and the parent assignment must be determinis
 {% endnote %}
 
 #### Example of a batch function
+
+The Batch Compaction handler groups `events` by key. Each call to `output.for_parents(group).emit(...)` attaches only that group's input messages, in their original order, to the compacted output. This example uses Swift with relaxed batching guarantees.
+
+{% code '/yt/yt/flow/examples/python/batch_compaction/__main__.py' lang='python' lines='[BEGIN event_compactor]-[END event_compactor]' %}
+
+You can also implement the batch handler as a class and reuse a message builder.
 
 ```python
 from yt.yt.flow.library.python.companion.computation import BatchFunction
@@ -182,33 +186,7 @@ To filter messages in source computations, use the per-message [distribute](../.
 
 ## Registration in Pipeline {#pipeline-registration}
 
-You register all computations with `Pipeline.add()`. Inside, `Pipeline` uses `PipelineContext` to store and manage registered objects.
-
-```python
-from yt.yt.flow.library.python.companion import Pipeline
-
-pipeline = Pipeline()
-
-# Transform computation
-pipeline.add("computation_id", my_function)
-
-# Source computation
-pipeline.add("reader", my_function, source=True)
-```
-
-You can also use the `@pipeline.computation` decorator:
-
-```python
-pipeline = Pipeline()
-
-@pipeline.computation("mapper")
-def mapper(message, output, ctx):
-    word = message.payload["word"]
-    state = ctx.state("word-state", message)
-    data = state.get_or_default({"word": word, "count": 0})
-    data["count"] += 1
-    state.set(data)
-```
+Use `@pipeline.computation(id, ...)` to register handlers at their definitions. Use `pipeline.add(id, handler, ...)` to register handlers programmatically, for example when iterating over a collection of IDs and handlers as in [Retryable Async Request](../../../flow/python/examples/retryable_async_request.md). Both forms accept the same registration options. You can pass a function, a class with message callbacks, or an instance. A class passed for registration is instantiated without arguments.
 
 {% note warning %}
 
@@ -278,11 +256,20 @@ stream_system_wm = ctx.system_watermark("stream_id")
 
 Use `OutputCollector` to send processing results:
 
+For a mapping of column names to values, call `output.emit(stream_id, mapping, ...)`. The SDK uses the output stream's schema to build the message. `distribute` controls downstream publication and defaults to `True`. In Swift, `message_id_suffix` selects the message ID suffix and defaults to the sequence number. For example, [Shuffle](../../../flow/python/examples/shuffle.md) uses `output.emit()` to publish parsed event fields.
+
+If an integer value falls outside the range of its `int64` or `uint64` column, `output.emit()` raises `OverflowError` with the column name before adding the message to the output.
+
+The worker sets the final system timestamp regardless of the `system_timestamp` argument. Transform uses the epoch timestamp. Swift Map inherits the system timestamp of its single parent or uses the maximum system timestamp across multiple parents.
+
+The worker uses a nonzero `event_timestamp` from `emit()`. If the argument is omitted or zero, the worker uses the minimum event timestamp across the output's parents. A configured `event_timestamp_assigner` with a column overrides the result with a timestamp derived from that column.
+
 | Method | Description |
 | --- | --- |
 | `output.add_message(message)` | Add an output message (a `Message` object obtained via `builder.finish()`) |
 | `output.add_message(message, options)` | Add a message with `AddMessageOptions` controlling distribution and the Swift message ID suffix |
 | `output.add_timer(trigger_timestamp, event_timestamp, stream_id)` | Add a [timer](../../../flow/concepts/glossary.md#timer) with the specified trigger time |
+| `output.for_parents(events)` | Create an `OutputCollector` for the given input events |
 | `output.set_parent_ids(parent_ids)` | Set parent IDs to track the [lineage](../../../flow/concepts/lineage.md) of messages. Returns a new `OutputCollector` |
 
 For a Swift computation, `MessageIdSuffix.payload_hash()` or `MessageIdSuffix.user_defined(value)` makes message identity independent of emission order:

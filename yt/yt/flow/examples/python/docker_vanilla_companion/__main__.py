@@ -1,19 +1,13 @@
-"""Entry point for the companion process; the image runs this module as `python3 main.py`."""
-
-import logging
-
 from yt.yt.flow.library.python.companion import Pipeline
 
-from .text_mapper import TextMapper
-
-logging.basicConfig(level=logging.INFO)
+pipeline = Pipeline()
 
 
-def main():
-    pipeline = Pipeline()
-    pipeline.add("mapper", TextMapper())
-    pipeline.run()
+@pipeline.computation("mapper")
+def text_mapper(message, output, ctx):
+    text = message.payload["text"]
+    output.emit("mapped", {"key": message.payload["key"], "text": text, "text_upper": text.upper()})
 
 
 if __name__ == "__main__":
-    main()
+    pipeline.run()

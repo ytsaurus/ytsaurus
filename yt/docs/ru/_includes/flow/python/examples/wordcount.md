@@ -8,22 +8,16 @@
 
 Пайплайн состоит из одного transform-[компьютейшена](../../../../flow/concepts/glossary.md#stream-and-computation) `mapper`, который читает слова из входного [стрима](../../../../flow/concepts/glossary.md#stream-and-computation) и обновляет счётчик в стейте.
 
-## `__main__.py`
+## `__main__.py` {#__main__py} {#word_count_mapperpy}
 
-Точка входа: создание пайплайна и регистрация единственного компьютейшена.
+Декоратор `@pipeline.computation("mapper")` регистрирует функцию `word_count_mapper` под идентификатором компьютейшена из спеки.
 
-{% code '/yt/yt/flow/examples/python/word_count/__main__.py' lang='python' lines='[BEGIN main]-[END main]' %}
-
-## `word_count_mapper.py`
-
-`RowFunction`, использующая `ctx.state()` для работы с YSON-стейтом. Для каждого ключа сообщения хранится словарь с полями `word` и `count`.
-
-{% code '/yt/yt/flow/examples/python/word_count/word_count_mapper.py' lang='python' lines='[BEGIN word_count_mapper]-[END word_count_mapper]' %}
+{% code '/yt/yt/flow/examples/python/word_count/__main__.py' lang='python' %}
 
 ## Ключевые паттерны
 
-- Простейший stateful-пайплайн с одним компьютейшеном.
-- Внутренний YSON-стейт через `ctx.state()` с `get_or_default` / `set`.
-- Ключ стейта определяется `group_by_schema` из [спеки](../../../../flow/concepts/glossary.md#spec-and-dynamic-spec) (в данном случае -- по полю `word`).
+1. `group_by_schema` компьютейшена группирует сообщения по `word`.
+2. `ctx.state("word-state", message)` выбирает YSON-стейт для этого ключа. Для первого сообщения счётчик начинается с нуля.
+3. Обработчик увеличивает `count` на месте. SDK сохраняет изменённый словарь в конце батча.
 
-
+[Юнит-тест Word Count](../../../../flow/python/testing.md#word-count-harness) импортирует этот обработчик и проверяет счётчик с помощью `ComputationHarness`.

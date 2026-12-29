@@ -1,19 +1,12 @@
-"""Entry point for the Python noop companion process."""
-
-import logging
-
 from yt.yt.flow.library.python.companion import Pipeline
 
-from .reader import Reader
-
-logging.basicConfig(level=logging.INFO)
+pipeline = Pipeline()
 
 
-def main():
-    pipeline = Pipeline()
-    pipeline.add("reader", Reader(), source=True)
-    pipeline.run()
+@pipeline.computation("reader", source=True)
+def read_message(message, output, ctx):
+    """Consume the source message without emitting output."""
 
 
 if __name__ == "__main__":
-    main()
+    pipeline.run()

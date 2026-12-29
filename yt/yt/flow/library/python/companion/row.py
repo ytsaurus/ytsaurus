@@ -1,7 +1,9 @@
 """Row data classes: Message, ExtendedMessage, Timer, NewTimer, Payload, TableSchema."""
 
+from collections.abc import Mapping
 from dataclasses import dataclass
-from typing import Any, Optional
+from operator import index
+from typing import Any, Optional, SupportsIndex
 
 from yt.type_info.typing import PRIMITIVES_V1, PRIMITIVES_V3
 
@@ -87,6 +89,16 @@ EMPTY_SCHEMA = TableSchema()
 EMPTY_ROW = UnversionedRow(values=[])
 
 
+def _checked_integer(value: SupportsIndex, kind: ColumnValueType, column: str) -> int:
+    """Return a plain int after checking the wire type's range."""
+    value = index(value)
+    if kind == ColumnValueType.INT64 and not -(1 << 63) <= value < (1 << 63):
+        raise OverflowError(f"Value out of int64 range for {column}")
+    if kind == ColumnValueType.UINT64 and not 0 <= value < (1 << 64):
+        raise OverflowError(f"Value out of uint64 range for {column}")
+    return value
+
+
 class Payload:
     """Wraps UnversionedRow + TableSchema for named access to values."""
 
@@ -96,18 +108,33 @@ class Payload:
         self.row = row or EMPTY_ROW
         self.schema = schema or EMPTY_SCHEMA
 
+    def _snapshot(self) -> "Payload":
+        return self
+
     def get(self, column_name: str, value_type: type = None) -> Any:
-        """Get value by column name."""
+        """Return the raw value or None. Pass str to decode bytes as UTF-8."""
         column_id = self.schema.find_column(column_name)
         if column_id is None:
             return None
         return self.get_by_id(column_id, value_type)
 
+    def get_raw(self, column_name: str) -> Any:
+        """Return the value without decoding it, or None for a missing or null column."""
+        return self.get(column_name)
+
+    def as_mapping(self) -> Mapping[str, Any]:
+        """Return a read-only view over the non-null columns, with values decoded as in indexing.
+
+        Use get_raw() to read binary data that may not be valid UTF-8.
+        """
+        return _PayloadMapping(self)
+
     def get_by_id(self, column_id: int, value_type: type = None) -> Any:
         """Get value by column id."""
-        if column_id >= len(self.row.values):
+        values = self.row.values
+        if column_id >= len(values):
             return None
-        uv = self.row.values[column_id]
+        uv = values[column_id]
         if uv.type == ColumnValueType.NULL:
             return None
         value = uv.value
@@ -120,9 +147,10 @@ class Payload:
         column_id = self.schema.find_column(column_name)
         if column_id is None:
             raise KeyError(column_name)
-        if column_id >= len(self.row.values):
+        values = self.row.values
+        if column_id >= len(values):
             raise KeyError(column_name)
-        uv = self.row.values[column_id]
+        uv = values[column_id]
         if uv.type == ColumnValueType.NULL:
             raise KeyError(column_name)
         value = uv.value
@@ -135,24 +163,25 @@ class Payload:
         column_id = self.schema.find_column(column_name)
         if column_id is None:
             return False
-        if column_id >= len(self.row.values):
-            return False
-        return self.row.values[column_id].type != ColumnValueType.NULL
+        values = self.row.values
+        return column_id < len(values) and values[column_id].type != ColumnValueType.NULL
 
     def keys(self) -> list:
         """Return column names that have non-null values."""
+        schema = self.schema
         result = []
         for i, val in enumerate(self.row.values):
-            if val.type != ColumnValueType.NULL and i < len(self.schema):
-                result.append(self.schema.get_column_name(i))
+            if val.type != ColumnValueType.NULL and i < len(schema):
+                result.append(schema.get_column_name(i))
         return result
 
     def to_dict(self) -> dict:
         """Convert to a plain dict. Auto-decodes bytes to str for string columns."""
+        schema = self.schema
         result = {}
         for i, val in enumerate(self.row.values):
-            if val.type != ColumnValueType.NULL and i < len(self.schema):
-                name = self.schema.get_column_name(i)
+            if val.type != ColumnValueType.NULL and i < len(schema):
+                name = schema.get_column_name(i)
                 value = val.value
                 if val.type.is_string_like_type() and isinstance(value, bytes):
                     value = value.decode("utf-8")
@@ -176,6 +205,23 @@ class Payload:
 
 
 Payload.EMPTY = Payload(EMPTY_ROW, EMPTY_SCHEMA)
+
+
+class _PayloadMapping(Mapping):
+    def __init__(self, payload: Payload):
+        self._payload = payload
+
+    def __getitem__(self, column_name: str) -> Any:
+        return self._payload[column_name]
+
+    def __contains__(self, column_name: str) -> bool:
+        return column_name in self._payload
+
+    def __iter__(self):
+        return iter(self._payload.keys())
+
+    def __len__(self) -> int:
+        return len(self._payload.keys())
 
 
 class PayloadBuilder:

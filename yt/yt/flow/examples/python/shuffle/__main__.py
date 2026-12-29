@@ -1,29 +1,32 @@
-"""Entry point for the Python shuffle companion process."""
-
-import logging
+# #region shuffle_example
+import json
 
 from yt.yt.flow.library.python.companion import Pipeline
 
-from .event_mapper import EventMapper
-from .event_reducer import EventReducer
-
-logging.basicConfig(level=logging.INFO)
-log = logging.getLogger(__name__)
+# #region shuffle_reader
+pipeline = Pipeline()
 
 
-# [BEGIN main]
-def main():
-    log.info("Starting companion execution")
+@pipeline.computation("reader", source=True)
+def map_event(message, output, ctx):
+    event = json.loads(message.payload["data"])
+    output.emit("event", {column: event.get(column) for column in ("value", "key_a", "key_b", "key_c", "key_d")})
 
-    pipeline = Pipeline()
-    pipeline.add("reader", EventMapper(), source=True)
-    pipeline.add("reducer", EventReducer())
 
-    log.info("Starting pipeline...")
-    pipeline.run()
-    log.info("Pipeline completed")
-# [END main]
+# #endregion
+
+
+# #region shuffle_reducer
+@pipeline.computation("reducer")
+def reduce_event(message, output, ctx):
+    state = ctx.external_state("/shuffle-state", message)
+    state.update({"count": state.as_mapping().get("count", 0) + 1})
+
+
+# #endregion
 
 
 if __name__ == "__main__":
-    main()
+    pipeline.run()
+
+# #endregion

@@ -17,82 +17,32 @@
 
 ## Pipeline API {#pipeline-api}
 
-Python SDK предоставляет единый подход для настройки компаньона — класс `Pipeline`. Он позволяет зарегистрировать [компьютейшены](../../../flow/concepts/glossary.md#stream-and-computation) и запустить gRPC-сервер компаньона:
+Класс `Pipeline` регистрирует [компьютейшены](../../../flow/concepts/glossary.md#stream-and-computation) и запускает Python-компаньон. В примере [Word Count](../../../flow/python/examples/wordcount.md) обработчик и точка входа находятся в одном файле.
 
-```python
-from yt.yt.flow.library.python.companion import Pipeline
+{% code '/yt/yt/flow/examples/python/word_count/__main__.py' lang='python' %}
 
-pipeline = Pipeline()
-pipeline.add("mapper", WordCountMapper())
-pipeline.run()
-```
-
-Метод `pipeline.add(computation_id, function)` регистрирует функцию обработки для компьютейшена с указанным идентификатором. Идентификатор должен совпадать с `computation_id` в [спеке](../../../flow/concepts/glossary.md#spec-and-dynamic-spec) пайплайна.
+Декоратор регистрирует функцию под идентификатором `"mapper"`. Он совпадает с ключом компьютейшена в статической [спеке](../../../flow/concepts/glossary.md#spec-and-dynamic-spec). Обработчик получает YSON-словарь по ключу сообщения и увеличивает `count` на месте. SDK сохраняет изменённый словарь в конце батча. Проверка `__name__` позволяет [юнит-тесту](../../../flow/python/testing.md#word-count-harness) импортировать обработчик без запуска пайплайна.
 
 ## Computation и SourceComputation {#computation-and-source}
 
-Для создания [компьютейшена](../../../flow/concepts/glossary.md#stream-and-computation) на Python необходимо выбрать подходящий режим регистрации, соответствующий [типу Computation-а в C++](../../../flow/concepts/companion.md#vidy-computation-ov-dlya-raboty-s-kompanonami):
-
-- `pipeline.add(id, fn)` — для `TTransformCompanionComputation` и `TSwiftMapCompanionComputation`.
-- `pipeline.add(id, fn, source=True)` — для `TSwiftOrderedSourceCompanionComputation` и `TTransformOrderedSourceCompanionComputation`.
-
-```python
-# SourceComputation для чтения данных из источника
-pipeline.add("reader", EventMapper(), source=True)
-
-# Computation для обработки данных
-pipeline.add("mapper", WordCountMapper())
-```
-
-У `pipeline.add()` два обязательных параметра:
-- **computation_id** — по нему происходит маппинг запросов между [воркером](../../../flow/concepts/glossary.md#worker) и компаньоном.
-- **fn** — функция с логикой обработки [сообщений](../../../flow/concepts/glossary.md#message). Может быть экземпляром `RowFunction`, `BatchFunction`, обычной функцией или классом с методом `on_message`/`on_messages`.
-
-Фильтрация сообщений в source-компьютейшенах выполняется через флаг [distribute](../../../flow/python/distribute.md) при эмите сообщения из Process Function.
+Для Transform или Swift Map используйте `@pipeline.computation(id)`. Для упорядоченного источника передайте декоратору `source=True`. Выберите соответствующий класс воркера в спеке. Классы перечислены в разделе [SourceComputation](../../../flow/python/computation.md#sourcecomputation), а обработчик источника показан в примере [Shuffle](../../../flow/python/examples/shuffle.md).
 
 ## Process Function {#process-function}
 
-Есть два вида ProcessFunction:
-
-- `RowFunction` — получает [сообщения](../../../flow/concepts/glossary.md#message) и [таймеры](../../../flow/concepts/glossary.md#timer) по одному, предоставляет методы `on_message` и `on_timer`.
-- `BatchFunction` — получает весь батч сообщений и таймеров, предоставляет методы `on_messages` и `on_timers`.
-
-Подробнее — в разделе [Computation (Python)](../../../flow/python/computation.md).
+Используйте синхронную функцию для обработки одного сообщения или батча сообщений. Если вам также нужны таймеры, используйте класс с соответствующими методами для сообщений и таймеров. Оба варианта описаны в разделе [Process Function](../../../flow/python/computation.md#process-function).
 
 ## Фильтрация сообщений {#message-filtering}
 
-Чтобы отфильтровать сообщение в SourceComputation, эмитьте его с `output.add_message(message, distribute=False)` — оно не будет опубликовано дальше по графу, но останется учтённым при оценке watermark.
-
-Подробнее — в разделе [Флаг distribute (Python)](../../../flow/python/distribute.md).
+В компьютейшене-источнике передайте `distribute=False` в `output.emit(...)`. Сообщение не попадёт в следующие компьютейшены, но будет учтено при расчёте вотермарка. Подробнее в разделе [Флаг distribute](../../../flow/python/distribute.md).
 
 ## Node companion {#node-companion}
 
-Точка входа в Python-компаньон — файл `__main__.py`. В нём необходимо сконфигурировать компьютейшены через `Pipeline` и вызвать `pipeline.run()`. Функция `main` из [WordCount](../../../flow/python/examples/wordcount.md) (в самом файле она вызывается из стандартного `if __name__ == "__main__":`):
+Точка входа вызывает `pipeline.run()`. Поведение зависит от того, как запущен процесс.
 
-{% code '/yt/yt/flow/examples/python/word_count/__main__.py' lang='python' lines='[BEGIN main]-[END main]' %}
+- При запуске с хоста без переменных `YT_FLOW_MODE` и `YT_FLOW_COMPANION_CONFIG` вызов обогащает спеку и передаёт управление `flow_server`. См. [Запуск пайплайна](#launch).
+- В джобе воркера или контроллера `flow_server` задаёт обе переменные, а `pipeline.run()` запускает gRPC-сервер компаньона.
 
-Если пользовательским функциям нужны дополнительные ресурсы (словарь, кэш и т.п.), `main` — подходящее место для их создания.
-
-У `pipeline.run()` два режима, которые выбираются автоматически по переменной окружения `YT_FLOW_COMPANION_CONFIG`:
-
-- Переменная не задана — это запуск с хоста. `run()` обогащает спеку пайплайна (см. [Запуск пайплайна](#launch)) и передаёт управление `flow_server`.
-- Переменная задана — `flow_server` уже запустил этот же бинарь в джобе в роли компаньона. `run()` поднимает gRPC-сервер компаньона.
-
-Один и тот же бинарь, таким образом, и запускает пайплайн, и работает компаньоном внутри джобы — отдельно деплоить компаньон не нужно.
-
-Также доступен декоратор `@pipeline.computation` для быстрой регистрации:
-
-```python
-pipeline = Pipeline()
-
-@pipeline.computation("mapper")
-def mapper(message, output, ctx):
-    word = message.payload["word"]
-    state = ctx.state("word-state", message)
-    data = state.get_or_default({"word": word, "count": 0})
-    data["count"] += 1
-    state.set(data)
-```
+Один бинарь запускает пайплайн и работает компаньоном в джобе.
 
 ## CPU-параллелизм компаньона {#companion-process-count}
 
@@ -129,10 +79,12 @@ PEERDIR(
 
 ## Запуск пайплайна {#launch}
 
-Собранный бинарь запускается командой:
+Для запуска своего пайплайна подготовьте его таблицы и очереди на кластере и укажите параметры окружения в конфиге. В Word Count тест заполняет настройки кластера и пайплайна и подставляет пути к очереди и консьюмеру в `examples/python/word_count/test/pipeline.yson`. Для ручного запуска укажите эти значения и подготовьте входную очередь и консьюмер.
+
+Подставьте в команду пути к своему бинарю и конфигу.
 
 ```bash
-./my_pipeline --config pipeline.yson --flow-bin <путь/к/flow_server>
+./my_pipeline --config /path/to/pipeline.yson --flow-bin /path/to/flow_server
 ```
 
 Здесь происходит следующее:
@@ -140,12 +92,14 @@ PEERDIR(
 - Python-бинарь (он линкует `library/python/companion`) читает `pipeline.yson`, обогащает спеку — прописывает в неё *самого себя* как Python-компаньон, который `flow_server` доставит в джобу, — и записывает расширенный конфиг.
 - После этого он через `execv` передаёт управление указанному `flow_server` (`flow_server --config <расширенный конфиг>`).
 
-`flow_server` не встроен в Python-бинарь: так пайплайн остаётся лёгким, а версию `flow_server` выбирает тот, кто запускает пайплайн. Без `--flow-bin` раннер берёт путь из переменной окружения `YT_FLOW_BIN`. Собрать оба бинаря можно одной командой:
+`flow_server` не встроен в Python-бинарь: так пайплайн остаётся лёгким, а версию `flow_server` выбирает тот, кто запускает пайплайн. Без `--flow-bin` раннер берёт путь из переменной окружения `YT_FLOW_BIN`. Чтобы собрать Word Count и `flow_server`, выполните команду из корня Аркадии.
 
 ```bash
 cd yt/yt/flow
-ya make yandex/dev/pipelines/python_vanilla_shuffle bin/flow_server
+ya make examples/python/word_count bin/flow_server
 ```
+
+Чтобы запустить [юнит-тест Word Count](../../../flow/python/testing.md#word-count-harness), выполните `ya make -t unittests` из `yt/yt/flow/examples/python/word_count`. Тест проверяет обработчик локально без кластера.
 
 Весь запуск выполняет именно `flow_server`: он валидирует спеку, при необходимости создаёт vanilla-операцию, **устанавливает спеку пайплайна** (`set-pipeline-specs`) и стартует пайплайн. Python-сторона только *строит* и обогащает спеку и никогда не устанавливает её напрямую.
 

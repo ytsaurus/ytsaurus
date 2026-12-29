@@ -1,29 +1,46 @@
-"""Entry point for the Python async-request companion process."""
-
+# [BEGIN example]
 import logging
+import random
 
 from yt.yt.flow.library.python.companion import Pipeline
 
-from .state_keeper_function import StateKeeperFunction
-from .request_processor_function import RequestProcessorFunction
-
-logging.basicConfig(level=logging.INFO)
+pipeline = Pipeline()
 log = logging.getLogger(__name__)
 
 
-# [BEGIN main]
-def main():
-    log.info("Starting companion execution")
+@pipeline.computation("state")
+def keep_state(message, output, ctx):
+    """Sends requests for events; accumulates total_length for responses."""
 
-    pipeline = Pipeline()
-    pipeline.add("state", StateKeeperFunction())
-    pipeline.add("processor", RequestProcessorFunction())
+    stream_id = message.stream_id
 
-    log.info("Starting pipeline...")
-    pipeline.run()
-    log.info("Pipeline completed")
-# [END main]
+    if stream_id == "event":
+        key = message.payload["key"]
+        data = message.payload["data"]
+        request_id = random.getrandbits(64)
+        output.emit("request", {"request_id": request_id, "key": key, "request": data})
+
+    elif stream_id == "response":
+        length = message.payload["length"]
+        request_id = message.payload["request_id"]
+        log.debug("Received response (RequestId: %s)", request_id)
+
+        state = ctx.external_state("/state", message)
+        state.update(total_length=state.as_mapping().get("total_length", 0) + length)
+    else:
+        raise ValueError(f"Unknown stream_id: {stream_id}")
+
+
+@pipeline.computation("processor")
+def process_request(message, output, ctx):
+    """Stateless: returns length of request string as response."""
+
+    request_id = message.payload["request_id"]
+    output.emit(
+        "response", {"request_id": request_id, "key": message.payload["key"], "length": len(message.payload["request"])}
+    )
 
 
 if __name__ == "__main__":
-    main()
+    pipeline.run()
+# [END example]

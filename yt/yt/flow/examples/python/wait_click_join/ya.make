@@ -5,7 +5,6 @@ NO_CHECK_IMPORTS()
 PY_SRCS(
     __init__.py
     __main__.py
-    join_process_function.py
 )
 
 PEERDIR(

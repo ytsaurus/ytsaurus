@@ -5,7 +5,6 @@ NO_CHECK_IMPORTS()
 PY_SRCS(
     __init__.py
     __main__.py
-    word_count_mapper.py
 )
 
 PEERDIR(

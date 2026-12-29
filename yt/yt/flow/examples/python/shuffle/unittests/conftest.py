@@ -1,8 +1,7 @@
 import pytest
 
 from yt.yt.flow.library.python.companion.test_harness import ComputationHarness, schema
-from yt.yt.flow.examples.python.shuffle.event_mapper import EventMapper
-from yt.yt.flow.examples.python.shuffle.event_reducer import EventReducer
+from yt.yt.flow.examples.python.shuffle.__main__ import map_event, reduce_event
 
 EVENT_SCHEMA = schema(value="string", key_a="string", key_b="string", key_c="string", key_d="string")
 
@@ -10,8 +9,9 @@ EVENT_SCHEMA = schema(value="string", key_a="string", key_b="string", key_c="str
 @pytest.fixture
 def mapper_harness():
     return ComputationHarness(
-        EventMapper(),
+        map_event,
         streams={"input": schema(data="string"), "event": EVENT_SCHEMA},
+        mode="row",
         source=True,
     )
 
@@ -19,7 +19,8 @@ def mapper_harness():
 @pytest.fixture
 def reducer_harness():
     return ComputationHarness(
-        EventReducer(),
+        reduce_event,
+        mode="row",
         streams={"event": EVENT_SCHEMA},
         external_states={"/shuffle-state": schema(count="int64")},
         key_schema=schema(key_a="string", key_b="string"),

@@ -6,11 +6,27 @@
 
 {% endnote %}
 
+## Юнит-тест Word Count с ComputationHarness {#word-count-harness}
+
+`ComputationHarness` запускает [обработчик Word Count](../../../flow/python/examples/wordcount.md) в юнит-тесте без кластера. Укажите зависимости на пример и тестовый стенд в `ya.make` юнит-теста.
+
+{% code '/yt/yt/flow/examples/python/word_count/unittests/ya.make' lang='text' %}
+
+Тест задаёт схему входного стрима, ключ сообщения и внутренний стейт. Затем он передаёт обработчику одно сообщение и проверяет счётчик для его ключа. Декоратор возвращает исходную функцию, поэтому тест передаёт `mode="row"` в `ComputationHarness`. Для обработчика источника укажите там также `source=True`.
+
+{% code '/yt/yt/flow/examples/python/word_count/unittests/test_word_count_mapper.py' lang='python' lines='[BEGIN count_test]-[END count_test]' %}
+
+Запустите тест из корня рабочей копии.
+
+```bash
+ya make -t yt/yt/flow/examples/python/word_count/unittests
+```
+
 ## Общая архитектура тестирования {#architecture}
 
 В продакшене C++ [воркер](../../../flow/concepts/glossary.md#worker) отправляет gRPC-запросы [компаньону](../../../flow/concepts/companion.md), передавая [сообщения](../../../flow/concepts/glossary.md#message), таймеры, [стейты](../../../flow/concepts/glossary.md#state) и [watermark-и](../../../flow/concepts/watermarks.md). Компаньон вызывает `Computation.do_process()`, который делегирует обработку в `ProcessFunction`.
 
-В юнит-тестах компоненты пайплайна тестируются прямым вызовом `do_process()` на объекте `Computation` с подготовленным `RequestContext`.
+Чтобы проверить внутренние механизмы компьютейшена с подготовленным `RequestContext`, вызовите `do_process()` на объекте `Computation`.
 
 Все тесты используют стандартный pytest.
 

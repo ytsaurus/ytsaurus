@@ -164,9 +164,12 @@ class StatesHolder(Generic[T]):
 
     def set(self, key: UnversionedRow, value: T):
         """Set a value for key and mark it modified (so it is sent back in the response)."""
-        row_key = self._row_key(key)
-        self._states[row_key] = (key, value)
-        self._modified[row_key] = (key, value)
+        self._set_by_row_key(self._row_key(key), key, value)
+
+    def _set_by_row_key(self, row_key: tuple, key: UnversionedRow, value: T):
+        entry = (key, value)
+        self._states[row_key] = entry
+        self._modified[row_key] = entry
 
     def load(self, key: UnversionedRow, value: T):
         """Load a value from the request WITHOUT marking it modified.
@@ -177,7 +180,10 @@ class StatesHolder(Generic[T]):
         self._states[self._row_key(key)] = (key, value)
 
     def get(self, key: UnversionedRow) -> Optional[T]:
-        entry = self._states.get(self._row_key(key))
+        return self._get_by_row_key(self._row_key(key))
+
+    def _get_by_row_key(self, row_key: tuple) -> Optional[T]:
+        entry = self._states.get(row_key)
         return entry[1] if entry else None
 
     def items(self):

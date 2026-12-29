@@ -145,6 +145,30 @@ def test_build_message_unknown_stream_raises():
         h.build_message("nonexistent", x="val")
 
 
+def test_build_message_mapping_uses_raw_stream_values():
+    stream_schema = schema(data="string", amount="double", event_timestamp="int64")
+    observed = []
+
+    def handler(message, output, ctx):
+        observed.append((message.payload.get_raw("data"), message.payload.get_raw("amount")))
+        assert message.payload["event_timestamp"] == 5
+        assert message.event_timestamp == 100
+
+    h = ComputationHarness(handler, streams={"input": stream_schema})
+    raw_bytes = b"\x80\x81\x82"
+    message = h.build_message(
+        "input", {"data": raw_bytes, "amount": 2**53 + 1, "event_timestamp": 5}, event_timestamp=100
+    )
+
+    h.process([message])
+
+    ((data, amount),) = observed
+    assert type(data) is bytes
+    assert data == raw_bytes
+    assert type(amount) is float
+    assert amount == 9007199254740992.0
+
+
 def test_build_timer():
     h = ComputationHarness(
         PassthroughFunction(),
@@ -200,6 +224,21 @@ def test_processing_passthrough():
     with h.processing([msg]) as r:
         assert len(r.messages) == 1
         assert r.messages[0].stream_id == "input"
+        assert r.transform_results == h.process([msg]).transform_results
+
+
+@pytest.mark.parametrize("source", [False, True])
+def test_process_explicit_batch_handler(source):
+    def handler(events, output, ctx):
+        output.emit("output", {"count": len(events)})
+
+    h = ComputationHarness(
+        handler, mode="batch", source=source, streams={"input": schema(), "output": schema(count="int64")}
+    )
+    messages = [h.build_message("input"), h.build_message("input")]
+    result = h.process(messages)
+    assert [message.payload["count"] for message in result.messages] == [2]
+    assert result.transform_results[0].parent_ids == [message.message_id for message in messages]
 
 
 def test_processing_provides_http_clients():
@@ -435,8 +474,12 @@ def test_processing_external_state_prepopulated():
 
 
 def test_multi_step_stateful():
+    def handler(message, output, ctx):
+        data = ctx.state("my-state", message).get_or_default({"count": 0})
+        data["count"] += 1
+
     h = ComputationHarness(
-        StatefulFunction(),
+        handler,
         streams={"input": schema(x="string")},
         key_schema=schema(k="string"),
         internal_states={"my-state"},
@@ -444,13 +487,11 @@ def test_multi_step_stateful():
     key = h.build_key(k="a")
     msg = h.build_message("input", key=key, x="hello")
 
-    # Step 1
-    with h.processing([msg]) as r1:
-        assert r1.internal_state("my-state", key)["count"] == 1
+    first = h.process([msg])
+    second = h.process([msg], internal_states={"my-state": {key: first.internal_state_raw("my-state", key)}})
 
-    # Step 2: carry state forward
-    with h.processing([msg], internal_states={"my-state": {key: r1.internal_state_raw("my-state", key)}}) as r2:
-        assert r2.internal_state("my-state", key)["count"] == 2
+    assert first.internal_state("my-state", key)["count"] == 1
+    assert second.internal_state("my-state", key)["count"] == 2
 
 
 # -- State coercion tests --
@@ -491,13 +532,6 @@ class MergingBatchFunction(BatchFunction):
                 payload=messages[0].payload,
             )
         )
-
-
-class ParentlessFunction(RowFunction):
-    """Emits a message into a group with no parents."""
-
-    def on_message(self, message, output, ctx):
-        output.set_parent_ids([]).add_message(Message(message_id="orphan", stream_id=message.stream_id))
 
 
 def _swift_map_harness(parameters=None):
@@ -554,14 +588,20 @@ def test_swift_map_rejects_set_timers():
             pass
 
 
-def test_swift_map_rejects_parentless_group():
+@pytest.mark.parametrize("distribute", [False, True])
+def test_swift_map_rejects_parentless_group(distribute):
+    def handler(message, output, ctx):
+        output.set_parent_ids([]).add_message(
+            Message(message_id="orphan", stream_id=message.stream_id), distribute=distribute
+        )
+
     h = ComputationHarness(
-        ParentlessFunction(),
+        handler,
         streams={"input": schema(x="string")},
         swift_map=True,
     )
 
-    with pytest.raises(ValueError, match="at least one parent"):
+    with pytest.raises(ValueError, match="^Parent ids are empty$"):
         with h.processing([h.build_message("input", x="a")]):
             pass
 
