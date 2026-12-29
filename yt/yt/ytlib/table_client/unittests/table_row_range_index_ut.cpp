@@ -52,72 +52,77 @@ void ExpectChunkRange(const TTableChunkRowRange& range, ssize_t specIndex, i64 l
 
 TEST(TTableRowRangeIndexTest, RepeatedChunkInTableOrder)
 {
-    auto first = MakeChunkSpec(0, 10);
+    auto first = MakeChunkSpec(/*tableRowIndex*/ 0, /*rowCount*/ 10);
     auto second = first;
     second.set_table_row_index(10);
     TTableRowRangeIndex index({second, first});
 
-    auto both = index.Slice(8, 14);
+    auto both = index.Slice(/*lowerRowIndex*/ 8, /*upperRowIndex*/ 14);
     ASSERT_EQ(2u, both.size());
-    EXPECT_EQ(std::ssize(both), index.GetChunkCount(8, 14));
-    ExpectChunkRange(both[0], 1, 8, 10);
-    ExpectChunkRange(both[1], 0, 0, 4);
+    EXPECT_EQ(std::ssize(both), index.GetChunkCount(/*lowerRowIndex*/ 8, /*upperRowIndex*/ 14));
+    ExpectChunkRange(both[0], /*specIndex*/ 1, /*lower*/ 8, /*upper*/ 10);
+    ExpectChunkRange(both[1], /*specIndex*/ 0, /*lower*/ 0, /*upper*/ 4);
 
-    auto left = index.Slice(0, 10);
+    auto left = index.Slice(/*lowerRowIndex*/ 0, /*upperRowIndex*/ 10);
     ASSERT_EQ(1u, left.size());
-    EXPECT_EQ(std::ssize(left), index.GetChunkCount(0, 10));
-    ExpectChunkRange(left[0], 1, 0, 10);
+    EXPECT_EQ(std::ssize(left), index.GetChunkCount(/*lowerRowIndex*/ 0, /*upperRowIndex*/ 10));
+    ExpectChunkRange(left[0], /*specIndex*/ 1, /*lower*/ 0, /*upper*/ 10);
 
-    auto right = index.Slice(10, std::nullopt);
+    auto right = index.Slice(/*lowerRowIndex*/ 10, /*upperRowIndex*/ std::nullopt);
     ASSERT_EQ(1u, right.size());
-    EXPECT_EQ(std::ssize(right), index.GetChunkCount(10, std::nullopt));
-    ExpectChunkRange(right[0], 0, 0, 10);
+    EXPECT_EQ(std::ssize(right), index.GetChunkCount(/*lowerRowIndex*/ 10, /*upperRowIndex*/ std::nullopt));
+    ExpectChunkRange(right[0], /*specIndex*/ 0, /*lower*/ 0, /*upper*/ 10);
 }
 
 TEST(TTableRowRangeIndexTest, EmptyRangesAndGaps)
 {
-    auto empty = MakeChunkSpec(10, 5);
+    auto empty = MakeChunkSpec(/*tableRowIndex*/ 10, /*rowCount*/ 5);
     empty.mutable_lower_limit()->set_row_index(2);
     empty.mutable_upper_limit()->set_row_index(2);
-    TTableRowRangeIndex index({MakeChunkSpec(5, 5), empty, MakeChunkSpec(15, 3), MakeChunkSpec(18, 0)});
+    TTableRowRangeIndex index({
+        MakeChunkSpec(/*tableRowIndex*/ 5, /*rowCount*/ 5),
+        empty,
+        MakeChunkSpec(/*tableRowIndex*/ 15, /*rowCount*/ 3),
+        MakeChunkSpec(/*tableRowIndex*/ 18, /*rowCount*/ 0)
+    });
 
-    EXPECT_TRUE(index.Slice(0, 5).empty());
-    EXPECT_TRUE(index.Slice(5, 5).empty());
-    EXPECT_TRUE(index.Slice(9, 6).empty());
-    EXPECT_TRUE(index.Slice(10, 15).empty());
-    EXPECT_TRUE(index.Slice(18, std::nullopt).empty());
-    EXPECT_TRUE(TTableRowRangeIndex({}).Slice(0, std::nullopt).empty());
-    EXPECT_EQ(0, index.GetChunkCount(5, 5));
-    EXPECT_EQ(0, index.GetChunkCount(10, 15));
-    EXPECT_EQ(0, index.GetChunkCount(18, std::nullopt));
+    EXPECT_TRUE(index.Slice(/*lowerRowIndex*/ 0, /*upperRowIndex*/ 5).empty());
+    EXPECT_TRUE(index.Slice(/*lowerRowIndex*/ 5, /*upperRowIndex*/ 5).empty());
+    EXPECT_TRUE(index.Slice(/*lowerRowIndex*/ 9, /*upperRowIndex*/ 6).empty());
+    EXPECT_TRUE(index.Slice(/*lowerRowIndex*/ 10, /*upperRowIndex*/ 15).empty());
+    EXPECT_TRUE(index.Slice(/*lowerRowIndex*/ 18, /*upperRowIndex*/ std::nullopt).empty());
+    EXPECT_TRUE(TTableRowRangeIndex({}).Slice(/*lowerRowIndex*/ 0, /*upperRowIndex*/ std::nullopt).empty());
+    EXPECT_EQ(0, index.GetChunkCount(/*lowerRowIndex*/ 5, /*upperRowIndex*/ 5));
+    EXPECT_EQ(0, index.GetChunkCount(/*lowerRowIndex*/ 10, /*upperRowIndex*/ 15));
+    EXPECT_EQ(0, index.GetChunkCount(/*lowerRowIndex*/ 18, /*upperRowIndex*/ std::nullopt));
 
-    auto ranges = index.Slice(9, 100);
+    auto ranges = index.Slice(/*lowerRowIndex*/ 9, /*upperRowIndex*/ 100);
     ASSERT_EQ(2u, ranges.size());
-    ExpectChunkRange(ranges[0], 0, 4, 5);
-    ExpectChunkRange(ranges[1], 2, 0, 3);
+    ExpectChunkRange(ranges[0], /*specIndex*/ 0, /*lower*/ 4, /*upper*/ 5);
+    ExpectChunkRange(ranges[1], /*specIndex*/ 2, /*lower*/ 0, /*upper*/ 3);
 }
 
 TEST(TTableRowRangeIndexTest, DisjointFragmentsOfSameChunk)
 {
-    auto first = MakeChunkSpec(100, 50);
+    auto first = MakeChunkSpec(/*tableRowIndex*/ 100, /*rowCount*/ 50);
     auto last = first;
     first.mutable_upper_limit()->set_row_index(10);
     last.mutable_lower_limit()->set_row_index(40);
     TTableRowRangeIndex index({last, first});
 
-    EXPECT_EQ(0, index.GetChunkCount(110, 140));
-    EXPECT_TRUE(index.Slice(110, 140).empty());
+    EXPECT_EQ(0, index.GetChunkCount(/*lowerRowIndex*/ 110, /*upperRowIndex*/ 140));
+    EXPECT_TRUE(index.Slice(/*lowerRowIndex*/ 110, /*upperRowIndex*/ 140).empty());
 
-    auto fragments = index.Slice(105, 145);
+    auto fragments = index.Slice(/*lowerRowIndex*/ 105, /*upperRowIndex*/ 145);
     ASSERT_EQ(2u, fragments.size());
-    EXPECT_EQ(2, index.GetChunkCount(105, 145));
-    ExpectChunkRange(fragments[0], 1, 5, 10);
-    ExpectChunkRange(fragments[1], 0, 40, 45);
+    EXPECT_EQ(2, index.GetChunkCount(/*lowerRowIndex*/ 105, /*upperRowIndex*/ 145));
+    ExpectChunkRange(fragments[0], /*specIndex*/ 1, /*lower*/ 5, /*upper*/ 10);
+    ExpectChunkRange(fragments[1], /*specIndex*/ 0, /*lower*/ 40, /*upper*/ 45);
 }
 
 TEST(TTableRowRangeIndexTest, ClipFetchedRangeWithColumnProjection)
 {
-    auto spec = MakeChunkSpec(100, 80);
+    auto spec = MakeChunkSpec(/*tableRowIndex*/ 100, /*rowCount*/ 80);
     spec.mutable_lower_limit()->set_row_index(20);
     spec.mutable_upper_limit()->set_row_index(60);
     spec.set_row_count_override(40);
@@ -130,9 +135,9 @@ TEST(TTableRowRangeIndexTest, ClipFetchedRangeWithColumnProjection)
     const auto key = MakeUnversionedOwningRow(42);
     source->LowerLimit().KeyBound = TKeyBound::FromRow() >= key;
 
-    auto ranges = index.Slice(135, 170);
+    auto ranges = index.Slice(/*lowerRowIndex*/ 135, /*upperRowIndex*/ 170);
     ASSERT_EQ(1u, ranges.size());
-    ExpectChunkRange(ranges[0], 0, 35, 60);
+    ExpectChunkRange(ranges[0], /*specIndex*/ 0, /*lower*/ 35, /*upper*/ 60);
     auto clipped = ranges[0].CreateChunkSlice(*source);
     EXPECT_EQ(source->LowerLimit().KeyBound, clipped->LowerLimit().KeyBound);
     TChunkSpec serialized;
@@ -146,9 +151,9 @@ TEST(TTableRowRangeIndexTest, ClipFetchedRangeWithColumnProjection)
     EXPECT_EQ(12, serialized.compressed_data_size_override());
     EXPECT_EQ(125, serialized.uncompressed_data_size_override());
 
-    auto whole = index.Slice(100, std::nullopt);
+    auto whole = index.Slice(/*lowerRowIndex*/ 100, /*upperRowIndex*/ std::nullopt);
     ASSERT_EQ(1u, whole.size());
-    ExpectChunkRange(whole[0], 0, 20, 60);
+    ExpectChunkRange(whole[0], /*specIndex*/ 0, /*lower*/ 20, /*upper*/ 60);
     auto fullSlice = whole[0].CreateChunkSlice(*source);
     EXPECT_EQ(40, fullSlice->GetRowCount());
     EXPECT_EQ(200, fullSlice->GetDataWeight());
@@ -160,17 +165,21 @@ TEST(TTableRowRangeIndexTest, ClipFetchedRangeWithColumnProjection)
 
 TEST(TTableRowRangeIndexTest, OpenChunkUpperLimitAndSizeOverrides)
 {
-    auto spec = MakeChunkSpec(100, 80);
+    auto spec = MakeChunkSpec(/*tableRowIndex*/ 100, /*rowCount*/ 80);
     spec.mutable_lower_limit()->set_row_index(20);
     spec.set_row_count_override(60);
     TTableRowRangeIndex index({spec});
     auto source = CreateKeylessInputChunkSlice(New<TInputChunk>(spec));
     constexpr i64 MaxSize = std::numeric_limits<i64>::max();
-    source->OverrideSize(60, MaxSize, 1, 2);
+    source->OverrideSize(
+        /*rowCount*/ 60,
+        /*dataWeight*/ MaxSize,
+        /*compressedDataSize*/ 1,
+        /*uncompressedDataSize*/ 2);
 
-    auto ranges = index.Slice(178, std::nullopt);
+    auto ranges = index.Slice(/*lowerRowIndex*/ 178, /*upperRowIndex*/ std::nullopt);
     ASSERT_EQ(1u, ranges.size());
-    ExpectChunkRange(ranges[0], 0, 78, 80);
+    ExpectChunkRange(ranges[0], /*specIndex*/ 0, /*lower*/ 78, /*upper*/ 80);
     auto clipped = ranges[0].CreateChunkSlice(*source);
     EXPECT_EQ(2, clipped->GetRowCount());
     EXPECT_EQ(MaxSize / 30, clipped->GetDataWeight());
@@ -180,10 +189,10 @@ TEST(TTableRowRangeIndexTest, OpenChunkUpperLimitAndSizeOverrides)
 
 TEST(TTableRowRangeIndexTest, InvalidRowCoordinates)
 {
-    auto spec = MakeChunkSpec(0, 10);
+    auto spec = MakeChunkSpec(/*tableRowIndex*/ 0, /*rowCount*/ 10);
     TTableRowRangeIndex index({spec});
-    EXPECT_THROW_WITH_SUBSTRING(index.Slice(-1, 2), "nonnegative");
-    EXPECT_THROW_WITH_SUBSTRING(index.Slice(0, -1), "nonnegative");
+    EXPECT_THROW_WITH_SUBSTRING(index.Slice(/*lowerRowIndex*/ -1, /*upperRowIndex*/ 2), "nonnegative");
+    EXPECT_THROW_WITH_SUBSTRING(index.Slice(/*lowerRowIndex*/ 0, /*upperRowIndex*/ -1), "nonnegative");
     EXPECT_THROW_WITH_SUBSTRING(TTableRowRangeIndex({spec, spec}), "Overlapping");
 
     spec.mutable_upper_limit()->set_row_index(11);
