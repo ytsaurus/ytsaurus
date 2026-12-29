@@ -38,6 +38,10 @@ TPortoProcess::TPortoProcess(
 
 void TPortoProcess::Kill(int signal)
 {
+    if (Finished_ || FinishedPromise_.IsSet()) {
+        return;
+    }
+
     if (auto instance = GetInstance()) {
         instance->Kill(signal);
     }
@@ -59,41 +63,35 @@ void TPortoProcess::DoSpawn()
     try {
         // TPortoProcess doesn't support running processes inside rootFS.
         YT_VERIFY(!ContainerLauncher_->HasRoot());
+
         std::vector<std::string> args(Args_.begin() + 1, Args_.end());
         auto instance = WaitFor(ContainerLauncher_->Launch(ResolvedPath_, args, DecomposeEnv()))
             .ValueOrThrow();
         ContainerInstance_.Store(instance);
-        FinishedPromise_.SetFrom(instance->Wait());
-
-        try {
-            ProcessId_ = instance->GetPid();
-        } catch (const std::exception& ex) {
-            // This could happen if Porto container has already died or pid namespace of
-            // parent container is not a parent of pid namespace of child container.
-            // It's not a problem, since for Porto process pid is used for logging purposes only.
-            YT_TLOG_DEBUG("Failed to get pid of root process")
-                .With("Container", instance->GetName())
-                .With(ex);
-        }
+        auto futureWait = instance->Wait();
 
         YT_TLOG_DEBUG("Process inside Porto spawned successfully")
             .With("Path", ResolvedPath_)
-            .With("ExternalPid", ProcessId_)
             .With("Container", instance->GetName());
 
-        FinishedPromise_.ToFuture().Subscribe(BIND([=, this, this_ = MakeStrong(this)] (const TError& exitStatus) {
+        FinishedPromise_.ToFuture().Subscribe(BIND([
+            instance = std::move(instance),
+            this,
+            this_ = MakeStrong(this)
+        ] (const TError& exitStatus) {
             Finished_ = true;
+
             if (exitStatus.IsOK()) {
                 YT_TLOG_DEBUG("Process inside Porto exited gracefully")
-                    .With("ExternalPid", ProcessId_)
                     .With("Container", instance->GetName());
             } else {
                 YT_TLOG_DEBUG("Process inside Porto exited with an error")
-                    .With("ExternalPid", ProcessId_)
                     .With("Container", instance->GetName())
                     .With(exitStatus);
             }
         }));
+
+        FinishedPromise_.SetFrom(std::move(futureWait));
     } catch (const std::exception& ex) {
         Finished_ = true;
         THROW_ERROR_EXCEPTION("Failed to start child process inside Porto")
