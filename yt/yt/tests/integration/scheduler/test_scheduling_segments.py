@@ -1304,11 +1304,17 @@ class BaseTestSchedulingSegmentsMultiModule(YTEnvSetup):
 
     @authors("ignat")
     def test_missing_specified_module(self):
-        with raises_yt_error("Segment modules .* are not found in the tree"):
+        with raises_yt_error('Unknown scheduling modules in pool tree "default": "UNKNOWN"'):
             run_sleeping_vanilla(
                 spec={"pool": "large_gpu", "scheduling_segment_modules": ["UNKNOWN"]},
                 task_patch={"gpu_limit": 8, "enable_gpu_layers": False},
-                track=True,
+            )
+
+        # The default segment also validates explicit module names at submission.
+        with raises_yt_error('Unknown scheduling modules in pool tree "default": "typo"'):
+            run_test_vanilla(
+                "true",
+                spec={"pool": "cpu", "scheduling_modules": [self._get_all_modules()[0], "typo"]},
             )
 
     @authors("eshcherbin")

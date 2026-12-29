@@ -498,6 +498,19 @@ public:
         return Config_->NodeTagFilter;
     }
 
+    bool IsKnownSchedulingModule(const std::string& module) const override
+    {
+        YT_ASSERT_INVOKERS_AFFINITY(FeasibleInvokers_);
+
+        switch (Config_->PolicyKind) {
+            case EPolicyKind::Classic:
+                return Config_->SchedulingSegments->GetModules().contains(module);
+            case EPolicyKind::Gpu:
+                return Config_->GpuSchedulingPolicy->ModuleConfigs.contains(module);
+        }
+        YT_ABORT();
+    }
+
     // NB: This function is public for scheduler simulator.
     TFuture<std::pair<IPoolTreePtr, TError>> OnFairShareUpdateAt(TInstant now) override
     {
