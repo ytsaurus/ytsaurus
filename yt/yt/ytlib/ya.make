@@ -11,6 +11,7 @@ SRCS(
     api/connection.cpp
     api/internal_proxy/config.cpp
     api/internal_proxy/export_queue.cpp
+    api/internal_proxy/internal_api_service_proxy.cpp
     api/native/backup_session.cpp
     api/native/bundle_controller_client_impl.cpp
     api/native/cell_commit_session.cpp
@@ -418,10 +419,13 @@ SRCS(
     queue_client/dynamic_state.cpp
     queue_client/helpers.cpp
     queue_client/path.cpp
+    queue_client/protobuf_helpers.cpp
     queue_client/queue_producer_init.cpp
     queue_client/registration_manager.cpp
     queue_client/registration_manager_base.cpp
     queue_client/registration_manager_new.cpp
+
+    queue_client/proto/queue_export.proto
 
     replicated_table_tracker_client/proto/replicated_table_tracker_client.proto
 

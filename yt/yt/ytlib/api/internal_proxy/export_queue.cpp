@@ -201,7 +201,7 @@ public:
         TTimestamp startTimestamp,
         TQueueExportSchedule schedule,
         TExportQueueIntoStaticTableOptions options,
-        TQueueExportRunnerConfigPtr config,
+        TQueueExportConfigPtr config,
         TLogger logger)
         : Client_(std::move(client))
         , Invoker_(std::move(invoker))
@@ -236,7 +236,7 @@ private:
     const TTimestamp StartTimestamp_;
     const TQueueExportSchedule Schedule_;
     const TExportQueueIntoStaticTableOptions Options_;
-    const TQueueExportRunnerConfigPtr Config_;
+    const TQueueExportConfigPtr Config_;
 
     const TLogger Logger;
 
@@ -528,6 +528,7 @@ private:
         YT_TLOG_DEBUG("Started collecting basic attributes");
 
         auto proxy = CreateObjectServiceReadProxy(client, TMasterReadOptions().ReadFrom);
+        // TODO(apachee): YT-31004
         auto req = TObjectYPathProxy::GetBasicAttributes(object.GetPath());
         req->set_populate_security_tags(populateSecurityTags);
         SetTransactionId(req, *object.TransactionId);
@@ -1210,12 +1211,9 @@ DEFINE_REFCOUNTED_TYPE(TQueueExportSession)
 
 ////////////////////////////////////////////////////////////////////////////////
 
-TQueueExportRunner::TQueueExportRunner(TQueueExportRunnerConfigPtr config)
-    : Config_(std::move(config))
-{ }
-
-TFuture<TExportQueueIntoStaticTableResult> TQueueExportRunner::ExportQueueIntoStaticTable(
+TFuture<TExportQueueIntoStaticTableResult> ExportQueueIntoStaticTable(
     NNative::IClientPtr client,
+    TQueueExportConfigPtr config,
     TYPath queuePath,
     TYPath exportDirectory,
     THashMap<i64, TChunkId> lastExportedChunkIds,
@@ -1224,7 +1222,7 @@ TFuture<TExportQueueIntoStaticTableResult> TQueueExportRunner::ExportQueueIntoSt
     TQueueExportSchedule schedule,
     TExportQueueIntoStaticTableOptions options,
     TLogger logger,
-    IInvokerPtr invoker) const
+    IInvokerPtr invoker)
 {
     auto sessionLogger = logger
         .WithTag("QueuePath", queuePath)
@@ -1239,7 +1237,7 @@ TFuture<TExportQueueIntoStaticTableResult> TQueueExportRunner::ExportQueueIntoSt
         startTimestamp,
         std::move(schedule),
         std::move(options),
-        Config_,
+        std::move(config),
         std::move(sessionLogger));
     return session->Run();
 }
