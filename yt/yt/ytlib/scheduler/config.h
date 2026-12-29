@@ -488,6 +488,8 @@ struct TStrategyOperationSpec
 
     std::optional<ESchedulingSegment> SchedulingSegment;
     std::optional<THashSet<std::string>> SchedulingModules;
+    //! Restricts new full-host gang bindings in the GPU policy to modules with matching tags.
+    TBooleanFormula SchedulingModuleTagFilter;
 
     bool EnableLimitingAncestorCheck;
 

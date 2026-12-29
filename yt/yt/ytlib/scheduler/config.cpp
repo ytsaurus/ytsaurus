@@ -3041,6 +3041,8 @@ void TStrategyOperationSpec::Register(TRegistrar registrar)
         .Alias("scheduling_segment_data_centers")
         .NonEmpty()
         .Default();
+    registrar.Parameter("scheduling_module_tag_filter", &TThis::SchedulingModuleTagFilter)
+        .Default();
     registrar.Parameter("enable_limiting_ancestor_check", &TThis::EnableLimitingAncestorCheck)
         .Default(true);
     registrar.Parameter("is_gang", &TThis::IsGang)
@@ -3059,6 +3061,10 @@ void TStrategyOperationSpec::Register(TRegistrar registrar)
             THROW_ERROR_EXCEPTION("%Qv size must be not greater than %v",
                 "scheduling_modules",
                 MaxSchedulingModuleCount);
+        }
+        if (spec->SchedulingModuleTagFilter.Size() > MaxSchedulingTagRuleCount) {
+            THROW_ERROR_EXCEPTION("Specifying more than %v tokens in scheduling module tag filter is not allowed",
+                MaxSchedulingTagRuleCount);
         }
         if (spec->ScheduleInSingleTree && (spec->TentativePoolTrees || spec->UseDefaultTentativePoolTrees)) {
             THROW_ERROR_EXCEPTION("%Qv option cannot be used simultaneously with tentative pool trees (check %Qv and %Qv)",

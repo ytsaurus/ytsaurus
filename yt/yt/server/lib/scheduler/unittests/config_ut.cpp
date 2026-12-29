@@ -73,6 +73,13 @@ TEST(TStrategyTreeConfigPolicyKindTest, ClassicPolicyKindAllowsAnyMode)
     }
 }
 
+TEST(TGpuSchedulingPolicyConfigTest, RejectsInvalidModuleTag)
+{
+    EXPECT_THROW_WITH_SUBSTRING(
+        ParseTreeConfig(R"({gpu_scheduling_policy={module_configs={SAS={tags=["degraded "]}}}})"),
+        R"(in variable "degraded ")");
+}
+
 TEST(TGpuSchedulingPolicyConfigTest, FullHostAllocationGpuDemand)
 {
     EXPECT_EQ(ParseTreeConfig("{}")->GpuSchedulingPolicy->FullHostAllocationGpuDemand, 8);

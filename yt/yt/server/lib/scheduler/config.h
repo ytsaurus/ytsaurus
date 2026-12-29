@@ -244,10 +244,12 @@ DEFINE_REFCOUNTED_TYPE(TGpuSchedulingPolicyTestingOptions)
 
 ////////////////////////////////////////////////////////////////////////////////
 
-//! Unset fields fall back to the tree-level values from TGpuSchedulingPolicyConfig.
+//! Unset optional fields fall back to the tree-level values from TGpuSchedulingPolicyConfig.
 struct TGpuSchedulingPolicyModuleConfig
     : public NYTree::TYsonStruct
 {
+    TBooleanFormulaTags Tags;
+
     std::optional<TDuration> ModuleReconsiderationTimeout;
 
     std::optional<std::vector<TModuleShareAndNetworkPriority>> ModuleShareToNetworkPriority;
@@ -292,6 +294,9 @@ struct TGpuSchedulingPolicyConfig
 
     //! Per-module configuration; after postprocessing its keys define the module set.
     THashMap<std::string, TGpuSchedulingPolicyModuleConfigPtr> ModuleConfigs;
+
+    TSchedulingTagFilter FullHostModuleBoundPreferredModuleTagFilter;
+    TSchedulingTagFilter FullHostNonGangPreferredModuleTagFilter;
 
     TDuration PriorityModuleBindingTimeout;
 
