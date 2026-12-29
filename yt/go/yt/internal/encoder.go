@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"fmt"
 	"io"
+	"slices"
 
 	"golang.org/x/xerrors"
 
@@ -1028,6 +1029,9 @@ func ypathWithSkiffColumns(path ypath.YPath, skiffFormat skiff.Format) (ypath.YP
 	if err != nil {
 		return nil, err
 	}
+	if slices.Contains(columns, skiff.OtherColumnsName) {
+		return path, nil
+	}
 	pathWithColumns, err := ypathWithColumns(path, columns)
 	if err != nil {
 		return nil, err
@@ -1057,7 +1061,8 @@ func ypathWithColumns(path ypath.YPath, columns []string) (ypath.YPath, error) {
 			return nil, err
 		}
 	case *ypath.Rich:
-		rich = p
+		richCopy := *p
+		rich = &richCopy
 	default:
 		return nil, xerrors.Errorf("unsupported path type: %T", path)
 	}
