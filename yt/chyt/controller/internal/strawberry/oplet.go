@@ -514,6 +514,17 @@ func (oplet *Oplet) CheckOperationLiveness(ctx context.Context) error {
 }
 
 func (oplet *Oplet) EnsureOperationInValidState(ctx context.Context) error {
+	if ok, reason := oplet.needsAbort(); ok {
+		if err := oplet.abortOp(ctx, reason); err != nil {
+			return err
+		}
+	}
+	if !oplet.Active() {
+		oplet.infoState.Health = OpletHealthGood
+		oplet.infoState.HealthReason = ""
+		return nil
+	}
+
 	if ok, reason := oplet.needsRestart(); ok {
 		if err := oplet.restartOp(ctx, reason); err != nil {
 			oplet.registerRestartFailure(err)
@@ -540,11 +551,6 @@ func (oplet *Oplet) EnsureOperationInValidState(ctx context.Context) error {
 
 	if ok, reason := oplet.needsUpdateOpParameters(); ok {
 		if err := oplet.updateOpParameters(ctx, reason); err != nil {
-			return err
-		}
-	}
-	if ok, reason := oplet.needsAbort(); ok {
-		if err := oplet.abortOp(ctx, reason); err != nil {
 			return err
 		}
 	}

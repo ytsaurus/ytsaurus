@@ -692,17 +692,52 @@ func TestDQConfigPreservesPoolUpdatesAndResume(t *testing.T) {
 type controllerWithNeedsRestart struct {
 	strawberry.Controller
 	needsRestart bool
+	checkErr     error
 }
 
 func (c *controllerWithNeedsRestart) CheckState(ctx context.Context, oplet *strawberry.Oplet) (strawberry.ControllerOpletState, error) {
 	return strawberry.ControllerOpletState{
 		Health:       strawberry.OpletHealthGood,
 		NeedsRestart: c.needsRestart,
-	}, nil
+	}, c.checkErr
 }
 
 func (c *controllerWithNeedsRestart) setNeedsRestart(v bool) {
 	c.needsRestart = v
+}
+
+func TestOpletReconciliationOrder(t *testing.T) {
+	env := helpers.PrepareEnv(t, "sleep")
+	alias := helpers.GenerateAlias()
+	createStrawberryOp(t, env, alias)
+	controller := &controllerWithNeedsRestart{
+		Controller: sleep.NewController(env.L.Logger(), env.YT, env.StrawberryRoot, "test", nil),
+	}
+	oplet := strawberry.NewOplet(strawberry.OpletOptions{
+		AgentInfo:    strawberry.AgentInfo{StrawberryRoot: env.StrawberryRoot, Stage: "default"},
+		Alias:        alias,
+		Controller:   controller,
+		Logger:       env.L.Logger(),
+		SystemClient: env.YT,
+	})
+	require.NoError(t, oplet.Pass(env.Ctx, true))
+	originalID, _ := oplet.OperationInfo()
+
+	controller.setNeedsRestart(true)
+	oplet.SetPendingScaling(0)
+	require.NoError(t, oplet.Pass(env.Ctx, true))
+	replacementID, _ := oplet.OperationInfo()
+	require.NotEqual(t, originalID, replacementID)
+	require.True(t, oplet.Suspended())
+
+	controller.checkErr = yterrors.Err("controller check failed")
+	setSpecletOption(t, env, alias, "active", false)
+	oplet.OnCypressNodeChanged()
+	require.NoError(t, oplet.Pass(env.Ctx, true))
+	require.False(t, oplet.HasYTOperation())
+	op, err := env.YT.GetOperation(env.Ctx, replacementID, nil)
+	require.NoError(t, err)
+	require.Equal(t, yt.StateAborted, op.State)
 }
 
 func TestOpletBrokenAfterControllerRequestedRestartFails(t *testing.T) {
