@@ -280,6 +280,7 @@ DEFINE_ENUM(EMasterReign,
     ((IgnoreRepeatedNodeReachabilityUpdates)                        (3419))  // evanevannnn
     ((PluginNodes)                                                  (3420))  // aleksandra-zh
     ((ReplicateChunksToS3)                                          (3421))  // ponasenko-rs
+    ((UpdateRetryReadOnOrderedStoreRotationFlag)                    (3422))  // akozhikhov
 );
 
 static_assert(TEnumTraits<EMasterReign>::IsMonotonic, "Master reign enum is not monotonic");
