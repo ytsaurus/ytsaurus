@@ -1138,7 +1138,8 @@ Include values needed to understand an error directly in its message. Both `TErr
 Add additional details with `.With("attribute_name", value)`, using snake_case keys and one call per line. This applies to both `TError` and `THROW_ERROR_EXCEPTION`. Attributes can help diagnose the error, for example by including the faulty key range, GUIDs, or surrounding text.
 
 ```cpp
-THROW_ERROR_EXCEPTION(EErrorCode::MaxDataWeightPerJobExceeded, "Maximum allowed data weight per sorted job exceeds the limit: %v > %v",
+THROW_ERROR_EXCEPTION(EErrorCode::MaxDataWeightPerJobExceeded,
+    "Maximum allowed data weight per sorted job exceeds the limit: %v > %v",
     job->GetDataWeight(),
     JobSizeConstraints_->GetMaxDataWeightPerJob())
     .With("lower_key", job->LowerPrimaryKey())
@@ -2153,26 +2154,59 @@ SomeFunction(veryLongArgument1,
 
 Tagged logging (`YT_TLOG_*`) takes a fixed message, followed by a chain of tags, one call per line. It has no format-argument list; see [Logging](#logging).
 
-For `THROW_ERROR_EXCEPTION` and its `_IF`/`_UNLESS` variants, start the format string on the same line as the macro, after any error code or condition. Place each format argument on its own subsequent line, indented by 4 spaces, even when the entire call would fit on one line. Split a long format string into adjacent string literals when necessary, keeping the first literal on the macro's line. Attribute and inner-error `.With(...)` calls follow the closing parenthesis, each on a new line at the same indentation as the format arguments. The same format-string layout applies to legacy `YT_LOG_*` calls.
+You may write a `THROW_ERROR_EXCEPTION`, `THROW_ERROR_EXCEPTION_IF`, or `THROW_ERROR_EXCEPTION_UNLESS` call on a single line, including all format arguments. In a multiline call, the format string may start on the same line as the macro or on a new line. Choose the layout that matches the prevailing style in the component.
+
+In `_IF` and `_UNLESS` calls, the condition comes first, followed by the optional error code and the format string. You may break the line after `(`, after the condition, or after the error code.
+
+If the format string does not fit on the macro's line, move it to the next line. Split it into adjacent string literals only if it is still too long on its own.
+
+In multiline calls, place each format argument on its own line after the format string. Indent continuation lines by 4 spaces. Put each attribute or inner-error `.With(...)` call on a new line, indented by 4 spaces.
 
 ```cpp
-// OK.
+// OK on one line.
+THROW_ERROR_EXCEPTION("Unknown medium %Qv", mediumName);
+THROW_ERROR_EXCEPTION_IF(storeCount < 0, "Store count %v is negative", storeCount);
+THROW_ERROR_EXCEPTION_UNLESS(controller, "Operation %v has no controller", operationId);
+
+// OK on multiple lines.
 THROW_ERROR_EXCEPTION("Unknown medium %Qv",
     mediumName);
-THROW_ERROR_EXCEPTION(NTabletClient::EErrorCode::BundleResourceLimitExceeded, "Tablet cell bundle %Qv violates tablet static memory limit",
+THROW_ERROR_EXCEPTION(NTabletClient::EErrorCode::BundleResourceLimitExceeded,
+    "Tablet cell bundle %Qv violates tablet static memory limit",
     tabletCellBundle);
-THROW_ERROR_EXCEPTION_IF(limitExceeded, "Tablet cell bundle %Qv violates tablet static memory limit",
+
+THROW_ERROR_EXCEPTION_IF(limitExceeded, "Memory limit exceeded for tablet cell bundle %Qv",
     tabletCellBundle);
+THROW_ERROR_EXCEPTION_IF(limitExceeded,
+    "Memory limit exceeded for tablet cell bundle %Qv",
+    tabletCellBundle);
+
+THROW_ERROR_EXCEPTION_UNLESS(controller, "Operation %v has no controller",
+    operationId);
+THROW_ERROR_EXCEPTION_UNLESS(controller,
+    "Operation %v has no controller",
+    operationId);
+THROW_ERROR_EXCEPTION_UNLESS(
+    controller,
+    "Operation %v has no controller",
+    operationId);
+
+THROW_ERROR_EXCEPTION_IF(
+    epoch > session.Epoch,
+    NQueueClient::EErrorCode::InvalidEpoch,
+    "Received epoch %v exceeds the current epoch %v",
+    epoch,
+    session.Epoch);
 
 // Not OK.
-THROW_ERROR_EXCEPTION(
-    "Unknown medium %Qv",
-    mediumName);
-THROW_ERROR_EXCEPTION("Unknown medium %Qv", mediumName);
+THROW_ERROR_EXCEPTION_IF(limitExceeded, "Memory limit exceeded "
+    "for tablet cell bundle %Qv",
+    tabletCellBundle);
 THROW_ERROR_EXCEPTION("Unknown medium %Qv for table %v",
     mediumName, tablePath);
-
 ```
+
+The same rules for placing the format string and its arguments apply to legacy `YT_LOG_*` calls.
 
 For chained function calls, we split the chain into multiple lines, each call occupying a separate line. The whole chain is indented by 4 spaces.
 
