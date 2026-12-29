@@ -33,6 +33,21 @@ Source: [yt/yt/flow/library/cpp/common/spec.h]({{source-root}}/yt/yt/flow/librar
 
 
 #|
+|| `max_parallel_pushes` | **Type**: `int`
+**Default value**: `1`
+Maximum number of concurrent requests carrying parts of a batch from one worker to another (1 to 64). The default of 1 keeps the original single-request path. Set `compression_codec = none` for parallel transfers. The sender chooses how many channels to use based on the batch size, the number of parts, and the byte limits. The main channel carries admission requests and any batch that fits in one part. For a batch with multiple parts, the sender sends all parts on additional channels. On regular polls, it closes additional channels that have been idle for at least 30 seconds. More channels can increase memory use for TCP socket buffers. To keep them busy, you may need to increase `max_in_flight_bytes_per_connection`, `max_in_flight_bytes`, `send_queue_max_bytes_per_batch`, and `send_queue_max_rows_per_batch`. The receiver reserves space for data in transit and decoding against each destination job's input buffer limit. Messages already in the buffer leave less room for incoming transfers. To increase throughput, also check the input buffer limits. Outstanding reservations still count after a limit decrease until used or released. If one record exceeds the available limit of an empty input, a worker can allow one such transfer at a time. A batch including any preloaded part is limited to 384 MiB and 100,000 records. Before requesting admission of a preloaded batch, the sender repeats message selection using the latest grants and local priorities, including the alignment timestamp. The receiver checks the current input buffer limit at admission. ||
+|| `max_parallel_pushes_per_job` | **Type**: `int`
+**Default value**: `2`
+Maximum number of channels each sender uses for parts starting with messages for one destination job (1 to 64). The limit applies separately to each worker connection and cannot exceed its `max_parallel_pushes` at runtime. A part can also contain messages for other jobs. ||
+|| `push_part_size` | **Type**: [NYT::NYTree::TSize](./all_yson_structs#NYT_NYTree_TSize)
+**Default value**: `2Mi`
+Target size of a batch part in bytes. For parallel transfers, even without preloading, the sender raises the target if needed to at least 1/64 of the group's estimated wire size, rounded up to a whole byte. For groups of two or more messages, the upper bound is `min(max_in_flight_bytes_per_connection, 32 MiB)`. A message larger than the adjusted target is sent whole in a separate part. To allow the sender to preload the next group, choose a size no greater than `min(send_queue_max_bytes_per_batch, 384 MiB) / (2 * max_parallel_pushes)` and set `send_queue_max_rows_per_batch` to at least `2 * max_parallel_pushes`. ||
+|| `max_in_flight_bytes_per_connection` | **Type**: [NYT::NYTree::TSize](./all_yson_structs#NYT_NYTree_TSize)
+**Default value**: `32Mi`
+Byte budget for parallel transfers to a single worker. A single large message can exceed this budget. ||
+|| `max_in_flight_bytes` | **Type**: [NYT::NYTree::TSize](./all_yson_structs#NYT_NYTree_TSize)
+**Default value**: `128Mi`
+Total byte budget for parallel transfers from one worker across all connections. The minimum is 32 MiB. ||
 || `offer_recalculation_period_multiplier` | **Type**: `int`
 **Default value**: `3`
 After `send_queue_batch_duration × offer_recalculation_period_multiplier`, the receiver recalculates connection grants on the next offer for the input stream. The regular offer count threshold can trigger a recalculation sooner. Slow RPCs can trigger time-based recalculations even when all senders are active. If `send_queue_batch_duration` is zero, every offer triggers a recalculation. Valid values range from 1 to 2147483647. ||

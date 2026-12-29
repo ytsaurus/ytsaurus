@@ -20,6 +20,7 @@ PEERDIR(
     yt/yt/flow/library/cpp/misc
     yt/yt/flow/library/cpp/status_profiler
     yt/yt/flow/library/cpp/worker
+    yt/yt/library/profiling/solomon
 )
 
 SIZE(SMALL)

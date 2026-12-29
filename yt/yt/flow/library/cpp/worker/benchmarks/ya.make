@@ -11,6 +11,7 @@ SRCS(
 )
 
 PEERDIR(
+    library/cpp/testing/common
     yt/yt/flow/library/cpp/worker
 )
 

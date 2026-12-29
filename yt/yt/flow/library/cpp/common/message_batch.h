@@ -7,6 +7,7 @@
 #include <library/cpp/yt/memory/ref.h>
 
 #include <deque>
+#include <limits>
 
 namespace NYT::NFlow {
 
@@ -31,11 +32,6 @@ class TMessageBatchSerializer
 public:
     explicit TMessageBatchSerializer(TStreamSpecsPtr specStorage);
 
-    //! Wire size |message| will occupy in a batch (excludes the per-batch version header).
-    //! Exposed so callers that split a message stream into size-bounded batches can take the
-    //! decision before appending; pass the result to |AddMessage| to avoid recomputing it.
-    static i64 GetMessageWireSize(const TMessage& message);
-
     //! Appends |message|, folding its wire size into the running total. The size is computed once.
     void AddMessage(TOutputMessageConstPtr message);
     //! Same, reusing a wire size already obtained from |GetMessageWireSize(*message)|.
@@ -51,6 +47,12 @@ public:
     //! so the result is never an empty ref.
     TSharedRef Finish();
 
+    //! Wire size |message| will occupy in a batch (excludes the per-batch version header).
+    //! Exposed so callers that split a message stream into size-bounded batches can take the
+    //! decision before appending; pass the result to |AddMessage| to avoid recomputing it.
+    static i64 GetMessageWireSize(const TMessage& message);
+    static i64 GetHeaderSize();
+
 private:
     const TStreamSpecsPtr SpecStorage_;
     std::deque<TOutputMessageConstPtr> Messages_;
@@ -64,7 +66,8 @@ private:
 //! afterwards. Throws on an unknown version or a truncated/malformed buffer.
 std::deque<TMessage> ParseMessageBatch(
     TRef buffer,
-    const TStreamSpecsPtr& specStorage);
+    const TStreamSpecsPtr& specStorage,
+    ssize_t maxMessageCount = std::numeric_limits<ssize_t>::max());
 
 ////////////////////////////////////////////////////////////////////////////////
 

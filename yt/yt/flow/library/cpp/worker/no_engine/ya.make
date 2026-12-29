@@ -22,6 +22,7 @@ SRCS(
     message_distributor.cpp
     message_distributor_detail.cpp
     message_service.cpp
+    parallel_push.cpp
     traced_invoker.cpp
 )
 

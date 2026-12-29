@@ -479,10 +479,31 @@ protected:
     IInputBuffer::TPushResult Push(
         TGuid connectionId,
         IInputBuffer::TConnectionOffer offer = {},
-        IInputBuffer::TMessageBatches batches = {})
+        IInputBuffer::TMessageBatches batches = {},
+        IInputBuffer::TTransferRequests requests = {},
+        IInputBuffer::TReservationPtr reservation = {})
     {
-        return NConcurrency::WaitFor(Buffer_->PushMessages(connectionId, std::move(offer), std::move(batches), /*onProcessed*/ {}, OfferTiming_))
+        return NConcurrency::WaitFor(Buffer_->PushMessages(
+            connectionId,
+            std::move(offer),
+            std::move(batches),
+            /*onProcessed*/ {},
+            OfferTiming_,
+            std::move(requests),
+            std::move(reservation)))
             .ValueOrThrow();
+    }
+
+    IInputBuffer::TPushResult RequestTransfer(TGuid connection, ui64 timestamp, i64 bytes, bool skip = false, i64 headId = 1)
+    {
+        IInputBuffer::TTransferRequests requests;
+        requests[Input_] = {
+            .RequestedBytes = skip ? 0 : bytes,
+            .HeadBytes = bytes,
+            .HeadId = headId,
+            .HeadInflatedBytes = bytes / 2,
+        };
+        return Push(connection, {{Input_, {{TSystemTimestamp(timestamp), bytes / 2}}}}, {}, std::move(requests));
     }
 
     IInputBuffer::TPushResult Offer(TGuid connectionId, const TStreamId& streamId)
@@ -532,6 +553,241 @@ protected:
         return New<TInputMessage>(builder.Finish(), MakeKey(std::string(messageId)));
     }
 };
+
+TEST_F(TInputBufferPushTest, TransferReservationSurvivesOfferExpiryAndLimitDecrease)
+{
+    auto peer = TGuid::Create();
+    auto reserve = [&] (TGuid connection, ui64 timestamp) {
+        return Push(connection, {{Input_, {{TSystemTimestamp(timestamp), 3000}}}}, {}, {{Input_, {
+                        .RequestedBytes = 6000,
+                        .HeadBytes = 2000,
+                        .HeadInflatedBytes = 1000,
+                                                                                                 }}})
+            .Reservation;
+    };
+
+    auto first = reserve(Connection_, 100);
+    ASSERT_TRUE(first);
+    EXPECT_EQ(6000, GetOrCrash(first->Bytes, Input_));
+    auto second = reserve(peer, 200);
+    ASSERT_TRUE(second);
+    EXPECT_EQ(3000, GetOrCrash(second->Bytes, Input_));
+    EXPECT_EQ(9000, InputUsage_->Read().ReservedBytes);
+    EXPECT_EQ(0, InputUsage_->ReadAndResetUsageObservation().MaxAcceptedTransferBytes);
+
+    *Now_ += OfferTiming_.GCTimeout + TDuration::Seconds(1);
+    InputUsage_->SetLimitBytes(5000);
+    EXPECT_FALSE(reserve(peer, 50));
+    EXPECT_TRUE(Offer(peer, Input_).ConnectionLimits.empty());
+    EXPECT_THAT(Push(peer, {}, {{MakeMessage(Input_, "ordinary")}}).DeliveryStates, ElementsAre(EMessageDeliveryState::CongestionDeclined));
+    first.reset();
+    EXPECT_EQ(3000, InputUsage_->Read().ReservedBytes);
+    EXPECT_FALSE(reserve(peer, 50));
+    second.reset();
+    EXPECT_EQ(0, InputUsage_->Read().ReservedBytes);
+    auto fresh = reserve(peer, 50);
+    ASSERT_TRUE(fresh);
+    EXPECT_EQ(4500, GetOrCrash(fresh->Bytes, Input_));
+}
+
+TEST_F(TInputBufferPushTest, EarlierTransferGetsReleasedSpaceBeforeLaterPoller)
+{
+    auto held = RequestTransfer(Connection_, 200, 9000).Reservation;
+    ASSERT_TRUE(held);
+    auto earlier = TGuid::Create();
+    EXPECT_FALSE(RequestTransfer(earlier, 100, 9000).Reservation);
+    held.reset();
+    EXPECT_FALSE(RequestTransfer(Connection_, 200, 9000).Reservation);
+    EXPECT_TRUE(RequestTransfer(earlier, 100, 9000).Reservation);
+}
+
+TEST_F(TInputBufferPushTest, TransferPollsUseTheirShareOnceBetweenOfferRounds)
+{
+    StartOfferRounds(10'000);
+    RegisterIdlePeers();
+
+    // A skipped head remains eligible for the next round but reserves no bytes.
+    *Now_ += OfferTiming_.RecalculationPeriod;
+    EXPECT_FALSE(RequestTransfer(Connection_, 200, 200, /*skip*/ true).Reservation);
+    EXPECT_EQ(0, InputUsage_->Read().ReservedBytes);
+    const auto earlier = TGuid::Create();
+    EXPECT_FALSE(RequestTransfer(earlier, 100, 9000).Reservation);
+    auto first = RequestTransfer(Connection_, 200, 200).Reservation;
+    ASSERT_TRUE(first);
+    EXPECT_EQ(200, InputUsage_->Read().ReservedBytes);
+    first.reset();
+    EXPECT_FALSE(RequestTransfer(Connection_, 200, 200).Reservation);
+
+    *Now_ += OfferTiming_.RecalculationPeriod;
+    EXPECT_FALSE(RequestTransfer(Connection_, 200, 200).Reservation);
+    auto full = RequestTransfer(earlier, 100, 9000).Reservation;
+    ASSERT_TRUE(full);
+    EXPECT_EQ(9000, InputUsage_->Read().ReservedBytes);
+    EXPECT_FALSE(RequestTransfer(Connection_, 200, 200).Reservation);
+
+    // The full input must keep reporting demand even if every poll is rejected.
+    *Now_ += OfferTiming_.RecalculationPeriod;
+    EXPECT_FALSE(RequestTransfer(Connection_, 200, 200).Reservation);
+    EXPECT_GE(InputUsage_->Read().PendingInflatedBytes, 100);
+    full.reset();
+    InputUsage_->SetLimitBytes(20'000);
+    EXPECT_TRUE(RequestTransfer(Connection_, 200, 200).Reservation);
+}
+
+TEST_F(TInputBufferPushTest, ExhaustedOfferCanUseOnlyItsShareOfSpareTransferSpace)
+{
+    StartOfferRounds(10'000);
+    RegisterIdlePeers();
+    *Now_ += OfferTiming_.RecalculationPeriod;
+    EXPECT_FALSE(Push(Connection_, {{Input_, {}}}, {}, {{Input_, {}}}).Reservation);
+
+    // With 32 idle senders each gets 281 bytes of the unused window.
+    EXPECT_FALSE(RequestTransfer(Connection_, 100, 400).Reservation);
+    auto small = RequestTransfer(Connection_, 100, 200).Reservation;
+    ASSERT_TRUE(small);
+    EXPECT_EQ(200, GetOrCrash(small->Bytes, Input_));
+    EXPECT_FALSE(RequestTransfer(Connection_, 100, 200).Reservation);
+}
+
+TEST_F(TInputBufferPushTest, TransferShareIsCappedAfterOrdinaryAdmission)
+{
+    StartOfferRounds(10'000);
+    RegisterIdlePeers();
+    *Now_ += OfferTiming_.RecalculationPeriod;
+    EXPECT_FALSE(RequestTransfer(Connection_, 100, 9000, /*skip*/ true).Reservation);
+    Push(TGuid::Create(), {}, {{MakeMessage(Input_, "ordinary")}});
+    const auto used = InputUsage_->Read().GetInflatedInflightBytes(InputUsage_->GetInflationPerMessage());
+    ASSERT_GT(used, 0);
+    EXPECT_FALSE(RequestTransfer(Connection_, 100, 9000).Reservation);
+
+    IInputBuffer::TTransferRequests requests;
+    requests[Input_] = {.RequestedBytes = 9000, .HeadBytes = 200, .HeadId = 2, .HeadInflatedBytes = 100};
+    auto grant = Push(Connection_, {{Input_, {{TSystemTimestamp(100), 4500}}}}, {}, std::move(requests)).Reservation;
+    ASSERT_TRUE(grant);
+    EXPECT_EQ(9000 - used, GetOrCrash(grant->Bytes, Input_));
+}
+
+TEST_F(TInputBufferPushTest, SkippedOversizedHeadKeepsItsAssignmentUntilReplaced)
+{
+    StartOfferRounds(1);
+    RegisterIdlePeers();
+    auto& transfer = InputUsage_->Transfer;
+    transfer.Managed = true;
+    *Now_ += OfferTiming_.RecalculationPeriod;
+    EXPECT_FALSE(RequestTransfer(Connection_, 100, 9000, /*skip*/ true).Reservation);
+    EXPECT_EQ(9000, transfer.HeadBytes);
+    transfer.AssignedUntil = *Now_ + TDuration::Seconds(1);
+    EXPECT_FALSE(RequestTransfer(Connection_, 100, 9000, /*skip*/ false, 2).Reservation);
+
+    *Now_ += OfferTiming_.RecalculationPeriod;
+    EXPECT_FALSE(RequestTransfer(Connection_, 100, 9000, /*skip*/ true, 2).Reservation);
+    EXPECT_EQ(2, transfer.HeadId);
+    transfer.AssignedUntil = *Now_ + TDuration::Seconds(1);
+    auto granted = RequestTransfer(Connection_, 100, 9000, /*skip*/ true, 2).Reservation;
+    ASSERT_TRUE(granted);
+    EXPECT_TRUE(granted->Oversized);
+    EXPECT_EQ(2, granted->HeadId);
+}
+
+TEST_F(TInputBufferPushTest, TransferAdmissionPreservesPaidPrefixAndChargesOnlyNewMessages)
+{
+    InputUsage_ = New<TStreamLimitUsageState>(InputMessageExtraTechnicalMemoryCost);
+    Buffer_ = CreateBuffer(JobId_, {{Input_, InputUsage_}, {Other_, OtherUsage_}}, GetSyncInvoker());
+    auto message = MakeMessage(Input_, "a");
+    const auto size = InflatedByteSize(message->ByteSize);
+    const auto cost = 2 * size;
+    InputUsage_->SetLimitBytes(10 * size);
+    // Sharing the uniform bonus with an idle peer prevents it from covering the prefix on its own.
+    Push(TGuid::Create(), {{Input_, {}}});
+    IInputBuffer::TConnectionOffer offer{{Input_, {{TSystemTimestamp(100), 4 * size}}}};
+    auto grant = Push(Connection_, offer, {}, {{Input_, {
+                    .RequestedBytes = 3 * cost,
+                    .HeadBytes = cost,
+                    .HeadInflatedBytes = size,
+                                                        }}})
+        .Reservation;
+    ASSERT_TRUE(grant);
+    EXPECT_EQ(3 * cost, InputUsage_->Read().ReservedBytes);
+
+    // The remaining bucket no longer fits, but its prepaid prefix still does.
+    InputUsage_->SetLimitBytes(3 * size);
+    auto result = Push(Connection_, offer, {{message, message}}, {{Input_, {
+                    .RequestedBytes = cost,
+                    .CarriedBytes = cost,
+                    .CarriedInflatedBytes = size,
+                    .MessageBytes = {cost, cost},
+                                                                           }}},
+        grant);
+    EXPECT_THAT(result.DeliveryStates, ElementsAre(EMessageDeliveryState::Accepted, EMessageDeliveryState::Accepted));
+    ASSERT_TRUE(result.Reservation);
+    EXPECT_EQ(cost, GetOrCrash(result.Reservation->Bytes, Input_));
+    ASSERT_EQ(1u, result.ConnectionLimits.size());
+    EXPECT_GE(result.ConnectionLimits.front().second, size);
+    auto observation = InputUsage_->ReadAndResetUsageObservation();
+    EXPECT_EQ(size, observation.Usage.GetInflatedInflightBytes(InputMessageExtraTechnicalMemoryCost));
+    EXPECT_EQ(cost, observation.Usage.ReservedBytes);
+    EXPECT_EQ(cost, observation.MaxAcceptedTransferBytes);
+    grant.reset();
+    EXPECT_EQ(cost, InputUsage_->Read().ReservedBytes);
+    result.Reservation.reset();
+    EXPECT_EQ(0, InputUsage_->Read().ReservedBytes);
+}
+
+TEST_F(TInputBufferPushTest, LiveDirectRequestKeepsOnlyTemporaryBytesAfterAdmission)
+{
+    InputUsage_->SetLimitBytes(1);
+    auto message = MakeMessage(Input_, "direct");
+    const auto size = InflatedByteSize(message->ByteSize);
+    const auto cost = 2 * size;
+    auto grant = RequestTransfer(Connection_, 100, cost, /*skip*/ false, /*headId*/ 0).Reservation;
+    ASSERT_TRUE(grant);
+    ASSERT_TRUE(grant->Oversized);
+    grant->RetainTemporaryBytes = true;
+    auto result = Push(Connection_, {}, {{message}}, {{Input_, {.MessageBytes = {cost}}}}, grant);
+    EXPECT_THAT(result.DeliveryStates, ElementsAre(EMessageDeliveryState::Accepted));
+    EXPECT_EQ(size, InputUsage_->Read().ReservedBytes);
+    EXPECT_TRUE(InputUsage_->Transfer.InUse);
+    grant.reset();
+    EXPECT_EQ(0, InputUsage_->Read().ReservedBytes);
+    EXPECT_FALSE(InputUsage_->Transfer.InUse);
+    EXPECT_EQ(size, InputUsage_->Read().GetInflatedInflightBytes(InputMessageExtraTechnicalMemoryCost));
+}
+
+TEST_F(TInputBufferPushTest, TransferReservationForOneOversizedHead)
+{
+    InputUsage_->SetLimitBytes(0);
+    auto request = [&] {
+        IInputBuffer::TTransferRequests requests{{Input_, {
+                .RequestedBytes = 4000,
+                .HeadBytes = 2000,
+                .HeadId = 42,
+                .HeadInflatedBytes = 1000,
+                                                          }}};
+        IInputBuffer::TConnectionOffer offer{{Input_, {{TSystemTimestamp(100), 2000}}}};
+        if (InputUsage_->GetLimitBytes()) {
+            requests[Other_] = GetOrCrash(requests, Input_);
+            offer[Other_] = GetOrCrash(offer, Input_);
+        }
+        return Push(Connection_, std::move(offer), {}, std::move(requests));
+    };
+    EXPECT_FALSE(request().Reservation);
+    EXPECT_EQ(2000, InputUsage_->Read().PendingInflatedBytes);
+    InputUsage_->SetLimitBytes(1);
+    auto result = request();
+    ASSERT_TRUE(result.Reservation);
+    EXPECT_TRUE(result.Reservation->Oversized);
+    EXPECT_EQ(42, result.Reservation->HeadId);
+    EXPECT_EQ(2000, GetOrCrash(result.Reservation->Bytes, Input_));
+    EXPECT_EQ(1u, result.Reservation->Bytes.size());
+    EXPECT_THAT(result.ConnectionLimits, Contains(Pair(InputIndex, 2000)));
+    EXPECT_EQ(0, OtherUsage_->Read().ReservedBytes);
+    EXPECT_NE(nullptr, request().Reservation);
+    EXPECT_EQ(2000, InputUsage_->Read().ReservedBytes);
+    Buffer_.Reset();
+    EXPECT_FALSE(result.Reservation->Buffer.Lock());
+    result.Reservation.reset();
+    EXPECT_EQ(0, InputUsage_->Read().ReservedBytes);
+}
 
 TEST_F(TInputBufferPushTest, SparseOffersWaitAtMostOnePeriod)
 {

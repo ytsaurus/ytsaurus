@@ -1,15 +1,19 @@
 #include <yt/yt/flow/library/cpp/worker/buffer_state_manager.h>
+#include <yt/yt/flow/library/cpp/worker/input_buffer.h>
 #include <yt/yt/flow/library/cpp/worker/job_spec.h>
 #include <yt/yt/flow/library/cpp/worker/lineage_tracker.h>
 
 #include <yt/yt/flow/library/cpp/common/buffer_warmup.h>
 #include <yt/yt/flow/library/cpp/common/flow_view.h>
 #include <yt/yt/flow/library/cpp/common/job_directory.h>
+#include <yt/yt/flow/library/cpp/common/key.h>
+#include <yt/yt/flow/library/cpp/common/message.h>
 #include <yt/yt/flow/library/cpp/common/spec.h>
 
 #include <yt/yt/core/test_framework/framework.h>
 
 #include <yt/yt/core/actions/invoker_util.h>
+#include <yt/yt/core/concurrency/scheduler_api.h>
 
 #include <yt/yt/core/misc/collection_helpers.h>
 
@@ -293,6 +297,352 @@ protected:
         state->Update(usage);
     }
 };
+
+////////////////////////////////////////////////////////////////////////////////
+
+struct TManagedInput
+{
+    TJobId JobId{TGuid::Create()};
+    TGuid ConnectionId = TGuid::Create();
+    TStreamId StreamId{"input"};
+    TStreamLimitUsageStatePtr Input;
+    TStreamLimitUsageStatePtr Output;
+    IInputBufferPtr Buffer;
+
+    TManagedInput(const IBufferStateManagerPtr& manager, const TIntrusivePtr<TMockTimeProvider>& time)
+    {
+        auto spec = CreateJobSpec(StreamId, TStreamId("output"));
+        auto states = manager->RegisterJob(JobId, spec);
+        Input = GetOrCrash(states.Input, StreamId);
+        Output = GetOrCrash(states.Output, TStreamId("output"));
+        auto dynamic = New<TDynamicComputationSpec>();
+        dynamic->BatchDuration = TDuration::Zero();
+        Buffer = CreateInputBuffer(
+            JobId,
+            std::move(states.Input),
+            std::move(states.InputOfferedRateEstimators),
+            spec->ComputationSpec,
+            spec->Partition->ComputationId,
+            dynamic,
+            GetSyncInvoker(),
+            NProfiling::TProfiler{},
+            time->GetProvider());
+    }
+
+    IInputBuffer::TReservationPtr Reserve(i64 bytes = 24_MB)
+    {
+        IInputBuffer::TTransferRequests requests{{StreamId, {
+                .RequestedBytes = bytes,
+                .HeadBytes = bytes,
+                .HeadId = 42,
+                .HeadInflatedBytes = bytes / 2,
+                                                            }}};
+        return Buffer->PushMessages(
+            ConnectionId,
+            {{StreamId, {{TSystemTimestamp(100), bytes / 2}}}},
+            {},
+            {},
+            GetDefaultOfferTiming(),
+            std::move(requests))
+            .GetOrCrash()
+            .ValueOrThrow()
+            .Reservation;
+    }
+
+    void Admit(IInputBuffer::TReservationPtr grant) const
+    {
+        TMessageBuilder builder(StreamId, New<NTableClient::TTableSchema>());
+        builder.SetMessageId(TMessageId("message"));
+        builder.SetSystemTimestamp(TSystemTimestamp(100));
+        builder.SetAlignmentTimestamp(TSystemTimestamp(100));
+        builder.SetEventTimestamp(TSystemTimestamp(100));
+        auto message = New<TInputMessage>(builder.Finish(), MakeKey(std::string("key")));
+        message->ByteSize = 12_MB;
+        auto result = WaitFor(Buffer->PushMessages(
+            ConnectionId,
+            {},
+            {{message}},
+            {},
+            GetDefaultOfferTiming(),
+            {{StreamId, {.MessageBytes = {24_MB}}}},
+            std::move(grant)))
+            .ValueOrThrow();
+        EXPECT_THAT(result.DeliveryStates, ::testing::ElementsAre(EMessageDeliveryState::Accepted));
+        EXPECT_EQ(0, Input->Read().ReservedBytes);
+    }
+};
+
+TEST_F(TBufferManagerTest, TransferDuringLimitDecreaseCannotSpendReassignedSpace)
+{
+    Spec_->EnableOrchidDiagnostics = true;
+    Spec_->V2Floor = NYTree::TSize(32_MB);
+    for (i64 pool : {32_MB, 64_MB}) {
+        Spec_->InputBuffer->FairSharePool = NYTree::TSize(pool);
+        auto directory = New<TMockJobDirectory>(1);
+        auto manager = CreateBufferStateManager(
+            GetSyncInvoker(),
+            directory,
+            Spec_,
+            TimeProvider_->GetProvider(),
+            {},
+            /*enablePeriodicManagement*/ false);
+        auto first = std::make_shared<TManagedInput>(manager, TimeProvider_);
+        TManagedInput second(manager, TimeProvider_);
+        first->Input->Update({.PendingInflatedBytes = 32_MB});
+        Manage(manager);
+        ASSERT_EQ(32_MB, first->Input->GetLimitBytes());
+        ASSERT_EQ(0, second.Input->GetLimitBytes());
+
+        first->Input->Update({});
+        second.Input->Update({.PendingInflatedBytes = 32_MB});
+        auto info = New<TMessageTransferingInfo>();
+        info->SpeedStatistics.StreamSpeed1d[first->StreamId] = {};
+        manager->UpdateMessageTransferingInfo(info);
+        // The second baseline lookup follows both input observations in either job order.
+        directory->OnPartitionCount = [first, observations = 0, held = IInputBuffer::TReservationPtr()] () mutable {
+            if (++observations == 2) {
+                held = first->Reserve();
+                ASSERT_TRUE(held);
+            }
+        };
+        Manage(manager);
+        EXPECT_EQ(24_MB, first->Input->Read().ReservedBytes);
+        EXPECT_EQ(0, first->Input->GetLimitBytes());
+        const i64 expected = pool == 32_MB ? 8_MB : 32_MB;
+        EXPECT_EQ(expected, second.Input->GetLimitBytes());
+        const auto& stream = GetOrCrash(GetOrCrash(manager->GetDiagnostics()->Jobs, second.JobId).InputStreams, second.StreamId);
+        EXPECT_EQ(expected, stream.IssuedLimit);
+        EXPECT_EQ(pool == 32_MB, stream.PoolCut);
+        EXPECT_EQ(pool == 64_MB, static_cast<bool>(second.Reserve()));
+        directory->OnPartitionCount = {};
+        EXPECT_EQ(0, first->Input->Read().ReservedBytes);
+    }
+}
+
+TEST_F(TBufferManagerTest, ConcurrentTransferHeadsShareOnlyUncommittedPoolSpace)
+{
+    Spec_->EnableOrchidDiagnostics = true;
+    // A one-bucket offer alone would size each input to 24 MiB and fully commit the pool.
+    Spec_->V2UseOfferedRate = false;
+    Spec_->InputBuffer->JobGuarantee = NYTree::TSize(5_MB);
+    Spec_->InputBuffer->FairSharePool = NYTree::TSize(3_GB);
+    Spec_->V2Floor = NYTree::TSize(5_MB);
+    auto manager = CreateManager();
+    std::vector<TManagedInput> inputs;
+    for (int index = 0; index < 200; ++index) {
+        auto& input = inputs.emplace_back(manager, TimeProvider_);
+        EXPECT_FALSE(input.Reserve());
+    }
+    Manage(manager);
+    i64 committed = 0;
+    int exceptions = 0;
+    std::vector<IInputBuffer::TReservationPtr> held;
+    for (auto& input : inputs) {
+        committed += input.Input->GetLimitBytes();
+        if (auto reservation = input.Reserve()) {
+            exceptions += reservation->Oversized;
+            EXPECT_EQ(24_MB, input.Input->Read().ReservedBytes);
+            held.push_back(std::move(reservation));
+        }
+    }
+    EXPECT_LE(committed, 3_GB);
+    EXPECT_GT(committed, 3_GB - 24_MB);
+    EXPECT_EQ(1, exceptions);
+    EXPECT_GT(held.size(), 1u);
+    Manage(manager);
+    EXPECT_EQ(held.size() * 24_MB, manager->GetDiagnostics()->InputPool.UsedTotal);
+    for (auto& input : inputs) {
+        EXPECT_FALSE(input.Reserve());
+    }
+    held.clear();
+    for (auto& input : inputs) {
+        EXPECT_EQ(0, input.Input->Read().ReservedBytes);
+    }
+}
+
+TEST_F(TBufferManagerTest, FullInputPoolPassesOversizedTransferToAnotherJob)
+{
+    Spec_->EnableOrchidDiagnostics = true;
+    Spec_->V2UseOfferedRate = true;
+    Spec_->InputBuffer->JobGuarantee = NYTree::TSize(5_MB);
+    Spec_->InputBuffer->FairSharePool = NYTree::TSize(3_GB);
+    auto manager = CreateManager();
+    std::vector<TManagedInput> inputs;
+    for (int index = 0; index < 200; ++index) {
+        EXPECT_FALSE(inputs.emplace_back(manager, TimeProvider_).Reserve());
+    }
+
+    Manage(manager);
+    TManagedInput* owner = nullptr;
+    IInputBuffer::TReservationPtr held;
+    for (auto& input : inputs) {
+        if (auto reservation = input.Reserve()) {
+            ASSERT_FALSE(held);
+            owner = &input;
+            held = std::move(reservation);
+        }
+    }
+    ASSERT_TRUE(held);
+    EXPECT_TRUE(held->Oversized);
+    Manage(manager);
+    EXPECT_EQ(24_MB, manager->GetDiagnostics()->InputPool.UsedTotal);
+    for (auto& input : inputs) {
+        EXPECT_FALSE(input.Reserve());
+    }
+
+    owner->Admit(std::move(held));
+    Manage(manager);
+    EXPECT_EQ(InflatedByteSize(12_MB), manager->GetDiagnostics()->InputPool.UsedTotal);
+    int granted = 0;
+    for (auto& input : inputs) {
+        if (auto reservation = input.Reserve()) {
+            EXPECT_NE(owner, &input);
+            EXPECT_TRUE(reservation->Oversized);
+            ++granted;
+        }
+    }
+    EXPECT_EQ(1, granted);
+}
+
+TEST_F(TBufferManagerTest, ReclaimedTransferHeadReturnsToOrdinaryLimit)
+{
+    Spec_->EnableOrchidDiagnostics = true;
+    Spec_->V2UseOfferedRate = false;
+    Spec_->InputBuffer->JobGuarantee = NYTree::TSize(5_MB);
+    Spec_->InputBuffer->FairSharePool = NYTree::TSize(32_MB);
+    Spec_->V2Floor = NYTree::TSize(5_MB);
+    auto manager = CreateManager();
+    TManagedInput input(manager, TimeProvider_);
+    EXPECT_FALSE(input.Reserve());
+    Manage(manager);
+    auto grant = input.Reserve();
+    ASSERT_TRUE(grant);
+    EXPECT_FALSE(grant->Oversized);
+    EXPECT_EQ(24_MB + (24_MB + 8) / 9, input.Input->GetLimitBytes());
+    grant.reset();
+    Manage(manager);
+    EXPECT_EQ(5_MB, input.Input->GetLimitBytes());
+    const auto& diagnostics = GetOrCrash(GetOrCrash(manager->GetDiagnostics()->Jobs, input.JobId).InputStreams, input.StreamId);
+    EXPECT_EQ(5_MB, diagnostics.IssuedLimit);
+    EXPECT_EQ(0, diagnostics.ReservedBytes);
+    EXPECT_EQ(0, diagnostics.MeasuredDemand);
+}
+
+TEST_F(TBufferManagerTest, UnusedOversizedTransferRotatesAndDoesNotBlockSmallInputs)
+{
+    Spec_->ManagePeriod = TDuration::MilliSeconds(100);
+    Spec_->InputBuffer->JobGuarantee = NYTree::TSize(5_MB);
+    Spec_->InputBuffer->JobLimit = NYTree::TSize(5_MB);
+    auto manager = CreateManager();
+    TManagedInput first(manager, TimeProvider_);
+    TManagedInput second(manager, TimeProvider_);
+    TManagedInput small(manager, TimeProvider_);
+    EXPECT_FALSE(first.Reserve());
+    TimeProvider_->Set(TInstant::MilliSeconds(1));
+    EXPECT_FALSE(second.Reserve());
+    Manage(manager);
+    EXPECT_FALSE(second.Reserve());
+    EXPECT_TRUE(small.Reserve(1_MB));
+    Manage(manager);
+    auto next = second.Reserve();
+    ASSERT_TRUE(next);
+    EXPECT_TRUE(next->Oversized);
+    EXPECT_FALSE(first.Reserve());
+    Manage(manager);
+    EXPECT_FALSE(first.Reserve());
+    next.reset();
+    Manage(manager);
+    EXPECT_TRUE(first.Reserve());
+}
+
+TEST_F(TBufferManagerTest, RetiredTransferDebtSurvivesStrategyChanges)
+{
+    Spec_->EnableOrchidDiagnostics = true;
+    Spec_->InputBuffer->JobGuarantee = NYTree::TSize(5_MB);
+    Spec_->InputBuffer->FairSharePool = NYTree::TSize(10_MB);
+    auto manager = CreateManager();
+    TManagedInput old(manager, TimeProvider_);
+    TManagedInput active(manager, TimeProvider_);
+    auto held = old.Reserve(4_MB);
+    ASSERT_TRUE(held);
+    auto legacy = NYTree::CloneYsonStruct(Spec_);
+    legacy->EnableV2 = false;
+    manager->Reconfigure(legacy, {});
+    Manage(manager);
+    manager->RemoveJob(old.JobId);
+    EXPECT_FALSE(old.Reserve(1_KB));
+    old.Buffer.Reset();
+    manager->Reconfigure(Spec_, {});
+    Manage(manager);
+    EXPECT_EQ(4_MB, manager->GetDiagnostics()->InputPool.UsedTotal);
+    EXPECT_EQ(6_MB, manager->GetDiagnostics()->InputPool.GrowthRoom);
+    held.reset();
+    Manage(manager);
+    EXPECT_EQ(0, manager->GetDiagnostics()->InputPool.UsedTotal);
+    EXPECT_EQ(10_MB, manager->GetDiagnostics()->InputPool.GrowthRoom);
+}
+
+TEST_F(TBufferManagerTest, OversizedTransferPassesToNextInputBeforeExtraction)
+{
+    auto computation = TComputationId("computation");
+    Spec_->InputBuffer->JobOverrides[computation][TStreamId("input")] = NYTree::TSize(5_MB);
+    Spec_->OutputBuffer->JobOverrides[computation][TStreamId("output")] = NYTree::TSize(5_MB);
+    auto manager = CreateManager();
+    TManagedInput upstream(manager, TimeProvider_);
+    TManagedInput downstream(manager, TimeProvider_);
+    Manage(manager);
+    upstream.Output->Update({.CumulativeByteIn = 12_MB});
+    EXPECT_FALSE(upstream.Reserve());
+    TimeProvider_->Set(Now_ + TDuration::MilliSeconds(1));
+    EXPECT_FALSE(downstream.Reserve());
+    Manage(manager);
+    auto first = upstream.Reserve();
+    ASSERT_TRUE(first);
+    ASSERT_TRUE(first->Oversized);
+    EXPECT_FALSE(downstream.Reserve());
+
+    upstream.Admit(std::move(first));
+    EXPECT_FALSE(upstream.Input->IsUsageWithinLimits(upstream.Input->Read()));
+    Manage(manager);
+    auto second = downstream.Reserve();
+    ASSERT_TRUE(second);
+    EXPECT_TRUE(second->Oversized);
+    EXPECT_FALSE(upstream.Output->IsUsageWithinLimits(upstream.Output->Read()));
+    downstream.Admit(std::move(second));
+    EXPECT_FALSE(downstream.Input->IsUsageWithinLimits(downstream.Input->Read()));
+    auto downstreamBatch = WaitFor(downstream.Buffer->GetInputBatch({downstream.StreamId}))
+        .ValueOrThrow();
+    EXPECT_EQ(1u, downstreamBatch.size());
+    upstream.Output->Update({.CumulativeByteIn = 12_MB, .CumulativeByteOut = 12_MB});
+    EXPECT_TRUE(upstream.Output->IsUsageWithinLimits(upstream.Output->Read()));
+    auto upstreamBatch = WaitFor(upstream.Buffer->GetInputBatch({upstream.StreamId}))
+        .ValueOrThrow();
+    EXPECT_EQ(1u, upstreamBatch.size());
+}
+
+TEST_F(TBufferManagerTest, InputHeadroomUsesPaidAdmissionsButNotEmptyReservations)
+{
+    Spec_->EnableOrchidDiagnostics = true;
+    Spec_->V2UseOfferedRate = false;
+    Spec_->InputBuffer->JobGuarantee = NYTree::TSize(5_MB);
+    auto manager = CreateManager();
+    TManagedInput input(manager, TimeProvider_);
+    TStreamUsage usage{.PendingInflatedBytes = 100_MB, .ReservedBytes = 4_MB};
+    input.Input->Update(usage);
+    Manage(manager);
+    auto headroom = [&] {
+        return GetOrCrash(GetOrCrash(manager->GetDiagnostics()->Jobs, input.JobId).InputStreams, input.StreamId).Headroom;
+    };
+    auto initial = headroom();
+    Manage(manager);
+    EXPECT_EQ(initial, headroom());
+    usage.ReservedBytes = 0;
+    usage.CumulativeByteIn = 2_MB;
+    input.Input->Update(usage, /*acceptedTransferBytes*/ 4_MB);
+    Manage(manager);
+    EXPECT_GT(headroom(), initial);
+    EXPECT_EQ(0, input.Input->GetEstimatedInflatedSpeed());
+}
 
 ////////////////////////////////////////////////////////////////////////////////
 

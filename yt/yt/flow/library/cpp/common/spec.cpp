@@ -1728,6 +1728,22 @@ void TDynamicMessageDistributorSpec::Register(TRegistrar registrar)
     registrar.Parameter("send_queue_batch_duration", &TThis::SendQueueBatchDuration)
         .Default(TDuration::MilliSeconds(100));
 
+    registrar.Parameter("max_parallel_pushes", &TThis::MaxParallelPushes)
+        .InRange(1, 64)
+        .Default(1);
+    registrar.Parameter("max_parallel_pushes_per_job", &TThis::MaxParallelPushesPerJob)
+        .InRange(1, 64)
+        .Default(2);
+    registrar.Parameter("push_part_size", &TThis::PushPartSize)
+        .GreaterThan(NYTree::TSize(0))
+        .Default(NYTree::TSize(2_MB));
+    registrar.Parameter("max_in_flight_bytes_per_connection", &TThis::MaxInFlightBytesPerConnection)
+        .GreaterThan(NYTree::TSize(0))
+        .Default(NYTree::TSize(32_MB));
+    registrar.Parameter("max_in_flight_bytes", &TThis::MaxInFlightBytes)
+        .GreaterThanOrEqual(NYTree::TSize(32_MB))
+        .Default(NYTree::TSize(128_MB));
+
     registrar.Parameter("push_messages_timeout", &TThis::PushMessagesTimeout)
         .Default(TDuration::Seconds(10));
     registrar.Parameter("offer_recalculation_period_multiplier", &TThis::OfferRecalculationPeriodMultiplier)

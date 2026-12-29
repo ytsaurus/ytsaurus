@@ -64,6 +64,7 @@ target_sources(cpp-worker-no_engine PRIVATE
   ${PROJECT_SOURCE_DIR}/yt/yt/flow/library/cpp/worker/message_distributor.cpp
   ${PROJECT_SOURCE_DIR}/yt/yt/flow/library/cpp/worker/message_distributor_detail.cpp
   ${PROJECT_SOURCE_DIR}/yt/yt/flow/library/cpp/worker/message_service.cpp
+  ${PROJECT_SOURCE_DIR}/yt/yt/flow/library/cpp/worker/parallel_push.cpp
   ${PROJECT_SOURCE_DIR}/yt/yt/flow/library/cpp/worker/traced_invoker.cpp
 )
 

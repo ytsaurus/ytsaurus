@@ -21,6 +21,7 @@
 
 #include <library/cpp/yt/system/atomic_object.h>
 
+#include <util/generic/ptr.h>
 #include <util/random/shuffle.h>
 
 #include <limits>
@@ -59,13 +60,25 @@ public:
         size_t ExtractionsSinceShrinkCheck_ = 0;
     };
 
+    struct TStreamState;
+
     struct TMessageState
     {
-        TStreamId StreamId;
+        // Stream states are allocated once at input creation and outlive all messages.
+        TStreamState* Stream = nullptr;
         i64 ByteSize = 0;
         EMessageDeliveryState CurrentDeliveryState;
         TCompactVector<TOnProcessedCallback, 1> Subscribers;
         TInstant RegisterTime;
+    };
+
+    struct TTransferDemand
+    {
+        i64 FreshBytes = 0;
+        i64 HeadBytes = 0;
+        i64 HeadId = 0;
+        i64 HeadInflatedBytes = 0;
+        i64 CarriedInflatedBytes = 0;
     };
 
     struct TConnectionState
@@ -73,9 +86,13 @@ public:
         TConnectionStreamOffer Offer;
         bool FreshOffer = false; // First bucket of offer can be accepted even if it is larger than available free space.
         bool HasActivity = false;
+        bool WantsTransfers = false;
+        bool FirstInOrder = false;
         int IndexInConnection = -1;
         i64 InflatedByteLimit = 0;
+        i64 TransferLimit = 0;
         TInstant LastActivityTime;
+        TCopyPtr<TTransferDemand> Demand;
 
         void RecordActivity(TInstant now);
         void Acquire(i64 inflatedSize);
@@ -145,7 +162,9 @@ public:
         TConnectionOffer offer,
         TMessageBatches batches,
         TOnProcessedCallback onProcessed,
-        TOfferTiming offerTiming = GetDefaultOfferTiming()) override;
+        TOfferTiming offerTiming = GetDefaultOfferTiming(),
+        TTransferRequests requests = {},
+        TReservationPtr reservation = {}) override;
     void MarkPersisted(std::deque<TMessageId> messageIds) override;
     void MarkDeduplicated(std::deque<TMessageId> messageIds) override;
     TFuture<THashMap<TStreamId, TInflightMetricsPtr>> GetInflightMetrics() override;
@@ -224,9 +243,18 @@ private:
         TGuid connectionId,
         std::vector<TInputMessageConstPtr> messages,
         const TOnProcessedCallback& onProcessed,
-        TInstant now);
+        TInstant now,
+        const TTransferRequests& requests,
+        TReservation* reservation);
+    TReservationPtr ReserveTransfers(
+        TGuid connectionId,
+        TInstant now,
+        TOfferTiming timing,
+        TTransferRequests requests,
+        TReservation* previous);
     TConnectionState& GetOrCreateConnection(TStreamState* streamState, TGuid connectionId, TInstant now);
-    void DoAddConnectionOffer(TGuid connectionId, TConnectionOffer offer, TInstant now, TOfferTiming offerTiming);
+    void DoAddConnectionOffer(TGuid connectionId, TConnectionOffer offer, TInstant now, TOfferTiming offerTiming, const TTransferRequests& requests);
+    void MaybeRecalculateStreamLimits(TStreamState* stream, TConnectionState& connection, TInstant now, TOfferTiming timing);
     TConnectionLimits DoGetConnectionLimits(TGuid connectionId, TInstant now);
     void DoAcknowledge(
         std::deque<TMessageId> messageIds,
@@ -238,6 +266,10 @@ private:
     void TryFulfillPendingFetchCheckpoint();
     std::vector<TInputMessageConstPtr> ExtractBatch(const THashSet<TStreamId>& allowedStreams);
     TSystemTimestamp DoGetMinOrderingKey();
+
+    static void ReleaseTransfer(TInputBuffer* buffer, const TStreamId& streamId, const TReservation::TCharge& charge, bool oversized);
+
+    friend class IInputBuffer::TReservation;
 };
 
 ////////////////////////////////////////////////////////////////////////////////

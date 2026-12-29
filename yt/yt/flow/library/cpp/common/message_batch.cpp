@@ -132,7 +132,12 @@ TMessageBatchSerializer::TMessageBatchSerializer(TStreamSpecsPtr specStorage)
     YT_VERIFY(SpecStorage_);
     // Every batch starts with the format version header, even an empty one. This keeps the
     // format uniform and leaves room to attach batch-level metadata after the version later.
-    ByteSize_ = MaxVarUint32Size;
+    ByteSize_ = GetHeaderSize();
+}
+
+i64 TMessageBatchSerializer::GetHeaderSize()
+{
+    return MaxVarUint32Size;
 }
 
 i64 TMessageBatchSerializer::GetMessageWireSize(const TMessage& message)
@@ -182,19 +187,21 @@ TSharedRef TMessageBatchSerializer::Finish()
     auto result = buffer.Slice(buffer.Begin(), current);
 
     Messages_.clear();
-    ByteSize_ = MaxVarUint32Size;
+    ByteSize_ = GetHeaderSize();
     return result;
 }
 
 std::deque<TMessage> ParseMessageBatch(
     TRef buffer,
-    const TStreamSpecsPtr& specStorage)
+    const TStreamSpecsPtr& specStorage,
+    ssize_t maxMessageCount)
 {
     YT_VERIFY(specStorage);
 
     std::deque<TMessage> messages;
     const char* current = ReadFormatVersion(buffer.Begin(), buffer.End());
     while (current != buffer.End()) {
+        THROW_ERROR_EXCEPTION_IF(std::ssize(messages) >= maxMessageCount, "Message batch exceeds record count limit");
         TMessage message;
         current = ReadMessageRecord(current, buffer.End(), &message, specStorage);
         messages.push_back(std::move(message));

@@ -109,6 +109,7 @@ private:
         NProfiling::TGauge LimitBytesGauge;
         NProfiling::TGauge DemandGauge;
         NProfiling::TGauge SizeGauge;
+        NProfiling::TGauge ReservedBytesGauge;
         NProfiling::TGauge PendingInflatedBytesGauge;
         NProfiling::TGauge MeasuredDemandGauge;
         NProfiling::TGauge BaselineDemandGauge;
@@ -141,6 +142,8 @@ private:
         //! peak bytes charged) and starves small streams; the snapshot also
         //! stays visible for a stream whose buffer saw no Update() at all.
         double UsedInflatedBytes = 0;
+        i64 ReservedBytes = 0;
+        i64 AcceptedTransferPeak = 0;
         double PendingInflatedBytes = 0;
         bool HasBacklog = false;
         double BacklogHint = 0;
@@ -217,6 +220,8 @@ private:
         bool HasBacklog = false;
         double PeakInflightBytes = 0;
         double UsedInflatedBytes = 0;
+        i64 ReservedBytes = 0;
+        i64 AcceptedTransferPeak = 0;
         double PendingInflatedBytes = 0;
         double BatchSeconds = 0;
         double Horizon = 0;
@@ -235,8 +240,21 @@ private:
         std::array<i64, 3> Claims{};
         std::array<i64, 3> Targets{};
         std::array<i64, 3> Growth{};
+        TGrant PreviousGrant;
+        i64 NextLimit = 0;
+        bool Publish = false;
         //! Set only while orchid diagnostics are enabled.
         TBufferStreamDiagnostics* Diagnostics = nullptr;
+
+        double GetOccupiedBytes() const
+        {
+            return UsedInflatedBytes + ReservedBytes;
+        }
+
+        bool IsManagedInputDecrease() const
+        {
+            return IsInput && !OverrideLimit && NextLimit < PreviousGrant.Limit;
+        }
     };
 
 public:
@@ -277,6 +295,7 @@ public:
                 streamData.LimitUsageState = New<TStreamLimitUsageState>(SideInflation(isInput));
                 streamData.LimitUsageState->SetLimitBytes(guarantee);
                 if (isInput) {
+                    streamData.LimitUsageState->Transfer.Managed = true;
                     streamData.OfferedRateEstimator = New<TOfferedRateEstimator>(demandWindow);
                     streamData.LimitUsageState->SetDiagnosticsEnabled(DynamicSpec_->EnableOrchidDiagnostics);
                 }
@@ -290,6 +309,9 @@ public:
                 streamData.LimitBytesGauge = streamProfiler.Gauge("/limit");
                 streamData.DemandGauge = streamProfiler.Gauge("/demand");
                 streamData.SizeGauge = streamProfiler.Gauge("/size");
+                if (isInput) {
+                    streamData.ReservedBytesGauge = streamProfiler.Gauge("/reserved_bytes");
+                }
                 streamData.PendingInflatedBytesGauge = streamProfiler.WithDefaultDisabled().Gauge("/pending_size");
                 streamData.MeasuredDemandGauge = streamProfiler.Gauge("/measured_demand");
                 streamData.BaselineDemandGauge = streamProfiler.Gauge("/baseline_demand");
@@ -439,6 +461,16 @@ public:
     {
         auto guard = Guard(Lock_);
 
+        const auto& job = GetOrCrash(JobIdToState_, jobId);
+        for (const auto& [streamId, stream] : job.Input.Streams) {
+            const auto& state = stream.LimitUsageState;
+            auto transferGuard = Guard(state->Transfer.Lock);
+            state->Transfer.Closed = true;
+            state->Transfer.AssignedUntil = {};
+            if (state->Read().ReservedBytes && !GetOverrideLimit(DynamicSpec_->InputBuffer, job.ComputationId, streamId)) {
+                RetiredInputs_.push_back(state);
+            }
+        }
         EraseOrCrash(JobIdToState_, jobId);
     }
 
@@ -520,6 +552,25 @@ public:
             return diagnostics;
         };
 
+        RetiredBytes_ = 0;
+        std::erase_if(RetiredInputs_, [&] (const auto& state) {
+            const auto bytes = state->Read().ReservedBytes;
+            RetiredBytes_ += bytes;
+            return bytes == 0;
+        });
+        if (OversizedInput_) {
+            auto& transfer = OversizedInput_->Transfer;
+            auto transferGuard = Guard(transfer.Lock);
+            if (!transfer.InUse && transfer.AssignedUntil <= TimeProvider_()) {
+                // Rotate a missed poll behind the other waiting streams.
+                if (transfer.AssignedUntil) {
+                    transfer.WaitingSince = TimeProvider_();
+                    transfer.AssignedUntil = {};
+                }
+                transferGuard.Release();
+                OversizedInput_.Reset();
+            }
+        }
         if (JobIdToState_.empty()) {
             UpdatePoolCapacityGauges();
             if (DynamicSpec_->EnableOrchidDiagnostics) {
@@ -688,9 +739,7 @@ private:
                 .SingleId = side.Streams.size() == 1 ? &side.Streams.begin()->first : nullptr,
             };
             for (auto& [streamId, streamData] : side.Streams) {
-                auto observation = DynamicSpec_->EnableV2
-                    ? streamData.LimitUsageState->ReadAndResetUsageObservation()
-                    : TStreamUsageObservation{streamData.LimitUsageState->Read(), streamData.LimitUsageState->ReadAndResetMaxInflatedInflightBytes()};
+                auto observation = streamData.LimitUsageState->ReadAndResetUsageObservation();
                 const auto& usage = observation.Usage;
                 i64 inflatedTotal = usage.CumulativeByteOut + usage.CumulativeCountOut * inflationPerMessage;
                 streamData.PushDemand.Update(static_cast<double>(inflatedTotal), now);
@@ -710,6 +759,9 @@ private:
                 streamData.SizeGauge.Update(inflatedSize);
                 streamData.MessageCountGauge.Update(inflightCount);
                 streamData.PendingInflatedBytesGauge.Update(usage.PendingInflatedBytes);
+                if (isInput) {
+                    streamData.ReservedBytesGauge.Update(usage.ReservedBytes);
+                }
                 streamData.MeasuredDemandGauge.Update(measured);
                 streamData.BaselineDemandGauge.Update(baseline);
                 streamData.LimitUsageState->SetEstimatedInflatedSpeed(demand);
@@ -728,6 +780,8 @@ private:
                     .V1Demand = demand,
                     .PeakInflightBytes = static_cast<double>(maxInflightBytes),
                     .UsedInflatedBytes = static_cast<double>(inflatedSize),
+                    .ReservedBytes = usage.ReservedBytes,
+                    .AcceptedTransferPeak = observation.MaxAcceptedTransferBytes,
                     .PendingInflatedBytes = static_cast<double>(usage.PendingInflatedBytes),
                     // Output buffers always count as backlogged: the producer side
                     // cannot see the store, releasing to zero would stall the epoch.
@@ -883,6 +937,8 @@ private:
                 .HasBacklog = streamMeasurements->HasBacklog,
                 .PeakInflightBytes = streamMeasurements->PeakInflightBytes,
                 .UsedInflatedBytes = streamMeasurements->UsedInflatedBytes,
+                .ReservedBytes = streamMeasurements->ReservedBytes,
+                .AcceptedTransferPeak = streamMeasurements->AcceptedTransferPeak,
                 .PendingInflatedBytes = streamMeasurements->PendingInflatedBytes,
                 .BatchSeconds = durations.Batch,
                 .Horizon = durations.Horizon,
@@ -1019,10 +1075,14 @@ private:
 
         if (!DynamicSpec_->EnableV2) {
             UpdatePoolCapacityGauges();
+            for (auto& entry : plans) {
+                entry.NextLimit = static_cast<i64>(ComputeLimit(*entry.Spec, entry.Demand, *entry.TotalDemand, entry.OverrideLimit));
+            }
+            ApplyTransferRequests(&plans, now);
             for (const auto& entry : plans) {
                 entry.StreamData->LimitUsageState->SetDemandBytes(std::nullopt);
                 entry.StreamData->DemandGauge.Update(0);
-                i64 newLimit = static_cast<i64>(ComputeLimit(*entry.Spec, entry.Demand, *entry.TotalDemand, entry.OverrideLimit));
+                i64 newLimit = entry.NextLimit;
                 entry.StreamData->LimitUsageState->SetLimitBytes(newLimit);
                 entry.StreamData->LimitBytesGauge.Update(newLimit);
                 if (entry.Diagnostics) {
@@ -1034,10 +1094,83 @@ private:
             }
             return;
         }
-        ApplyV2Issuance(plans, diagnostics);
+        ApplyV2Issuance(plans, diagnostics, now);
     }
 
-    void ApplyV2Issuance(std::vector<TStreamPlan>& plans, TBufferDiagnostics* diagnostics)
+    void ApplyTransferRequests(std::vector<TStreamPlan>* plans, TInstant now)
+    {
+        YT_ASSERT_SPINLOCK_AFFINITY(Lock_);
+
+        struct TWaitingInput
+        {
+            TStreamPlan* Plan;
+            TInstant Since;
+            i64 HeadBytes;
+        };
+
+        const auto& spec = DynamicSpec_->InputBuffer;
+        i64 free = std::max<i64>(0, EffectiveFairSharePool(spec) - RetiredBytes_);
+        std::vector<TWaitingInput> waiting;
+        for (auto& entry : *plans) {
+            if (!entry.IsInput) {
+                continue;
+            }
+            const auto& state = entry.StreamData->LimitUsageState;
+            if (!entry.OverrideLimit) {
+                // A shrinking grant can still be spent until the new limit is published.
+                const auto committed = std::max({state->GetLimitBytes(), entry.NextLimit, static_cast<i64>(entry.GetOccupiedBytes())});
+                free = std::max<i64>(0, free - committed);
+            }
+            if (entry.NextLimit <= 0 || entry.GetOccupiedBytes() != 0) {
+                continue;
+            }
+            auto& transfer = state->Transfer;
+            auto guard = Guard(transfer.Lock);
+            if (transfer.HeadBytes > 0 && transfer.ValidUntil > now) {
+                waiting.push_back({&entry, transfer.WaitingSince, transfer.HeadBytes});
+            }
+        }
+
+        std::sort(waiting.begin(), waiting.end(), [] (const TWaitingInput& lhs, const TWaitingInput& rhs) {
+            return lhs.Since < rhs.Since;
+        });
+        for (const auto& head : waiting) {
+            auto& entry = *head.Plan;
+            const auto& state = entry.StreamData->LimitUsageState;
+            auto& transfer = state->Transfer;
+            auto guard = Guard(transfer.Lock);
+            if (transfer.HeadBytes != head.HeadBytes || transfer.WaitingSince != head.Since || transfer.InUse) {
+                continue;
+            }
+            // Invert the input's 90% admission window without rounding down.
+            const i64 margin = 1 + (head.HeadBytes - 1) / 9;
+            if (head.HeadBytes > std::numeric_limits<i64>::max() - margin) {
+                continue;
+            }
+            const i64 needed = head.HeadBytes + margin;
+            const auto extra = std::max<i64>(0, needed - std::max(entry.NextLimit, state->GetLimitBytes()));
+            if (needed <= entry.NextLimit) {
+                transfer.AssignedUntil = {};
+            } else if (!entry.OverrideLimit && needed <= spec->JobLimit && extra <= free) {
+                free -= extra;
+                entry.NextLimit = needed;
+                entry.Publish = true;
+                transfer.AssignedUntil = {};
+                if (entry.Issuance) {
+                    entry.Issuance->PoolCut = needed < entry.WantedLimit;
+                }
+                if (entry.Diagnostics) {
+                    entry.Diagnostics->LimitDecision = EBufferLimitDecision::TransferHead;
+                    entry.Diagnostics->FinalWantedLimit = needed;
+                }
+            } else if (!OversizedInput_) {
+                OversizedInput_ = state;
+                transfer.AssignedUntil = now + transfer.PollPeriod + DynamicSpec_->ManagePeriod;
+            }
+        }
+    }
+
+    void ApplyV2Issuance(std::vector<TStreamPlan>& plans, TBufferDiagnostics* diagnostics, TInstant now)
     {
         const i64 floor = DynamicSpec_->V2Floor;
         const double growth = DynamicSpec_->V2HeadroomGrowthFactor;
@@ -1057,6 +1190,7 @@ private:
 
         std::array<std::array<double, 3>, 2> totals{};
         std::array<double, 2> used{};
+        used[0] = RetiredBytes_;
         for (auto& entry : plans) {
             auto& issuance = *entry.Issuance;
             const i64 jobLimit = std::max<i64>((*entry.Spec)->JobGuarantee, (*entry.Spec)->JobLimit);
@@ -1064,7 +1198,7 @@ private:
             const i64 minimumHeadroom = std::min<i64>(64_KB, discoveryCap);
             const i64 issuedPrev = issuance.GetPreviousGrant(entry.StreamData->LimitUsageState).Limit;
             const double active = std::max(entry.PeakInflightBytes, entry.UsedInflatedBytes);
-            const double utilization = active / std::max<double>(issuedPrev, 1);
+            const double utilization = std::max<double>(active, entry.AcceptedTransferPeak) / std::max<double>(issuedPrev, 1);
             if (utilization > highUtilization) {
                 if (entry.PendingInflatedBytes > issuance.Headroom ||
                     (!entry.IsInput && active > issuance.Headroom) ||
@@ -1134,7 +1268,7 @@ private:
                     nonSpeculative - backed,
                     entry.WantedLimit - nonSpeculative,
                 };
-                used[side] += entry.UsedInflatedBytes;
+                used[side] += entry.GetOccupiedBytes();
                 for (int tier = 0; tier < 3; ++tier) {
                     totals[side][tier] += entry.Claims[tier];
                 }
@@ -1189,8 +1323,8 @@ private:
                     prefix += entry.Targets[previous];
                 }
 
-                double previousGrowth = std::max(prefix - entry.Targets[tier] - entry.UsedInflatedBytes, 0.0);
-                entry.Growth[tier] = static_cast<i64>(std::max(prefix - entry.UsedInflatedBytes, 0.0) - previousGrowth);
+                double previousGrowth = std::max(prefix - entry.Targets[tier] - entry.GetOccupiedBytes(), 0.0);
+                entry.Growth[tier] = static_cast<i64>(std::max(prefix - entry.GetOccupiedBytes(), 0.0) - previousGrowth);
                 totalGrowth[side] += entry.Growth[tier];
             }
 
@@ -1245,7 +1379,7 @@ private:
                 : !entry.HasBacklog             ? EBufferLimitDecision::NoBacklog
                                                 : entry.WantedLimitReason;
             if (!entry.OverrideLimit) {
-                wanted = std::min(target, static_cast<i64>(entry.UsedInflatedBytes) + increment);
+                wanted = std::min(target, static_cast<i64>(entry.GetOccupiedBytes()) + increment);
                 if (wanted < target) {
                     decision = EBufferLimitDecision::PoolRoom;
                 } else if (target < entry.WantedLimit) {
@@ -1253,8 +1387,8 @@ private:
                         : entry.Targets[1] < entry.Claims[1]      ? EBufferLimitDecision::FloorScale
                                                                   : EBufferLimitDecision::SpeculativeScale;
                 }
-                if (increment == 0 && wanted > 0 && wanted == entry.UsedInflatedBytes &&
-                    (entry.WantedLimit > entry.UsedInflatedBytes || growthRoom[side] == 0))
+                if (increment == 0 && wanted > 0 && wanted == entry.GetOccupiedBytes() &&
+                    (entry.WantedLimit > entry.GetOccupiedBytes() || growthRoom[side] == 0))
                 {
                     --wanted;
                     decision = EBufferLimitDecision::ResidentMinusOne;
@@ -1273,30 +1407,86 @@ private:
                     (entry.HasBacklog && issuedPrev < floor) || entry.ReachedLimit);
             const bool publish = issuance.IssuedLimit < 0 || wanted < issuedPrev || bypassHysteresis ||
                 wanted - issuedPrev > DynamicSpec_->V2PublishThreshold * std::max<i64>(issuedPrev, 1);
-            if (publish) {
-                issuance.IssuedLimit = wanted;
-                state->SetLimitBytes(wanted);
-            } else if (issuance.IssuedLimit != wanted) {
+            entry.PreviousGrant = previousGrant;
+            entry.NextLimit = publish ? wanted : issuedPrev;
+            entry.Publish = publish;
+            if (!publish && issuance.IssuedLimit != wanted) {
                 decision = EBufferLimitDecision::HysteresisKeptPrevious;
             }
-            issuance.OverlappingGrant.reset();
-            const TGrant currentGrant{issuance.IssuedLimit, !issuance.PoolCut};
-            if (previousGrant != currentGrant && !state->IsUsageObservationCurrent(entry.UpdateVersion)) {
-                issuance.OverlappingGrant = previousGrant;
-            }
-            entry.StreamData->LimitBytesGauge.Update(issuance.IssuedLimit);
             if (entry.Diagnostics) {
-                FillPlanDiagnostics(entry);
                 entry.Diagnostics->FloorWantedLimit = entry.Claims[1];
                 entry.Diagnostics->DemandBackedScale = targetScales[side][0];
                 entry.Diagnostics->FloorScale = targetScales[side][1];
                 entry.Diagnostics->SpeculativeScale = targetScales[side][2];
                 entry.Diagnostics->FairTarget = target;
                 entry.Diagnostics->AllocatedGrowth = increment;
-                entry.Diagnostics->PoolCut = issuance.PoolCut;
                 entry.Diagnostics->FinalWantedLimit = wanted;
-                entry.Diagnostics->Published = publish;
                 entry.Diagnostics->LimitDecision = decision;
+            }
+        }
+
+        ApplyTransferRequests(&plans, now);
+        // A transfer can spend the old window after the observation. SetLimitBytes
+        // serializes with reservations, so close shrinking windows before reusing them.
+        i64 spare = std::max<i64>(0, EffectiveFairSharePool(DynamicSpec_->InputBuffer) - RetiredBytes_);
+        i64 lateBytes = 0;
+        for (const auto& entry : plans) {
+            if (!entry.IsInput || entry.OverrideLimit) {
+                continue;
+            }
+            const auto planned = std::max(entry.NextLimit, static_cast<i64>(entry.GetOccupiedBytes()));
+            spare = std::max<i64>(0, spare - planned);
+            if (entry.IsManagedInputDecrease()) {
+                const auto& state = entry.StreamData->LimitUsageState;
+                state->SetLimitBytes(entry.NextLimit);
+                const auto usage = state->Read();
+                const auto occupied = usage.GetInflatedInflightBytes(state->GetInflationPerMessage()) + usage.ReservedBytes;
+                lateBytes += std::max(occupied, entry.NextLimit) - planned;
+            }
+        }
+
+        i64 shortfall = std::max<i64>(0, lateBytes - spare);
+        for (auto& entry : plans) {
+            auto& issuance = *entry.Issuance;
+            const auto& state = entry.StreamData->LimitUsageState;
+            if (shortfall > 0 && entry.IsInput && !entry.OverrideLimit && entry.NextLimit > entry.PreviousGrant.Limit) {
+                const i64 keep = std::max<i64>({
+                    entry.PreviousGrant.Limit,
+                    DynamicSpec_->InputBuffer->JobGuarantee,
+                    static_cast<i64>(entry.GetOccupiedBytes()),
+                });
+                if (entry.NextLimit > keep) {
+                    const auto cut = std::min(shortfall, entry.NextLimit - keep);
+                    shortfall -= cut;
+                    entry.NextLimit -= cut;
+                    entry.Publish = entry.NextLimit != issuance.IssuedLimit;
+                    issuance.PoolCut = true;
+                    if (entry.Diagnostics) {
+                        auto& stream = *entry.Diagnostics;
+                        const auto withheld = std::min(cut, stream.AllocatedGrowth);
+                        stream.AllocatedGrowth -= withheld;
+                        diagnostics->InputPool.AllocatedGrowth -= withheld;
+                        stream.FinalWantedLimit = entry.NextLimit;
+                        stream.LimitDecision = EBufferLimitDecision::PoolRoom;
+                    }
+                }
+            }
+            if (entry.Publish) {
+                issuance.IssuedLimit = entry.NextLimit;
+                if (!entry.IsManagedInputDecrease()) {
+                    state->SetLimitBytes(entry.NextLimit);
+                }
+            }
+            issuance.OverlappingGrant.reset();
+            const TGrant currentGrant{issuance.IssuedLimit, !issuance.PoolCut};
+            if (entry.PreviousGrant != currentGrant && !state->IsUsageObservationCurrent(entry.UpdateVersion)) {
+                issuance.OverlappingGrant = entry.PreviousGrant;
+            }
+            entry.StreamData->LimitBytesGauge.Update(issuance.IssuedLimit);
+            if (entry.Diagnostics) {
+                FillPlanDiagnostics(entry);
+                entry.Diagnostics->PoolCut = issuance.PoolCut;
+                entry.Diagnostics->Published = entry.Publish;
             }
         }
     }
@@ -1311,6 +1501,7 @@ private:
         diagnostics.HasBacklog = entry.HasBacklog;
         diagnostics.PeakInflightBytes = entry.PeakInflightBytes;
         diagnostics.UsedInflatedBytes = entry.UsedInflatedBytes;
+        diagnostics.ReservedBytes = entry.ReservedBytes;
         diagnostics.PendingInflatedBytes = entry.PendingInflatedBytes;
         diagnostics.WantedLimit = entry.WantedLimit;
         diagnostics.DemandBackedWantedLimit = entry.DemandBackedWantedLimit;
@@ -1334,6 +1525,9 @@ private:
     TAtomicIntrusivePtr<TBufferDiagnostics> Diagnostics_;
 
     THashMap<TJobId, TJobState> JobIdToState_;
+    std::vector<TStreamLimitUsageStatePtr> RetiredInputs_;
+    i64 RetiredBytes_ = 0;
+    TStreamLimitUsageStatePtr OversizedInput_;
     TMessageTransferingInfoPtr MessageTransferingInfo_ = New<TMessageTransferingInfo>();
     NProfiling::TGauge InputCapacityGauge_ = WorkerProfiler().Gauge("/buffer_state/pools/input/capacity");
     NProfiling::TGauge OutputCapacityGauge_ = WorkerProfiler().Gauge("/buffer_state/pools/output/capacity");
@@ -1412,6 +1606,8 @@ void TBufferStreamDiagnostics::Register(TRegistrar registrar)
     registrar.Parameter("peak_inflight_bytes", &TThis::PeakInflightBytes)
         .Default();
     registrar.Parameter("used_inflated_bytes", &TThis::UsedInflatedBytes)
+        .Default();
+    registrar.Parameter("reserved_bytes", &TThis::ReservedBytes)
         .Default();
     registrar.Parameter("pending_inflated_bytes", &TThis::PendingInflatedBytes)
         .Default();

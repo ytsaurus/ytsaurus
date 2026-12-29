@@ -38,6 +38,7 @@ DEFINE_ENUM(EBufferLimitDecision,
     (ResidentMinusOne)
     (JobGuarantee)
     (HysteresisKeptPrevious)
+    (TransferHead)
 );
 
 //! Sizing of one stream side computed by one manage tick, in inflated bytes and
@@ -79,6 +80,7 @@ struct TBufferStreamDiagnostics
     double ActiveBytes{};
     double PeakInflightBytes{};
     double UsedInflatedBytes{};
+    i64 ReservedBytes{};
     double PendingInflatedBytes{};
     double Utilization{};
     i64 Headroom{};

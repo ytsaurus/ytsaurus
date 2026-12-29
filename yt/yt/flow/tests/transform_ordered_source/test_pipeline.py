@@ -417,6 +417,10 @@ class Test(FlowTestBase):
             write_input(PHASE1_EVENTS, EVENTS_PER_PROFILE)
             self.restart_workers(federation)
             self.wait_pipeline_state("completed", timeout=240)
+            if computation_name == "CountingTransform":
+                federation.wait_for_worker_counter(
+                    "yt.flow.worker.message_distributor.multipart_push_count", stream_id="counts"
+                )
 
         self.check_state_result()
 
