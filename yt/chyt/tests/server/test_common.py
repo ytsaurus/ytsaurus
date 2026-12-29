@@ -347,6 +347,11 @@ class TestClickHouseCommon(ClickHouseTestBase):
 
                 # Queries that are not optimized by simple distinct optimization.
 
+                assert clique.make_query(
+                    f"select distinct b from {table_name} prewhere a = 1 and b != 'a'",
+                    settings={"enable_multiple_prewhere_read_steps": 0},
+                ) == [{"b": "b"}]
+
                 self.make_query_and_check_block_rows(
                     clique,
                     query_log_path,
