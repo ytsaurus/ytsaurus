@@ -64,6 +64,7 @@ func containsAnyErrorCode(err error, brokenStateSignalErrorCodes []yterrors.Erro
 
 const (
 	AccessControlNamespacesPath = ypath.Path("//sys/access_control_object_namespaces")
+	AdminAccessControlNamespace = "strawberry-admin"
 	OpAliasFamilyDelimiter      = "::"
 )
 
