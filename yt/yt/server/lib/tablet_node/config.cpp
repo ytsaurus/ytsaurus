@@ -523,7 +523,7 @@ void TCustomTableMountConfig::Register(TRegistrar registrar)
         .Default(0.5);
 
     registrar.Parameter("retry_read_on_ordered_store_rotation", &TThis::RetryReadOnOrderedStoreRotation)
-        .Default(false);
+        .Default(true);
 
     registrar.Parameter("precache_chunk_replicas_on_mount", &TThis::PrecacheChunkReplicasOnMount)
         .Default(true);
