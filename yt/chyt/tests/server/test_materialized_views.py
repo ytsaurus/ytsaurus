@@ -125,6 +125,59 @@ class ClickHouseQueueAgentTestBase(_QueueAgentTestBase):
 class TestMaterializedViews(MaterializedViewsTestBase, ClickHouseTestBase):
     NUM_TEST_PARTITIONS = 4
 
+    @authors("buyval01")
+    @pytest.mark.parametrize("select, expected_error", [
+        pytest.param(
+            "SELECT key, value FROM {source} "
+            "SETTINGS max_block_size = 1, max_rows_to_read = 1, read_overflow_mode = 'break'",
+            "Limit for rows or bytes to read exceeded",
+            id="read_limit",
+        ),
+        pytest.param(
+            "SELECT DISTINCT key, value FROM {source} "
+            "SETTINGS max_rows_in_distinct = 1, distinct_overflow_mode = 'break'",
+            "Limit for DISTINCT exceeded",
+            id="distinct_limit",
+        ),
+        pytest.param(
+            "SELECT DISTINCT key, value FROM {source} SETTINGS profile = 'distinct_limit'",
+            "Limit for DISTINCT exceeded",
+            id="profile",
+        ),
+        pytest.param(
+            "SELECT key, value FROM {source} WHERE key IN ("
+            "SELECT DISTINCT toInt64(number % 3) FROM numbers(6) SETTINGS profile = 'distinct_limit')",
+            "Limit for DISTINCT exceeded",
+            id="nested_profile",
+        ),
+    ])
+    def test_refresh_overflow_fails(self, select: str, expected_error: str) -> None:
+        """Check that overflow leaves the target and checkpoint unchanged."""
+        config_patch = {
+            "yt": {"materialized_views": {"scan_period": 100, "max_rows_per_refresh": 3}},
+            "clickhouse": {
+                "users": {
+                    "profiles": {
+                        "default": {"read_overflow_mode": "break", "distinct_overflow_mode": "break"},
+                        "distinct_limit": {"max_rows_in_distinct": 1, "distinct_overflow_mode": "break"},
+                    },
+                },
+            },
+        }
+        with self._make_clique(1, config_patch=config_patch) as clique:
+            source = f"\"{self.tmp_path}/source\""
+            clique.make_query(
+                f"CREATE MATERIALIZED VIEW mv TO \"{self.tmp_path}/target\" AS " + select.format(source=source)
+            )
+            view_id = get(self._statement_path(clique) + "/@id")
+            progress_path = f"{clique.materialized_views_path}/progress/{view_id}"
+
+            write_table(f"{self.tmp_path}/source", [{"key": i, "value": str(i)} for i in range(3)])
+
+            wait(lambda: expected_error in get(progress_path)["partitions"][0].get("last_error", ""))
+            assert get(progress_path)["partitions"][0]["next_row_index"] == 0
+            assert read_table(f"{self.tmp_path}/target") == []
+
     @authors("ivanzhukov", "buyval01")
     @pytest.mark.parametrize("table_range", [False, True])
     def test_populate(self, table_range):

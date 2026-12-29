@@ -1012,6 +1012,11 @@ protected:
         insertQuery->table_id.table_name = FromObjectId(TargetObjectId_);
         insertQuery->select = create.select->clone();
         insertQuery->children.push_back(insertQuery->select);
+
+        for (const auto& [name, value] : GetMaterializedViewOverflowSettings()) {
+            (*QueryRequest_.mutable_settings())[name] = value.safeGet<std::string>();
+        }
+
         return insertQuery;
     }
 
