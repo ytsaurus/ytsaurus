@@ -12,9 +12,9 @@ namespace NYT::NPython {
 
 //! Returns true if the current process is a fork of a process that had created a driver.
 //! See https://ytsaurus.tech/docs/api/python/userdoc#threadsafety.
-bool ForkOccurredAfterDriverCreation();
+bool HasForkOccurredAfterDriverCreation();
 
-//! Throws a Python exception if ForkOccurredAfterDriverCreation() is true.
+//! Throws a Python exception if HasForkOccurredAfterDriverCreation() is true.
 void ValidateNoForkOccurred();
 
 ////////////////////////////////////////////////////////////////////////////////
