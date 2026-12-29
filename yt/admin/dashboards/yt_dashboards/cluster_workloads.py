@@ -456,9 +456,10 @@ def build_cluster_workloads():
         )
         d.value(label, TemplateTag(name))
 
-    # Select the full tag projection on physical launcher hosts, excluding Monitoring aggregates.
+    # Each launcher exports both cluster totals and per-subcluster series.
     d.value("cluster", "*")
     d.all("host")
+    d.aggr("subcluster")
     d.value("yt_aggr", "1")
     d.set_monitoring_serializer_options({
         "default_row_height": 9,
