@@ -292,7 +292,9 @@ DB::Block DeriveHeaderBlockFromReadPlan(const TReadPlanWithFilterPtr& readPlan, 
 
 bool SuitableForDistinctReadOptimization(const TReadPlanWithFilterPtr& readPlan, const TConversionSettingsPtr& settings)
 {
-    return DeriveHeaderBlockFromReadPlan(readPlan, settings).columns() == 1;
+    // PREWHERE needs one value per input row, but the last step would read only distinct values.
+    return DeriveHeaderBlockFromReadPlan(readPlan, settings).columns() == 1 &&
+        !readPlan->Steps.back().FilterInfo;
 }
 
 ////////////////////////////////////////////////////////////////////////////////
