@@ -113,7 +113,7 @@ TAllocationBriefInfo ParseGetBreifAllocationInfoResponse(
 
 ////////////////////////////////////////////////////////////////////////////////
 
-TError ValidateSourceTvmId(const IConnectionPtr& connection, TTvmId tvmId)
+TError CheckSourceTvmId(const IConnectionPtr& connection, TTvmId tvmId)
 {
     if (tvmId == connection->GetConfig()->TvmId) {
         return {};
@@ -146,7 +146,7 @@ TError ValidateSourceTvmId(const IConnectionPtr& connection, TTvmId tvmId)
 IAuthenticatorPtr CreateNativeAuthenticator(const IConnectionPtr& connection)
 {
     return NAuth::CreateNativeAuthenticator([connection] (TTvmId tvmId) {
-        return ValidateSourceTvmId(connection, tvmId);
+        return CheckSourceTvmId(connection, tvmId);
     });
 }
 
