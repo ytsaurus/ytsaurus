@@ -123,7 +123,7 @@ void TPathVisitorMixin::Expect(NYPath::ETokenType type) const
         type,
         Tokenizer_.GetType());
 
-    if (Tokenizer_.GetPreviousType() == NYPath::ETokenType::Slash) {
+    if (PathComplete() && Tokenizer_.GetPreviousType() == NYPath::ETokenType::Slash) {
         error.Add("note", "the path cannot normally end with a slash");
     }
 
