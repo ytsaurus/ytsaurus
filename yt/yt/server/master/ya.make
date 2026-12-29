@@ -307,6 +307,15 @@ SRCS(
 
     orchid_server/cypress_integration.cpp
 
+    plugin_server/config.cpp
+    plugin_server/helpers.cpp
+    plugin_server/plugin_manager.cpp
+    plugin_server/plugin_node.cpp
+    plugin_server/plugin_node_proxy.cpp
+    plugin_server/plugin_node_type_handler.cpp
+    plugin_server/plugin_ypath_service.cpp
+    plugin_server/proto/plugin_manager.proto
+
     scheduler_pool_server/config.cpp
     scheduler_pool_server/cypress_integration.cpp
     scheduler_pool_server/pool_resources.cpp
@@ -475,6 +484,7 @@ PEERDIR(
     yt/yt/core/https
 
     yt/yt/library/orchid
+    yt/yt/library/plugin
     yt/yt/library/server_program
     yt/yt/library/monitoring
     yt/yt/library/tracing/jaeger

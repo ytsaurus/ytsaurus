@@ -16,6 +16,7 @@ TEST_SRCS(
     test_logging.py
     test_monitoring.py
     test_orchid.py
+    test_plugin.py
     test_schema.py
     test_schema_unified.py
     test_security_tags.py

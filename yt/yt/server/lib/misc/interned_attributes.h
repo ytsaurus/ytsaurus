@@ -406,6 +406,7 @@
     XX(OfflineNodeCount, offline_node_count) \
     XX(OffloadingSettings, offloading_settings) \
     XX(OldestPartMissingChunkCount, oldest_part_missing_chunk_count) \
+    XX(OngoingEventId, ongoing_event_id) \
     XX(Online, online) \
     XX(OnlineNodeCount, online_node_count) \
     XX(Opaque, opaque) \
@@ -439,6 +440,8 @@
     XX(PerformanceCounters, performance_counters) \
     XX(PivotKey, pivot_key) \
     XX(PivotKeys, pivot_keys) \
+    XX(PluginId, plugin_id) \
+    XX(PluginType, plugin_type) \
     XX(PoolConfigPresets, pool_config_presets) \
     XX(Predicate, predicate) \
     XX(PreloadState, preload_state) \
@@ -488,6 +491,7 @@
     XX(RegisteredInCypress, registered_in_cypress) \
     XX(RegisteredMasterCellTags, registered_master_cell_tags) \
     XX(RegistrationPending, registration_pending) \
+    XX(RemoteAddressOverride, remote_address_override) \
     XX(RemountNeededTabletCount, remount_needed_tablet_count) \
     XX(RemovalStarted, removal_started) \
     XX(ReplicaLagLimit, replica_lag_limit) \

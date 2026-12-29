@@ -124,9 +124,13 @@ class TestSequoiaInternals(YTEnvSetup):
         remove("//tmp/m1/m2")
 
     @authors("babenko")
-    def test_cannot_create_non_external_table(self):
+    def test_unsupported_node_creation(self):
         with raises_yt_error("Sequoia chunk owners cannot be non-external"):
             create("table", "//tmp/t", attributes={"external": False})
+
+        for path in ["//tmp/p", "//tmp/nested/p"]:
+            with raises_yt_error("Creation of \"plugin\" is not supported in Sequoia"):
+                create("plugin", path, attributes={"plugin_type": "test_plugin"}, recursive=True)
 
         assert not exists("//tmp/t")
         assert select_paths_from_ground() == ["//tmp"]

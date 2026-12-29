@@ -22,6 +22,8 @@
 
 #include <yt/yt/server/master/object_server/public.h>
 
+#include <yt/yt/server/master/plugin_server/public.h>
+
 #include <yt/yt/server/master/scheduler_pool_server/public.h>
 
 #include <yt/yt/server/master/security_server/public.h>
@@ -144,6 +146,7 @@ public:
     const NLeaseServer::ILeaseManagerPtr& GetLeaseManager() const;
     const NCypressServer::ICypressManagerPtr& GetCypressManager() const;
     const NCypressServer::IPortalManagerPtr& GetPortalManager() const;
+    const NPluginServer::IPluginManagerPtr& GetPluginManager() const;
     const NCypressServer::IGraftingManagerPtr& GetGraftingManager() const;
     const NCypressServer::IExpirationTrackerPtr& GetExpirationTracker() const;
     const IHydraFacadePtr& GetHydraFacade() const;
@@ -252,6 +255,7 @@ protected:
     NLeaseServer::ILeaseManagerPtr LeaseManager_;
     NCypressServer::ICypressManagerPtr CypressManager_;
     NCypressServer::IPortalManagerPtr PortalManager_;
+    NPluginServer::IPluginManagerPtr PluginManager_;
     NCypressServer::IGraftingManagerPtr GraftingManager_;
     NCypressServer::IExpirationTrackerPtr ExpirationTracker_;
     NCypressServer::ISequoiaActionsExecutorPtr SequoiaActionsExecutor_;

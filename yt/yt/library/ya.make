@@ -36,6 +36,7 @@ RECURSE(
     oom
     orchid
     pipe_io
+    plugin
     process
     profiling
     program

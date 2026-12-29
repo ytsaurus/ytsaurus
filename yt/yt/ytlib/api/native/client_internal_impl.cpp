@@ -1,9 +1,8 @@
 #include "client_impl.h"
 
+#include "config.h"
 #include "tablet_helpers.h"
 #include "transaction.h"
-
-#include <yt/yt/ytlib/api/native/config.h>
 
 #include <yt/yt/ytlib/chaos_client/chaos_node_service_proxy.h>
 #include <yt/yt/ytlib/chaos_client/coordinator_service_proxy.h>
@@ -18,6 +17,7 @@
 
 #include <yt/yt/ytlib/lease_client/lease_service_proxy.h>
 
+#include <yt/yt/ytlib/node_tracker_client/channel.h>
 #include <yt/yt/ytlib/node_tracker_client/node_status_directory.h>
 
 #include <yt/yt/ytlib/table_client/hunks.h>
@@ -27,6 +27,16 @@
 #include <yt/yt/ytlib/transaction_client/action.h>
 
 #include <yt/yt/client/tablet_client/table_mount_cache.h>
+
+#include <yt/yt/library/plugin/plugin_service_proxy.h>
+#include <yt/yt/library/plugin/plugin_ypath_proxy.h>
+
+#include <yt/yt/core/concurrency/async_stream.h>
+
+#include <yt/yt/core/rpc/balancing_channel.h>
+#include <yt/yt/core/rpc/config.h>
+
+#include <yt/yt/core/ytree/permission.h>
 
 #include <library/cpp/iterator/enumerate.h>
 #include <library/cpp/iterator/zip.h>
@@ -40,10 +50,13 @@ using namespace NLeaseClient;
 using namespace NHydra;
 using namespace NNodeTrackerClient;
 using namespace NObjectClient;
+using namespace NPlugin;
 using namespace NQueryClient;
+using namespace NRpc;
 using namespace NTableClient;
 using namespace NTabletClient;
 using namespace NTransactionClient;
+using namespace NYson;
 using namespace NYTree;
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -419,6 +432,58 @@ void TClient::DoRemoveChaosCellMailbox(
 
     auto rsp = WaitFor(req->Invoke())
         .ValueOrThrow();
+}
+
+////////////////////////////////////////////////////////////////////////////////
+
+TSharedRef TClient::DoExecutePlugin(
+    const TYPath& path,
+    const IAsyncZeroCopyInputStreamPtr& inputStream,
+    const TExecutePluginOptions& options)
+{
+    auto mutationId = options.GetOrGenerateMutationId();
+    auto timeout = options.Timeout.value_or(TDuration::Seconds(60));
+
+    // Locate is a read; use the standard Cypress-proxy routing to a follower.
+    auto masterProxy = NObjectClient::CreateObjectServiceReadProxy(this, EMasterChannelKind::Follower);
+    masterProxy.SetDefaultTimeout(timeout);
+    auto locateRequest = TPluginYPathProxy::Locate(path);
+    locateRequest->set_permission(ToProto(EPermission::Write));
+    auto location = WaitFor(masterProxy.Execute(locateRequest))
+        .ValueOrThrow();
+
+    // TODO(aleksandra-zh): Maybe limit.
+    // TODO(aleksandra-zh): Actually don't read all.
+    auto payload = inputStream->ReadAll();
+
+    auto remoteAddress = ConvertToNode(TYsonString(location->remote_address()));
+    auto channelConfig = New<TBalancingChannelConfig>();
+    if (remoteAddress->GetType() == ENodeType::String) {
+        channelConfig->Addresses = std::vector<std::string>{ConvertTo<std::string>(remoteAddress)};
+    } else {
+        channelConfig->Endpoints = ConvertTo<TServiceDiscoveryEndpointsConfigPtr>(remoteAddress);
+    }
+    channelConfig->Postprocess();
+
+    // The client's channel factory carries the same authenticated identity to the plugin.
+    auto channel = CreateBalancingChannel(
+        channelConfig,
+        GetChannelFactory(),
+        Format("Plugin@%v", FromProto<TObjectId>(location->node_id())),
+        CreateEphemeralAttributes());
+    TPluginServiceProxy pluginProxy(std::move(channel));
+    pluginProxy.SetDefaultTimeout(timeout);
+
+    auto executeRequest = pluginProxy.Execute();
+    *executeRequest->mutable_plugin_id() = location->plugin_id();
+    *executeRequest->mutable_node_id() = location->node_id();
+    executeRequest->set_path(location->unresolved_suffix());
+    executeRequest->set_payload(payload.Begin(), payload.Size());
+    ToProto(executeRequest->mutable_mutation_id(), mutationId);
+    auto response = WaitFor(executeRequest->Invoke())
+        .ValueOrThrow();
+
+    return TSharedRef::FromString(std::move(*response->mutable_payload()));
 }
 
 ////////////////////////////////////////////////////////////////////////////////

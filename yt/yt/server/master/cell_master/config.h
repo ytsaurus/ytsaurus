@@ -19,6 +19,8 @@
 #include <yt/yt/server/master/object_server/public.h>
 #include <yt/yt/server/master/object_server/config.h>
 
+#include <yt/yt/server/master/plugin_server/public.h>
+
 #include <yt/yt/server/master/security_server/public.h>
 
 #include <yt/yt/server/master/table_server/public.h>
@@ -418,6 +420,8 @@ struct TDynamicClusterConfig
 
     bool EnableSecondaryIndexCopy;
     bool AllowAlterKeyColumnToAny;
+
+    NPluginServer::TDynamicPluginManagerConfigPtr PluginManager;
 
     NChunkServer::TDynamicChunkManagerConfigPtr ChunkManager;
     NCellServer::TDynamicCellManagerConfigPtr CellManager;

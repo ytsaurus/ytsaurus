@@ -97,6 +97,7 @@ target_link_libraries(yt-yt-ytlib PUBLIC
   yt-client-logging
   yt-library-formats
   yt-library-orchid
+  yt-library-plugin
   library-profiling-solomon
   yt-library-program
   yt-library-s3
@@ -1964,6 +1965,7 @@ target_link_libraries(yt-yt-ytlib.global PUBLIC
   yt-client-logging
   yt-library-formats
   yt-library-orchid
+  yt-library-plugin
   library-profiling-solomon
   yt-library-program
   yt-library-s3

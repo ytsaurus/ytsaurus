@@ -75,6 +75,7 @@ DEFINE_ENUM(EAutomatonThreadQueue,
     (CypressManager)
     (CypressService)
     (PortalManager)
+    (PluginManager)
     (HiveManager)
     (JournalManager)
     (NodeTracker)
