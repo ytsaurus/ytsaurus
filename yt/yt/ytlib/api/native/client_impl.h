@@ -910,6 +910,12 @@ public: \
         const TSyncAlienCellOptions& options),
         (alienCellDescriptors, options))
 
+    IMPLEMENT_METHOD(TSharedRef, ExecutePlugin, (
+        const NYPath::TYPath& path,
+        const NConcurrency::IAsyncZeroCopyInputStreamPtr& inputStream,
+        const TExecutePluginOptions& options),
+        (path, inputStream, options))
+
     IMPLEMENT_METHOD(std::vector<TSharedRef>, ReadHunks, (
         const std::vector<THunkDescriptor>& descriptors,
         const TReadHunksOptions& options),

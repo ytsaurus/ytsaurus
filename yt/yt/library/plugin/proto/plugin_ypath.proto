@@ -1,0 +1,21 @@
+package NYT.NPlugin.NProto;
+
+import "yt_proto/yt/core/misc/proto/guid.proto";
+
+////////////////////////////////////////////////////////////////////////////////
+
+// Internal master request used by the HTTP proxy; not a public API command.
+message TReqLocate
+{
+    // Checked for the authenticated RPC user on the plugin node.
+    required int32 permission = 1; // EPermission
+}
+
+message TRspLocate
+{
+    required NYT.NProto.TGuid node_id = 1;
+    // YSON address string or endpoint set configuration.
+    required bytes remote_address = 2;
+    required string unresolved_suffix = 3;
+    required NYT.NProto.TGuid plugin_id = 4;
+}

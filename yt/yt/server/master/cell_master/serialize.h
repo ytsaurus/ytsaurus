@@ -278,6 +278,7 @@ DEFINE_ENUM(EMasterReign,
     ((CloneSequoiaMapNodesWithoutChildren)                          (3417))  // evanevannnn
     ((RemoveEnableRecursiveNodeRemovalLocking)                      (3418))  // aleksandra-zh
     ((IgnoreRepeatedNodeReachabilityUpdates)                        (3419))  // evanevannnn
+    ((PluginNodes)                                                  (3420))  // aleksandra-zh
 );
 
 static_assert(TEnumTraits<EMasterReign>::IsMonotonic, "Master reign enum is not monotonic");

@@ -3848,13 +3848,14 @@ void TCypressMapNodeProxy::DoRemoveChild(
     TCypressNode* childImpl)
 {
     auto* trunkChildImpl = childImpl->GetTrunkNode();
+    // Unreachability hooks need the original path for plugin removal events.
+    DetachChild(childImpl);
     auto& children = impl->MutableChildren();
     if (Transaction_) {
         children.Set(key, nullptr);
     } else {
         children.Remove(key, trunkChildImpl);
     }
-    DetachChild(childImpl);
     --impl->ChildCountDelta();
 
     const auto& securityManager = Bootstrap_->GetSecurityManager();

@@ -1,0 +1,141 @@
+package NYT.NPlugin.NProto;
+
+import "yt_proto/yt/core/misc/proto/guid.proto";
+import "yt_proto/yt/core/ytree/proto/attributes.proto";
+import "yt_proto/yt/core/ytree/proto/request_complexity_limits.proto";
+
+////////////////////////////////////////////////////////////////////////////////
+
+message TPluginNodeDescriptor
+{
+    // Cypress node id, changes on move.
+    required NYT.NProto.TGuid node_id = 1;
+    // Plugin id, aka immutable id, outlives move.
+    required NYT.NProto.TGuid plugin_id = 2;
+    required string path_to_plugin = 3;
+}
+
+message TReqCreate
+{
+    required TPluginNodeDescriptor plugin_descriptor = 1;
+}
+
+message TRspCreate
+{ }
+
+message TReqRemove
+{
+    required TPluginNodeDescriptor plugin_descriptor = 1;
+}
+
+message TRspRemove
+{ }
+
+message TReqCopy
+{
+    required TPluginNodeDescriptor src_plugin_descriptor = 1;
+    required TPluginNodeDescriptor dst_plugin_descriptor = 2;
+}
+
+message TRspCopy
+{ }
+
+message TReqMove
+{
+    required TPluginNodeDescriptor src_plugin_descriptor = 1;
+    required TPluginNodeDescriptor dst_plugin_descriptor = 2;
+}
+
+message TRspMove
+{ }
+
+////////////////////////////////////////////////////////////////////////////////
+
+message TReqExecute
+{
+    required NYT.NProto.TGuid plugin_id = 1;
+    // Path inside plugin (aka unresolved suffix).
+    required string path = 2;
+    required bytes payload = 3;
+    // When present, plugins must deduplicate by (plugin_id, mutation_id), storing
+    // the original result atomically with the operation's side effects.
+    // Retries reuse this ID, path, and payload and return the stored result.
+    optional NYT.NProto.TGuid mutation_id = 4;
+    // Cypress binding returned by Locate. Validate ownership of plugin_id against
+    // this node before returning cached results or applying side effects, atomically
+    // with lifecycle operations that change the binding.
+    required NYT.NProto.TGuid node_id = 5;
+}
+
+message TRspExecute
+{
+    required bytes payload = 1;
+}
+
+////////////////////////////////////////////////////////////////////////////////
+
+// TODO(aleksandra-zh): Maybe add node id for validation.
+message TReqGet
+{
+    required NYT.NProto.TGuid plugin_id = 1;
+    required string path = 2;
+    optional NYTree.NProto.TAttributeFilter attributes = 3;
+    optional int64 limit = 4;
+    optional NYTree.NProto.TAttributeDictionary options = 5;
+    // Not sure we need these.
+    optional NYTree.NProto.TReadRequestComplexityLimits read_complexity_limits = 6;
+}
+
+message TRspGet
+{
+    required bytes value = 1; // YSON
+}
+
+////////////////////////////////////////////////////////////////////////////////
+
+message TReqList
+{
+    required NYT.NProto.TGuid plugin_id = 1;
+    required string path = 2;
+    optional NYTree.NProto.TAttributeFilter attributes = 3;
+    optional int64 limit = 4;
+    // Not sure we need these.
+    optional NYTree.NProto.TReadRequestComplexityLimits read_complexity_limits = 5;
+}
+
+message TRspList
+{
+    required bytes value = 1; // YSON
+}
+
+////////////////////////////////////////////////////////////////////////////////
+
+message TReqExists
+{
+    required NYT.NProto.TGuid plugin_id = 1;
+    required string path = 2;
+}
+
+message TRspExists
+{
+    required bool value = 1;
+}
+
+////////////////////////////////////////////////////////////////////////////////
+
+message TReqSet
+{
+    required NYT.NProto.TGuid plugin_id = 1;
+    required string path = 2;
+    required bytes value = 3; // YSON
+    optional bool recursive = 4 [default = false];
+    optional bool force = 5 [default = false];
+    // Deduplicate writes by this ID when present.
+    // A retry sends the same body; no retry flag.
+
+    // TODO(aleksandra-zh): Ignore response keeper.
+    optional NYT.NProto.TGuid mutation_id = 6;
+}
+
+message TRspSet
+{ }

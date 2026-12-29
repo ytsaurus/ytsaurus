@@ -1983,6 +1983,15 @@ void TObjectManager::ValidatePrerequisites(
                 path)
                 .With(ex);
         }
+        // Remote plugin content changes are not reflected in the Cypress revision.
+        if (trunkNode->GetType() == EObjectType::Plugin) {
+            THROW_ERROR_EXCEPTION(
+                NObjectClient::EErrorCode::PrerequisiteCheckFailed,
+                "Prerequisite check failed: revision prerequisites are not supported for plugin nodes")
+                .With("path", path)
+                .With("node_id", trunkNode->GetId());
+        }
+
         if (GetDynamicConfig()->ProhibitPrerequisiteRevisionsDifferFromExecutionPaths) {
             ValidatePrerequisiteRevisionPaths(requestHeader, targetObjectId, additionalObjectIds, trunkNode->GetId())
                 .ThrowOnError();

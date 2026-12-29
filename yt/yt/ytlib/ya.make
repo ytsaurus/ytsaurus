@@ -881,6 +881,7 @@ PEERDIR(
     yt/yt/client/logging
     yt/yt/library/formats
     yt/yt/library/orchid
+    yt/yt/library/plugin
     yt/yt/library/profiling/solomon
     yt/yt/library/program
     yt/yt/library/s3

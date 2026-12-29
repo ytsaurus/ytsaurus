@@ -16,6 +16,8 @@
 
 #include <yt/yt/server/master/object_server/config.h>
 
+#include <yt/yt/server/master/plugin_server/config.h>
+
 #include <yt/yt/server/master/security_server/config.h>
 
 #include <yt/yt/server/master/sequoia_server/config.h>
@@ -474,6 +476,9 @@ void TDynamicClusterConfig::Register(TRegistrar registrar)
         .Default(true);
     registrar.Parameter("allow_alter_key_column_to_any", &TThis::AllowAlterKeyColumnToAny)
         .Default(false);
+
+    registrar.Parameter("plugin_manager", &TThis::PluginManager)
+        .DefaultNew();
 
     registrar.Parameter("chunk_manager", &TThis::ChunkManager)
         .DefaultNew();

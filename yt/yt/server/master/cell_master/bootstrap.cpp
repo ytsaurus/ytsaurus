@@ -81,6 +81,8 @@
 #include <yt/yt/server/master/object_server/request_profiling_manager.h>
 #include <yt/yt/server/master/object_server/yson_intern_registry.h>
 
+#include <yt/yt/server/master/plugin_server/plugin_manager.h>
+
 #include <yt/yt/server/master/scheduler_pool_server/scheduler_pool.h>
 #include <yt/yt/server/master/scheduler_pool_server/scheduler_pool_manager.h>
 
@@ -247,6 +249,7 @@ using namespace NNodeTrackerServer;
 using namespace NObjectClient;
 using namespace NObjectServer;
 using namespace NOrchid;
+using namespace NPluginServer;
 using namespace NProfiling;
 using namespace NRpc;
 using namespace NSchedulerPoolServer;
@@ -505,6 +508,11 @@ const ICypressManagerPtr& TBootstrap::GetCypressManager() const
 const IPortalManagerPtr& TBootstrap::GetPortalManager() const
 {
     return PortalManager_;
+}
+
+const IPluginManagerPtr& TBootstrap::GetPluginManager() const
+{
+    return PluginManager_;
 }
 
 const IGraftingManagerPtr& TBootstrap::GetGraftingManager() const
@@ -989,6 +997,8 @@ void TBootstrap::DoInitialize()
 
     PortalManager_ =  CreatePortalManager(this);
 
+    PluginManager_ = CreatePluginManager(this);
+
     GraftingManager_ = CreateGraftingManager(this);
 
     ExpirationTracker_ = CreateExpirationTracker(this);
@@ -1070,6 +1080,7 @@ void TBootstrap::DoInitialize()
     PrelockTracker_->Initialize();
     CypressManager_->Initialize();
     PortalManager_->Initialize();
+    PluginManager_->Initialize();
     ChunkManager_->Initialize();
     TamedCellManager_->Initialize();
     CellHydraJanitor_->Initialize();
@@ -1281,6 +1292,10 @@ void TBootstrap::DoStart()
         orchidRoot,
         "/ground_update_queue_manager",
         CreateVirtualNode(GroundUpdateQueueManager_->GetOrchidService()));
+    SetNodeByYPath(
+        orchidRoot,
+        "/plugin_manager",
+        CreateVirtualNode(PluginManager_->GetOrchidService()));
     SetNodeByYPath(
         orchidRoot,
         "/multicell_manager",
