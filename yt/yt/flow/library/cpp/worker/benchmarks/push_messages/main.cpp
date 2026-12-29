@@ -188,6 +188,7 @@ private:
     const NRpc::IServerPtr Server_ = NRpc::CreateLocalServer();
 
     i64 SourceLayoutVersion_ = 0;
+    i64 Attempt_ = 0;
     std::mt19937 Random_;
     std::discrete_distribution<int> SampleStream_;
     TMessageServiceProxy Proxy_{NRpc::CreateLocalChannel(Server_)};
@@ -306,6 +307,7 @@ private:
         request->SetRequestHeavy(true);
         request->SetRequestCodec(NCompression::ECodec::Lz4);
         ToProto(request->mutable_connection_id(), Connections_[peer]);
+        request->set_attempt(++Attempt_);
         request->set_committed_offset(std::max(0, round - 1) * MessagesPerRequest);
         TMessageBatchSerializer serializer(Specs_);
         std::shuffle(JobIds_.begin(), JobIds_.end(), Random_);
@@ -404,6 +406,7 @@ private:
             while (true) {
                 auto request = Proxy_.PushMessages();
                 ToProto(request->mutable_connection_id(), Connections_[peer]);
+                request->set_attempt(++Attempt_);
                 request->set_committed_offset(round * MessagesPerRequest);
                 request->Attachments().push_back(TMessageBatchSerializer(Specs_).Finish());
                 auto response = WaitFor(request->Invoke())

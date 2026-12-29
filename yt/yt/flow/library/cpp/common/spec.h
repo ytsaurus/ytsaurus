@@ -1554,6 +1554,12 @@ struct TDynamicMessageDistributorSpec
     NYTree::TSize SendQueueMaxBytesPerBatch;
     TDuration SendQueueBatchDuration;
 
+    int MaxParallelPushes{};
+    int MaxParallelPushesPerJob{};
+    NYTree::TSize PushPartSize;
+    NYTree::TSize MaxInFlightBytesPerConnection;
+    NYTree::TSize MaxInFlightBytes;
+
     TDuration PushMessagesTimeout;
     int OfferRecalculationPeriodMultiplier{};
     int OfferGCTimeoutMultiplier{};

@@ -41,10 +41,57 @@ struct IInputBuffer
     using TConnectionLimits = std::vector<TStreamGrant>;
     using TMessageBatches = TCompactVector<std::vector<TInputMessageConstPtr>, 1>;
 
+    struct TTransferRequest
+    {
+        i64 RequestedBytes = 0;
+        i64 HeadBytes = 0;
+        i64 HeadId = 0;
+        i64 HeadInflatedBytes = 0;
+        i64 CarriedBytes = 0;
+        i64 CarriedInflatedBytes = 0;
+        std::vector<i64> MessageBytes;
+    };
+
+    using TTransferRequests = THashMap<TStreamId, TTransferRequest>;
+
+    class TReservation
+    {
+    public:
+        TWeakPtr<IInputBuffer> Buffer;
+        THashMap<TStreamId, i64> Bytes;
+        bool Oversized = false;
+        // A live request context still owns the wire attachment after input admission.
+        bool RetainTemporaryBytes = false;
+        i64 HeadId = 0;
+
+        TReservation() = default;
+        TReservation(const TReservation&) = delete;
+        TReservation& operator=(const TReservation&) = delete;
+        ~TReservation();
+
+    private:
+        friend class TInputBuffer;
+
+        struct TCharge
+        {
+            TStreamLimitUsageStatePtr State;
+            i64 Remaining = 0;
+            i64 AcceptedCost = 0;
+            int MessageIndex = 0;
+        };
+
+        using TCharges = THashMap<TStreamId, TCharge>;
+        TCharges Charges_;
+        IInvokerPtr Invoker_;
+    };
+
+    using TReservationPtr = std::shared_ptr<TReservation>;
+
     struct TPushResult
     {
         std::vector<EMessageDeliveryState> DeliveryStates;
         TConnectionLimits ConnectionLimits;
+        TReservationPtr Reservation;
     };
 
     //! Applies the new batch settings and ends any delay before the next fetch.
@@ -84,7 +131,9 @@ struct IInputBuffer
         TConnectionOffer offer,
         TMessageBatches batches,
         TOnProcessedCallback onProcessed,
-        TOfferTiming offerTiming = GetDefaultOfferTiming()) = 0;
+        TOfferTiming offerTiming = GetDefaultOfferTiming(),
+        TTransferRequests requests = {},
+        TReservationPtr reservation = {}) = 0;
 };
 
 DEFINE_REFCOUNTED_TYPE(IInputBuffer);

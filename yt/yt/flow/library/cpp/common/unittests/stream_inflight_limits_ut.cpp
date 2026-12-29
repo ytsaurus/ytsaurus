@@ -59,6 +59,7 @@ TEST(TStreamLimitUsageState, ConcurrentWriterReaderSeesConsistentSnapshots)
                 .CumulativeCountIn = 3 * i,
                 .CumulativeCountOut = 4 * i,
                 .PendingInflatedBytes = i % 10,
+                .ReservedBytes = kIterations - i,
             });
         }
         stop.store(true, std::memory_order_relaxed);
@@ -70,6 +71,9 @@ TEST(TStreamLimitUsageState, ConcurrentWriterReaderSeesConsistentSnapshots)
         EXPECT_EQ(u.CumulativeByteOut, 2 * u.CumulativeByteIn);
         EXPECT_EQ(u.CumulativeCountIn, 3 * u.CumulativeByteIn);
         EXPECT_EQ(u.CumulativeCountOut, 4 * u.CumulativeByteIn);
+        if (u.CumulativeByteIn) {
+            EXPECT_EQ(kIterations, u.CumulativeByteIn + u.ReservedBytes);
+        }
         ++observedReads;
     }
     writer.join();

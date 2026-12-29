@@ -337,6 +337,25 @@ class FlowSimpleProcessFederation:
                     except Exception as ex:
                         log.warning("Failed to abort vanilla operation %s: %s", operation["id"], ex)
 
+    def wait_for_worker_counter(self, name, timeout=30, **tags):
+        """Wait for a positive counter on any current worker."""
+        labels = {"sensor": name, **tags}
+
+        def reported():
+            for worker in self.workers:
+                response = requests.get(
+                    f"http://localhost:{worker.monitoring_port}/solomon_proxy/sensors",
+                    headers={"X-YT-IsSolomonPull": "0"},
+                    timeout=5,
+                )
+                response.raise_for_status()
+                for sensor in response.json()["sensors"]:
+                    if labels.items() <= sensor["labels"].items() and sensor["value"] > 0:
+                        return True
+            return False
+
+        wait(reported, error_message=f"No worker reported {labels}", timeout=timeout, sleep_backoff=1)
+
     def try_dump_final_state(self, debug_hang=False):
         """Dump final diagnostics once, before intentionally stopping the controller."""
         if self._final_state_dumped:

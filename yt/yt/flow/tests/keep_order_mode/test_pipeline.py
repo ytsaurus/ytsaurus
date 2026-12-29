@@ -79,7 +79,7 @@ class Test(FlowTestBase):
             self._data[0:final_offset], lambda batch: self.client.insert_rows(self.input_queue, batch), 1000
         )
 
-    def prepare_pipeline_config(self):
+    def prepare_pipeline_config(self, parallel_pushes=False):
         pipeline_config = get_yson_config(PIPELINE_CONFIG_PATH)
 
         pipeline_config["spec"]["computations"]["Reader"]["source_streams"]["queue"]["parameters"].update(
@@ -103,6 +103,10 @@ class Test(FlowTestBase):
                     "time_type": "event_time",
                 }
 
+        if parallel_pushes:
+            pipeline_config["dynamic_spec"]["message_distributor"].update(
+                compression_codec="none", max_parallel_pushes=2, push_part_size=1024
+            )
         self.patch_config(pipeline_config)
 
         return self.dump_config_to_log_dir(pipeline_config, "pipeline.yson")
@@ -135,26 +139,35 @@ class Test(FlowTestBase):
 
     @pytest.mark.authors(["pechatnov"])
     @pytest.mark.parametrize(
-        ("workers_count", "controllers_count", "problems"),
+        ("workers_count", "controllers_count", "problems", "parallel_pushes"),
         [
-            pytest.param(2, 1, True, id="1c_2w_unstable"),
+            pytest.param(2, 1, True, False, id="1c_2w_unstable"),
+            pytest.param(2, 1, False, True, id="1c_2w_parallel_pushes"),
         ],
     )
-    def test_basic(self, workers_count, controllers_count, problems):
+    def test_basic(self, workers_count, controllers_count, problems, parallel_pushes):
         run_yt_sync("primary", self.work_yt_path, QUEUE_TABLET_COUNT)
 
         self.write_input_data()
-        pipeline_config_path = self.prepare_pipeline_config()
+        pipeline_config_path = self.prepare_pipeline_config(parallel_pushes)
 
         with self.start_flow_process_federation(
             pipeline_binary_args={"--config": pipeline_config_path},
             workers_count=workers_count,
             controllers_count=controllers_count,
             problems=problems,
-            controller_problems_config=ProblemsConfig(interval_seconds=20, problems_max_count=3, soft_restarts=True),
-            worker_problems_config=ProblemsConfig(interval_seconds=20, problems_max_count=6, soft_restarts=True),
-        ):
+            controller_problems_config=(
+                ProblemsConfig(interval_seconds=20, problems_max_count=3, soft_restarts=True) if problems else None
+            ),
+            worker_problems_config=(
+                ProblemsConfig(interval_seconds=20, problems_max_count=6, soft_restarts=True) if problems else None
+            ),
+        ) as federation:
             self.wait_pipeline_state("completed", timeout=240)
+            if parallel_pushes:
+                federation.wait_for_worker_counter(
+                    "yt.flow.worker.message_distributor.multipart_push_count", stream_id="event_0"
+                )
 
         self.check_result()
 

@@ -33,6 +33,8 @@ struct TStreamUsage
     //! back-pressure (that compares in-flight against the limit), but the v2
     //! buffer manager reads it to bootstrap the drain cap and grow headroom.
     i64 PendingInflatedBytes = 0;
+    //! Transfer memory still owned by incoming RPCs, including unused grants.
+    i64 ReservedBytes = 0;
 
     //! In-flight bytes inflated by the per-message technical cost — the quantity
     //! back-pressure compares against the limit.
@@ -47,6 +49,7 @@ struct TStreamUsageObservation
     TStreamUsage Usage;
     i64 MaxInflatedInflightBytes = 0;
     ui64 UpdateVersion = 0;
+    i64 MaxAcceptedTransferBytes = 0;
 };
 
 struct TStreamUsageSerializer
@@ -70,6 +73,7 @@ struct TInputBufferDiagnostics
     TInstant RecalculationInstant;
     i64 LimitBytes{};
     i64 UsedInflatedBytes{};
+    i64 ReservedBytes{};
     //! Raw bytes.
     i64 ReadyBytes{};
     //! Raw bytes.
@@ -85,6 +89,25 @@ struct TInputBufferDiagnostics
     REGISTER_YSON_STRUCT_LITE(TInputBufferDiagnostics);
 
     static void Register(TRegistrar registrar);
+};
+
+////////////////////////////////////////////////////////////////////////////////
+
+//! A single pending oversized head. Only the buffer manager may assign an
+//! exception and only the input invoker may convert it to an in-use grant.
+struct TInputTransferState
+{
+    YT_DECLARE_SPIN_LOCK(TSpinLock, Lock);
+    bool Managed = false;
+    bool Closed = false;
+    TGuid ConnectionId;
+    i64 HeadId = 0;
+    i64 HeadBytes = 0;
+    TInstant WaitingSince;
+    TInstant ValidUntil;
+    TDuration PollPeriod;
+    TInstant AssignedUntil;
+    bool InUse = false;
 };
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -106,11 +129,11 @@ class alignas(64) TStreamLimitUsageState
     : public TRefCounted
 {
 public:
+    TInputTransferState Transfer;
+
     explicit TStreamLimitUsageState(i64 inflationPerMessage = 0);
 
-    //! Cumulative counters must be monotonically non-decreasing across calls
-    //! — sum-as-seq relies on that.
-    void Update(const TStreamUsage& usage);
+    void Update(const TStreamUsage& usage, i64 acceptedTransferBytes = 0);
 
     //! Republishes unchanged resident usage if the manager has consumed its peak.
     void RepublishIfPeakReset(const TStreamUsage& usage);
@@ -168,7 +191,8 @@ private:
     std::atomic<ui64> CumulativeCountIn_{0};
     std::atomic<ui64> CumulativeCountOut_{0};
     std::atomic<ui64> PendingInflatedBytes_{0};
-    std::atomic<ui64> Seq_{0};
+    std::atomic<i64> ReservedBytes_{0};
+    std::atomic<i64> MaxAcceptedTransferBytes_{0};
     std::atomic<i64> LimitBytes_{std::numeric_limits<i64>::max()};
     std::atomic<i64> DemandBytes_{-1};
     std::atomic<i64> MaxInflatedInflightBytes_{0};

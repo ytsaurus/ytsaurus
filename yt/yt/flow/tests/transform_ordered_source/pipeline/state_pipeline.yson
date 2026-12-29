@@ -66,6 +66,9 @@
         };
         "message_distributor" = {
             "send_queue_batch_duration" = "3s";
+            "compression_codec" = "none";
+            "max_parallel_pushes" = 2;
+            "push_part_size" = 1024;
         };
     };
 }

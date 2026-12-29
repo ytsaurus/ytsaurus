@@ -56,6 +56,83 @@ std::vector<TInputMessageConstPtr> MakeInputMessages(int streamCount)
     return messages;
 }
 
+// One round updates every connection offering to the same destination stream.
+void BM_InputBufferOffer(benchmark::State& state)
+{
+    const int count = state.range(0);
+    const bool parallel = state.range(1);
+    const bool full = state.range(2);
+    auto stream = GetStreamId(0);
+    auto spec = New<TComputationSpec>();
+    spec->InputStreamIds.insert(stream);
+    auto limit = New<TStreamLimitUsageState>(InputMessageExtraTechnicalMemoryCost);
+    limit->SetLimitBytes(full ? 1 : 512_MB);
+    auto buffer = New<TInputBuffer>(
+        TJobId(TGuid::Create()),
+        TStreamLimitUsageStateMap{{stream, limit}},
+        THashMap<TStreamId, NFlow::TOfferedRateEstimatorPtr>{},
+        spec,
+        TComputationId("target"),
+        New<TDynamicComputationSpec>(),
+        GetSyncInvoker(),
+        NProfiling::TProfiler{},
+        [] {
+            return Now;
+        });
+    if (full) {
+        auto first = MakeInputMessages(1).front();
+        NConcurrency::WaitFor(buffer->PushMessages(TGuid::Create(), {}, {{first}}, {}))
+            .ThrowOnError();
+
+        YT_VERIFY(limit->Read().CumulativeCountIn == 1);
+    }
+    std::vector<TGuid> connections(count);
+    std::vector<IInputBuffer::TReservationPtr> reservations(count);
+    for (auto& connection : connections) {
+        connection = TGuid::Create();
+    }
+    IInputBuffer::TConnectionOffer offer;
+    for (int bucket = 7; bucket >= 0; --bucket) {
+        offer[stream].emplace_back(TSystemTimestamp(100 + bucket), 32_KB);
+    }
+    IInputBuffer::TTransferRequests requests;
+    if (parallel) {
+        requests[stream] = {
+            .RequestedBytes = 512_KB,
+            .HeadBytes = 2_KB,
+            .HeadInflatedBytes = 1_KB,
+        };
+    }
+
+    auto updateAll = [&] {
+        for (int index = 0; index < count; ++index) {
+            auto result = NConcurrency::WaitFor(buffer->PushMessages(
+                connections[index],
+                offer,
+                {},
+                {},
+                GetDefaultOfferTiming(),
+                requests,
+                std::move(reservations[index])))
+                .ValueOrThrow();
+            reservations[index] = std::move(result.Reservation);
+        }
+    };
+    updateAll();
+    for (auto _ : state) {
+        updateAll();
+    }
+    state.SetItemsProcessed(count * state.iterations());
+    if (parallel && limit->Read().ReservedBytes != (full ? 0 : count * 512_KB)) {
+        state.SkipWithError("Incorrect reserved bytes after a round");
+    }
+}
+
+BENCHMARK(BM_InputBufferOffer)
+    ->ArgsProduct({{1, 16, 64, 256}, {0, 1}, {0, 1}})
+    ->ArgNames({"senders", "parallel", "full"})
+    ->UseRealTime();
+
 // Arguments: stream count, boost (0 or 1). Reports the time per extracted message.
 void BM_InputBufferExtractBatch(benchmark::State& state)
 {
