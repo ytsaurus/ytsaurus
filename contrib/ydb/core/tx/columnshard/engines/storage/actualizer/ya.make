@@ -6,6 +6,7 @@ PEERDIR(
     contrib/ydb/core/tx/columnshard/engines/storage/actualizer/abstract
     contrib/ydb/core/tx/columnshard/engines/storage/actualizer/scheme
     contrib/ydb/core/tx/columnshard/engines/storage/actualizer/tiering
+    contrib/ydb/core/tx/columnshard/engines/storage/actualizer/move
 )
 
 END()

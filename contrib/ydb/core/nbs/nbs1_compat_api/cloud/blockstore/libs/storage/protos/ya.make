@@ -9,6 +9,7 @@ SRCS(
 
 PEERDIR(
     contrib/ydb/core/nbs/cloud/storage/core/protos
+    contrib/ydb/core/nbs/nbs1_compat_api/cloud/blockstore/public/api/protos
 )
 
 END()

@@ -21,6 +21,7 @@ PEERDIR(
     contrib/ydb/core/actorlib_impl
     contrib/ydb/core/base
     contrib/ydb/core/kqp/common/events
+    contrib/ydb/core/kqp/common/stats
     contrib/ydb/core/kqp/federated_query
     contrib/ydb/core/kqp/federated_query/actors/lookup_actor
     contrib/ydb/core/kqp/runtime
@@ -43,6 +44,7 @@ PEERDIR(
     contrib/ydb/library/yql/providers/yt/async_io
     contrib/ydb/library/yql/public/udf
     contrib/ydb/services/udf_store/wasm
+    yql/essentials/minikql
     yql/essentials/public/issue
 )
 

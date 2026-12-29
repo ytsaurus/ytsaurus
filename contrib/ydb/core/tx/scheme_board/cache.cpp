@@ -15,6 +15,7 @@
 #include <contrib/ydb/core/persqueue/public/partition_key_range/partition_key_range.h>
 #include <contrib/ydb/core/persqueue/public/utils.h>
 #include <contrib/ydb/core/protos/flat_tx_scheme.pb.h>
+#include <contrib/ydb/core/protos/generated_column.pb.h>
 #include <contrib/ydb/core/scheme/scheme_tabledefs.h>
 #include <contrib/ydb/core/scheme/scheme_types_proto.h>
 #include <contrib/ydb/core/sys_view/common/path.h>

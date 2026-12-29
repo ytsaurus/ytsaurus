@@ -45,6 +45,7 @@ PEERDIR(
     contrib/ydb/core/fq/libs/result_formatter
     contrib/ydb/core/fq/libs/shared_resources
     contrib/ydb/core/fq/libs/signer
+    contrib/ydb/core/fq/libs/wasm_services/query
     contrib/ydb/core/kqp/script_executions/common
     contrib/ydb/core/protos
     contrib/ydb/core/util
@@ -62,6 +63,7 @@ PEERDIR(
     contrib/ydb/library/yql/providers/dq/worker_manager/interface
     contrib/ydb/library/yql/providers/generic/connector/libcpp
     contrib/ydb/library/yql/providers/generic/provider
+    contrib/ydb/library/yql/providers/function/provider
     contrib/ydb/library/yql/providers/pq/cm_client
     contrib/ydb/library/yql/providers/pq/gateway/abstract
     contrib/ydb/library/yql/providers/pq/provider

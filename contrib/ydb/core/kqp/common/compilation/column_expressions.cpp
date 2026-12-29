@@ -1,6 +1,7 @@
 #include "column_expressions.h"
 
 #include <contrib/ydb/core/protos/flat_scheme_op.pb.h>
+#include <contrib/ydb/core/protos/generated_column.pb.h>
 #include <contrib/ydb/core/scheme/protos/type_info.pb.h>
 
 namespace NKikimr::NKqp {

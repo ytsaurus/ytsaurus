@@ -26,6 +26,7 @@ PEERDIR(
     contrib/ydb/core/fq/libs/row_dispatcher
     contrib/ydb/core/fq/libs/shared_resources
     contrib/ydb/core/fq/libs/test_connection
+    contrib/ydb/core/fq/libs/wasm_services/query
     contrib/ydb/core/protos
     contrib/ydb/library/actors/core
     contrib/ydb/library/actors/http

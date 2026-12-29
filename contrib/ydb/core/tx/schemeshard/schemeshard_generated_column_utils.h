@@ -2,6 +2,8 @@
 
 #include "schemeshard_info_types.h"
 
+#include <contrib/ydb/core/protos/generated_column.pb.h>
+
 namespace NKikimr::NSchemeShard {
 
 inline bool IsVirtualGeneratedColumn(const TTableInfo::TColumn& column) {

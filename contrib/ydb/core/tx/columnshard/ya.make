@@ -6,6 +6,7 @@ SRCS(
     blob_cache.cpp
     columnshard_find_empty_history_intervals.cpp
     columnshard.cpp
+    columnshard_move_data.cpp
     columnshard__init.cpp
     columnshard__load_portions.cpp
     columnshard__locks.cpp
@@ -69,6 +70,7 @@ PEERDIR(
     contrib/ydb/core/tx/columnshard/loading
     contrib/ydb/core/tx/columnshard/local_db_backup
     contrib/ydb/core/tx/columnshard/maintenance/cut_history
+    contrib/ydb/core/tx/columnshard/maintenance/move_data
     contrib/ydb/core/tx/columnshard/mediator_time
     contrib/ydb/core/tx/columnshard/normalizer
     contrib/ydb/core/tx/columnshard/operations
@@ -117,6 +119,7 @@ RECURSE(
 RECURSE_FOR_TESTS(
     hooks/abstract
     maintenance/cut_history
+    maintenance/move_data
     mediator_time
     ut_local_db_backup
     ut_rw

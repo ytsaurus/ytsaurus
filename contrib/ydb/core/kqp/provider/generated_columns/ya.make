@@ -11,6 +11,7 @@ SRCS(
 
 PEERDIR(
     contrib/ydb/core/kqp/common/pg_policy
+    contrib/ydb/core/kqp/common/udf_determinism
     contrib/ydb/core/kqp/sql
     yql/essentials/ast
     yql/essentials/core

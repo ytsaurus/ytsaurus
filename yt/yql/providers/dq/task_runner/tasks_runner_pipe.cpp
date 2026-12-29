@@ -1554,9 +1554,10 @@ public:
         }
     }
 
-    ui64 Pop(NKikimr::NMiniKQL::TUnboxedValueBatch& batch, ui64 bytes) override {
+    ui64 Pop(NKikimr::NMiniKQL::TUnboxedValueBatch& batch, ui64 bytes, ui64 maxRows) override {
         Y_UNUSED(batch);
         Y_UNUSED(bytes);
+        Y_UNUSED(maxRows);
         Y_ABORT("Unimplemented");
         return 0;
     }

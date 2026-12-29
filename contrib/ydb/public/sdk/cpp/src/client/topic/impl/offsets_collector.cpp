@@ -55,21 +55,16 @@ void TOffsetsCollector::CollectOffsets(const TReadSessionEvent::TDataReceivedEve
     const auto& session = *event.GetPartitionSession();
     const std::string& topicPath = session.GetTopicPath();
     uint32_t partitionId = session.GetPartitionId();
-    const auto collect = [&](const auto& message) {
-        const auto start = message.GetCommitOffset();
-        const auto end = message.GetOffset() + message.GetLogicalMessageCount();
-        if (start != end) {
-            Ranges[topicPath][partitionId].InsertInterval(start, end);
-        }
-    };
 
     if (event.HasCompressedMessages()) {
         for (auto& message : event.GetCompressedMessages()) {
-            collect(message);
+            uint64_t offset = message.GetOffset();
+            Ranges[topicPath][partitionId].InsertInterval(message.GetCommitOffset(), offset + message.GetLogicalMessageCount());
         }
     } else {
         for (auto& message : event.GetMessages()) {
-            collect(message);
+            uint64_t offset = message.GetOffset();
+            Ranges[topicPath][partitionId].InsertInterval(message.GetCommitOffset(), offset + message.GetLogicalMessageCount());
         }
     }
 }

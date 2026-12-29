@@ -9,6 +9,7 @@
 #include <contrib/ydb/core/mind/hive/hive.h>
 #include <contrib/ydb/core/protos/datashard_config.pb.h>
 #include <contrib/ydb/core/protos/flat_scheme_op.pb.h>
+#include <contrib/ydb/core/protos/generated_column.pb.h>
 #include <contrib/ydb/core/scheme/scheme_tabledefs.h>  // for IsAllowedKeyType
 
 #include <util/generic/algorithm.h>

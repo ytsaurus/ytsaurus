@@ -3,6 +3,7 @@ LIBRARY()
 PEERDIR(
     contrib/ydb/core/protos
     contrib/ydb/library/conclusion
+    yql/essentials/public/issue
     yql/essentials/public/issue/protos
     contrib/ydb/public/api/protos
 )

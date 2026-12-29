@@ -24,6 +24,8 @@ PEERDIR(
     library/cpp/monlib/dynamic_counters
     contrib/ydb/core/base
     contrib/ydb/core/kqp/common/events
+    contrib/ydb/core/kqp/common/stats
+    contrib/ydb/core/protos
     contrib/ydb/core/tx/columnshard/tracing
     contrib/ydb/library/actors/core
     contrib/ydb/library/signals

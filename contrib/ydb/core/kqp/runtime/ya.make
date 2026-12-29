@@ -80,6 +80,7 @@ PEERDIR(
     contrib/ydb/library/yql/dq/actors/protos
     contrib/ydb/library/yql/dq/actors/spilling
     contrib/ydb/library/yql/dq/common
+    contrib/ydb/library/yql/dq/comp_nodes/operator_memory_quota
     contrib/ydb/library/yql/dq/runtime
     contrib/ydb/library/yverify_stream
     contrib/ydb/public/sdk/cpp/src/client/params

@@ -1,9 +1,11 @@
 LIBRARY()
 SRCS(
+    counter_sampler.cpp
     subsystem.cpp
     viewer.cpp
 )
 PEERDIR(
+    library/cpp/monlib/dynamic_counters
     library/cpp/json
     contrib/ydb/library/actors/core
     contrib/ydb/library/actors/core/subsystems

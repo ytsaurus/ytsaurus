@@ -9,6 +9,7 @@ PEERDIR(
     contrib/ydb/core/persqueue/common
     contrib/ydb/core/persqueue/events
     contrib/ydb/core/persqueue/public/nameresolver
+    contrib/ydb/core/util
 #    ydb/core/persqueue/public
 )
 

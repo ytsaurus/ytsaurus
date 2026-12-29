@@ -8,6 +8,7 @@
 #include <contrib/ydb/core/formats/arrow/serializer/parsing.h>
 #include <contrib/ydb/core/scheme/scheme_types_proto.h>
 #include <contrib/ydb/core/tx/columnshard/engines/scheme/defaults/common/scalar.h>
+#include <contrib/ydb/core/protos/generated_column.pb.h>
 #include <contrib/ydb/core/protos/pqconfig.pb.h>
 #include <contrib/ydb/core/tx/columnshard/engines/storage/indexes/helper/index_defaults.h>
 #include <contrib/ydb/core/tx/columnshard/engines/storage/indexes/helper/index_parameters.h>

@@ -1047,8 +1047,7 @@ Y_UNIT_TEST_SUITE(BasicUsage) {
         NYdb::TDriver driver(cfg);
         NYdb::NFederatedTopic::TFederatedTopicClient topicClient(driver);
 
-        TFederatedWriteSessionSettings writeSettings;
-        writeSettings
+        auto writeSettings = TFederatedWriteSessionSettings()
             .AllowFallback(false)
             .PreferredDatabase("dc2")
             .RetryPolicy(NTopic::IRetryPolicy::GetNoRetryPolicy())
@@ -1137,8 +1136,7 @@ Y_UNIT_TEST_SUITE(BasicUsage) {
         auto driver = NYdb::TDriver(driverConfig);
         auto topicClient = NYdb::NFederatedTopic::TFederatedTopicClient(driver);
 
-        TFederatedWriteSessionSettings writeSettings;
-        writeSettings
+        auto writeSettings = NTopic::TFederatedWriteSessionSettings()
             .PreferredDatabase("dc1")
             .AllowFallback(true)
             .DirectWriteToPartition(false)
