@@ -172,6 +172,29 @@ func (initializer *ClusterInitializer) createACONamespaceIfNotExists(ctx context
 	return nil
 }
 
+func (initializer *ClusterInitializer) createAdminACOsIfNotExists(ctx context.Context) error {
+	_, err := initializer.ytc.CreateObject(ctx, yt.NodeAccessControlObjectNamespace, &yt.CreateObjectOptions{
+		Attributes:     map[string]any{"name": strawberry.AdminAccessControlNamespace},
+		IgnoreExisting: true,
+	})
+	if err != nil {
+		return err
+	}
+	for family := range initializer.familyToInitializer {
+		_, err := initializer.ytc.CreateObject(ctx, yt.NodeAccessControlObject, &yt.CreateObjectOptions{
+			Attributes: map[string]any{
+				"namespace": strawberry.AdminAccessControlNamespace,
+				"name":      family,
+			},
+			IgnoreExisting: true,
+		})
+		if err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func (initializer *ClusterInitializer) InitCluster() error {
 	// Flush asynchronous logs before the command exits, including on errors.
 	defer initializer.l.L.Sync()
@@ -185,6 +208,9 @@ func (initializer *ClusterInitializer) InitCluster() error {
 		return err
 	}
 	if err := initializer.createACONamespaceIfNotExists(ctx); err != nil {
+		return err
+	}
+	if err := initializer.createAdminACOsIfNotExists(ctx); err != nil {
 		return err
 	}
 	for _, strawberryInitializer := range initializer.familyToInitializer {
