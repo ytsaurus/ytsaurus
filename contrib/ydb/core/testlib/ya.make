@@ -1,9 +1,7 @@
 LIBRARY()
 
 # Discard .debug_aranges to avoid DWARF32 relocation overflow
-IF (OS_LINUX)
-    LINKER_SCRIPT(${ARCADIA_ROOT}/contrib/ydb/apps/ydbd/strip_debug.ld)
-ENDIF()
+INCLUDE(${ARCADIA_ROOT}/contrib/ydb/apps/ydbd/fix_large_binary_linkage.inc)
 
 SRCS(
     actor_helpers.cpp
@@ -44,6 +42,7 @@ PEERDIR(
     contrib/ydb/core/client/server
     contrib/ydb/core/cms/console
     contrib/ydb/core/driver_lib/run
+    contrib/ydb/core/driver_lib/udf_store/init
     contrib/ydb/core/engine
     contrib/ydb/core/engine/minikql
     contrib/ydb/core/formats
@@ -134,6 +133,7 @@ PEERDIR(
     contrib/ydb/services/replication
     contrib/ydb/services/scheme_secret
     contrib/ydb/services/tablet
+    contrib/ydb/services/workload_manager/registry
     contrib/ydb/services/workload_manager/service
     contrib/ydb/services/ydb
     contrib/ydb/services/ymq

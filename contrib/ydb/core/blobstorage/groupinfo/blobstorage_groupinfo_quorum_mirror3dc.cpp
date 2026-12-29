@@ -246,6 +246,25 @@ ui32 TBlobStorageGroupInfo::TBlobQuorum::GetPartsToResurrect(const TSubgroupPart
     return copies[localRealm] < requiredCopies ? 1u << localRealm : 0;
 }
 
+// The others may have never learned about a copy written right before its VDisk lost the data. Without this copy a confirmed
+// blob may look like an unconfirmed one, and Discover skips such blobs. So the VDisk adds the copy again, wherever its place
+// in the subgroup is, unless the known copies are enough for a confirmed blob.
+ui32 TBlobStorageGroupInfo::TBlobQuorum::GetForgottenParts(const TSubgroupPartLayout& parts, ui32 idxInSubgroup) const {
+    Y_ABORT_UNLESS(idxInSubgroup < 9);
+    const std::array<ui32, 3> copies = CountParts(parts);
+    const ui32 localRealm = idxInSubgroup % 3;
+    const bool localPartPresent = parts.GetDisksWithPart(localRealm) & (1u << idxInSubgroup);
+    if (!IsIncluded(Realms[localRealm]) || localPartPresent || copies[localRealm] >= 2 || CheckEnsuredLayout(copies)) {
+        return 0; // no layout needs more than two copies in a realm
+    }
+    for (ui32 realm = 0; realm < 3; ++realm) {
+        if (copies[realm] && IsReadable(Realms[realm])) { // there is a source to restore the copy from
+            return 1u << localRealm;
+        }
+    }
+    return 0;
+}
+
 // Uncertain disks include errors and NOT_YET replies.
 TBlobStorageGroupInfo::EBlobState TBlobStorageGroupInfo::TBlobQuorum::GetBlobState(const TSubgroupPartLayout& parts,
         const TBlobStorageGroupInfo::TSubgroupVDisks& failedDisks) const {
@@ -372,6 +391,23 @@ bool TBlobStorageGroupInfo::CheckQuorumForGroup(const TGroupVDisks& disks, EQuor
     return CheckFailureModelForGroup(~disks, quorum);
 }
 
+bool TBlobStorageGroupInfo::CheckMetadataQuorumForGroup(const TGroupVDisks& disks, ui32 sourceRealms) const {
+    if (!Topology->IsMirror3dc3x3() || disks.GetTopology() != Topology.get()) {
+        return false;
+    }
+    // Incremental sync restricts sources to surviving Included realms.
+    // Complete snapshots may use all current Included realms.
+    sourceRealms &= Mirror3dcIncludedRealms(GetMirror3dcState().FailRealmStates);
+    TGroupVDisks sources(Topology.get());
+    for (const auto& disk : GetVDisks()) {
+        const auto id = Topology->GetVDiskId(disk.OrderNumber);
+        if (disks[disk.OrderNumber] && (sourceRealms & (1u << id.FailRealm))) {
+            sources |= TGroupVDisks(Topology.get(), id);
+        }
+    }
+    return CheckQuorumForGroup(sources, EQuorum::Read);
+}
+
 bool TBlobStorageGroupInfo::CheckQuorumForConfiguredGroup(const TGroupVDisks& disks) const {
     return (Type.GetErasure() != TBlobStorageGroupType::ErasureMirror3dc || Mirror3dcQuorum) && CheckQuorumForGroup(disks);
 }
@@ -464,6 +500,17 @@ TStackVec<std::array<ui32, 3>, 7> TBlobStorageGroupInfo::TBlobQuorum::GetWriteQu
         }
     }
     return result;
+}
+
+bool TBlobStorageGroupInfo::HasMirror3dcEnsuredLayout(const TMirror3dcGroupConfiguration& config,
+        const TGroupVDisks& unconfirmed) {
+    // Consider the least available three domains in each realm of any subgroup.
+    auto available = CountFailedDomainsByRealm(unconfirmed);
+    for (ui32& count : available) {
+        count = 3 - Min<ui32>(3, count);
+    }
+    const TBlobQuorum quorum(config.Realms, config.State, *GetMirror3dcGroupLayouts(config.State));
+    return quorum.CheckEnsuredLayout(available);
 }
 
 bool TBlobStorageGroupInfo::CanHideMirror3dcEnsuredLayout(const TMirror3dcGroupConfiguration& config,

@@ -35,6 +35,7 @@ PEERDIR(
     contrib/restricted/wavm_llvm16/Lib
     library/cpp/json
     library/cpp/yt/assert
+    library/cpp/yt/compact_containers
     contrib/ydb/library/wasm/api
     contrib/ydb/library/wasm/engine
     contrib/ydb/public/lib/udf/manifest

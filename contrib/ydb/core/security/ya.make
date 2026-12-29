@@ -19,6 +19,7 @@ PEERDIR(
     library/cpp/openssl/io
     contrib/ydb/core/audit
     contrib/ydb/core/base
+    contrib/ydb/core/mon/audit
     contrib/ydb/core/protos
     contrib/ydb/core/security/external_idp
     contrib/ydb/core/security/util
