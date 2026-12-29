@@ -1294,6 +1294,15 @@ void TQueryAnalyzer::OptimizeQueryProcessingStage()
         return;
     }
 
+    for (const auto& node : queryNode.getOrderBy().getNodes()) {
+        // For a query such as
+        // ```ORDER BY ... WITH FILL FROM 0 TO 100 LIMIT 100```
+        // the first worker can fill the entire limit before later ranges contribute real rows.
+        if (node->as<DB::SortNode>()->withFill()) {
+            return;
+        }
+    }
+
     // All aggregations can be performed on instances, switching to 'AfterAggregation' stage.
     YT_VERIFY(KeyColumnCount_ == 0 || keyColumnCount <= KeyColumnCount_);
     KeyColumnCount_ = keyColumnCount;
@@ -1302,13 +1311,7 @@ void TQueryAnalyzer::OptimizeQueryProcessingStage()
     }
     OptimizedQueryProcessingStage_ = DB::QueryProcessingStage::WithMergeableStateAfterAggregationAndLimit;
 
-    if (queryNode.hasLimit() || queryNode.hasOffset()) {
-        return;
-    }
-    if (queryNode.hasOrderBy()) {
-        // TODO(dakovalkov): We can also analyze orderBy node.
-        // This information won't help to optimize query processing stage,
-        // but it could be used to perform distributed insert into sorted table.
+    if (queryNode.hasLimit() || queryNode.hasOffset() || queryNode.hasOrderBy()) {
         return;
     }
 
