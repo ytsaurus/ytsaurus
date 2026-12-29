@@ -73,7 +73,6 @@ namespace {
 // Unix timestamp T corresponds to TInstant::Seconds(T).
 // Most of calculations are done with unix time, since we chose our granularity to be in seconds.
 
-//! Export schedule described by #exportConfig.
 TQueueExportSchedule GetExportSchedule(const TQueueStaticExportConfigPtr& exportConfig)
 {
     if (exportConfig->ExportPeriod) {
@@ -125,7 +124,6 @@ TFuture<TExportQueueIntoStaticTableResult> ExportQueueViaCypressProxy(
         return result;
     }));
 }
-
 
 ////////////////////////////////////////////////////////////////////////////////
 
@@ -265,7 +263,7 @@ private:
     //! Upper bound on export unix ts of exported tables created in this export task.
     //! NB: We use the instant above to compute this value, i.e. it corresponds to the host's physical time.
     //! This is fine, see the comment for Run above.
-    ui64 ExportUnixTsUpperBound_;
+    ui64 ExportUnixTsUpperBound_ = 0;
     //! Id of the queue being exported.
     TObjectId QueueObjectId_;
     // Export task part error.
@@ -356,16 +354,13 @@ private:
 
             auto exportResult = ExportQueue(currentExportProgress);
 
-            CheckStartOffsets(exportResult);
+            ValidateStartOffsets(exportResult);
 
             preparedTableCount = exportResult.PreparedTableCount;
             newExportProgress = CloneYsonStruct(currentExportProgress);
             newExportProgress->QueueObjectId = QueueObjectId_;
 
             if (exportResult.Tables.empty()) {
-                // NB(apachee): New export progress is taking into account if there are chunks
-                // to export, meaning in this case only last successful export task instant would
-                // be changed.
                 YT_TLOG_DEBUG("No chunks to export, committing export transaction prematurely")
                     .With("TransactionId", transactionId);
             } else {
@@ -538,7 +533,7 @@ private:
     //!
     //! \note Throws if the check is enabled and the two disagree. Throwing here aborts the task transaction,
     //! so none of the exported tables that have already been created within it survives.
-    void CheckStartOffsets(const TExportQueueIntoStaticTableResult& exportResult)
+    void ValidateStartOffsets(const TExportQueueIntoStaticTableResult& exportResult)
     {
         const auto& errors = exportResult.TabletOffsetMismatchErrors;
         if (errors.empty()) {

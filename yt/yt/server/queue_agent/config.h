@@ -176,7 +176,6 @@ struct TQueueExporterDynamicConfig
     //! via its internal API service rather than within the queue agent itself.
     THashSet<std::string> ExportViaCypressProxyClusters;
 
-    //! Timeout of export requests to the cypress proxy.
     TDuration CypressProxyExportTimeout;
 
     NConcurrency::TPeriodicExecutorOptions GetPeriodicExecutorOptions() const;

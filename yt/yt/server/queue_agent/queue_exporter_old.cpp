@@ -234,7 +234,7 @@ private:
     //! The output table unix ts corresponding to the current export iteration.
     //! NB: We use the instant above to compute this value, i.e. it corresponds to the host's physical time.
     //! This is fine, see the comment for Run above.
-    ui64 ExportFragmentUnixTs_;
+    ui64 ExportFragmentUnixTs_ = 0;
     //! Corresponds to the queue being exported.
     TUserObject QueueObject_;
     TTableSchemaPtr QueueSchema_;
