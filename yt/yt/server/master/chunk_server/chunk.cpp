@@ -390,6 +390,18 @@ void TChunk::AddReplica(
                 .With("MediumIndex", medium->GetIndex());
             return;
         }
+
+        for (const auto& storedReplica : data->StoredReplicaList()) {
+            if (storedReplica == replica) {
+                YT_TLOG_DEBUG("Attempted to add already existing offshore replica, ignored")
+                    .With("ChunkId", GetId())
+                    .With("ReplicaState", replica.GetReplicaState())
+                    .With("ReplicaIndex", replica.GetReplicaIndex())
+                    .With("MediumIndex", medium->GetIndex());
+                return;
+            }
+        }
+
         if (approved) {
             ++data->ApprovedReplicaCount;
         } else {

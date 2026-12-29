@@ -145,7 +145,9 @@ public:
         NNodeTrackerServer::TNodeDirectoryBuilder builder(jobSpecExt->mutable_node_directory());
         for (auto replica : TargetReplicas_) {
             jobSpecExt->add_target_replicas(ToProto(replica));
-            builder.Add(replica);
+            if (replica.GetPtr()) {
+                builder.Add(replica);
+            }
         }
 
         return true;
@@ -731,6 +733,75 @@ void TChunkReplicator::UnrefChunkBeingPulled(
     if (auto* node = nodeTracker->FindNode(nodeId)) {
         node->UnrefChunkBeingPulled(chunkId, mediumIndex);
     }
+}
+
+EMisscheduleReason TChunkReplicator::TryScheduleOffshoreReplicationJob(
+    IJobSchedulingContext* context,
+    TChunkPtrWithReplicaIndex chunkWithIndex,
+    int targetMediumIndex,
+    const TStoredChunkReplicaList& replicas)
+{
+    auto* sourceNode = context->GetNode();
+    auto* chunk = chunkWithIndex.GetPtr();
+    auto replicaIndex = chunkWithIndex.GetReplicaIndex();
+
+    if (!IsObjectAlive(chunk)) {
+        return EMisscheduleReason::None;
+    }
+
+    if (chunk->GetScanFlag(EChunkScanKind::Refresh)) {
+        return EMisscheduleReason::None;
+    }
+
+    if (chunk->HasJobs()) {
+        return EMisscheduleReason::None;
+    }
+
+    auto replicationFactor = ChunkStatisticsCalculator_->GetChunkAggregatedReplicationFactor(
+        chunk,
+        targetMediumIndex);
+
+    auto statistics = ChunkStatisticsCalculator_->ComputeChunkStatistics(chunk, replicas);
+    const auto& mediumStatistics = statistics.PerMediumStatistics[targetMediumIndex];
+
+    if (Any(statistics.Status & ECrossMediumChunkStatus::Lost)) {
+        return EMisscheduleReason::None;
+    }
+
+    if (mediumStatistics.ReplicaCount[replicaIndex] > replicationFactor) {
+        return EMisscheduleReason::None;
+    }
+
+    if (!Any(mediumStatistics.Status & EChunkStatus::Underreplicated)) {
+        return EMisscheduleReason::None;
+    }
+
+    if (chunk->IsJournal()) {
+        // TODO(ponasneko-rs): support journals.
+        YT_TLOG_ALERT("Trying to replicate journals to s3, ignoring")
+            .With("ChunkId", chunkWithIndex);
+        return EMisscheduleReason::None;
+    }
+
+    TNodePtrWithReplicaAndMediumIndexList targetReplicas;
+    targetReplicas.emplace_back(/*ptr*/ nullptr, replicaIndex, targetMediumIndex);
+
+    auto job = New<TReplicationJob>(
+        context->GenerateJobId(),
+        GetJobEpoch(chunk),
+        sourceNode,
+        TChunkPtrWithReplicaIndex(chunk, replicaIndex),
+        targetReplicas,
+        /*targetNodeId*/ InvalidNodeId);
+    context->ScheduleJob(job);
+
+    YT_TLOG_DEBUG("Offshore replication job scheduled")
+        .With("JobId", job->GetJobId())
+        .With("JobEpoch", job->GetJobEpoch())
+        .With("Address", sourceNode->GetDefaultAddress())
+        .With("ChunkId", chunkWithIndex);
+
+    return EMisscheduleReason::None;
 }
 
 EMisscheduleReason TChunkReplicator::TryScheduleReplicationJob(
@@ -1353,30 +1424,34 @@ void TChunkReplicator::ScheduleReplicationJobs(IJobSchedulingContext* context)
                     continue;
                 }
 
-                if (medium->IsOffshore()) {
-                    YT_TLOG_ALERT("Attempted to schedule replication job for offshore medium, ignored")
-                        .With("ChunkId", chunk->GetId())
-                        .With("MediumIndex", medium->GetIndex())
-                        .With("MediumName", medium->GetName())
-                        .With("MediumType", medium->GetType());
-                    ++misscheduledPushReplicationJobsPerPriority[priority];
-                    ++MisscheduledJobs_[EJobType::ReplicateChunk][EMisscheduleReason::MissingMedium];
-
-                    // Something bad happened, let's try to forget it.
-                    mediumIndexesToRemove.push_back(mediumIndex);
-                    ScheduleChunkRefresh(chunk.Get());
-                    continue;
-                }
-
                 auto nodeId = node->GetTargetReplicationNodeId(chunkId, mediumIndex);
                 node->RemoveTargetReplicationNodeId(chunkId, mediumIndex);
 
-                auto misscheduleReason = TryScheduleReplicationJob(
-                    context,
-                    {chunk.Get(), chunkIdWithIndex.ReplicaIndex},
-                    medium->AsDomestic(),
-                    nodeId,
-                    replicas);
+                auto misscheduleReason = [&] () {
+                    if (medium->IsDomestic()) {
+                        return TryScheduleReplicationJob(
+                            context,
+                            {chunk.Get(), chunkIdWithIndex.ReplicaIndex},
+                            medium->AsDomestic(),
+                            nodeId,
+                            replicas);
+                    } else {
+                        if (nodeId != InvalidNodeId) {
+                            YT_TLOG_ALERT("Attempted to schedule pull replication on offshore medium")
+                                .With("NodeId", nodeId)
+                                .With("ChunkId", chunkId)
+                                .With("MediumIndex", mediumIndex);
+                            UnrefChunkBeingPulled(nodeId, chunkId, mediumIndex);
+                            return EMisscheduleReason::NoPullTargetNode;
+                        }
+
+                        return TryScheduleOffshoreReplicationJob(
+                            context,
+                            {chunk.Get(), chunkIdWithIndex.ReplicaIndex},
+                            medium->GetIndex(),
+                            replicas);
+                    }
+                }();
                 YT_TLOG_DEBUG("Job was misscheduled")
                     .With("ChunkId", chunkIdWithIndex)
                     .With("Reason", misscheduleReason);
@@ -1826,11 +1901,6 @@ void TChunkReplicator::RefreshChunk(
             // This check may yield true even for lost chunks when cross-medium replication is in progress.
             if (Any(statistics.Status & (EChunkStatus::Underreplicated | EChunkStatus::UnsafelyPlaced | EChunkStatus::InconsistentlyPlaced))) {
                 for (auto replicaIndex : statistics.ReplicationIndexes) {
-                    // TODO(cherepashka): No jobs are scheduled for offshore replicas right now.
-                    if (medium->IsOffshore()) {
-                        continue;
-                    }
-
                     // Cap replica count minus one against the range [0, ReplicationPriorityCount - 1].
                     int replicaCount = statistics.ReplicaCount[replicaIndex];
                     int priority = std::max(std::min(replicaCount - 1, ReplicationPriorityCount - 1), 0);
@@ -1839,7 +1909,7 @@ void TChunkReplicator::RefreshChunk(
                     // decommissioned replicas only when there are no missing pull targets (YT-30387).
                     bool hasDecommissionedReplicas = statistics.DecommissionedReplicaCount[replicaIndex] > 0;
                     bool hasPullTargets = !statistics.MissingReplicas.empty();
-                    if (UsePullReplication(chunk) && (!hasDecommissionedReplicas || hasPullTargets)) {
+                    if (medium->IsDomestic() && UsePullReplication(chunk) && (!hasDecommissionedReplicas || hasPullTargets)) {
                         for (auto replica : statistics.MissingReplicas) {
                             auto* node = replica.GetPtr();
                             if (!node->ReportedDataNodeHeartbeat()) {
@@ -2689,6 +2759,35 @@ void TChunkReplicator::MaybeUpdateChunkRemovalLock(const TJobPtr& job)
 
 void TChunkReplicator::OnJobCompleted(const TJobPtr& job)
 {
+    if (job->GetType() == EJobType::ReplicateChunk) {
+        auto replicationJob = StaticPointerCast<TReplicationJob>(job);
+        if (replicationJob->TargetReplicas().size() == 1) {
+            auto mediumIndex = replicationJob->TargetReplicas()[0].GetMediumIndex();
+            auto* medium = Bootstrap_->GetChunkManager()->FindMediumByIndex(mediumIndex);
+
+            auto idWithIndexes = replicationJob->GetChunkIdWithIndexes();
+
+            if (IsObjectAlive(medium) && medium->IsOffshore()) {
+                TReqAddOffshoreReplicas req;
+                ToProto(req.mutable_chunk_id(), idWithIndexes.Id);
+                auto* replicaProto = req.add_replicas();
+                auto replica = TChunkReplicaWithLocation(
+                    OffshoreNodeId,
+                    GenericChunkReplicaIndex,
+                    mediumIndex,
+                    TChunkLocationUuid{},
+                    TChunkLocationIndex{});
+                ToProto(replicaProto, replica);
+
+                auto mutation = CreateMutation(
+                    Bootstrap_->GetHydraFacade()->GetHydraManager(),
+                    req);
+                mutation->SetAllowLeaderForwarding(true);
+                YT_UNUSED_FUTURE(mutation->CommitAndLog(Logger()));
+            }
+        }
+    }
+
     RemoveChunkFromPullReplicationSet(job);
     MaybeUpdateChunkRemovalLock(job);
 }

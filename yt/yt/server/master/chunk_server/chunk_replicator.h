@@ -238,6 +238,11 @@ private:
     void ScheduleRemovalJobs(IJobSchedulingContext* context);
     void ScheduleRepairJobs(IJobSchedulingContext* context);
 
+    EMisscheduleReason TryScheduleOffshoreReplicationJob(
+        IJobSchedulingContext* context,
+        TChunkPtrWithReplicaIndex chunkWithIndex,
+        int targetMediumIndex,
+        const TStoredChunkReplicaList& replicas);
     EMisscheduleReason TryScheduleReplicationJob(
         IJobSchedulingContext* context,
         TChunkPtrWithReplicaIndex chunkWithIndex,

@@ -80,7 +80,7 @@ void FormatValue(TStringBuilderBase* builder, TChunkLocationPtrWithReplicaInfo v
 void ToProto(ui64* protoValue, TNodePtrWithReplicaAndMediumIndex value)
 {
     TChunkReplicaWithMedium replica(
-        value.GetPtr()->GetId(),
+        value.GetPtr() ? value.GetPtr()->GetId() : OffshoreNodeId,
         value.GetReplicaIndex(),
         value.GetMediumIndex());
     NChunkClient::ToProto(protoValue, replica);
