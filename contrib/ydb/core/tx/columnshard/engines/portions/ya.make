@@ -20,6 +20,8 @@ SRCS(
 
 PEERDIR(
     contrib/ydb/core/formats/arrow/filter
+    contrib/ydb/core/kqp/common/stats
+    contrib/ydb/core/protos
     contrib/ydb/core/tx/columnshard/engines/scheme
     contrib/ydb/core/tx/columnshard/splitter
     contrib/ydb/core/tx/columnshard/common

@@ -8,6 +8,7 @@
 #include <contrib/ydb/library/actors/core/actor.h>
 #include <contrib/ydb/library/actors/core/interconnect.h>
 #include <contrib/ydb/library/actors/interconnect/interconnect.h>
+#include <contrib/ydb/public/api/protos/ydb_status_codes.pb.h>
 
 namespace NKikimr {
 
@@ -64,6 +65,8 @@ struct TEvDiscovery {
 };
 
 namespace NDiscovery {
+
+Ydb::StatusIds::StatusCode ErrorToStatusCode(TEvDiscovery::TEvError::EStatus status);
 
 struct TDiscoveryPoll {
     TString SnapshotHash;

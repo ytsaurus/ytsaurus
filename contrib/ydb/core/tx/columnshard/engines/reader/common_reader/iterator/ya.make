@@ -21,6 +21,7 @@ PEERDIR(
     contrib/ydb/core/formats/arrow/filter
     contrib/ydb/core/formats/arrow/program
     contrib/ydb/core/tx/columnshard/blobs_reader
+    contrib/ydb/core/tx/columnshard/engines/reader/abstract
     contrib/ydb/core/tx/columnshard/engines/reader/common
     contrib/ydb/core/tx/columnshard/engines/reader/tracing
     contrib/ydb/core/tx/columnshard/engines/scheme

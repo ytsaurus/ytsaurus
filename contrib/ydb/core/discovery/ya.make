@@ -10,6 +10,7 @@ PEERDIR(
     contrib/ydb/core/blobstorage/base
     contrib/ydb/core/tx/scheme_cache
     contrib/ydb/library/actors/core
+    contrib/ydb/public/api/protos
 )
 
 END()

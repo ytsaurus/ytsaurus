@@ -11,20 +11,15 @@ SRCS(
     create_queue.cpp
     create_topic_tx.cpp
     create_user.cpp
-    deduplicator.cpp
-    deferred_create_topic.cpp
     delete_message.cpp
     delete_queue.cpp
     delete_user.cpp
     error.cpp
     executor.cpp
-    fifo_cleanup.cpp
     garbage_collector.cpp
-    get_message_groups.cpp
     get_queue_attributes.cpp
     get_queue_url.cpp
     index_events_processor.cpp
-    infly.cpp
     log.cpp
     list_dead_letter_source_queues.cpp
     list_permissions.cpp
@@ -32,17 +27,12 @@ SRCS(
     list_queues.cpp
     list_users.cpp
     local_rate_limiter_allocator.cpp
-    message_delay_stats.cpp
     metering.cpp
     modify_permissions.cpp
     monitoring.cpp
-    node_tracker.cpp
-    proxy_actor.cpp
-    purge.cpp
     purge_queue.cpp
-    queue_leader.cpp
+    queue_quoter.cpp
     receive_message.cpp
-    retention.cpp
     schema.cpp
     sha256.cpp
     send_message.cpp
@@ -69,8 +59,6 @@ PEERDIR(
     library/cpp/monlib/service/pages
     library/cpp/scheme
     contrib/ydb/core/base
-    contrib/ydb/core/client/minikql_compile
-    contrib/ydb/core/engine
     contrib/ydb/core/kesus/tablet
     contrib/ydb/core/kqp/common/events
     contrib/ydb/core/kqp/common/simple
@@ -99,25 +87,20 @@ PEERDIR(
     contrib/ydb/library/actors/core
     contrib/ydb/library/http_proxy/authorization
     contrib/ydb/library/http_proxy/error
-    contrib/ydb/library/mkql_proto/protos
     contrib/ydb/library/security
     contrib/ydb/library/ycloud/impl
     contrib/ydb/public/lib/deprecated/client
-    contrib/ydb/public/lib/scheme_types
-    contrib/ydb/public/lib/value
+    contrib/ydb/public/sdk/cpp/src/client/params
+    contrib/ydb/public/sdk/cpp/src/client/proto
+    contrib/ydb/public/sdk/cpp/src/client/result
     contrib/ydb/public/sdk/cpp/src/client/types/core_facility
     contrib/ydb/public/sdk/cpp/src/client/types/credentials
     contrib/ydb/public/sdk/cpp/src/library/grpc/client
-    yql/essentials/minikql
 )
-
-YQL_LAST_ABI_VERSION()
 
 GENERATE_ENUM_SERIALIZATION(events.h)
 
 GENERATE_ENUM_SERIALIZATION(metering.h)
-
-GENERATE_ENUM_SERIALIZATION(fifo_cleanup.h)
 
 GENERATE_ENUM_SERIALIZATION(queue_schema.h)
 
@@ -129,5 +112,6 @@ RECURSE(
 )
 
 RECURSE_FOR_TESTS(
+    ut
     yc_search_ut
 )

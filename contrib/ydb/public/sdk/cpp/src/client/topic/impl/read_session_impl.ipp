@@ -76,11 +76,6 @@ TLog TPartitionStreamImpl<UseMigrationProtocol>::GetLog() const {
 
 template<bool UseMigrationProtocol>
 void TPartitionStreamImpl<UseMigrationProtocol>::Commit(uint64_t startOffset, uint64_t endOffset) {
-    // An empty encoded batch may be delivered without any committable offsets.
-    if (startOffset == endOffset) {
-        return;
-    }
-
     std::vector<std::pair<ui64, ui64>> toCommit;
     auto callbackContext = CopyCallbackContext();
     if (!callbackContext) {
@@ -1522,9 +1517,6 @@ inline void TSingleClusterReadSessionImpl<false>::OnReadDoneImpl(
                 *Settings.Counters_->BytesInflightCompressed += messageSize;
                 *Settings.Counters_->MessagesInflight += encodedBatch.messages_count();
 
-                if (startOffset == endOffset) {
-                    continue;
-                }
                 if (startOffset > desiredOffset) {
                     bool res = partitionStream->AddToCommitRanges(desiredOffset, startOffset, GetRangesMode());
                     Y_ABORT_UNLESS(res);
@@ -2911,8 +2903,7 @@ void TRawPartitionStreamEventQueue<UseMigrationProtocol>::GetDataEventImpl(TIntr
                                   std::make_move_iterator(decompressedData.CompressedMessages.end()));
         queue.pop_front();
 
-        accumulator.Add(parent, decompressedData.DataSize, decompressedData.MessagesTaken,
-                        decompressedData.BufferMessagesTaken);
+        accumulator.Add(parent, decompressedData.DataSize, decompressedData.MessagesTaken);
     }
 }
 
@@ -3430,7 +3421,7 @@ bool TDataDecompressionInfo<UseMigrationProtocol>::PlanDecompressionTasks(double
         }
     }
 
-    if (task.HasMessages()) {
+    if (task.AddedMessagesCount() > 0) {
         Tasks.push_back(std::move(task));
     } else {
         ReadyThresholds.pop_back(); // Revert.
@@ -3521,12 +3512,8 @@ requires (!UseMigrationProtocol)
         TReadSessionEvent::TDataReceivedEvent::TMessageInformation messageInfo(
             startOffset, batch.producer_id(), seqNo, createTime, batchWriteTimestamp,
             meta, MakeIntrusive<TMessageMeta>(), encodedBatch.uncompressed_size(), batch.producer_id(), encodedBatch.messages_count());
-        if (encodedBatch.messages_count() != 0) {
-            messageInfo.CommitOffset = Max(startOffset, CommittedOffset);
-        }
+        messageInfo.CommitOffset = Max(startOffset, CommittedOffset);
         if (GetDoDecompress()) {
-            // A corrupt encoded batch consumes its advertised credit but produces one buffered error message.
-            result.BufferMessagesTaken = 1;
             result.Messages.emplace_back(encodedBatch.data(), error, std::move(messageInfo), partitionStream);
         } else {
             result.CompressedMessages.emplace_back(static_cast<ECodec>(batch.codec()), encodedBatch.data(),
@@ -3715,7 +3702,7 @@ size_t TDataDecompressionInfo<UseMigrationProtocol>::GetPreparedDataSize(size_t 
     Y_ASSERT(batch < DecompressedData.size());
     Y_ASSERT(message < DecompressedData[batch].size());
     const auto& data = DecompressedData[batch][message];
-    if (data.MessagesTaken > 0 || !data.Messages.empty() || !data.CompressedMessages.empty()) {
+    if (data.MessagesTaken > 0) {
         return data.DataSize;
     }
     return GetSourceDataSize(batch, message);
@@ -3929,12 +3916,7 @@ void TDataDecompressionInfo<UseMigrationProtocol>::TDecompressionTask::operator(
                     session->GetLog() << TLOG_INFO << "Error decompressing data: " << CurrentExceptionMessage();
                     if constexpr (!UseMigrationProtocol) {
                         if (session->ReaderMetrics) {
-                            auto& metrics = session->ReaderMetrics->GetBufferMetrics();
-                            if (batch.encoded_batch_size()) {
-                                metrics.DropUndecoded(parent.get(), batch.encoded_batch(i).messages_count());
-                            } else {
-                                metrics.DropUndecoded(parent.get(), batch.codec(), *payload);
-                            }
+                            session->ReaderMetrics->GetBufferMetrics().DropUndecoded(parent.get(), batch.codec(), *payload);
                         }
                     }
                 }
@@ -4011,21 +3993,19 @@ template<bool UseMigrationProtocol>
 void TUserRetrievedEventsInfoAccumulator<UseMigrationProtocol>::Add(
         TDataDecompressionInfoPtr<UseMigrationProtocol> info,
         i64 decompressedSize,
-        size_t messagesCount,
-        std::optional<size_t> bufferMessagesCount)
+        size_t messagesCount)
 {
     auto& counter = Counters[info];
 
     counter.DecompressedSize += decompressedSize;
-    counter.MessagesCount += bufferMessagesCount.value_or(messagesCount);
-    counter.InFlightMessagesCount += messagesCount;
+    counter.MessagesCount += messagesCount;
 }
 
 template<bool UseMigrationProtocol>
 void TUserRetrievedEventsInfoAccumulator<UseMigrationProtocol>::OnUserRetrievedEvent() const
 {
     for (auto& [parent, counter] : Counters) {
-        parent->OnUserRetrievedEvent(counter.DecompressedSize, counter.InFlightMessagesCount);
+        parent->OnUserRetrievedEvent(counter.DecompressedSize, counter.MessagesCount);
     }
 }
 

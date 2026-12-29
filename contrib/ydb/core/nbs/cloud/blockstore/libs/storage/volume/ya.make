@@ -14,6 +14,7 @@ PEERDIR(
     contrib/ydb/core/nbs/cloud/blockstore/libs/service
     contrib/ydb/core/nbs/cloud/blockstore/libs/storage/api
     contrib/ydb/core/nbs/cloud/blockstore/libs/storage/core
+    contrib/ydb/core/nbs/cloud/blockstore/libs/storage/model/nbs1_compat
     contrib/ydb/core/nbs/cloud/storage/core/libs/common
     contrib/ydb/core/nbs/nbs1_compat_api/cloud/blockstore/libs/storage/api
 

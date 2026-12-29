@@ -4,13 +4,10 @@
 #include "params.h"
 #include "serviceid.h"
 
-#include <contrib/ydb/public/lib/value/value.h>
 #include <contrib/ydb/core/ymq/actor/executor.h>
 
 #include <util/string/join.h>
 #include <util/string/printf.h>
-
-using NKikimr::NClient::TValue;
 
 namespace NKikimr::NSQS {
 

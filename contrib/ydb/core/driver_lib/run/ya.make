@@ -63,6 +63,7 @@ PEERDIR(
     contrib/ydb/core/driver_lib/federated_query/init
     contrib/ydb/core/driver_lib/http_proxy/init
     contrib/ydb/core/driver_lib/kqp/init
+    contrib/ydb/core/driver_lib/long_tx_service/init
     contrib/ydb/core/driver_lib/service_initializer
     contrib/ydb/core/driver_lib/version
     contrib/ydb/core/driver_lib/workload_manager/init
@@ -132,7 +133,6 @@ PEERDIR(
     contrib/ydb/core/tx/datashard
     contrib/ydb/core/tx/general_cache
     contrib/ydb/core/tx/limiter/grouped_memory/usage
-    contrib/ydb/core/tx/long_tx_service
     contrib/ydb/core/tx/long_tx_service/public
     contrib/ydb/core/tx/mediator
     contrib/ydb/core/tx/priorities/service

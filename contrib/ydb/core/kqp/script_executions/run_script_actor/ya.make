@@ -13,6 +13,7 @@ PEERDIR(
     contrib/ydb/core/fq/libs/checkpointing/events
     contrib/ydb/core/fq/libs/common
     contrib/ydb/core/kqp/common/events
+    contrib/ydb/core/kqp/common/pg_policy
     contrib/ydb/core/kqp/common/simple
     contrib/ydb/core/kqp/executer_actor
     contrib/ydb/core/kqp/script_executions/common
@@ -22,6 +23,7 @@ PEERDIR(
     contrib/ydb/library/actors/wilson
     contrib/ydb/library/yql/providers/pq/proto
     contrib/ydb/public/api/protos
+    yql/essentials/minikql
 )
 
 YQL_LAST_ABI_VERSION()

@@ -4,6 +4,8 @@ SRCS(
     kqp_column_expression_validation.cpp
     kqp_compile_actor.cpp
     kqp_compile_service.cpp
+    kqp_generic_plan_build.cpp
+    kqp_generic_plan_lookup.cpp
     kqp_query_cache.cpp
     kqp_compile_computation_pattern_service.cpp
     kqp_warmup_compile_actor.cpp
@@ -22,8 +24,11 @@ PEERDIR(
     contrib/ydb/core/kqp/counters
     contrib/ydb/core/kqp/federated_query
     contrib/ydb/core/kqp/host
+    contrib/ydb/core/kqp/opt
+    contrib/ydb/core/kqp/opt/rbo
     contrib/ydb/core/kqp/provider
     contrib/ydb/core/kqp/provider/generated_columns
+    contrib/ydb/core/kqp/sql
     contrib/ydb/core/kqp/tracing
     contrib/ydb/core/mind
     contrib/ydb/core/path_aliasing

@@ -1,6 +1,10 @@
 LIBRARY()
 
 SRCS(
+    shared_catalog.h
+    shared_catalog.cpp
+    shared_pool.h
+    shared_pool.cpp
     chunk_reserve.h
     inmemory_backend.cpp
     inmemory_backend.h
@@ -24,6 +28,7 @@ SRCS(
 )
 
 PEERDIR(
+    contrib/ydb/library/actors/metrics/protos
     contrib/ydb/library/actors/util
 )
 

@@ -1,6 +1,7 @@
 YQL_LIBRARY()
 
 PEERDIR(
+    library/cpp/html/pcdata
     contrib/ydb/library/actors/core
     contrib/ydb/core/base
     contrib/ydb/core/mon
