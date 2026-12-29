@@ -6,7 +6,10 @@
 
 from .common.sensors import ClusterWorkloads
 
-from yt_dashboard_generator.backends.monitoring import MonitoringLabelDashboardParameter
+from yt_dashboard_generator.backends.monitoring import (
+    MonitoringCustomDashboardParameter,
+    MonitoringLabelDashboardParameter,
+)
 from yt_dashboard_generator.backends.monitoring.sensors import MonitoringExpr
 from yt_dashboard_generator.dashboard import Dashboard, Rowset
 from yt_dashboard_generator.sensor import MultiSensor
@@ -16,7 +19,8 @@ from yt_dashboard_generator.specific_tags.tags import TemplateTag
 ##################################################################
 
 # Constant terminal nodes for arithmetic.
-_K = MonitoringExpr(MonitoringExpr.NodeType.Terminal, 1000)
+_NS_PER_MS = MonitoringExpr(MonitoringExpr.NodeType.Terminal, 1000000)
+_NS_PER_SECOND = MonitoringExpr(MonitoringExpr.NodeType.Terminal, 1000000000)
 
 
 # Note: YT's SolomonExporter publishes every Counter as a single DGAUGE-rate
@@ -24,29 +28,28 @@ _K = MonitoringExpr(MonitoringExpr.NodeType.Terminal, 1000)
 # queryable selector, and the `.rate` series already encodes per-second
 # throughput (with restart-aware semantics handled by the exporter). So we
 # query the `.rate` form directly and combine the rates arithmetically.
-def _cycles_rate(type_val=None):
-    s = MonitoringExpr(ClusterWorkloads("yt.cluster_workloads.measurements.cycles_count.rate"))
-    return s.value("type", type_val) if type_val else s
+def _measurement_rate(counter):
+    return MonitoringExpr(ClusterWorkloads(f"yt.cluster_workloads.measurements.{counter}.rate"))
 
 
-def _duration_rate(type_val=None):
-    s = MonitoringExpr(ClusterWorkloads("yt.cluster_workloads.measurements.duration_ms.rate"))
-    return s.value("type", type_val) if type_val else s
+def _duration_rate_ns():
+    # Select one counter for the entire range. After downsampling a single
+    # bucket can contain cycles from both sides of a launcher upgrade.
+    scale = MonitoringExpr.conditional('"{{duration_source}}" == "ms"', _NS_PER_MS, 1)
+    return _measurement_rate("duration_{{duration_source}}") * scale
 
 
-def _iterations_rate(type_val=None):
-    s = MonitoringExpr(ClusterWorkloads("yt.cluster_workloads.measurements.iterations.rate"))
-    return s.value("type", type_val) if type_val else s
+def _throughput(ratio):
+    # A sub-millisecond cycle can advance work while the rounded cumulative
+    # duration stays flat. Suppress both positive/zero and zero/zero results.
+    return MonitoringExpr.func("drop_equal", ratio * _NS_PER_SECOND, "inf()").drop_nan()
 
 
-def _bytes_written_rate(type_val=None):
-    s = MonitoringExpr(ClusterWorkloads("yt.cluster_workloads.measurements.bytes_written.rate"))
-    return s.value("type", type_val) if type_val else s
-
-
-def _files_written_rate(type_val=None):
-    s = MonitoringExpr(ClusterWorkloads("yt.cluster_workloads.measurements.files_written.rate"))
-    return s.value("type", type_val) if type_val else s
+def _memory_rate(counter):
+    return (_measurement_rate(counter)
+        .value("type", "memory_bandwidth")
+        .value("workload", "benchmark_probe_memory_bandwidth")
+        .value("cpu_model", TemplateTag("probe_cpu_model")))
 
 
 def build_cluster_reference_workload_performance():
@@ -81,19 +84,7 @@ def build_cluster_reference_workload_performance():
     def _rate_ratio(numerator, denominator, window):
         return numerator.moving_sum(window) / denominator.moving_sum(window)
 
-    # cpu_model lives only on the CPU sensors, so the selector is bound here,
-    # per sensor, rather than dashboard-wide: a global cpu_model selector would
-    # match nothing on the disk panels (they have no such label) and blank them.
-    #
-    # The dashboard parameter is named probe_cpu_model, not cpu_model: the CPU
-    # panels alias each line as "{{cpu_model}}" to interpolate the series
-    # label, and a parameter with the same name would be substituted into that
-    # alias first (naming every line "*" when the dropdown is at its default).
-    def _by_cpu_model(expr):
-        return expr.value("cpu_model", TemplateTag("probe_cpu_model"))
-
-    # Downsampling grid for the raw-samples CPU panel: keeps its dots at a
-    # visible size regardless of the time range.
+    # Display grid for the raw CPU and memory bandwidth panels.
     _RAW_GRID_INTERVAL_MS = 10 * 60 * 1000
 
     # CPU lines are split per cpu_model, and a given model is measured only
@@ -106,20 +97,27 @@ def build_cluster_reference_workload_performance():
     #
     # The alias names each line by its CPU model so the legend stays readable.
     def _cpu_ops_expr(window=None):
-        iterations = _by_cpu_model(_iterations_rate("cpu"))
-        duration = _by_cpu_model(_duration_rate("cpu"))
-        if window is not None:
-            ratio = _rate_ratio(iterations, duration, window)
-        else:
-            ratio = iterations / duration
-        expr = (ratio * _K).drop_nan().alias("{{cpu_model}}")
+        iterations = _measurement_rate("iterations")
+        duration = _duration_rate_ns()
+        ratio = _rate_ratio(iterations, duration, window) if window else iterations / duration
+        expr = (_throughput(ratio).alias("{{cpu_model}}")
+            .value("type", "cpu")
+            .value("cpu_model", TemplateTag("probe_cpu_model")))
         if window is None:
             expr = (expr
                 .downsampling_aggregation(DownsamplingAggregation.Avg)
                 .downsampling_grid_interval(_RAW_GRID_INTERVAL_MS))
         return expr
 
-    _cpu_ops_description = (
+    _duration_description = (
+        "Use duration_source=ms for historical data and ranges spanning an upgrade. "
+        "Select ns only when all selected probes report duration_ns on the same "
+        "scrape grid as work and cycle counts throughout the window. "
+        "Use ns for sub-millisecond cycles because the cumulative ms counter "
+        "can stay flat between samples."
+    )
+    _cpu_ops_description = _duration_description + (
+        "\n\n"
         "What op/s means: "
         "https://a.yandex-team.ru/arcadia/yt/internal/cluster_workloads/"
         "benchmark_probe/job/lib/README.md"
@@ -153,42 +151,60 @@ def build_cluster_reference_workload_performance():
             )
     )
 
+    def _memory_bandwidth_expr(window=None):
+        work = _memory_rate("bytes_processed")
+        duration = _memory_rate("duration_ns")
+        ratio = _rate_ratio(work, duration, window) if window else work / duration
+        expr = (ratio * _NS_PER_SECOND).drop_nan().alias("{{cpu_model}}")
+        if window is None:
+            expr = (expr
+                .downsampling_aggregation(DownsamplingAggregation.Avg)
+                .downsampling_grid_interval(_RAW_GRID_INTERVAL_MS))
+        return expr.unit("UNIT_BYTES_SI_PER_SECOND")
+
+    memory_rowset = Rowset().stack(False).min(0)
+    memory_row = memory_rowset.row()
+    for window in ("2h", "1h", None):
+        suffix = f"{window} window" if window else "raw samples"
+        memory_row.cell(
+            f"Memory bandwidth ({suffix})",
+            _memory_bandwidth_expr(window),
+            display_legend=True,
+            description=(
+                "Cold-read bytes per second for the four-worker reference probe: "
+                "https://a.yandex-team.ru/arcadia/yt/internal/cluster_workloads/"
+                "benchmark_probe/job/lib/README.md#memory-bandwidth"
+            ),
+        )
+    d.add(memory_rowset)
+
     # Row 2: disk throughput (big-file and many-files).
+    def _disk_rate(counter, type_val):
+        ratio = _rate_ratio(_measurement_rate(counter), _duration_rate_ns(), _SMOOTHING_WINDOW)
+        return _throughput(ratio).value("type", type_val)
+
     d.add(Rowset()
         .stack(False)
         .min(0)
         .row()
             .cell(
                 "Big-file disk write",
-                (
-                    _rate_ratio(
-                        _bytes_written_rate("big_file_disk_io"),
-                        _duration_rate("big_file_disk_io"),
-                        _SMOOTHING_WINDOW,
-                    ) * _K
-                ).unit("UNIT_BYTES_SI_PER_SECOND"),
+                _disk_rate("bytes_written", "big_file_disk_io").unit("UNIT_BYTES_SI_PER_SECOND"),
                 display_legend=False,
+                description=_duration_description,
             )
             .cell(
                 "Many-files files/s",
-                _rate_ratio(
-                    _files_written_rate("many_files_disk_io"),
-                    _duration_rate("many_files_disk_io"),
-                    _SMOOTHING_WINDOW,
-                ) * _K,
+                _disk_rate("files_written", "many_files_disk_io"),
                 yaxis_label="files/s",
                 display_legend=False,
+                description=_duration_description,
             )
             .cell(
                 "Many-files disk write",
-                (
-                    _rate_ratio(
-                        _bytes_written_rate("many_files_disk_io"),
-                        _duration_rate("many_files_disk_io"),
-                        _SMOOTHING_WINDOW,
-                    ) * _K
-                ).unit("UNIT_BYTES_SI_PER_SECOND"),
+                _disk_rate("bytes_written", "many_files_disk_io").unit("UNIT_BYTES_SI_PER_SECOND"),
                 display_legend=False,
+                description=_duration_description,
             )
     )
 
@@ -202,7 +218,7 @@ def build_cluster_reference_workload_performance():
                 MultiSensor(
                     # series_sum("type") collapses the per-cpu_model CPU series
                     # back into a single line per workload type.
-                    _cycles_rate().all("type").series_sum("type")
+                    _measurement_rate("cycles_count").all("type").series_sum("type")
                         .moving_avg(_SMOOTHING_WINDOW).alias("{{type}}"),
                 ),
                 yaxis_label="cycles/s",
@@ -210,13 +226,14 @@ def build_cluster_reference_workload_performance():
             )
             .cell(
                 "Avg cycle time",
-                _rate_ratio(
-                    _duration_rate().all("type").series_sum("type"),
-                    _cycles_rate().all("type").series_sum("type"),
+                (_rate_ratio(
+                    _duration_rate_ns().all("type").series_sum("type"),
+                    _measurement_rate("cycles_count").all("type").series_sum("type"),
                     _SMOOTHING_WINDOW,
-                ).alias("{{type}}"),
+                ) / _NS_PER_MS).alias("{{type}}"),
                 yaxis_label="ms/cycle",
                 display_legend=True,
+                description=_duration_description,
             )
     )
 
@@ -245,10 +262,9 @@ def build_cluster_reference_workload_performance():
         MonitoringLabelDashboardParameter("yt", "workload", "*", selectors=_service_selector),
         backends=["monitoring"],
     )
-    # cpu_model exists only on the CPU sensors; the dropdown enumerates the
-    # models seen there. It is bound per-sensor (see _by_cpu_model), not via a
-    # dashboard-wide d.value, so the disk panels stay unaffected. The parameter
-    # name deliberately differs from the label name — see _by_cpu_model.
+    # Bind this selector only to CPU and memory sensors. A distinct parameter
+    # name keeps the dashboard from substituting "*" into the {{cpu_model}}
+    # legend before the chart can interpolate each series label.
     d.add_parameter(
         "probe_cpu_model",
         "cpu_model",
@@ -256,9 +272,20 @@ def build_cluster_reference_workload_performance():
         backends=["monitoring"],
     )
 
+    d.add_parameter(
+        "duration_source",
+        "duration_source",
+        MonitoringCustomDashboardParameter(values=["ms", "ns"], default_value="ms"),
+        backends=["monitoring"],
+    )
+
     d.value("yt_cluster", TemplateTag("yt_cluster"))
     d.value("pool_tree",  TemplateTag("pool_tree"))
-    d.value("workload",   TemplateTag("workload"))
+    # Bind the dropdown only to the existing rows. Dashboard end-values would
+    # overwrite the fixed memory-workload selectors in the new row.
+    for rowset in d.rowsets:
+        if rowset is not memory_rowset:
+            rowset.value("workload", TemplateTag("workload"))
     # The Solomon-side `cluster` tag is the launcher binary's deploy cluster
     # (e.g. `benchmark_probe`), distinct from the YT cluster being
     # benchmarked (carried in the per-sensor `yt_cluster` tag). The Monium
