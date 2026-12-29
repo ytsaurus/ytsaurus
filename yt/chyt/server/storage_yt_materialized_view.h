@@ -5,6 +5,8 @@
 
 #include <yt/yt/core/ypath/public.h>
 
+#include <Common/SettingsChanges.h>
+
 #include <Parsers/ASTCreateQuery.h>
 #include <Parsers/ASTSelectQuery.h>
 
@@ -20,6 +22,8 @@ const DB::ASTTableExpression* GetSingleTableExpressionOrThrow(const DB::ASTSelec
 DB::ASTTableExpression* GetSingleTableExpressionOrThrow(DB::ASTSelectQuery* select);
 
 TInstant ComputeNextRefreshTime(const DB::RefreshSchedule& schedule, std::chrono::sys_seconds timeslot);
+
+const DB::SettingsChanges& GetMaterializedViewOverflowSettings();
 
 ////////////////////////////////////////////////////////////////////////////////
 

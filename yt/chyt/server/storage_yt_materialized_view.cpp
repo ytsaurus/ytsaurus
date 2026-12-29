@@ -24,6 +24,10 @@
 
 #include <yt/yt/core/ytree/convert.h>
 
+#include <Common/checkStackSize.h>
+
+#include <Core/Settings.h>
+
 #include <Databases/DatabaseOnDisk.h>
 
 #include <Interpreters/ActionsDAG.h>
@@ -40,6 +44,7 @@
 #include <Parsers/ASTRefreshStrategy.h>
 #include <Parsers/ASTSelectQuery.h>
 #include <Parsers/ASTSelectWithUnionQuery.h>
+#include <Parsers/ASTSetQuery.h>
 #include <Parsers/ASTTablesInSelectQuery.h>
 
 #include <Processors/QueryPlan/ExpressionStep.h>
@@ -55,8 +60,30 @@
 
 #include <util/random/random.h>
 
+#include <algorithm>
 #include <optional>
+#include <string_view>
 #include <utility>
+
+namespace DB::Setting {
+
+////////////////////////////////////////////////////////////////////////////////
+
+extern const SettingsOverflowMode distinct_overflow_mode;
+extern const SettingsOverflowModeGroupBy group_by_overflow_mode;
+extern const SettingsOverflowMode join_overflow_mode;
+extern const SettingsOverflowMode read_overflow_mode;
+extern const SettingsOverflowMode read_overflow_mode_leaf;
+extern const SettingsOverflowMode result_overflow_mode;
+extern const SettingsOverflowMode set_overflow_mode;
+extern const SettingsOverflowMode sort_overflow_mode;
+extern const SettingsOverflowMode timeout_overflow_mode;
+extern const SettingsOverflowMode timeout_overflow_mode_leaf;
+extern const SettingsOverflowMode transfer_overflow_mode;
+
+////////////////////////////////////////////////////////////////////////////////
+
+} // namespace DB::Setting
 
 namespace NYT::NClickHouseServer {
 
@@ -184,6 +211,33 @@ TObjectId GetTableRangeObjectId(TQueryContext* queryContext, const TYPath& path)
         .ValueOrThrow());
 }
 
+void NormalizeRefreshOverflowSettings(DB::IAST* node)
+{
+    checkStackSize();
+    if (auto* select = node->as<DB::ASTSelectQuery>(); select && select->settings()) {
+        const auto& overrides = GetMaterializedViewOverflowSettings();
+        auto& settings = select->settings()->as<DB::ASTSetQuery&>();
+        auto isOverflowMode = [&] (std::string_view name) {
+            return overrides.tryGet(DB::Settings::resolveName(name)) != nullptr;
+        };
+        std::erase_if(settings.changes, [&] (const DB::SettingChange& change) {
+            return isOverflowMode(change.name);
+        });
+        std::erase_if(settings.default_settings, isOverflowMode);
+
+        // A profile in the SELECT can override the request settings.
+        if (settings.changes.tryGet("profile")) {
+            settings.changes.insert(settings.changes.end(), overrides.begin(), overrides.end());
+        } else if (settings.changes.empty() && settings.default_settings.empty() && settings.query_parameters.empty()) {
+            select->setExpression(DB::ASTSelectQuery::Expression::SETTINGS, nullptr);
+        }
+    }
+
+    for (const auto& child : node->children) {
+        NormalizeRefreshOverflowSettings(child.get());
+    }
+}
+
 } // namespace
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -220,6 +274,26 @@ TInstant ComputeNextRefreshTime(const DB::RefreshSchedule& schedule, std::chrono
     auto next = schedule.addRandomSpread(schedule.advance(timeslot), randomness);
     return TInstant::MicroSeconds(
         std::chrono::duration_cast<std::chrono::microseconds>(next.time_since_epoch()).count());
+}
+
+const DB::SettingsChanges& GetMaterializedViewOverflowSettings()
+{
+    static const auto Changes = [] {
+        DB::Settings settings;
+        settings[DB::Setting::distinct_overflow_mode] = DB::OverflowMode::THROW;
+        settings[DB::Setting::group_by_overflow_mode] = DB::OverflowMode::THROW;
+        settings[DB::Setting::join_overflow_mode] = DB::OverflowMode::THROW;
+        settings[DB::Setting::read_overflow_mode] = DB::OverflowMode::THROW;
+        settings[DB::Setting::read_overflow_mode_leaf] = DB::OverflowMode::THROW;
+        settings[DB::Setting::result_overflow_mode] = DB::OverflowMode::THROW;
+        settings[DB::Setting::set_overflow_mode] = DB::OverflowMode::THROW;
+        settings[DB::Setting::sort_overflow_mode] = DB::OverflowMode::THROW;
+        settings[DB::Setting::timeout_overflow_mode] = DB::OverflowMode::THROW;
+        settings[DB::Setting::timeout_overflow_mode_leaf] = DB::OverflowMode::THROW;
+        settings[DB::Setting::transfer_overflow_mode] = DB::OverflowMode::THROW;
+        return settings.changes();
+    }();
+    return Changes;
 }
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -405,6 +479,7 @@ TMaterializedViewConfiguration BuildMaterializedViewConfiguration(
 
     auto cloned = query->clone();
     auto& clonedCreate = cloned->as<DB::ASTCreateQuery&>();
+    NormalizeRefreshOverflowSettings(clonedCreate.select);
 
     // Background view updates are executed on behalf of the creator, so the persisted
     // statement must pin a concrete definer; an omitted or CURRENT_USER clause falls
