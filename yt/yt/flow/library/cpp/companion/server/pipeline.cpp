@@ -10,12 +10,46 @@ using namespace NYTree;
 
 ////////////////////////////////////////////////////////////////////////////////
 
+void TPipeline::ValidateRegistration(bool batchProcessor) const
+{
+    // CompanionInfo advertises throttler callbacks for the whole process.
+    THROW_ERROR_EXCEPTION_UNLESS(Computations_.empty() || batchProcessor == !BatchProcessorFactories_.empty(),
+        "Cannot mix SDK batch processors and C++ process functions in one companion pipeline");
+}
+
 void TPipeline::Add(TComputationId computationId, ECompanionComputationType type)
 {
     auto [it, inserted] = Computations_.emplace(std::move(computationId), type);
     THROW_ERROR_EXCEPTION_UNLESS(inserted,
         "Computation %Qv is already registered in the companion pipeline",
         it->first);
+}
+
+void TPipeline::AddBatchProcessor(
+    TComputationId computationId,
+    ECompanionComputationType type,
+    TJobBatchProcessorFactory factory)
+{
+    THROW_ERROR_EXCEPTION_UNLESS(factory, "Batch processor factory must be set");
+    ValidateRegistration(/*batchProcessor*/ true);
+    Add(computationId, type);
+    BatchProcessorFactories_.emplace(std::move(computationId), std::move(factory));
+}
+
+TJobBatchProcessor TPipeline::CreateBatchProcessor(
+    const TJobId& jobId,
+    const TComputationId& computationId,
+    const NProto::NCompanion::TJobInfo& jobInfo) const
+{
+    auto it = BatchProcessorFactories_.find(computationId);
+    if (it == BatchProcessorFactories_.end()) {
+        return {};
+    }
+    auto processor = it->second(jobId, computationId, jobInfo);
+    THROW_ERROR_EXCEPTION_UNLESS(processor,
+        "Batch processor factory returned no processor for computation %Qv",
+        computationId);
+    return processor;
 }
 
 const THashMap<TComputationId, ECompanionComputationType>& TPipeline::GetComputations() const
@@ -56,7 +90,7 @@ NCompanion::TCompanionInfoPtr TPipeline::BuildCompanionInfo() const
 {
     auto info = New<NCompanion::TCompanionInfo>();
     info->ProcessId = GetPID();
-    info->SupportsThrottlerCallbacks = true;
+    info->SupportsThrottlerCallbacks = BatchProcessorFactories_.empty();
     for (const auto& [computationId, type] : Computations_) {
         auto computationInfo = New<NCompanion::TCompanionComputationInfo>();
         computationInfo->ComputationId = computationId;

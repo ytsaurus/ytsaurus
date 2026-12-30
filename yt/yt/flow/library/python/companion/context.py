@@ -15,7 +15,7 @@ from typing import TYPE_CHECKING, Any, Dict, List, Optional, Set, final
 from google.protobuf.message import DecodeError, EncodeError, Message as ProtoMessage
 from yt.yson import YsonBoolean, YsonEntity
 
-from .computation import TransformResult
+from .computation import RootCollector, TransformResult
 from .row import (
     ExtendedMessage,
     MessageBuilder,
@@ -431,6 +431,7 @@ class ExternalStateAccessor(Payload, _TimestampedStateAccessor):
         if not updates:
             return
         builder = self._resolve().to_builder()
+        values = builder.values
         for column, value in updates.items():
             index = builder.schema.find_column(column)
             if index is None:
@@ -441,7 +442,7 @@ class ExternalStateAccessor(Payload, _TimestampedStateAccessor):
                     raise TypeError(f"External state column {column!r} requires an integer value")
                 value = _checked_integer(value, kind, column)
             builder.set(column, value)
-            entry = builder.values[index]
+            entry = values[index]
             kind = entry.type
             if kind == ColumnValueType.DOUBLE:
                 entry.value = normalize_double(entry.value)
@@ -744,12 +745,17 @@ class DefaultRuntimeContext:
         """System watermark for a specific stream."""
         return self._system_watermarks.get(stream_id)
 
+    _message_builder_type = MessageBuilder
+
+    def _create_root_collector(self, request_events):
+        return RootCollector(self.message_builder, request_events=request_events)
+
     def message_builder(self, stream_id: str) -> MessageBuilder:
         """Create a MessageBuilder for the given stream."""
         stream = self._stream_specs.get_stream(stream_id)
         if stream is None:
             raise ValueError(f"Unknown streamId: {stream_id}")
-        return MessageBuilder(stream_id, stream.schema)
+        return self._message_builder_type(stream_id, stream.schema)
 
     @property
     def stream_specs(self) -> StreamSpecs:

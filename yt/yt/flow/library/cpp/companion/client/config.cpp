@@ -36,6 +36,10 @@ void TCompanionConfig::Register(TRegistrar registrar)
     registrar.Parameter("companion_process_count", &TThis::CompanionProcessCount)
         .Default(0)
         .GreaterThanOrEqual(0);
+    registrar.Parameter("processing_thread_count", &TThis::ProcessingThreadCount)
+        .Default()
+        .DontSerializeDefault()
+        .GreaterThan(0);
     registrar.Parameter("http_client_config", &TThis::HttpClientConfig)
         .DefaultNew();
     registrar.Parameter("https_client_config", &TThis::HttpsClientConfig)

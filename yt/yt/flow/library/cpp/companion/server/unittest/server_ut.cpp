@@ -10,6 +10,7 @@
 #include <yt/yt/flow/library/cpp/companion/client/companion_model.h>
 #include <yt/yt/flow/library/cpp/companion/client/companion_proxy.h>
 
+#include <yt/yt/flow/library/cpp/misc/node_info.h>
 #include <yt/yt/flow/library/cpp/status_profiler/status_profiler.h>
 
 #include <yt/yt/core/actions/bind.h>
@@ -17,6 +18,8 @@
 #include <yt/yt/core/concurrency/scheduler_api.h>
 
 #include <yt/yt/core/ytree/convert.h>
+
+#include <yt/yt/core/concurrency/thread_pool.h>
 
 #include <yt/yt/core/http/config.h>
 #include <yt/yt/core/http/server.h>
@@ -26,6 +29,9 @@
 #include <library/cpp/testing/common/network.h>
 
 #include <util/folder/tempdir.h>
+#include <util/system/info.h>
+
+#include <limits>
 
 namespace NYT::NFlow::NCompanionServer {
 namespace {
@@ -48,6 +54,49 @@ public:
         const IRuntimeContextPtr& /*context*/) override
     { }
 };
+
+TEST(TCompanionServerTest, ProcessingThreadCount)
+{
+    auto expectedDefault = NConcurrency::CreateThreadPool(
+        static_cast<int>(NSystemInfo::CachedNumberOfCpus()),
+        "ExpectedCompanion");
+    expectedDefault->GetInvoker();
+    auto expectedDefaultCount = expectedDefault->GetThreadCount();
+    expectedDefault->Shutdown();
+    auto config = New<NCompanion::TCompanionExecutionConfig>();
+    auto port = NTesting::GetFreePort();
+    config->Port = port;
+    auto server = New<TCompanionServer>(config, TPipeline());
+    server->Start();
+    EXPECT_EQ(server->GetProcessingThreadCount(), expectedDefaultCount);
+    server->Stop();
+
+    config->NodeInfo = New<TNodeInfo>();
+    config->NodeInfo->VcpuLimit = 6000;
+    config->NodeInfo->VcpuFactor = 1.5;
+    server = New<TCompanionServer>(config, TPipeline());
+    server->Start();
+    EXPECT_EQ(server->GetProcessingThreadCount(), 4);
+    server->Stop();
+
+    for (int count : {1, 2, 4, 8, 16}) {
+        config->ProcessingThreadCount = count;
+        server = New<TCompanionServer>(config, TPipeline());
+        server->Start();
+        EXPECT_EQ(server->GetProcessingThreadCount(), count);
+        server->Stop();
+    }
+
+    config->ProcessingThreadCount = 0;
+    EXPECT_THROW_WITH_SUBSTRING(
+        New<TCompanionServer>(config, TPipeline()),
+        "processing_thread_count");
+
+    config->ProcessingThreadCount = std::numeric_limits<int>::max();
+    EXPECT_THROW_WITH_SUBSTRING(
+        New<TCompanionServer>(config, TPipeline()),
+        "native processing pool limit");
+}
 
 TEST(TCompanionServerTest, CompanionInfoAndGetJfr)
 {

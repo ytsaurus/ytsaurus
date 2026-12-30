@@ -174,12 +174,20 @@ void SerializeProcessBatchResponse(
         YT_VERIFY(group.MessageIdSuffixes.empty() || group.MessageIdSuffixes.size() == group.Messages.size());
 
         auto* protoGroup = data->add_output();
-        for (const auto& message : group.Messages) {
-            builder.EncodeMessage(
-                protoGroup->add_messages(),
-                message,
-                messageStreamSpecs,
-                attachments ? protoGroup->add_message_payload_attachments() : nullptr);
+        for (int index = 0; index < std::ssize(group.Messages); ++index) {
+            const auto& message = group.Messages[index];
+            auto* protoMessage = protoGroup->add_messages();
+            auto* slice = attachments ? protoGroup->add_message_payload_attachments() : nullptr;
+            if (index < std::ssize(group.EncodedPayloads) && group.EncodedPayloads[index]) {
+                ToProto(protoMessage, message, messageStreamSpecs);
+                if (slice) {
+                    builder.Add(slice, *group.EncodedPayloads[index]);
+                } else {
+                    protoMessage->set_payload(*group.EncodedPayloads[index]);
+                }
+            } else {
+                builder.EncodeMessage(protoMessage, message, messageStreamSpecs, slice);
+            }
         }
         // Empty distribute list means "distribute all".
         if (std::find(group.Distribute.begin(), group.Distribute.end(), false) !=

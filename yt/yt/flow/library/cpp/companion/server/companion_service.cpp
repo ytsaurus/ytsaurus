@@ -139,7 +139,9 @@ public:
         RegisterMethod(RPC_SERVICE_METHOD_DESC(ProcessBatchWithCallbacks)
                 .SetStreamingEnabled(true)
                 .SetCancelable(true));
-        RegisterMethod(RPC_SERVICE_METHOD_DESC(CompanionInfo));
+        // The worker heartbeat reads a prebuilt payload even when all processing threads are busy.
+        RegisterMethod(RPC_SERVICE_METHOD_DESC(CompanionInfo)
+                .SetInvoker(NRpc::TDispatcher::Get()->GetLightInvoker()));
         RegisterMethod(RPC_SERVICE_METHOD_DESC(PutJob));
         RegisterMethod(RPC_SERVICE_METHOD_DESC(RemoveJob));
         RegisterMethod(RPC_SERVICE_METHOD_DESC(ListJobs));
@@ -178,7 +180,8 @@ private:
             ResourceStore_,
             Profiler_->GetComputationProfiler(computationId),
             counters,
-            Context_);
+            Context_,
+            Pipeline_.CreateBatchProcessor(jobId, computationId, jobInfo));
     }
 
     DECLARE_RPC_SERVICE_METHOD(NProto::NCompanion, ProcessBatch);

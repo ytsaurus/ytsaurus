@@ -29,6 +29,7 @@ TEST_F(TCompanionEnvConfigTest, ParsesFullConfig)
     EXPECT_EQ(config->Port, 0);
     EXPECT_EQ(config->UnixDomainSocketPath, "/tmp/companion.sock");
     EXPECT_EQ(config->CompanionProcessCount, 0);
+    EXPECT_FALSE(config->ProcessingThreadCount);
     EXPECT_EQ(config->ClusterUrl, "localhost:1234");
     EXPECT_EQ(config->PipelinePath, "//tmp/pipeline");
     EXPECT_TRUE(config->HttpClientConfig);
@@ -46,6 +47,20 @@ TEST_F(TCompanionEnvConfigTest, ParsesNodeCpuBudget)
     auto config = LoadCompanionExecutionConfigFromEnv();
     ASSERT_TRUE(config->NodeInfo);
     EXPECT_EQ(config->NodeInfo->GetCpuCount(), 4);
+}
+
+TEST_F(TCompanionEnvConfigTest, ProcessingThreadCount)
+{
+    SetEnv("YT_FLOW_MODE", "Worker");
+    SetEnv("YT_FLOW_COMPANION_CONFIG", R"({transport="yt_rpc";port=12345;processing_thread_count=4})");
+    EXPECT_EQ(LoadCompanionExecutionConfigFromEnv()->ProcessingThreadCount, 4);
+
+    for (const auto& value : {"0", "-1", "2147483648", "%true", "1.5"}) {
+        SetEnv("YT_FLOW_COMPANION_CONFIG", Format(R"({transport="yt_rpc";port=12345;processing_thread_count=%v})", value));
+        EXPECT_THROW_WITH_SUBSTRING(
+            LoadCompanionExecutionConfigFromEnv(),
+            "processing_thread_count");
+    }
 }
 
 TEST_F(TCompanionEnvConfigTest, ParsesHttpSettings)

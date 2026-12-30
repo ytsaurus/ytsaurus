@@ -2,6 +2,7 @@
 
 #include "public.h"
 
+#include "batch_processor.h"
 #include "ordered_source.h"
 
 #include <yt/yt/flow/library/cpp/common/registry.h>
@@ -51,6 +52,17 @@ public:
     template <class TResource>
     void AddResource();
 
+    //! SDK batch processors cannot share a pipeline with #AddTransform or #AddSource.
+    void AddBatchProcessor(
+        TComputationId computationId,
+        ECompanionComputationType type,
+        TJobBatchProcessorFactory factory);
+
+    TJobBatchProcessor CreateBatchProcessor(
+        const TJobId& jobId,
+        const TComputationId& computationId,
+        const NProto::NCompanion::TJobInfo& jobInfo) const;
+
     const THashMap<TComputationId, ECompanionComputationType>& GetComputations() const;
     bool HasComputation(const TComputationId& computationId) const;
 
@@ -66,9 +78,11 @@ private:
     template <class TFunction, class TStaticParameters, class TDynamicParameters>
     void RegisterFunction();
 
+    void ValidateRegistration(bool batchProcessor) const;
     void Add(TComputationId computationId, ECompanionComputationType type);
 
     THashMap<TComputationId, ECompanionComputationType> Computations_;
+    THashMap<TComputationId, TJobBatchProcessorFactory> BatchProcessorFactories_;
     THashSet<std::string> ResourceClassNames_;
     THashMap<std::string, TOrderedSourceFactory> OrderedSourceFactories_;
 };

@@ -1,7 +1,9 @@
 """Pythonic facade for the Flow companion API."""
 
+from contextlib import contextmanager
 import os
 import sys
+import threading
 from typing import Any, Callable, Dict, Optional
 
 from .computation import (
@@ -11,7 +13,7 @@ from .computation import (
 )
 from .context import PipelineContext
 from .resource import FlowResource, resource_class_name
-from .server import GrpcServerExecution
+from .server import GrpcServerExecution, _load_companion_config_from_env
 
 # ---------- Pipeline ----------
 
@@ -35,7 +37,8 @@ class Pipeline:
 
     def __init__(self):
         self._context = PipelineContext()
-        self._execution: Optional[GrpcServerExecution] = None
+        self._execution = None
+        self._lifecycle_lock = threading.Lock()
 
     @property
     def context(self) -> PipelineContext:
@@ -145,6 +148,33 @@ class Pipeline:
             joined_proto_external_states=joined_proto_external_states,
         )
 
+    def _create_execution(self, port, transport=None):
+        if transport is None:
+            transport = _load_companion_config_from_env().get("transport", "grpc")
+        if transport == "grpc":
+            return GrpcServerExecution(self._context, port=port)
+        if transport != "yt_rpc":
+            raise ValueError(f"Unknown companion transport: {transport!r}")
+
+        try:
+            from .cpp import CppServerExecution
+        except ImportError as error:
+            raise ImportError(
+                'Transport "yt_rpc" requires the native companion. '
+                "Add PEERDIR(yt/yt/flow/library/python/companion/cpp) to the program."
+            ) from error
+        return CppServerExecution(self._context, port=port)
+
+    @contextmanager
+    def _lifecycle_transition(self):
+        # A callback cannot wait for a stop that is draining that callback.
+        if not self._lifecycle_lock.acquire(blocking=False):
+            raise RuntimeError("Companion start or stop is already in progress")
+        try:
+            yield
+        finally:
+            self._lifecycle_lock.release()
+
     def run(self, *, port: Optional[int] = None):
         """Launch the pipeline or serve it as a companion.
 
@@ -153,8 +183,8 @@ class Pipeline:
         ``--config <pipeline.yson> [--flow-bin <flow_server>]``, or set ``YT_FLOW_BIN``
         in place of ``--flow-bin``. Pass ``--dump-config`` to print the prepared static spec and exit.
 
-        A Flow node sets both variables to start the gRPC companion server. The
-        mode must be ``Worker`` or ``Controller`` and the config must be a YSON map.
+        A Flow worker or controller sets both variables. The companion config
+        selects gRPC by default or the native server for ``transport="yt_rpc"``.
         """
         if "YT_FLOW_MODE" not in os.environ and "YT_FLOW_COMPANION_CONFIG" not in os.environ:
             from yt.yt.flow.library.python.runner import launch, parse_launch_options
@@ -168,19 +198,24 @@ class Pipeline:
                 joined_proto_external_states=self._context.get_joined_proto_external_states(),
             )
             return
-        self._execution = GrpcServerExecution(self._context, port=port)
+        self._execution = self._create_execution(port)
         self._execution.start()
 
-    def start(self, *, port: Optional[int] = None):
-        """Start the gRPC server in non-blocking mode."""
-        self._execution = GrpcServerExecution(self._context, port=port)
-        self._execution.start_async()
+    def start(self, *, port: Optional[int] = None, transport: Optional[str] = None):
+        """Start serving in the background using ``grpc`` (default) or ``yt_rpc``."""
+        with self._lifecycle_transition():
+            if self._execution is not None and self._execution.running:
+                return
+            execution = self._create_execution(port, transport)
+            execution.start_async()
+            self._execution = execution
 
     def stop(self):
-        """Stop the gRPC server."""
-        if self._execution is not None:
-            self._execution.stop()
-            self._execution = None
+        """Stop the companion before allowing another start."""
+        with self._lifecycle_transition():
+            if self._execution is not None:
+                self._execution.stop()
+                self._execution = None
 
     @property
     def port(self) -> Optional[int]:

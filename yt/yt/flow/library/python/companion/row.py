@@ -66,6 +66,14 @@ class TableSchema(_YTTableSchema):
 
     def _rebuild_index(self):
         self._name_to_id = {col.name: i for i, col in enumerate(self.columns)}
+        self._builder_columns = None
+
+    def _get_builder_columns(self):
+        if self._builder_columns is None:
+            self._builder_columns = {
+                str(name): (i, int(self.get_column_type(i))) for name, i in self._name_to_id.items()
+            }
+        return self._builder_columns
 
     def add_column(self, *args, **kwargs):
         result = super().add_column(*args, **kwargs)

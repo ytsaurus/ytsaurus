@@ -34,6 +34,9 @@ public:
     void Start();
     void Stop();
 
+    //! Returns the applied native processing pool size.
+    int GetProcessingThreadCount() const;
+
     //! Monitoring server; inert when disabled.
     const TCompanionMonitoringPtr& GetMonitoring() const;
 
@@ -43,6 +46,7 @@ private:
     NConcurrency::IThreadPoolPtr ThreadPool_;
     TCompanionServerContextPtr Context_;
     NRpc::IServerPtr RpcServer_;
+    NRpc::IServicePtr Service_;
 };
 
 DEFINE_REFCOUNTED_TYPE(TCompanionServer);

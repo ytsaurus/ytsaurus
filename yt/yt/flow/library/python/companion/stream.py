@@ -99,3 +99,7 @@ class FlowStreamsContext:
 
     def get_stream(self, stream_id: str) -> Optional[FlowStream]:
         return self._streams.get(stream_id)
+
+    def _custom_stream_ids(self) -> list[str]:
+        # A subclass may provide its own from_proto/to_proto pair.
+        return [name for name, stream in self._streams.items() if type(stream) is not RawStream]

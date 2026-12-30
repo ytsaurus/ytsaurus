@@ -11,10 +11,13 @@ from dataclasses import dataclass, field
 from enum import Enum
 from functools import cached_property
 from itertools import chain
-from typing import Any, List, Optional, Union
+from typing import TYPE_CHECKING, Any, List, Optional, Union, final
 
 from .row import ExtendedMessage, Message, MessageBuilder, NewTimer, Payload, Timer, Visit, _checked_integer
 from .wire_protocol import ColumnValueType
+
+if TYPE_CHECKING:
+    from .context import RequestContext, ResponseContext
 
 # ---------- Internal constants ----------
 
@@ -229,6 +232,9 @@ class DefaultOutputCollector(OutputCollector):
                 # A queued message must keep the row selected before subsequent state writes.
                 message = copy(message)
                 message.payload = snapshot
+        self._append_message(message, options)
+
+    def _append_message(self, message: Message, options: AddMessageOptions):
         self._result.messages.append(message)
         self._result.distribute.append(options.distribute)
         self._result.message_id_suffixes.append(options.message_id_suffix)
@@ -441,12 +447,32 @@ class Computation:
     def is_source(self) -> bool:
         return False
 
-    def do_process(self, request_ctx: Any) -> Any:
-        """Process an incoming request and return a ResponseContext."""
+    @final
+    def do_process(self, request_ctx: "RequestContext") -> "ResponseContext":
+        """Run the registered process function and return its SDK response.
+
+        Tests may call this method directly. Implement a row or batch process
+        function to customize processing; hosts need not call this method.
+        """
         from .context import DefaultRuntimeContext, ResponseContext
 
+        root_collector = self._process(request_ctx, DefaultRuntimeContext)
+        filtered = [r for r in root_collector.collect_results() if r.messages or r.timers]
+        for result in filtered:
+            if not result.parent_ids:
+                raise ValueError("Parent ids are empty")
+
+        return ResponseContext(
+            job_id=request_ctx.job_id,
+            request_id=request_ctx.request_id,
+            transform_results=filtered,
+            internal_states=request_ctx.internal_states,
+            external_states=request_ctx.external_states,
+        )
+
+    def _process(self, request_ctx, runtime_type):
         job = request_ctx.job
-        runtime_ctx = DefaultRuntimeContext(
+        runtime_ctx = runtime_type(
             internal_state_names=job.internal_state_names,
             stream_specs=request_ctx.stream_specs,
             internal_states=request_ctx.internal_states,
@@ -465,11 +491,8 @@ class Computation:
             https_client=getattr(request_ctx, "https_client", None),
         )
         visits = getattr(request_ctx, "visits", [])
-        root_collector = RootCollector(
-            runtime_ctx.message_builder, request_events=chain(request_ctx.messages, request_ctx.timers, visits)
-        )
+        root_collector = runtime_ctx._create_root_collector(chain(request_ctx.messages, request_ctx.timers, visits))
 
-        # Process messages.
         self._do_process_messages(
             request_ctx.messages,
             request_ctx.timers,
@@ -478,19 +501,7 @@ class Computation:
             runtime_ctx,
         )
 
-        # Filter empty results.
-        filtered = [r for r in root_collector.collect_results() if r.messages or r.timers]
-        for result in filtered:
-            if not result.parent_ids:
-                raise ValueError("Parent ids are empty")
-
-        return ResponseContext(
-            job_id=request_ctx.job_id,
-            request_id=request_ctx.request_id,
-            transform_results=filtered,
-            internal_states=request_ctx.internal_states,
-            external_states=request_ctx.external_states,
-        )
+        return root_collector
 
     def _do_process_messages(
         self,
