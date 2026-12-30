@@ -26,6 +26,7 @@ import pytest
 import time
 from functools import partial
 from collections import Counter
+from pathlib import Path
 
 
 # Increased timeout due to YT-16030
@@ -90,7 +91,7 @@ class TestGpuJobSetup(YTEnvSetup):
         file_name = "layers/static-bin.tar.gz"
         write_file(
             "//tmp/layer1",
-            open(file_name, "rb").read(),
+            Path(file_name).read_bytes(),
             file_writer={"upload_replication_factor": 1},
         )
 
@@ -229,7 +230,7 @@ class TestSkipGpuJobSetup(YTEnvSetup):
         file_name = "layers/static-bin.tar.gz"
         write_file(
             "//tmp/layer1",
-            open(file_name, "rb").read(),
+            Path(file_name).read_bytes(),
             file_writer={"upload_replication_factor": 1},
         )
 
@@ -328,7 +329,7 @@ class TestGpuLayer(YTEnvSetup):
         file_name = "layers/static-bin.tar.gz"
         write_file(
             "//tmp/drivers/test_version",
-            open(file_name, "rb").read(),
+            Path(file_name).read_bytes(),
             file_writer={"upload_replication_factor": 1},
             tx=tx,
         )
@@ -337,7 +338,7 @@ class TestGpuLayer(YTEnvSetup):
         file_name = "layers/test.tar.gz"
         write_file(
             "//tmp/layer2",
-            open(file_name, "rb").read(),
+            Path(file_name).read_bytes(),
             file_writer={"upload_replication_factor": 1},
             tx=tx,
         )
@@ -568,7 +569,7 @@ class TestGpuLayerUpdate(YTEnvSetup):
         path = "layers/{}.tar.gz".format(name)
         write_file(
             "//tmp/drivers/test_version",
-            open(path, "rb").read(),
+            Path(path).read_bytes(),
             file_writer={"upload_replication_factor": 1},
         )
 
@@ -587,7 +588,7 @@ class TestGpuLayerUpdate(YTEnvSetup):
         file_name = "layers/static-bin.tar.gz"
         write_file(
             "//tmp/bin",
-            open(file_name, "rb").read(),
+            Path(file_name).read_bytes(),
             file_writer={"upload_replication_factor": 1},
             tx=tx,
         )
@@ -699,7 +700,7 @@ class TestCudaLayer(YTEnvSetup):
         file_name = "layers/static-bin.tar.gz"
         write_file(
             "//tmp/cuda/" + cuda_version,
-            open(file_name, "rb").read(),
+            Path(file_name).read_bytes(),
             file_writer={"upload_replication_factor": 1},
         )
 
@@ -707,7 +708,7 @@ class TestCudaLayer(YTEnvSetup):
         file_name = "layers/test.tar.gz"
         write_file(
             "//tmp/layer2",
-            open(file_name, "rb").read(),
+            Path(file_name).read_bytes(),
             file_writer={"upload_replication_factor": 1},
         )
 
@@ -849,7 +850,7 @@ class TestForceCudaLayer(YTEnvSetup):
         file_name = "layers/static-bin.tar.gz"
         write_file(
             "//tmp/cuda/0",
-            open(file_name, "rb").read(),
+            Path(file_name).read_bytes(),
             file_writer={"upload_replication_factor": 1},
         )
 
@@ -857,7 +858,7 @@ class TestForceCudaLayer(YTEnvSetup):
         file_name = "layers/test.tar.gz"
         write_file(
             "//tmp/layer2",
-            open(file_name, "rb").read(),
+            Path(file_name).read_bytes(),
             file_writer={"upload_replication_factor": 1},
         )
 
@@ -865,7 +866,7 @@ class TestForceCudaLayer(YTEnvSetup):
         file_name = "layers/playground.tar.gz"
         write_file(
             "//tmp/drivers/0",
-            open(file_name, "rb").read(),
+            Path(file_name).read_bytes(),
             file_writer={"upload_replication_factor": 1},
         )
 
@@ -942,7 +943,7 @@ class TestCudaProfilerLayer(YTEnvSetup):
         file_name = "layers/cupti-injection-libs.tar.gz"
         write_file(
             "//tmp/cuda-profiler",
-            open(file_name, "rb").read(),
+            Path(file_name).read_bytes(),
             file_writer={"upload_replication_factor": 1},
         )
 
@@ -1012,7 +1013,7 @@ class TestSetupUser(YTEnvSetup):
         file_name = "layers/static-bin.tar.gz"
         write_file(
             "//tmp/layer1",
-            open(file_name, "rb").read(),
+            Path(file_name).read_bytes(),
             file_writer={"upload_replication_factor": 1},
         )
 
@@ -1020,7 +1021,7 @@ class TestSetupUser(YTEnvSetup):
         file_name = "layers/playground.tar.gz"
         write_file(
             "//tmp/playground_layer",
-            open(file_name, "rb").read(),
+            Path(file_name).read_bytes(),
             file_writer={"upload_replication_factor": 1},
         )
 

@@ -92,25 +92,25 @@ class TestLayersBase(YTEnvSetup):
 
     def setup_files(self):
         create("file", "//tmp/layer1")
-        write_file("//tmp/layer1", open("layers/static-bin.tar", "rb").read())
+        write_file("//tmp/layer1", Path("layers/static-bin.tar").read_bytes())
 
         create("file", "//tmp/layer1.gz")
-        write_file("//tmp/layer1.gz", open("layers/static-bin.tar.gz", "rb").read())
+        write_file("//tmp/layer1.gz", Path("layers/static-bin.tar.gz").read_bytes())
 
         create("file", "//tmp/layer1.xz")
-        write_file("//tmp/layer1.xz", open("layers/static-bin.tar.xz", "rb").read())
+        write_file("//tmp/layer1.xz", Path("layers/static-bin.tar.xz").read_bytes())
 
         create("file", "//tmp/layer1.zstd")
-        write_file("//tmp/layer1.zstd", open("layers/static-bin.tar.zstd", "rb").read())
+        write_file("//tmp/layer1.zstd", Path("layers/static-bin.tar.zstd").read_bytes())
 
         create("file", "//tmp/layer2")
-        write_file("//tmp/layer2", open("layers/test.tar.gz", "rb").read())
+        write_file("//tmp/layer2", Path("layers/test.tar.gz").read_bytes())
 
         create("file", "//tmp/corrupted_layer")
-        write_file("//tmp/corrupted_layer", open("layers/corrupted.tar.gz", "rb").read())
+        write_file("//tmp/corrupted_layer", Path("layers/corrupted.tar.gz").read_bytes())
 
         create("file", "//tmp/static_cat")
-        write_file("//tmp/static_cat", open("layers/static_cat", "rb").read())
+        write_file("//tmp/static_cat", Path("layers/static_cat").read_bytes())
 
         set("//tmp/static_cat/@executable", True)
 
@@ -1054,10 +1054,10 @@ class TestLayerMediaRestrictions(TestPortoLayersBase):
         set_account_disk_space_limit("ssd_account", 1024 ** 3, "ssd")
 
         create("file", "//tmp/layer_ssd", attributes={"primary_medium": "ssd", "account": "ssd_account"})
-        write_file("//tmp/layer_ssd", open("layers/static-bin.tar", "rb").read())
+        write_file("//tmp/layer_ssd", Path("layers/static-bin.tar").read_bytes())
 
         create("file", "//tmp/layer_hdd")
-        write_file("//tmp/layer_hdd", open("layers/static-bin.tar", "rb").read())
+        write_file("//tmp/layer_hdd", Path("layers/static-bin.tar").read_bytes())
 
         create("file", "//tmp/rootfs_ssd", attributes={"primary_medium": "ssd", "account": "ssd_account"})
         with open("rootfs/rootfs.tar.gz", "rb") as rootfsFile:
@@ -1244,9 +1244,9 @@ class TestPrivateDirectory(TestLayersBase):
     @pytest.mark.parametrize("disable_rbind_root_volume", [False, True])
     def test_private_directory(self, disable_rbind_root_volume):
         create("file", "//tmp/exec.tar.gz")
-        write_file("//tmp/exec.tar.gz", open("rootfs/exec.tar.gz", "rb").read())
+        write_file("//tmp/exec.tar.gz", Path("rootfs/exec.tar.gz").read_bytes())
         create("file", "//tmp/rootfs.tar.gz")
-        write_file("//tmp/rootfs.tar.gz", open("rootfs/rootfs.tar.gz", "rb").read())
+        write_file("//tmp/rootfs.tar.gz", Path("rootfs/rootfs.tar.gz").read_bytes())
         layer_paths = ["//tmp/exec.tar.gz", "//tmp/rootfs.tar.gz"]
 
         create("file", "//tmp/script.py")
@@ -1847,7 +1847,7 @@ class TestLayerCacheBase(TestPortoLayersBase):
 
     def setup_files(self):
         create("file", "//tmp/layer1", attributes={"replication_factor": 1})
-        write_file("//tmp/layer1", open("layers/static-bin.tar", "rb").read())
+        write_file("//tmp/layer1", Path("layers/static-bin.tar").read_bytes())
 
     def _get_node_debug_logs(self, filter_string):
         writers = self.Env.configs["node"][0]["logging"]["writers"]
@@ -2265,11 +2265,11 @@ class TestTmpfsLayerCache(YTEnvSetup):
     def setup_files(self):
         create("file", "//tmp/layer1", attributes={"replication_factor": 1})
         file_name = "layers/static-bin.tar.gz"
-        write_file("//tmp/layer1", open(file_name, "rb").read())
+        write_file("//tmp/layer1", Path(file_name).read_bytes())
 
         create("file", "//tmp/static_cat", attributes={"replication_factor": 1})
         file_name = "layers/static_cat"
-        write_file("//tmp/static_cat", open(file_name, "rb").read())
+        write_file("//tmp/static_cat", Path(file_name).read_bytes())
 
         set("//tmp/static_cat/@executable", True)
 
@@ -2374,15 +2374,15 @@ class TestTmpfsLayers(YTEnvSetup):
     def setup_files(self):
         create("file", "//tmp/upper_layer", attributes={"replication_factor": 1})
         file_name = "layers/upper.tgz"
-        write_file("//tmp/upper_layer", open(file_name, "rb").read())
+        write_file("//tmp/upper_layer", Path(file_name).read_bytes())
 
         create("file", "//tmp/lower_layer", attributes={"replication_factor": 1})
         file_name = "layers/lower.tgz"
-        write_file("//tmp/lower_layer", open(file_name, "rb").read())
+        write_file("//tmp/lower_layer", Path(file_name).read_bytes())
 
         create("file", "//tmp/static_cat", attributes={"replication_factor": 1})
         file_name = "layers/static_cat"
-        write_file("//tmp/static_cat", open(file_name, "rb").read())
+        write_file("//tmp/static_cat", Path(file_name).read_bytes())
 
         set("//tmp/static_cat/@executable", True)
 
@@ -2482,7 +2482,7 @@ class TestJobSetup(YTEnvSetup):
         file_name = "layers/static-bin.tar.gz"
         write_file(
             "//tmp/layer1",
-            open(file_name, "rb").read(),
+            Path(file_name).read_bytes(),
             file_writer={"upload_replication_factor": 1},
         )
 
@@ -2566,7 +2566,7 @@ class TestJobAbortDuringVolumePreparation(YTEnvSetup):
         file_name = "layers/test.tar.gz"
         write_file(
             "//tmp/layer",
-            open(file_name, "rb").read(),
+            Path(file_name).read_bytes(),
             file_writer={"upload_replication_factor": 1},
         )
 
@@ -2654,15 +2654,15 @@ class TestLocalSquashFSLayers(YTEnvSetup):
 
     def setup_files(self):
         create("file", "//tmp/corrupted_layer", attributes={"replication_factor": 1})
-        write_file("//tmp/corrupted_layer", open("layers/corrupted.tar.gz", "rb").read())
+        write_file("//tmp/corrupted_layer", Path("layers/corrupted.tar.gz").read_bytes())
 
         create("file", "//tmp/corrupted_squashfs.img", attributes={"replication_factor": 1})
-        write_file("//tmp/corrupted_squashfs.img", open("layers/corrupted.tar.gz", "rb").read())
+        write_file("//tmp/corrupted_squashfs.img", Path("layers/corrupted.tar.gz").read_bytes())
         set("//tmp/corrupted_squashfs.img/@access_method", "local")
         set("//tmp/corrupted_squashfs.img/@filesystem", "squashfs")
 
         create("file", "//tmp/squashfs.img", attributes={"replication_factor": 1})
-        write_file("//tmp/squashfs.img", open("layers/squashfs.img", "rb").read())
+        write_file("//tmp/squashfs.img", Path("layers/squashfs.img").read_bytes())
         set("//tmp/squashfs.img/@access_method", "local")
         set("//tmp/squashfs.img/@filesystem", "squashfs")
 
@@ -2809,7 +2809,7 @@ class TestLocalSquashFSLayers(YTEnvSetup):
         self.setup_files()
 
         create("file", "//tmp/incompatible_layer", attributes={"replication_factor": 1})
-        write_file("//tmp/incompatible_layer", open("layers/squashfs.img", "rb").read())
+        write_file("//tmp/incompatible_layer", Path("layers/squashfs.img").read_bytes())
         set("//tmp/incompatible_layer/@access_method", access_method)
         set("//tmp/incompatible_layer/@filesystem", filesystem)
 
@@ -2839,7 +2839,7 @@ class TestLocalSquashFSLayers(YTEnvSetup):
         self.setup_files()
 
         create("file", "//tmp/invalid_layer", attributes={"replication_factor": 1})
-        write_file("//tmp/invalid_layer", open("layers/squashfs.img", "rb").read())
+        write_file("//tmp/invalid_layer", Path("layers/squashfs.img").read_bytes())
         set(f"//tmp/invalid_layer/@{attribute}", value)
 
         create("table", "//tmp/t_in", attributes={"replication_factor": 1})
@@ -3260,15 +3260,15 @@ class TestNbdSquashFSLayers(TestNbdDiskBase):
 
     def setup_files(self):
         create("file", "//tmp/corrupted_layer")
-        write_file("//tmp/corrupted_layer", open("layers/corrupted.tar.gz", "rb").read())
+        write_file("//tmp/corrupted_layer", Path("layers/corrupted.tar.gz").read_bytes())
 
         create("file", "//tmp/corrupted_squashfs.img")
-        write_file("//tmp/corrupted_squashfs.img", open("layers/corrupted.tar.gz", "rb").read())
+        write_file("//tmp/corrupted_squashfs.img", Path("layers/corrupted.tar.gz").read_bytes())
         set("//tmp/corrupted_squashfs.img/@access_method", "nbd")
         set("//tmp/corrupted_squashfs.img/@filesystem", "squashfs")
 
         create("file", "//tmp/squashfs.img")
-        write_file("//tmp/squashfs.img", open("layers/squashfs.img", "rb").read())
+        write_file("//tmp/squashfs.img", Path("layers/squashfs.img").read_bytes())
         set("//tmp/squashfs.img/@access_method", "nbd")
         set("//tmp/squashfs.img/@filesystem", "squashfs")
 
@@ -3316,7 +3316,7 @@ class TestNbdSquashFSLayers(TestNbdDiskBase):
 
         # Set up image file.
         create("file", "//tmp/squashfs.img")
-        write_file("//tmp/squashfs.img", open("layers/squashfs.img", "rb").read())
+        write_file("//tmp/squashfs.img", Path("layers/squashfs.img").read_bytes())
         set("//tmp/squashfs.img/@filesystem", "squashfs")
 
         layer_paths = ["//tmp/squashfs.img"]
@@ -3682,7 +3682,7 @@ class TestNbdConnectionFailuresWithSquashFSLayers(YTEnvSetup):
 
     def setup_files(self):
         create("file", "//tmp/squashfs.img")
-        write_file("//tmp/squashfs.img", open("layers/squashfs.img", "rb").read())
+        write_file("//tmp/squashfs.img", Path("layers/squashfs.img").read_bytes())
         set("//tmp/squashfs.img/@access_method", "nbd")
         set("//tmp/squashfs.img/@filesystem", "squashfs")
 
@@ -3754,7 +3754,7 @@ class TestInvalidAttributeValues(YTEnvSetup):
 
     def setup_files(self, access_method, filesystem):
         create("file", "//tmp/squashfs.img")
-        write_file("//tmp/squashfs.img", open("layers/squashfs.img", "rb").read())
+        write_file("//tmp/squashfs.img", Path("layers/squashfs.img").read_bytes())
         set("//tmp/squashfs.img/@access_method", access_method)
         set("//tmp/squashfs.img/@filesystem", filesystem)
 
@@ -3838,7 +3838,7 @@ class TestFailOperationAfterSuccessiveJobAbortsOnPrepareVolume(YTEnvSetup):
 
     def setup_files(self):
         create("file", "//tmp/squashfs.img")
-        write_file("//tmp/squashfs.img", open("layers/squashfs.img", "rb").read())
+        write_file("//tmp/squashfs.img", Path("layers/squashfs.img").read_bytes())
         set("//tmp/squashfs.img/@access_method", "nbd")
         set("//tmp/squashfs.img/@filesystem", "squashfs")
 
@@ -4018,7 +4018,7 @@ class TestEnableRootVolumeDiskQuota(PortoQuotaEnvSetup):
     def setup_files(self):
 
         create("file", "//tmp/sandbox.img", attributes={"filesystem": "squashfs", "access_method": "local"})
-        write_file("//tmp/sandbox.img", open("layers/sandbox.img", "rb").read())
+        write_file("//tmp/sandbox.img", Path("layers/sandbox.img").read_bytes())
 
         create("file", "//tmp/mapper.sh", attributes={"executable": True})
         write_file("//tmp/mapper.sh", b"""echo {Hello=World}""")
@@ -4305,7 +4305,7 @@ class _TestVolumeReuseInAllocationBase(TestPortoLayersBase):
 
     def setup_files(self):
         create("file", "//tmp/layer1", attributes={"replication_factor": 1})
-        write_file("//tmp/layer1", open("layers/static-bin.tar", "rb").read())
+        write_file("//tmp/layer1", Path("layers/static-bin.tar").read_bytes())
 
     def setup_method(self, method):
         super().setup_method(method)
@@ -5340,7 +5340,7 @@ class TestLayerReuseInAllocationBase(TestPortoLayersBase):
 
     def setup_files(self):
         create("file", "//tmp/layer1", attributes={"replication_factor": 1})
-        write_file("//tmp/layer1", open("layers/static-bin.tar", "rb").read())
+        write_file("//tmp/layer1", Path("layers/static-bin.tar").read_bytes())
 
     def _get_node_debug_logs(self, filter_string, node_index=0):
         # Inlined copy of TestLayerCacheBase._get_node_debug_logs because we
@@ -5960,7 +5960,7 @@ class TestRWNbdDisk(TestNbdDiskBase):
 
     def _create_squashfs_layer(self):
         create("file", "//tmp/squashfs.img", attributes={"replication_factor": 1})
-        write_file("//tmp/squashfs.img", open("layers/squashfs.img", "rb").read())
+        write_file("//tmp/squashfs.img", Path("layers/squashfs.img").read_bytes())
         set("//tmp/squashfs.img/@filesystem", "squashfs")
         set("//tmp/squashfs.img/@access_method", "nbd")
 
@@ -6123,7 +6123,7 @@ class TestLayerLocationImportOverflow(TestLayerLocationOverflowBase):
         update_controller_agent_config("system_layer_path", None)
 
         create("file", "//tmp/layer1")
-        write_file("//tmp/layer1", open("layers/static-bin.tar", "rb").read())
+        write_file("//tmp/layer1", Path("layers/static-bin.tar").read_bytes())
 
         create("table", "//tmp/t_in")
         create("table", "//tmp/t_out")
@@ -6184,7 +6184,7 @@ class TestSlotLocationVolumeCreateOverflow(TestLocationOverflowBase):
     @pytest.mark.parametrize("volume_type", ["local_disk", "tmpfs"])
     def test_location_not_disabled_on_volume_create_enospc(self, volume_type):
         create("file", "//tmp/layer1")
-        write_file("//tmp/layer1", open("layers/static-bin.tar", "rb").read())
+        write_file("//tmp/layer1", Path("layers/static-bin.tar").read_bytes())
 
         create("table", "//tmp/t_in")
         create("table", "//tmp/t_out")
@@ -6275,7 +6275,7 @@ class TestLayerLocationPostUnpackOverflow(TestLayerLocationOverflowBase):
     def test_location_not_disabled_on_post_unpack_enospc(self):
         for name in ("//tmp/layer1", "//tmp/layer_probe1", "//tmp/layer_probe2"):
             create("file", name)
-            write_file(name, open("layers/static-bin.tar", "rb").read())
+            write_file(name, Path("layers/static-bin.tar").read_bytes())
 
         create("table", "//tmp/t_in")
         create("table", "//tmp/t_out")
@@ -6372,7 +6372,7 @@ class TestCacheLocationLayerDownloadOverflow(TestLocationOverflowBase):
         update_controller_agent_config("system_layer_path", None)
 
         create("file", "//tmp/layer1")
-        write_file("//tmp/layer1", open("layers/static-bin.tar", "rb").read())
+        write_file("//tmp/layer1", Path("layers/static-bin.tar").read_bytes())
 
         create("table", "//tmp/t_in")
         create("table", "//tmp/t_out")
