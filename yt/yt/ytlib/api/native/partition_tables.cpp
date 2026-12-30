@@ -73,7 +73,7 @@ static void FillPartitionNodeDirectory(
     for (const auto& slices : slicesByTable) {
         for (const auto& slice : slices) {
             for (const auto& chunkSpec : slice.ChunkSpecs) {
-                auto replicas = NChunkClient::GetReplicasFromChunkSpec(chunkSpec);
+                auto replicas = GetReplicasFromChunkSpec(chunkSpec);
                 nodeDirectoryBuilder.Add(replicas);
             }
         }
@@ -389,7 +389,7 @@ void TMultiTablePartitioner::CollectInput()
             .Logger = Logger,
         });
 
-    NNodeTrackerClient::TNodeDirectoryPtr inputTableNodeDirectory = nullptr;
+    NNodeTrackerClient::TNodeDirectoryPtr inputTableNodeDirectory;
     if (Options_.EnableCookies && Options_.FetchCookieNodeDescriptors) {
         // Populate connection node directory with partition node descriptors.
         inputTableNodeDirectory = Client_->GetNativeConnection()->GetNodeDirectory();
