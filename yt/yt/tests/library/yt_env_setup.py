@@ -56,6 +56,7 @@ import pytest
 import copy
 import gc
 import os
+import stat
 import sys
 import logging
 import decorator
@@ -196,6 +197,35 @@ def prepare_yatest_environment(need_suid, artifact_components=None, force_create
 
 def search_binary_path(binary_name):
     return arcadia_interop.search_binary_path(binary_name, binary_root=get_build_root())
+
+
+def _configure_cri_socket_group(job_environment):
+    # Job proxy needs the runtime socket to start sidecars. CRI only inherits
+    # the node's primary GID unless a supplementary group is requested.
+    if "container_user_group_name" in job_environment or os.geteuid() == 0:
+        return
+
+    endpoint = job_environment.get("cri_executor", {}).get("runtime_endpoint")
+    if not endpoint:
+        return
+    path = endpoint.removeprefix("unix://")
+    if not os.path.isabs(path):
+        return
+
+    info = os.stat(path)
+    if not stat.S_ISSOCK(info.st_mode) or info.st_uid == os.geteuid() or info.st_gid == os.getegid():
+        return
+    if info.st_mode & stat.S_IWOTH or not (info.st_mode & stat.S_IWGRP):
+        return
+    if info.st_gid not in os.getgroups():
+        return
+
+    import grp
+
+    try:
+        job_environment["container_user_group_name"] = grp.getgrgid(info.st_gid).gr_name
+    except KeyError:
+        logging.warning("Cannot resolve group %s for CRI socket %s", info.st_gid, path)
 
 
 def _retry_with_gc_collect(func, driver=None):
@@ -1002,8 +1032,14 @@ class YTEnvSetup(object):
             pytest.skip("Porto is not available")
 
         if yt_config.jobs_environment_type == "cri" and yt_config.cri_endpoint is None:
+            in_sandbox = os.getenv("YT_CRI_MODE") == "sandbox"
+            endpoint = os.getenv("CONTAINER_RUNTIME_ENDPOINT")
+            if in_sandbox and not endpoint:
+                pytest.fail("The Sandbox containerd recipe did not set CONTAINER_RUNTIME_ENDPOINT")
             yt_config.cri_endpoint = find_cri_endpoint()
             if yt_config.cri_endpoint is None:
+                if in_sandbox:
+                    pytest.fail(f"Cannot connect to Sandbox containerd at {endpoint}")
                 pytest.skip("CRI endpoint not found")
 
         # NB: all Sequoia-related flags should be set before other components
@@ -1637,6 +1673,7 @@ class YTEnvSetup(object):
         assert node_flavors_length == 0 or cls.NUM_NODES == node_flavors_length
 
         auto_setup_mr_porto_layers = cls._should_setup_mr_porto_layers(cluster_index)
+        job_environment_type = cls._get_effective_job_environment_type()
         for index, config in enumerate(configs["node"]):
             cls._apply_effective_config_patch(config, "DELTA_NODE_CONFIG", cluster_index)
 
@@ -1650,11 +1687,13 @@ class YTEnvSetup(object):
                 "read_only": False,
             }
             config["exec_node"].setdefault("root_fs_binds", []).append(test_bind)
-            if cls._get_effective_job_environment_type() == "porto":
+            if job_environment_type == "porto":
                 config["exec_node"]["slot_manager"]["job_environment"].setdefault(
                     "test_sidecar_binds",
                     [],
                 ).append(test_bind)
+            elif job_environment_type == "cri":
+                _configure_cri_socket_group(config["exec_node"]["slot_manager"]["job_environment"])
 
             if node_flavors_length != 0:
                 config["flavors"] = cls.DELTA_NODE_FLAVORS[index]

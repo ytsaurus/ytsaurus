@@ -2119,7 +2119,7 @@ class TestCriDockerImage(TestLayersBase):
         create("file", "//tmp/empty_layer")
         write_file("//tmp/empty_layer", b'\0'*1024)  # valid empty tar archive
 
-        with raises_yt_error('Porto layers are not supported in CRI job environment'):
+        with raises_yt_error("Layers are not supported in CRI job environment"):
             self.run_map(layer_paths=["//tmp/empty_layer"])
 
     def _poll_until_shell_exited(self, job_id, shell_id):
@@ -2197,7 +2197,7 @@ class TestCriDockerImage(TestLayersBase):
             assert test(env[name]), "Failed test for {}={}".format(name, env[name])
 
         op = run_test_vanilla(
-            "sleep 100",
+            with_breakpoint("BREAKPOINT"),
             task_patch={
                 "docker_image": docker_image,
                 "environment": {
@@ -2212,17 +2212,16 @@ class TestCriDockerImage(TestLayersBase):
                 },
             },
         )
-        wait(lambda: op.list_jobs())
+        job_id, = wait_breakpoint(op)
+        try:
+            wait(lambda: op.get_job_phase(job_id) == "running")
+            env = self._poll_until_shell_exited(
+                job_id, poll_job_shell(job_id, operation="spawn", command="env")["shell_id"]
+            )
+        finally:
+            release_breakpoint()
+        op.track()
 
-        job_ids = op.list_jobs()
-        assert len(job_ids) == 1
-        job_id = job_ids[0]
-
-        # TODO(faucct): fix it after https://github.com/ytsaurus/ytsaurus/issues/1042
-        time.sleep(1)
-        env = self._poll_until_shell_exited(
-            job_id, poll_job_shell(job_id, operation="spawn", command="env")["shell_id"]
-        )
         env = {
             key: value
             for line in env.splitlines()
@@ -2233,8 +2232,6 @@ class TestCriDockerImage(TestLayersBase):
         for name, test in expected.items():
             assert name in env
             assert test(env[name]), "Failed test for {}={}".format(name, env[name])
-
-        abort_job(job_id)
 
 
 @authors("psushin")

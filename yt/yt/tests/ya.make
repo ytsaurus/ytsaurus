@@ -13,7 +13,10 @@ IF (NOT SANITIZER_TYPE)
 ENDIF()
 
 IF (NOT OPENSOURCE)
-    RECURSE(recipe)
+    RECURSE(
+        containerd_recipe
+        recipe
+    )
 ENDIF()
 
 RECURSE_FOR_TESTS(
