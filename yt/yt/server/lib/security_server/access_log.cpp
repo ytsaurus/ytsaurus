@@ -231,6 +231,7 @@ bool IsAccessLoggedType(EObjectType type)
         EObjectType::Document,
         EObjectType::MapNode,
         EObjectType::Link,
+        EObjectType::Plugin,
     };
     return typesForAccessLog.contains(MaybeConvertToCypressType(type));
 }
