@@ -2,6 +2,8 @@
 
 A [connector](../../../flow/concepts/glossary.md#connector) is a component that links a pipeline to {{product-name}} objects (a queue, a table, and so on). Each connector provides a [source](../../../flow/concepts/glossary.md#source) for reading messages and/or a [sink](../../../flow/concepts/glossary.md#sink) for writing.
 
+We recommend using a separate [computation](../../../flow/concepts/glossary.md#computation) for each source.
+
 {% note info %}
 
 The connectors used by a pipeline directly affect the message processing guarantees it provides. Before you choose connectors, review the [Processing Guarantees](../../../flow/concepts/guarantees.md) section.
