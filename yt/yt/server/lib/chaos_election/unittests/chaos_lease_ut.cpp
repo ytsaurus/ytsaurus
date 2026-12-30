@@ -239,7 +239,7 @@ TEST_F(TChaosLeaseFactoryTest, FailsWhenNoCellAcceptsAfterRefresh)
     auto result = Factory_->CreateLease(TDuration::Seconds(15)).BlockingGet();
 
     EXPECT_FALSE(result.IsOK());
-    EXPECT_THAT(result.GetMessage(), testing::HasSubstr("No enabled chaos cell"));
+    EXPECT_THAT(result.GetMessage(), testing::HasSubstr("No available chaos cell"));
 }
 
 TEST_F(TChaosLeaseFactoryTest, PropagatesUnexpectedCreationErrors)

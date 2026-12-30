@@ -138,7 +138,7 @@ TFuture<TChaosLeaseId> TChaosLeaseFactory::CreateLeaseOnCells(
                     return CreateLeaseOnCells(freshCellIds, /*index*/ 0, timeout, attributes, /*refreshed*/ true);
                 }));
         }
-        return MakeFuture<TChaosLeaseId>(TError("No enabled chaos cell found in bundle %Qv",
+        return MakeFuture<TChaosLeaseId>(TError("No available chaos cell found in bundle %Qv",
             ChaosCellBundle_));
     }
 

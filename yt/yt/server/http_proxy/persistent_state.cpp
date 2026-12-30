@@ -70,12 +70,14 @@ void TProxyPersistentState::Validate() const
         THROW_ERROR_EXCEPTION("Incomplete HTTP proxy persistent state");
     }
 
-    ProxyDirectory->GetChildOrThrow("http")->AsMap();
+    auto httpProxies = ProxyDirectory->GetChildOrThrow("http")->AsMap();
     ProxyDirectory->GetChildOrThrow("rpc")->AsMap();
     ProxyDirectory->GetChildOrThrow("grpc")->AsMap();
-    if (ProxyDirectory->GetChildOrThrow("http")->AsMap()->GetChildCount() == 0) {
+
+    if (httpProxies->GetChildCount() == 0) {
         THROW_ERROR_EXCEPTION("HTTP proxy directory has no proxies");
     }
+
     auto config = New<TProxyDynamicConfig>();
     config->SetUnrecognizedStrategy(EUnrecognizedStrategy::KeepRecursive);
     config->Load(DynamicConfig);

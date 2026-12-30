@@ -89,7 +89,6 @@ protected:
         auto config = New<TChaosCacheConfig>();
         config->Capacity = 1_MB;
         config->ReplicationCardUpdateBatcher->Enable = false;
-        config->ChaosLeasePingsBatcher->FlushPeriod = TDuration::MilliSeconds(10);
         config->ChaosLeasesWatcher->PollExpirationTime = TDuration::Days(1);
         config->ChaosLeasesWatcher->ExpirationSweepPeriod = TDuration::Days(1);
         config->Postprocess();
