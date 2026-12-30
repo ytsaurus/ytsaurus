@@ -130,10 +130,14 @@ def write_decision():
     return 1 if failed else 0
 
 
+def valid_translation_url(url):
+    return re.fullmatch(r"https://a\.yandex-team\.ru/review/[1-9][0-9]*(?:/details)?/?", url) is not None
+
+
 def message(decision, status, url):
     if decision != READY:
         return "Перевод не запущен. " + (decision or "Не получен результат проверки импорта.")
-    if not re.fullmatch(r"https://a\.yandex-team\.ru/review/[1-9][0-9]*(?:/details)?/?", url):
+    if not valid_translation_url(url):
         if status != "SUCCESS":
             return "Neurotranslate завершился с ошибкой. Проверьте отчёт CI."
         return "Neurotranslate не вернул ссылку на PR. Проверьте, остались ли непереведённые версии."
@@ -147,12 +151,20 @@ def report():
     require(number.isdecimal() and int(number) > 0, "Нет номера исходного PR")
     decision = os.environ.get("DECISION", "")
     status = os.environ.get("TRANSLATE_STATUS", "")
-    result = message(decision, status, os.environ.get("TRANSLATION_PR", ""))
+    url = os.environ.get("TRANSLATION_PR", "")
+    # Сохраняем прежний текст для лога и проверки повторной отправки в JNS.
+    result = message(decision, status, url)
     print(result)
-    text = (
-        f"Релизные заметки YTsaurus, импорт https://a.yandex-team.ru/review/{number}\n"
-        f"{result}\nХод перевода: {os.environ['FLOW_URL']}"
-    )
+    source = f"https://a.yandex-team.ru/review/{number}"
+    if decision == READY and status == "SUCCESS" and valid_translation_url(url):
+        text = (
+            "Проверьте перевод release notes YTsaurus\n"
+            f"Перевод и предпросмотр: {url}\n"
+            f"Импорт оригинала: {source}"
+        )
+    else:
+        text = f"Релизные заметки YTsaurus, импорт {source}\n{result}"
+    text += f"\nХод перевода: {os.environ['FLOW_URL']}"
     item = f"translation-{number}"
     watch.notify_items({}, os.environ["JNS_TOKEN"], [(item, watch.digest(result), text)])
 

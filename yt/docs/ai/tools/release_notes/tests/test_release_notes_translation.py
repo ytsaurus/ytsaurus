@@ -7,9 +7,9 @@ from tempfile import TemporaryDirectory
 from unittest import TestCase
 from unittest.mock import patch
 
-import release_notes_policy as policy
-import release_notes_translation as translation
-import release_notes_watch as watch
+from yt.docs.ai.tools.release_notes import release_notes_policy as policy
+from yt.docs.ai.tools.release_notes import release_notes_translation as translation
+from yt.docs.ai.tools.release_notes import release_notes_watch as watch
 
 COMMIT = "a" * 40
 BASE = "b" * 40
@@ -187,7 +187,17 @@ class TranslationTests(TestCase):
             history.return_value = {}, {}
             translation.report()
             payload = send.call_args.kwargs["payload"]
-            self.assertIn(env["TRANSLATION_PR"], payload["params"]["message"]["string_value"])
+            self.assertEqual(
+                payload["params"]["message"]["string_value"].splitlines(),
+                [
+                    "Проверьте перевод release notes YTsaurus",
+                    f"Перевод и предпросмотр: {env['TRANSLATION_PR']}",
+                    "Импорт оригинала: https://a.yandex-team.ru/review/5",
+                    f"Ход перевода: {env['FLOW_URL']}",
+                ],
+            )
+            previous = watch.digest(f"Проверьте русский перевод и предпросмотр: {env['TRANSLATION_PR']}")
+            self.assertEqual(payload["labels"]["state"], previous)
             history.return_value = {"translation-5": payload}, {}
             translation.report()
             self.assertEqual(send.call_count, 1)

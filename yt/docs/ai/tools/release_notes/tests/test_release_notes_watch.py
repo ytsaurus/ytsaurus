@@ -8,8 +8,8 @@ from copy import deepcopy
 from unittest import TestCase
 from unittest.mock import Mock, patch
 
-import release_notes_policy as c
-import release_notes_watch as watch
+from yt.docs.ai.tools.release_notes import release_notes_policy as c
+from yt.docs.ai.tools.release_notes import release_notes_watch as watch
 
 
 class PilotTests(TestCase):
@@ -564,12 +564,10 @@ class ComponentTests(TestCase):
         )
 
     def test_flow_metadata(self):
-        from release_notes_policy import description
-
         comp = c.FILES[c.DIRECTORY + "/flow.md"]
         fields = {"Release date": "**Release date:** 2026-09-26"}
-        self.assertEqual(description("**Release date:** 2026-09-26\n\nText", comp, fields), "Text")
-        self.assertRaises(c.Review, description, "**Release date:** 2026-09-28\n\nText", comp, fields)
+        self.assertEqual(c.description("**Release date:** 2026-09-26\n\nText", comp, fields), "Text")
+        self.assertRaises(c.Review, c.description, "**Release date:** 2026-09-28\n\nText", comp, fields)
 
 
 class DuplicateRepairTests(TestCase):
