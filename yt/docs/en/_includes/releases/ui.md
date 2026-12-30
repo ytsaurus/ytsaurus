@@ -8,6 +8,84 @@ Is released as a docker image.
 
 **Releases:**
 
+{% cut "**3.40.0**" %}
+
+**Release date:** 2026-12-25
+
+
+**Release page:** [3.40.0](https://github.com/ytsaurus/ytsaurus-ui/releases/tag/ui-v3.40.0)
+
+
+**Docker image:** [ghcr.io/ytsaurus/ui:3.40.0](https://github.com/orgs/ytsaurus/packages/container/ui/1844401370?tag=3.40.0)
+
+
+#### [3.40.0](https://github.com/ytsaurus/ytsaurus-ui/compare/ui-v3.39.1...ui-v3.40.0) (2026-12-25)
+
+
+#### Features
+
+* **Scheduling:** show ephemeral subpool indicator [YTFRONT-6210] ([e327e85](https://github.com/ytsaurus/ytsaurus-ui/commit/e327e85eba441b0d08237af3512731178f4513d6))
+* **Scheduling:** support custom pool creation validation [YTFRONT-6206] ([04635d9](https://github.com/ytsaurus/ytsaurus-ui/commit/04635d93f7cbc7cac7a643a950d46e480a69eae3))
+* **ACL:** support custom actions for path permissions [YTFRONT-6193] ([2ef3008](https://github.com/ytsaurus/ytsaurus-ui/commit/2ef3008c06ed57e0a814351a48865bfd444a4a17))
+* **Navigation:** add description browsing and editing [YTFRONT-5836] ([db9c591](https://github.com/ytsaurus/ytsaurus-ui/commit/db9c59127287ee12392b8a9adc5ea1b9cdf1ca52))
+* **Queries:** adapt editor actions to the available width [YTFRONT-5935] ([4f3cf5f](https://github.com/ytsaurus/ytsaurus-ui/commit/4f3cf5ff9705ecdfd890cb603b739e58b04f4832))
+* **Queries:** adapt the sidebar to its width [YTFRONT-5935] ([846fd67](https://github.com/ytsaurus/ytsaurus-ui/commit/846fd67fb48905cd2a7f032b72b2452c24df3beb))
+* **Queries:** customize attachment actions in the editor [YTFRONT-5935] ([c5f0c99](https://github.com/ytsaurus/ytsaurus-ui/commit/c5f0c99f1c6798dd9c6f25a7294102eb365102a7))
+* **Queries:** filter history by multiple states, engines and execution modes [YTFRONT-5935] ([fb07fa0](https://github.com/ytsaurus/ytsaurus-ui/commit/fb07fa04df90c58d8363000f4d692d8d58c59d4a))
+* **Queries:** group tokens and settings in the editor panel [YTFRONT-5935] ([793a37c](https://github.com/ytsaurus/ytsaurus-ui/commit/793a37c396b156565c04dcef3526d339d0ff6d86))
+* **Queries:** simplify navigation actions and show errors inline [YTFRONT-5935] ([4b6e593](https://github.com/ytsaurus/ytsaurus-ui/commit/4b6e593d90bad51bc022b3c6358235cd226d4220))
+* **Scheduling:** edit ephemeral subpool settings [YTFRONT-5807] ([541de1c](https://github.com/ytsaurus/ytsaurus-ui/commit/541de1c9434fdb8f9b9823ce8a4e87f1a7880f85))
+* **DQ:** support DQ cliques [YTFRONT-6150] ([320c3c0](https://github.com/ytsaurus/ytsaurus-ui/commit/320c3c0ed8172ad57bfc451e933ff9909d87bce5))
+* **Flow:** add outlined toggles for patch previews and diffs [YTFRONT-6179] ([f8604db](https://github.com/ytsaurus/ytsaurus-ui/commit/f8604db5f5c18bdc90cf86b43b5b48e611b97085))
+* **Flow:** show dynamic spec patch authors and revisions [YTFRONT-6091] ([3e5b830](https://github.com/ytsaurus/ytsaurus-ui/commit/3e5b8309817c0f00cc980de57cb8611b3be8afd1))
+* **Flow:** show dynamic spec patches as inline YSON diffs [YTFRONT-6179] ([40e109f](https://github.com/ytsaurus/ytsaurus-ui/commit/40e109f59552d3b08443f0fc79f3ae92be00b006))
+* **Flow:** show only author and comment in patch blame [YTFRONT-6091] ([c55cfca](https://github.com/ytsaurus/ytsaurus-ui/commit/c55cfca6d413642dc80ed183eaa74cbeb3f64005))
+* **Flow:** show patch previews with collapsible diffs [YTFRONT-6179] ([a6ddae4](https://github.com/ytsaurus/ytsaurus-ui/commit/a6ddae482f84ea71f406894385bc9d54c8405703))
+* **Flow:** show the patch build commit above its revision [YTFRONT-6091] ([88102be](https://github.com/ytsaurus/ytsaurus-ui/commit/88102becf45fcffd86e750090372732b5433dfef))
+* **Queries:** add AI chat button to the query tabs [YTFRONT-5935] ([554d317](https://github.com/ytsaurus/ytsaurus-ui/commit/554d317b5a31b5680e54f306735ebbc315e2222b))
+* **Queries:** add the active query tab to the redesigned view [YTFRONT-5935] ([5450175](https://github.com/ytsaurus/ytsaurus-ui/commit/54501754975178b44a3475f0ec0737c73cca5c5f))
+* **Queries:** add the query editor toolbar to the redesigned view [YTFRONT-5935] ([721bffd](https://github.com/ytsaurus/ytsaurus-ui/commit/721bffd691b6cce65190aba256c91839d52c5e15))
+* **Queries:** hide the cluster header in the redesigned view [YTFRONT-5935] ([965384e](https://github.com/ytsaurus/ytsaurus-ui/commit/965384eddf9daaadba6b6d7d5b949d6008fc3951))
+* **Queries:** integrate attachments into the editor side panel [YTFRONT-5935] ([e729c8e](https://github.com/ytsaurus/ytsaurus-ui/commit/e729c8e5e2f3c9397d1ba4c694e05c5f81a4e4d1))
+* **Queries:** integrate query settings into the editor side panel [YTFRONT-5935] ([ec36fae](https://github.com/ytsaurus/ytsaurus-ui/commit/ec36fae0b70972b956b927934dfbd610ba07abfb))
+* **QueryTracker:** integrate querieskit result tab [YTFRONT-5935] ([a61e817](https://github.com/ytsaurus/ytsaurus-ui/commit/a61e817cc29710b4218a1c0def587ed3da21a00e))
+
+
+#### Bug Fixes
+
+* **Navigation:** allow changing replicated table bundle [[#1424](https://github.com/ytsaurus/ytsaurus-ui/issues/1424)] ([7e6a9f0](https://github.com/ytsaurus/ytsaurus-ui/commit/7e6a9f035206af97006d8c0655971f05a659c7e4))
+* **Node:** keep memory category colors consistent across nodes [YTFRONT-6200] ([b2cbd36](https://github.com/ytsaurus/ytsaurus-ui/commit/b2cbd361f9a8406e72db38b5c41ba7820944e91a))
+* **Queries:** preserve UTF-8 in truncated query results [YTFRONT-4923] ([48aba2a](https://github.com/ytsaurus/ytsaurus-ui/commit/48aba2a1bd328e88c13b8b54ffab389cbbe8564e))
+* **System/Chunks:** correctly resize chunk table ([9c797f1](https://github.com/ytsaurus/ytsaurus-ui/commit/9c797f16a807e0dc43280da705507239ff8511b7))
+* fix for build ([ab39711](https://github.com/ytsaurus/ytsaurus-ui/commit/ab39711a57378e45d70c0f64db01a11c3e497ed1))
+* **Cliques:** compare edited option values structurally [YTFRONT-6150] ([776f552](https://github.com/ytsaurus/ytsaurus-ui/commit/776f552ac12e9ac8b5bce22d37b514790beba43d))
+* **DQ:** use controller descriptors in the clique editor [YTFRONT-6150] ([19f413d](https://github.com/ytsaurus/ytsaurus-ui/commit/19f413d89f4af9e3f45cf034f6468b09559b8588))
+* **Flow:** preserve specification editor height [YTFRONT-5836] ([704469f](https://github.com/ytsaurus/ytsaurus-ui/commit/704469fc31d86bb616d5fe84c8fe130ae5a5f492))
+* **Operation/Specification:** prevent double UTF-8 decoding [YTFRONT-6203] ([c50dac8](https://github.com/ytsaurus/ytsaurus-ui/commit/c50dac82309fa21403733f9c055aa4ac29c9b84e))
+* **Queries:** show loading state and align result tabs [YTFRONT-5935] ([967744c](https://github.com/ytsaurus/ytsaurus-ui/commit/967744c6bfa9996c3b010d0a80e4dc9ef1f3cfc8))
+* **Queries:** use QueriesKit popups for graph nodes [YTFRONT-5935] ([7df804c](https://github.com/ytsaurus/ytsaurus-ui/commit/7df804cbc9f5863e3a47905322ef2b0bd47f4f8e))
+* **QuotaEditor:** validate the limit against the newly selected source [YTFRONT-6196] ([0992c0f](https://github.com/ytsaurus/ytsaurus-ui/commit/0992c0f85893e8f0087e06b8679160c89c6faa81))
+* **Scheduling:** avoid overstating available quota when child pools are unloaded [YTFRONT-6196] ([cd04693](https://github.com/ytsaurus/ytsaurus-ui/commit/cd04693b73b32ad50a48c2082fd465f1d06a1f1b))
+* **Scheduling:** show strong guarantees when Cypress attributes are unavailable [YTFRONT-6196] ([e078827](https://github.com/ytsaurus/ytsaurus-ui/commit/e078827e1ae86c76e22887c1b8ced594d2866ae4))
+* **CHYT:** honor Developer UI mode in Strawberry [YTFRONT-6087] ([2b8f6ba](https://github.com/ytsaurus/ytsaurus-ui/commit/2b8f6bac3047bace6b939c4beac24148296cd2ed))
+* **Cliques:** decouple shared UI from CHYT [YTFRONT-6150] ([5795a4d](https://github.com/ytsaurus/ytsaurus-ui/commit/5795a4de636eb0b27d2cda66293c8a6329b23f5d))
+* **Flow:** align patch table values with column headers [YTFRONT-6091] ([6a37fba](https://github.com/ytsaurus/ytsaurus-ui/commit/6a37fbaf23eee4551a9030a46d294673b704c761))
+* **Flow:** cap the patch column width [YTFRONT-6179] ([c1c3968](https://github.com/ytsaurus/ytsaurus-ui/commit/c1c3968e38c520a04f1f37bb1763d4321e24c06e))
+* **Flow:** hide the diff for zero-diff patches [YTFRONT-6179] ([688d272](https://github.com/ytsaurus/ytsaurus-ui/commit/688d272f1cd62b5d9ec6079a8c179d3afb308886))
+* **Flow:** keep Monaco hover available after patch rows close [YTFRONT-6179] ([8df2bfe](https://github.com/ytsaurus/ytsaurus-ui/commit/8df2bfe603f4419be56391edc04e0d007548033a))
+* **Flow:** load the patch base when a diff is opened [YTFRONT-6179] ([e0ae974](https://github.com/ytsaurus/ytsaurus-ui/commit/e0ae974276c0a9782e846d381f1cf241e0fb4e43))
+* **Flow:** preserve patch values and diff editors on refresh [YTFRONT-6179] ([d592355](https://github.com/ytsaurus/ytsaurus-ui/commit/d59235582e195c8bf0d091fd2fc2ee15be3ff01b))
+* **Flow:** preserve revision links supplied by the backend [YTFRONT-6091] ([260ce7c](https://github.com/ytsaurus/ytsaurus-ui/commit/260ce7cd81daed99dff39b09a0a32cac7d6cad7c))
+* **Flow:** read patch revisions from server URLs [YTFRONT-6091] ([adaa291](https://github.com/ytsaurus/ytsaurus-ui/commit/adaa291de5cc1a886034b0998bdd800fcc1c82f8))
+* **Flow:** rename the patch build column to Revision [YTFRONT-6091] ([8739f58](https://github.com/ytsaurus/ytsaurus-ui/commit/8739f58b176e594ab3e1647acccef3b8fa9db0e5))
+* **Flow:** restore the grouped patch preview [YTFRONT-6179] ([7975aa6](https://github.com/ytsaurus/ytsaurus-ui/commit/7975aa629df15a8faffe02255e29529253e69686))
+* **Flow:** validate dynamic spec patch build links [YTFRONT-6091] ([a2ac293](https://github.com/ytsaurus/ytsaurus-ui/commit/a2ac2934ffc3e56da2a4f5fa1609dfecb3500ecf))
+* **Job:** match the operation abort icon [YTFRONT-6184] ([818366e](https://github.com/ytsaurus/ytsaurus-ui/commit/818366e4148e086f7a6d2f6a174b1869f9cdc1fb))
+* **Queries:** align the footer below the redesigned workspace [YTFRONT-5935] ([a0ab381](https://github.com/ytsaurus/ytsaurus-ui/commit/a0ab381a2ff76c4b244fd4ea5150c0f3202ce0b6))
+
+{% endcut %}
+
+
 {% cut "**3.37.0**" %}
 
 **Release date:** 2026-12-09
