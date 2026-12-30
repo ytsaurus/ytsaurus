@@ -61,6 +61,7 @@ import datetime
 import os
 import shutil
 import re
+from pathlib import Path
 
 ##################################################################
 
@@ -1267,7 +1268,7 @@ class TestPortoFakeNonRootVolumes(TestFakeNonRootVolumes):
 
     def setup_files(self):
         create("file", "//tmp/layer1")
-        write_file("//tmp/layer1", open("layers/static-bin.tar", "rb").read())
+        write_file("//tmp/layer1", Path("layers/static-bin.tar").read_bytes())
 
     @authors("krasovav")
     def test_layers(self):
@@ -2106,7 +2107,7 @@ class TestFixedUser(YTEnvSetup):
     @authors("ignat")
     def test_fixed_user(self):
         create("file", "//tmp/base_layer", attributes={"replication_factor": 1})
-        write_file("//tmp/base_layer", open("layers/static-bin.tar", "rb").read())
+        write_file("//tmp/base_layer", Path("layers/static-bin.tar").read_bytes())
 
         op = run_test_vanilla(
             command=with_breakpoint("id -u >&2; BREAKPOINT"),
@@ -4677,7 +4678,7 @@ class TestSlotManagerResurrect(YTEnvSetup):
         file_name = "layers/test.tar.gz"
         write_file(
             "//tmp/layer",
-            open(file_name, "rb").read(),
+            Path(file_name).read_bytes(),
             file_writer={"upload_replication_factor": 1},
         )
 

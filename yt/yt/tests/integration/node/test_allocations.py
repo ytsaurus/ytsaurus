@@ -12,6 +12,7 @@ import yt.environment.init_operations_archive as init_operations_archive
 
 import pytest
 import time
+from pathlib import Path
 
 
 ##################################################################
@@ -416,7 +417,7 @@ class TestGpuLayersInAllocation(YTEnvSetup):
 
         write_file(
             "//tmp/drivers/test_version",
-            open("layers/static-bin.tar.gz", "rb").read(),
+            Path("layers/static-bin.tar.gz").read_bytes(),
             file_writer={"upload_replication_factor": 1},
             tx=tx,
         )
