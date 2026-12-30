@@ -191,6 +191,7 @@ private:
     const TDataSourcePtr Source_;
     const TComparator Comparator_;
     const TRowBufferPtr RowBuffer_ = New<TRowBuffer>();
+
     THashMap<ssize_t, TInputChunkSlicePtr> Slices_;
 
     std::vector<TTableChunkRowRange> GetChunkRanges(const TReadRange& range) const;
