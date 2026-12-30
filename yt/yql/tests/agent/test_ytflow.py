@@ -1030,13 +1030,13 @@ class TestYtflow(TestYtflowBase):
     @authors("artemmashin")
     @pytest.mark.timeout(180)
     def test_result_rows_limit_pragma(self, query_tracker, yql_agent):
-        path = self._create_input_queue_with_value(2)
+        input_paths = [self._create_input_queue_with_value(2) for _ in range(3)]
 
         with self._result_query(f"""
 pragma ResultRowsLimit = "2";
-select value from `{path}`;
-select value from `{path}` limit 1;
-select value from `{path}` limit 3;
+select value from `{input_paths[0]}`;
+select value from `{input_paths[1]}` limit 1;
+select value from `{input_paths[2]}` limit 3;
 """) as query:
             query.track()
             assert query.get()["result_count"] == 3
