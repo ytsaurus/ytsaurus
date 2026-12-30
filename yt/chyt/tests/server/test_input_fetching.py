@@ -2045,7 +2045,6 @@ class TestReadInOrder(ClickHouseTestBase):
                 settings={
                     "chyt.execution.enable_optimize_read_in_order": optimize_read_in_order,
                     "chyt.execution.optimize_query_processing_stage": 1,
-                    "chyt.execution.input_streams_per_secondary_query": 8,
                 },
             )
             assert result == [{"key": key, "value": key if key % 2 else 0} for key in range(100)]
