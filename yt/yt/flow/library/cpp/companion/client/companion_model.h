@@ -290,7 +290,9 @@ struct TOrderedSourcePartitionInfo
 {
     i64 ConsumerOffset = 0;
     i64 AvailableFrom = 0;
-    //! Exclusive end offset. For a finite read, absent until the end is confirmed.
+    //! Exclusive end offset. For a finite read, omit it until the end can be confirmed.
+    //! Even with the same #ReadStartToken, subsequent descriptions must eventually
+    //! cover every offset returned by #Read, or the finite source cannot finish.
     std::optional<i64> EndOffset;
     //! Required for finite reads. Echo the query token when supplied, even if it is empty.
     std::optional<std::string> ReadStartToken;

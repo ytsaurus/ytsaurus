@@ -261,6 +261,8 @@ protected:
 
     // To call from heirs.
 
+    bool AreStableReadGroupsEnabled() const;
+
     // Provide partition info from queue broker. Thread-safe.
     void UpdatePartitionInfo(const TPartitionInfoUpdate& update);
 

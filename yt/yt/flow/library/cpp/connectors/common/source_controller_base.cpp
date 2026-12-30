@@ -139,10 +139,15 @@ ISource::TDynamicParametersPtr TSourceControllerBase::GetDynamicParametersBase()
 
 std::string MakeSourceIdentity(std::initializer_list<std::string_view> fields)
 {
+    return MakeSourceIdentity(std::vector<std::string>(fields.begin(), fields.end()));
+}
+
+std::string MakeSourceIdentity(const std::vector<std::string>& fields)
+{
     // Hash the unambiguous yson form: the raw fields cannot be used verbatim, a YT path
     // starts with "//" which is forbidden in state names.
     const auto canonical = NYson::ConvertToYsonString(
-        std::vector<std::string>(fields.begin(), fields.end()),
+        fields,
         NYson::EYsonFormat::Text);
     return MD5::Calc(canonical.AsStringBuf());
 }

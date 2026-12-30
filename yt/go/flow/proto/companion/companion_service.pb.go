@@ -3538,9 +3538,11 @@ type TRspOrderedSourceExecute_TDescribePartition struct {
 	sizeCache     protoimpl.SizeCache
 	unknownFields protoimpl.UnknownFields
 
-	ConsumerOffset *int64  `protobuf:"varint,1,req,name=consumer_offset,json=consumerOffset" json:"consumer_offset,omitempty"`
-	AvailableFrom  *int64  `protobuf:"varint,2,req,name=available_from,json=availableFrom" json:"available_from,omitempty"`
-	EndOffset      *int64  `protobuf:"varint,3,opt,name=end_offset,json=endOffset" json:"end_offset,omitempty"` // For a finite read, absent until its bound can be confirmed.
+	ConsumerOffset *int64 `protobuf:"varint,1,req,name=consumer_offset,json=consumerOffset" json:"consumer_offset,omitempty"`
+	AvailableFrom  *int64 `protobuf:"varint,2,req,name=available_from,json=availableFrom" json:"available_from,omitempty"`
+	// For a finite read, omit the exclusive end until it can be confirmed. Even with
+	// the same read_start_token, it must eventually cover every offset returned by Read.
+	EndOffset      *int64  `protobuf:"varint,3,opt,name=end_offset,json=endOffset" json:"end_offset,omitempty"`
 	ReadStartToken *string `protobuf:"bytes,4,opt,name=read_start_token,json=readStartToken" json:"read_start_token,omitempty"`
 }
 

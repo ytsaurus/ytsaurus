@@ -463,7 +463,9 @@ message TRspOrderedSourceExecute
     {
         required int64 consumer_offset = 1;
         required int64 available_from = 2;
-        optional int64 end_offset = 3; // For a finite read, absent until its bound can be confirmed.
+        // For a finite read, omit the exclusive end until it can be confirmed. Even with
+        // the same read_start_token, it must eventually cover every offset returned by Read.
+        optional int64 end_offset = 3;
         optional string read_start_token = 4;
     }
     message TRead
