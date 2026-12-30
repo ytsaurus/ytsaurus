@@ -23,7 +23,6 @@ COMPONENTS_MAP = {
     "exec_nodes": {"short_name": "end", "crd_name": "execNodes", "cfg_name": "exec-node", "group_field": "name"},
     "tablet_nodes": {"short_name": "tnd", "crd_name": "tabletNodes", "cfg_name": "tablet-node", "group_field": "name"},
     "queue_agents": {"short_name": "qa", "crd_name": "queueAgents", "cfg_name": "queue-agent"},
-    "tcp_proxies": {"short_name": "tp", "crd_name": "tcpProxies", "cfg_name": "tcp-proxy", "group_field": "role"},
     "kafka_proxies": {"short_name": "kp", "crd_name": "kafkaProxies", "cfg_name": "kafka-proxy", "group_field": "role"},
     "schedulers": {"short_name": "sch", "crd_name": "schedulers", "cfg_name": "scheduler"},
     "controller_agents": {"short_name": "ca", "crd_name": "controllerAgents", "cfg_name": "controller-agent"},

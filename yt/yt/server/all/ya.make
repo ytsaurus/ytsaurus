@@ -43,7 +43,6 @@ PEERDIR(
     yt/yt/server/scheduler
     yt/yt/server/sequoia_reconstructor
     yt/yt/server/tablet_balancer
-    yt/yt/server/tcp_proxy
     yt/yt/server/timestamp_provider
     yt/yt/server/tools
     yt/yt/server/replicated_table_tracker
