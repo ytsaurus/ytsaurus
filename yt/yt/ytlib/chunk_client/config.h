@@ -316,6 +316,7 @@ struct TChunkReplicaCacheDynamicConfig
     std::optional<TDuration> ExpirationSweepPeriod;
     std::optional<int> MaxChunksPerMasterLocate;
     std::optional<bool> EnableSequoiaReplicasLocate;
+    std::optional<bool> EnableSequoiaJournalReplicasLocate;
     std::optional<bool> EnableSequoiaReplicasRefresh;
     std::optional<TDuration> SequoiaReplicasRefreshPeriod;
     std::optional<int> MaxChunksPerSequoiaRefreshRound;
@@ -336,6 +337,7 @@ struct TChunkReplicaCacheConfig
     TDuration ExpirationSweepPeriod;
     int MaxChunksPerMasterLocate;
     bool EnableSequoiaReplicasLocate;
+    bool EnableSequoiaJournalReplicasLocate;
     bool EnableSequoiaReplicasRefresh;
     TDuration SequoiaReplicasRefreshPeriod;
     int MaxChunksPerSequoiaRefreshRound;

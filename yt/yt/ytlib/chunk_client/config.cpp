@@ -210,6 +210,8 @@ void TChunkReplicaCacheDynamicConfig::Register(TRegistrar registrar)
         .Default();
     registrar.Parameter("enable_sequoia_replicas_locate", &TThis::EnableSequoiaReplicasLocate)
         .Default();
+    registrar.Parameter("enable_sequoia_journal_replicas_locate", &TThis::EnableSequoiaJournalReplicasLocate)
+        .Default();
     registrar.Parameter("enable_sequoia_replicas_refresh", &TThis::EnableSequoiaReplicasRefresh)
         .Default();
     registrar.Parameter("sequoia_replicas_refresh_period", &TThis::SequoiaReplicasRefreshPeriod)
@@ -228,6 +230,7 @@ TChunkReplicaCacheConfigPtr TChunkReplicaCacheConfig::ApplyDynamic(const TChunkR
     UpdateYsonStructField(mergedConfig->ExpirationSweepPeriod, dynamicConfig->ExpirationSweepPeriod);
     UpdateYsonStructField(mergedConfig->MaxChunksPerMasterLocate, dynamicConfig->MaxChunksPerMasterLocate);
     UpdateYsonStructField(mergedConfig->EnableSequoiaReplicasLocate, dynamicConfig->EnableSequoiaReplicasLocate);
+    UpdateYsonStructField(mergedConfig->EnableSequoiaJournalReplicasLocate, dynamicConfig->EnableSequoiaJournalReplicasLocate);
     UpdateYsonStructField(mergedConfig->EnableSequoiaReplicasRefresh, dynamicConfig->EnableSequoiaReplicasRefresh);
     UpdateYsonStructField(mergedConfig->SequoiaReplicasRefreshPeriod, dynamicConfig->SequoiaReplicasRefreshPeriod);
     UpdateYsonStructField(mergedConfig->MaxChunksPerSequoiaRefreshRound, dynamicConfig->MaxChunksPerSequoiaRefreshRound);
@@ -245,6 +248,8 @@ void TChunkReplicaCacheConfig::Register(TRegistrar registrar)
         .GreaterThan(0)
         .Default(1'000);
     registrar.Parameter("enable_sequoia_replicas_locate", &TThis::EnableSequoiaReplicasLocate)
+        .Default(false);
+    registrar.Parameter("enable_sequoia_journal_replicas_locate", &TThis::EnableSequoiaJournalReplicasLocate)
         .Default(false);
     registrar.Parameter("enable_sequoia_replicas_refresh", &TThis::EnableSequoiaReplicasRefresh)
         .Default(false);
