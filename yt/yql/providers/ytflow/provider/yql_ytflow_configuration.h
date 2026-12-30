@@ -184,6 +184,8 @@ public:
     NCommon::TConfSetting<TDuration, Static> _ResultCleanupBackoffMax;
     NCommon::TConfSetting<double, Static> _ResultCleanupBackoffMultiplier;
     NCommon::TConfSetting<double, Static> _ResultCleanupBackoffJitter;
+    // Tests can fix the suffix or set it to an empty string to keep the original file names.
+    NCommon::TConfSetting<TString, Static> _LambdaFileNameSuffix;
     NCommon::TConfSetting<TString, Static> _DumpPipelineSpecToDirectory;
 
 public:
