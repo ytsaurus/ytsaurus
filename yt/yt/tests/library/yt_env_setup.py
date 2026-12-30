@@ -2118,6 +2118,8 @@ class YTEnvSetup(object):
 
     def teardown_method(self, method, wait_for_nodes=True):
         yt_commands._zombie_responses[:] = []
+        # A failed cluster teardown must not leave the next test using this test's event directory.
+        yt_commands.reset_events_on_fs()
 
         envs = [self.Env] + self.remote_envs + self.ground_envs
         try:
@@ -2143,8 +2145,6 @@ class YTEnvSetup(object):
 
             if self.get_param("USE_SEQUOIA", cluster_index):
                 self.teardown_cluster(method, cluster_index + self.get_ground_index_offset())
-
-        yt_commands.reset_events_on_fs()
 
     def _get_master_reign(self):
         master = yt_commands.ls("//sys/primary_masters")[0]

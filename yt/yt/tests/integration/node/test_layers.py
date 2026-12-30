@@ -1,5 +1,5 @@
 from yt_env_setup import YTEnvSetup, Restarter, NODES_SERVICE, CONTROLLER_AGENTS_SERVICE, ROOTFS_LAYER_PATH
-from yt_porto_volume import PortoVolumeMixin
+from yt_porto_volume import PortoQuotaEnvSetup, PortoVolumeMixin
 
 from yt_commands import (
     authors, wait, create, ls, get, set, remove, link, exists,
@@ -3989,9 +3989,7 @@ class TestFailOperationAfterSuccessiveJobAbortsOnPrepareVolume(YTEnvSetup):
             assert len(get("//sys/cluster_nodes/{}/@alerts".format(node))) == 0
 
 
-class TestEnableRootVolumeDiskQuota(YTEnvSetup):
-    USE_PORTO = True
-
+class TestEnableRootVolumeDiskQuota(PortoQuotaEnvSetup):
     NUM_SCHEDULERS = 1
     NUM_MASTERS = 1
     NUM_NODES = 1
@@ -4054,7 +4052,7 @@ class TestEnableRootVolumeDiskQuota(YTEnvSetup):
                     # Explicit layer_paths suppresses default_layer_path;
                     # sandbox.img needs the base rootfs to run the mapper.
                     "layer_paths": ["//tmp/sandbox.img", ROOTFS_LAYER_PATH],
-                    # "disk_space_limit": 1024 * 1024,
+                    "disk_space_limit": 1024 * 1024,
                 },
                 "enable_root_volume_disk_quota": True,
             },
@@ -4076,7 +4074,7 @@ class TestEnableRootVolumeDiskQuota(YTEnvSetup):
                 "mapper": {
                     "file_paths": ["//tmp/mapper.sh"],
                     "copy_files": True,
-                    # "disk_space_limit": 1024 * 1024,
+                    "disk_space_limit": 1024 * 1024,
                 },
                 "enable_root_volume_disk_quota": True,
             },
@@ -4095,7 +4093,7 @@ class TestEnableRootVolumeDiskQuota(YTEnvSetup):
                     "copy_files": True,
                     "tmpfs_path": "tmpfs",
                     "tmpfs_size": 1024 * 1024,
-                    # "disk_space_limit": 1024 * 1024,
+                    "disk_space_limit": 1024 * 1024,
                 },
                 "enable_root_volume_disk_quota": True,
             },
@@ -4116,7 +4114,7 @@ class TestEnableRootVolumeDiskQuota(YTEnvSetup):
             spec={
                 "max_failed_job_count": 1,
                 "mapper": {
-                    # "disk_space_limit": 1024 * 1024,
+                    "disk_space_limit": 1024 * 1024,
                 },
                 "enable_root_volume_disk_quota": True,
                 "input_query": "a where a > 0"

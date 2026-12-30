@@ -4,6 +4,10 @@ from yt.environment.porto_helpers import porto_available
 
 import pytest
 
+from contextlib import ExitStack
+import os
+import tempfile
+
 
 class PortoVolumeMixin:
     """Place before YTEnvSetup or its subclass to provide a Porto volume at porto_volume_path."""
@@ -23,7 +27,7 @@ class PortoVolumeMixin:
     # teardown_class is not guaranteed to be called for every setup_class.
     @classmethod
     def start_envs(cls):
-        cls.porto_volume_path = None
+        cls._porto_volume_resources = ExitStack()
         if not porto_available():
             pytest.skip("Porto is not available")
 
@@ -34,7 +38,16 @@ class PortoVolumeMixin:
         }
         if cls.PORTO_VOLUME_INODE_LIMIT is not None:
             properties["inode_limit"] = str(cls.PORTO_VOLUME_INODE_LIMIT)
-        cls.porto_volume_path = porto.Connection().CreateVolume(**properties).path
+        if cls.PORTO_VOLUME_BACKEND == "loop":
+            # YTEnv recreates path_to_run on startup. Give Porto an empty sibling
+            # directory on the CI tmpfs so it creates and formats loop.img there.
+            sandbox = os.path.dirname(os.path.realpath(cls.path_to_run))
+            storage = cls._porto_volume_resources.enter_context(tempfile.TemporaryDirectory(dir=sandbox))
+            properties.update(fs_type="ext4", storage=storage)
+
+        connection = porto.Connection()
+        cls.porto_volume_path = connection.CreateVolume(**properties).path
+        cls._porto_volume_resources.callback(connection.UnlinkVolume, cls.porto_volume_path)
         super().start_envs()
 
     @classmethod
@@ -42,6 +55,21 @@ class PortoVolumeMixin:
         try:
             super().teardown_class()
         finally:
-            if cls.porto_volume_path is not None:
-                import porto
-                porto.Connection().UnlinkVolume(cls.porto_volume_path)
+            cls._porto_volume_resources.close()
+
+
+class PortoQuotaEnvSetup(PortoVolumeMixin, YTEnvSetup):
+    """Keep the writable layers of job root volumes on a quota-capable slot filesystem."""
+
+    USE_PORTO = True
+    PORTO_VOLUME_BACKEND = "loop"
+    PORTO_VOLUME_SIZE = 256 * 1024**2
+
+    @classmethod
+    def apply_config_patches(cls, configs, ytserver_version, cluster_index, cluster_path):
+        super().apply_config_patches(configs, ytserver_version, cluster_index, cluster_path)
+        # Tests with multiple media build their location lists in modify_node_config.
+        for node_index, config in enumerate(configs["node"]):
+            for index, location in enumerate(config["exec_node"]["slot_manager"]["locations"]):
+                name = f"slots-{cluster_index}-{node_index}-{index}"
+                location["path"] = os.path.join(cls.porto_volume_path, name)

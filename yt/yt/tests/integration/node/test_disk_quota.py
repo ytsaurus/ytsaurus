@@ -12,6 +12,7 @@ from yt_commands import (
     get_allocation_id_from_job_id,
 )
 
+from yt_porto_volume import PortoQuotaEnvSetup
 from yt_scheduler_helpers import scheduler_orchid_operation_path
 
 from yt.common import update
@@ -25,9 +26,7 @@ import shutil
 ##################################################################
 
 
-class TestDiskUsagePorto(YTEnvSetup):
-    USE_PORTO = True
-
+class TestDiskUsagePorto(PortoQuotaEnvSetup):
     NUM_SCHEDULERS = 1
     NUM_MASTERS = 1
     NUM_NODES = 1
@@ -37,11 +36,6 @@ class TestDiskUsagePorto(YTEnvSetup):
                 "locations": [{"disk_quota": 1024 * 1024, "disk_usage_watermark": 0}],
                 "disk_resources_update_period": 100,
             },
-        },
-        "data_node": {
-            "volume_manager": {
-                "enable_disk_quota": False
-            }
         },
         "job_resource_manager": {
             "resource_limits": {"user_slots": 3, "cpu": 3.0},
@@ -75,11 +69,6 @@ class TestDiskUsagePorto(YTEnvSetup):
             "safe_scheduler_online_time": 500,
         }
     }
-
-    @classmethod
-    def modify_node_config(cls, config, cluster_index):
-        os.makedirs(cls.fake_default_disk_path)
-        config["exec_node"]["slot_manager"]["locations"][0]["path"] = cls.fake_default_disk_path
 
     def run_test(self, fatty_options):
         first = run_test_vanilla(**fatty_options)
@@ -281,7 +270,7 @@ class DiskMediumTestConfiguration(object):
     }
 
 
-class TestDiskMediumPorto(YTEnvSetup, DiskMediumTestConfiguration):
+class TestDiskMediumPorto(PortoQuotaEnvSetup, DiskMediumTestConfiguration):
     NUM_SCHEDULERS = 1
     NUM_MASTERS = 1
     NUM_NODES = 1
@@ -297,7 +286,7 @@ class TestDiskMediumPorto(YTEnvSetup, DiskMediumTestConfiguration):
         },
         "data_node": {
             "volume_manager": {
-                "enable_disk_quota": False
+                "enable_disk_quota": True
             }
         },
         "job_resource_manager": {
@@ -1164,7 +1153,7 @@ class TestDefaultDiskMediumWithUnspecifiedMediumAndMultipleSlotsPorto(YTEnvSetup
         wait(lambda: get(node_orchid_job_path + "/exec_attributes/medium_name") == "ssd")
 
 
-class TestDiskMediumAccounting(YTEnvSetup, DiskMediumTestConfiguration):
+class TestDiskMediumAccounting(PortoQuotaEnvSetup, DiskMediumTestConfiguration):
     NUM_SCHEDULERS = 1
     NUM_MASTERS = 1
     NUM_NODES = 1
@@ -1195,7 +1184,7 @@ class TestDiskMediumAccounting(YTEnvSetup, DiskMediumTestConfiguration):
         },
         "data_node": {
             "volume_manager": {
-                "enable_disk_quota": False
+                "enable_disk_quota": True
             }
         },
         "job_resource_manager": {
@@ -1342,12 +1331,14 @@ class TestDiskMediumAccounting(YTEnvSetup, DiskMediumTestConfiguration):
         create_account("first")
         set("//sys/accounts/first/@resource_limits/disk_space_per_medium/hdd", 2 * 1024 * 1024)
 
+        # The smallest request is for the root overlay, including the sandbox
+        # and both mount points. Keep all three requests below the 2 MiB limit in total.
         volumes = {
             name: {
                 "disk_request": {
                     "type": "local_disk",
-                    "disk_space": index * 128 * 1024,
-                    "inode_count": index * 10,
+                    "disk_space": index * 256 * 1024,
+                    "inode_count": index * 128,
                     "medium_name": "hdd",
                     "account": account,
                 },
@@ -1587,10 +1578,7 @@ class TestDiskMediumAccounting(YTEnvSetup, DiskMediumTestConfiguration):
         assert get("//sys/accounts/my_account/@resource_usage/disk_space_per_medium/ssd") == 0
 
 
-@pytest.mark.skip("Disk quota cannot be applied in CI due to running in tmpfs")
-class TestRootVolumeDiskQuota(YTEnvSetup):
-    USE_PORTO = True
-
+class TestRootVolumeDiskQuota(PortoQuotaEnvSetup):
     NUM_SCHEDULERS = 1
     NUM_MASTERS = 1
     NUM_NODES = 1
@@ -1619,25 +1607,20 @@ class TestRootVolumeDiskQuota(YTEnvSetup):
         },
     }
 
-    def setup_files(self):
-        create("file", "//tmp/mapper.sh", attributes={"executable": True})
-
+    def setup_method(self, method):
+        super().setup_method(method)
         create("table", "//tmp/t_in")
         write_table("//tmp/t_in", {"foo": "bar"})
-
         create("table", "//tmp/t_out")
 
     @authors("artemagafonov")
-    @pytest.mark.parametrize("enable_fault_in", [None, b"", b"tmpfs/"])
-    def test_root_volume_disk_quota(self, enable_fault_in):
-        self.setup_files()
-
-        command = b""
-        if enable_fault_in is None:
-            command = b"echo {Hello=World}"
-        else:
-            command = b"fallocate -l 2M " + enable_fault_in + b"file"
-
+    @pytest.mark.parametrize("command, expected_error", [
+        (b"fallocate -l 512K file && echo '{Hello=World}'", None),
+        (b"fallocate -l 2M file", "Disk quota exceeded"),
+        (b"fallocate -l 2M tmpfs/file", "No space left on device"),
+    ], ids=["within_quota", "over_quota", "tmpfs_full"])
+    def test_root_volume_disk_quota(self, command, expected_error):
+        create("file", "//tmp/mapper.sh", attributes={"executable": True})
         write_file("//tmp/mapper.sh", command)
 
         op = map(
@@ -1656,10 +1639,42 @@ class TestRootVolumeDiskQuota(YTEnvSetup):
             track=False,
         )
 
-        if enable_fault_in is None:
+        if expected_error is None:
             op.track()
             assert read_table("//tmp/t_out") == [{"Hello": "World"}]
         else:
-            error = "No space left on device" if enable_fault_in == b"tmpfs/" else "Disk quota exceeded"
-            with raises_yt_error(error):
+            with raises_yt_error(expected_error):
                 op.track()
+
+    @authors("krasovav")
+    def test_insufficient_rootfs_for_files(self):
+        """Exceeding the root quota while copying an artifact must leave the slot location enabled."""
+        file_size = 20 * 1024**2
+        create("file", "//tmp/large_file")
+        write_file("//tmp/large_file", b"A" * file_size)
+
+        with raises_yt_error('Failed to build file "large_file" in sandbox "user": disk space limit is too small'):
+            map(
+                command="cat",
+                in_="//tmp/t_in",
+                out="//tmp/t_out",
+                spec={
+                    "mapper": {
+                        "copy_files": True,
+                        "volumes": {
+                            "root": {
+                                "layers": [{"path": ROOTFS_LAYER_PATH}],
+                                "disk_request": {"type": "local_disk", "disk_space": file_size // 2},
+                            },
+                        },
+                        "job_volume_mounts": [{"volume_id": "root", "mount_path": "/"}],
+                        "file_paths": ["//tmp/large_file"],
+                    },
+                    "max_failed_job_count": 1,
+                },
+            )
+
+        node, = ls("//sys/cluster_nodes")
+        locations = get(f"//sys/cluster_nodes/{node}/orchid/exec_node/slot_manager/locations")
+        assert locations
+        assert all(location["enabled"] for location in locations.values()), locations
