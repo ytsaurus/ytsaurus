@@ -1,6 +1,7 @@
 #include <yt/yt/server/query_tracker/config.h>
 #include <yt/yt/server/query_tracker/helpers.h>
 #include <yt/yt/server/query_tracker/query_tracker_proxy.h>
+#include <yt/yt/server/query_tracker/yql_engine.h>
 
 #include <yt/yt/ytlib/query_tracker_client/records/query.record.h>
 
@@ -12,6 +13,9 @@
 #include <yt/yt/core/concurrency/action_queue.h>
 
 #include <yt/yt/core/test_framework/framework.h>
+
+#include <yt/yt/core/ytree/convert.h>
+#include <yt/yt/core/ytree/ypath_client.h>
 
 namespace NYT::NQueryTracker {
 namespace {
@@ -152,6 +156,37 @@ public:
     TIntrusivePtr<TStrictMockTransaction> MockTransaction;
     TQueryTrackerProxyPtr Proxy;
 };
+
+////////////////////////////////////////////////////////////////////////////////
+
+TEST(TYqlProgressTest, ReadTaskInfoFromActiveAndFinishedQueries)
+{
+    const TYsonString taskInfo(TStringBuf(R"({Write=[{Tasks=[{
+        Category=ytflow;
+        Cluster=pythia;
+        TaskId="//home/music/pipelines/features";
+        Url="/pythia/flows/graph?path=%2F%2Fhome%2Fmusic%2Fpipelines%2Ffeatures";
+        Flow={Cluster=pythia;PipelinePath="//home/music/pipelines/features"};
+    }]}]})"));
+    auto client = New<TStrictMockClient>();
+    auto queryId = TQueryId::Create();
+    auto options = ConvertToNode(TYsonString(TStringBuf("{progress_parts=[yql_task_info];after_main_revision=42}")))->AsMap();
+    std::vector<TQueryProgressPartial> rows = {{
+        .Key = {.QueryId = queryId, .PartName = "yql_task_info", .SubPartName = {}},
+        .Revision = 43,
+        .PartValue = Compress(taskInfo.ToString()),
+        .Ttl = 60'000,
+    }};
+    for (bool active : {true, false}) {
+        auto table = active ? "/active_query_progresses" : "/finished_query_progresses";
+        EXPECT_CALL(*client, SelectRows(::testing::HasSubstr(table), _))
+            .WillOnce(Return(MakeQueryResult<TSelectRowsResult, TQueryProgressDescriptor>(rows)));
+        auto read = active ? GetYqlProgressFromParts<true> : GetYqlProgressFromParts<false>;
+        auto progress = ConvertToNode(read(queryId, client, StateRoot, TTimestamp(1), options))->AsMap();
+        EXPECT_EQ(progress->GetChildValueOrThrow<ui32>("main_revision"), 43u);
+        EXPECT_TRUE(AreNodesEqual(progress->GetChildOrThrow("yql_task_info"), ConvertToNode(taskInfo)));
+    }
+}
 
 ////////////////////////////////////////////////////////////////////////////////
 

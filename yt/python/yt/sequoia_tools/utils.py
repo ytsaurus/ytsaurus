@@ -1,7 +1,27 @@
 from __future__ import annotations
 
+from contextlib import contextmanager
 import logging
 from typing import Any, Iterable, Optional, cast
+
+import yt.wrapper as yt
+
+
+def create_operation_client(client: yt.YtClient) -> yt.YtClient:
+    # Concurrent operations need independent client transaction stacks.
+    return yt.create_client_with_command_params(client, transaction_id=client.get_current_transaction_id())
+
+
+@contextmanager
+def wait_for_operation(operation: yt.Operation):
+    try:
+        yield
+    except BaseException:
+        operation.abort()
+        operation.wait(check_result=False)
+        raise
+    else:
+        operation.wait()
 
 
 class MessageBuilder():

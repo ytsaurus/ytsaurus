@@ -17,26 +17,36 @@
 #include <yt/yt/core/yson/token_writer.h>
 #include <yt/yt/core/yson/null_consumer.h>
 
+#include <AggregateFunctions/AggregateFunctionAvg.h>
+#include <AggregateFunctions/AggregateFunctionSum.h>
+#include <AggregateFunctions/IAggregateFunction.h>
+
+#include <Columns/ColumnAggregateFunction.h>
 #include <Columns/ColumnArray.h>
 #include <Columns/ColumnDecimal.h>
 #include <Columns/ColumnLowCardinality.h>
+#include <Columns/ColumnMap.h>
 #include <Columns/ColumnNothing.h>
 #include <Columns/ColumnNullable.h>
 #include <Columns/ColumnString.h>
+#include <Columns/ColumnStringHelpers.h>
 #include <Columns/ColumnTuple.h>
 #include <Columns/ColumnVector.h>
-#include <Columns/ColumnMap.h>
 #include <Columns/IColumn.h>
-#include <Columns/ColumnStringHelpers.h>
+
 #include <Common/DateLUT.h>
 #include <Common/formatIPv6.h>
+
 #include <Core/Types.h>
+
+#include <DataTypes/DataTypeAggregateFunction.h>
 #include <DataTypes/DataTypeArray.h>
 #include <DataTypes/DataTypeCustom.h>
 #include <DataTypes/DataTypeDate.h>
 #include <DataTypes/DataTypeDateTime.h>
 #include <DataTypes/DataTypeDateTime64.h>
 #include <DataTypes/DataTypeEnum.h>
+#include <DataTypes/DataTypeInterval.h>
 #include <DataTypes/DataTypeIPv4andIPv6.h>
 #include <DataTypes/DataTypeLowCardinality.h>
 #include <DataTypes/DataTypeMap.h>
@@ -47,13 +57,22 @@
 #include <DataTypes/DataTypeString.h>
 #include <DataTypes/DataTypeTuple.h>
 #include <DataTypes/IDataType.h>
+
 #include <Functions/FunctionHelpers.h>
 
+#include <IO/WriteBufferFromString.h>
+
 #include <library/cpp/iterator/functools.h>
+
+#include <library/cpp/yt/coding/varint.h>
+
+#include <library/cpp/yt/yson_string/format.h>
 
 #include <util/generic/buffer.h>
 
 #include <util/stream/buffer.h>
+
+#include <memory>
 
 namespace NYT::NClickHouseServer {
 
@@ -61,9 +80,6 @@ using namespace NDecimal;
 using namespace NLogging;
 using namespace NTableClient;
 using namespace NYson;
-
-// Used only for YT_TLOG_FATAL below.
-static const TLogger Logger("CHToYTConverter");
 
 ////////////////////////////////////////////////////////////////////////////////
 
@@ -73,11 +89,16 @@ namespace {
 
 ////////////////////////////////////////////////////////////////////////////////
 
+// Used only for YT_TLOG_FATAL below.
+static const TLogger Logger("CHToYTConverter");
+
+////////////////////////////////////////////////////////////////////////////////
+
 ui64 ConvertDateTime64ToYTTimestamp(i64 value)
 {
     if (value < 0) {
         THROW_ERROR_EXCEPTION("Negative value of type \"DateTime64\" is not convertible to YT timestamp");
-    } else if (value >= static_cast<i64>(NTableClient::TimestampUpperBound)) {
+    } else if (value >= static_cast<i64>(TimestampUpperBound)) {
         THROW_ERROR_EXCEPTION("Value of type \"DateTime64\" is greater than the max value of YT timestamp");
     }
 
@@ -115,6 +136,11 @@ public:
     //! This method fills given range with all values from given column. Note that it may
     //! fill not all of the unversioned values, e.g. when converting Nullable columns.
     virtual void FillValueRange(TMutableRange<TUnversionedValue> values) = 0;
+
+    virtual bool TryFillCompositeValueRange(TMutableRange<TUnversionedValue> /*values*/, TBuffer* /*buffer*/)
+    {
+        return false;
+    }
 
     //! This method is used to fill "next" value from this column and pass it to the given
     //! YSON writer. If writer == nullptr, next value is simply ignored (which is useful
@@ -161,6 +187,140 @@ private:
 };
 
 using TConverterPtr = std::unique_ptr<TConverterBase>;
+
+////////////////////////////////////////////////////////////////////////////////
+
+template <class TValue>
+TUnversionedValue MakeNumericStateValue(TValue value)
+{
+    if constexpr (std::is_floating_point_v<TValue>) {
+        return MakeUnversionedDoubleValue(value);
+    } else if constexpr (std::is_signed_v<TValue>) {
+        return MakeUnversionedInt64Value(value);
+    } else {
+        return MakeUnversionedUint64Value(value);
+    }
+}
+
+////////////////////////////////////////////////////////////////////////////////
+
+template <class TValue, bool IsAvg>
+class TNumericAggregateStateConverter
+    : public TConverterBase
+{
+public:
+    TNumericAggregateStateConverter(const DB::DataTypePtr& dataType, TLogicalTypePtr logicalType)
+        : TConverterBase(dataType)
+        , LogicalType_(std::move(logicalType))
+    { }
+
+    void InitColumn(const DB::IColumn* column) override
+    {
+        auto* stateColumn = DB::checkAndGetColumn<DB::ColumnAggregateFunction>(column);
+        YT_VERIFY(stateColumn);
+        States_ = &stateColumn->getData();
+        CurrentValueIndex_ = 0;
+    }
+
+    void FillValueRange(TMutableRange<TUnversionedValue> values) override
+    {
+        if constexpr (IsAvg) {
+            YT_ABORT();
+        } else {
+            for (auto [state, value] : Zip(*States_, values)) {
+                value = MakeNumericStateValue(reinterpret_cast<const TState*>(state)->sum);
+            }
+        }
+    }
+
+    bool TryFillCompositeValueRange(TMutableRange<TUnversionedValue> values, TBuffer* buffer) override
+    {
+        if constexpr (!IsAvg) {
+            return false;
+        } else {
+            // Reserve enough space for the whole column so row pointers stay valid.
+            constexpr i64 MaxStateSize = 5 + MaxVarUint64Size + MaxVarInt64Size;
+            buffer->Resize(std::ssize(values) * MaxStateSize);
+            i64 size = 0;
+            for (auto [state, value] : Zip(*States_, values)) {
+                auto* begin = buffer->data() + size;
+                auto* end = EncodeAvgState(*reinterpret_cast<const TState*>(state), begin);
+                value = MakeUnversionedCompositeValue(TStringBuf(begin, end - begin));
+                size += end - begin;
+            }
+            buffer->Resize(size);
+            return true;
+        }
+    }
+
+    void ExtractNextValueYson(TCheckedInDebugYsonTokenWriter* writer) override
+    {
+        const auto* state = reinterpret_cast<const TState*>((*States_)[CurrentValueIndex_++]);
+        if (!writer) {
+            return;
+        }
+
+        if constexpr (IsAvg) {
+            auto count = GetAvgStateCount(*state);
+            writer->WriteBeginList();
+            UnversionedValueToYson(MakeNumericStateValue(state->numerator), writer);
+            writer->WriteItemSeparator();
+            writer->WriteBinaryInt64(count);
+            writer->WriteEndList();
+        } else {
+            UnversionedValueToYson(MakeNumericStateValue(state->sum), writer);
+        }
+    }
+
+private:
+    using TState = std::conditional_t<
+        IsAvg,
+        DB::AvgFraction<TValue, DB::UInt64>,
+        DB::AggregateFunctionSumData<TValue>
+    >;
+
+    const TLogicalTypePtr LogicalType_;
+
+    const DB::ColumnAggregateFunction::Container* States_ = nullptr;
+    i64 CurrentValueIndex_ = 0;
+
+    static i64 GetAvgStateCount(const TState& state)
+    {
+        if (state.denominator > std::numeric_limits<i64>::max()) {
+            THROW_ERROR_EXCEPTION("Average aggregate state count %v exceeds the maximum YT Int64 value",
+                state.denominator);
+        }
+        return state.denominator;
+    }
+
+    static char* EncodeAvgState(const TState& state, char* output)
+    {
+        auto count = GetAvgStateCount(state);
+        using namespace NYson::NDetail;
+        *output++ = BeginListSymbol;
+        if constexpr (std::is_floating_point_v<decltype(state.numerator)>) {
+            *output++ = DoubleMarker;
+            memcpy(output, &state.numerator, sizeof(state.numerator));
+            output += sizeof(state.numerator);
+        } else if constexpr (std::is_signed_v<decltype(state.numerator)>) {
+            *output++ = Int64Marker;
+            output += WriteVarInt64(output, state.numerator);
+        } else {
+            *output++ = Uint64Marker;
+            output += WriteVarUint64(output, state.numerator);
+        }
+        *output++ = ItemSeparatorSymbol;
+        *output++ = Int64Marker;
+        output += WriteVarInt64(output, count);
+        *output++ = EndListSymbol;
+        return output;
+    }
+
+    TLogicalTypePtr BuildLogicalType(bool /*annotateUnderlyingWithNativeType*/) const override
+    {
+        return LogicalType_;
+    }
+};
 
 ////////////////////////////////////////////////////////////////////////////////
 
@@ -384,6 +544,269 @@ private:
     std::vector<std::string> TzStringHolder_;
     DB::DataTypePtr DataType_;
     std::string_view Timezone_;
+};
+
+////////////////////////////////////////////////////////////////////////////////
+
+class TMinMaxAggregateStateConverter
+    : public TConverterBase
+{
+public:
+    TMinMaxAggregateStateConverter(
+        const DB::DataTypePtr& dataType,
+        DB::DataTypePtr argumentType,
+        TConverterPtr argumentConverter,
+        TLogicalTypePtr logicalType)
+        : TConverterBase(dataType)
+        , Function_(static_cast<const DB::DataTypeAggregateFunction&>(*dataType).getFunction())
+        , ArgumentType_(std::move(argumentType))
+        , ArgumentConverter_(std::move(argumentConverter))
+        , LogicalType_(std::move(logicalType))
+        , EmptyState_(dataType->getDefault().safeGet<DB::AggregateFunctionStateData>().data)
+    { }
+
+    void InitColumn(const DB::IColumn* column) override
+    {
+        auto* stateColumn = DB::checkAndGetColumn<DB::ColumnAggregateFunction>(column);
+        YT_VERIFY(stateColumn);
+        States_ = &stateColumn->getData();
+        CurrentValueIndex_ = 0;
+        if (!ArgumentConverter_) {
+            return;
+        }
+
+        ArgumentColumn_ = ArgumentType_->createColumn();
+        ArgumentColumn_->reserve(States_->size());
+        for (auto state : *States_) {
+            Function_->insertResultInto(state, *ArgumentColumn_, /*arena*/ nullptr);
+        }
+        ArgumentConverter_->InitColumn(ArgumentColumn_.get());
+    }
+
+    void FillValueRange(TMutableRange<TUnversionedValue> values) override
+    {
+        YT_VERIFY(ArgumentConverter_);
+        ArgumentConverter_->FillValueRange(values);
+        for (i64 index = 0; index < std::ssize(values); ++index) {
+            if (IsEmpty(index)) {
+                values[index] = MakeUnversionedNullValue();
+            }
+        }
+    }
+
+    void ExtractNextValueYson(TCheckedInDebugYsonTokenWriter* writer) override
+    {
+        auto index = CurrentValueIndex_++;
+        if (writer && (!ArgumentConverter_ || IsEmpty(index))) {
+            writer->WriteEntity();
+            writer = nullptr;
+        }
+        if (ArgumentConverter_) {
+            ArgumentConverter_->ExtractNextValueYson(writer);
+        }
+    }
+
+private:
+    const DB::AggregateFunctionPtr Function_;
+    const DB::DataTypePtr ArgumentType_;
+    const TConverterPtr ArgumentConverter_;
+    const TLogicalTypePtr LogicalType_;
+    const std::string EmptyState_;
+
+    const DB::ColumnAggregateFunction::Container* States_ = nullptr;
+    DB::MutableColumnPtr ArgumentColumn_;
+    i64 CurrentValueIndex_ = 0;
+    DB::WriteBufferFromOwnString StateBuffer_;
+
+    bool IsEmpty(i64 index)
+    {
+        // Finalization maps empty states to the default value of the argument type.
+        if (!ArgumentColumn_->isDefaultAt(index)) {
+            return false;
+        }
+
+        StateBuffer_.restart();
+        Function_->serialize((*States_)[index], StateBuffer_, /*version*/ std::nullopt);
+        return StateBuffer_.stringView() == EmptyState_;
+    }
+
+    TLogicalTypePtr BuildLogicalType(bool /*annotateUnderlyingWithNativeType*/) const override
+    {
+        return LogicalType_;
+    }
+};
+
+////////////////////////////////////////////////////////////////////////////////
+
+template <DB::TypeIndex TypeId, ESimpleLogicalValueType LogicalType, bool isNullable = true>
+class TTzTupleConverter
+    : public TConverterBase
+{
+public:
+    explicit TTzTupleConverter(DB::DataTypePtr dataType)
+        : TConverterBase(dataType)
+        , DataType_(std::move(dataType))
+    { }
+
+    void InitColumn(const DB::IColumn* column) override
+    {
+        auto* columnTuple = DB::checkAndGetColumn<DB::ColumnTuple>(column);
+        YT_VERIFY(columnTuple);
+        YT_VERIFY(columnTuple->getColumns().size() == 2);
+
+        auto* valueColumn = &columnTuple->getColumn(0);
+        auto* tzColumn = &columnTuple->getColumn(1);
+        if constexpr (isNullable) {
+            auto* valueColumnNullable = DB::checkAndGetColumn<DB::ColumnNullable>(valueColumn);
+            auto* tzColumnNullable = DB::checkAndGetColumn<DB::ColumnNullable>(tzColumn);
+            YT_VERIFY(valueColumnNullable && tzColumnNullable);
+
+            ValueNullMap_ = &valueColumnNullable->getNullMapData();
+            TzNullMap_ = &tzColumnNullable->getNullMapData();
+            valueColumn = &valueColumnNullable->getNestedColumn();
+            tzColumn = &tzColumnNullable->getNestedColumn();
+            YT_VERIFY(ValueNullMap_->size() == valueColumn->size());
+            YT_VERIFY(TzNullMap_->size() == tzColumn->size());
+        }
+
+        YT_VERIFY(valueColumn->size() == tzColumn->size());
+        ValueColumn_ = valueColumn;
+        ValueData_ = ValueColumn_->size() > 0 ? ValueColumn_->getDataAt(0).data : nullptr;
+        TzColumn_ = tzColumn;
+        TzData_ = TzColumn_->size() > 0 ? reinterpret_cast<const DB::UInt16*>(TzColumn_->getDataAt(0).data) : nullptr;
+
+        TzStringHolder_.clear();
+        TzStringHolder_.reserve(ValueColumn_->size());
+
+        CurrentValueIndex_ = 0;
+    }
+
+    void FillValueRange(TMutableRange<TUnversionedValue> values) override
+    {
+        YT_VERIFY(values.size() == ValueColumn_->size());
+
+        for (int index = 0, count = std::ssize(values); index < count; ++index) {
+            if constexpr (isNullable) {
+                if (IsNull(index)) {
+                    values[index] = MakeUnversionedNullValue();
+                    continue;
+                }
+            }
+
+            ui16 timezone = TzData_[index];
+            values[index].Type = EValueType::String;
+
+            #define TZ_XX(typeId, TChType) \
+                if constexpr (TypeId == DB::TypeIndex::typeId) { \
+                    auto* typedData = reinterpret_cast<const DB::TChType*>(ValueData_); \
+                    if constexpr (LogicalType == ESimpleLogicalValueType::TzTimestamp) { \
+                        auto val = ConvertDateTime64ToYTTimestamp(typedData[index]); \
+                        TzStringHolder_.push_back(NTzTypes::MakeTzString<TTzIntegerType<LogicalType>>(val, timezone)); \
+                    } else { \
+                        TzStringHolder_.push_back(NTzTypes::MakeTzString<TTzIntegerType<LogicalType>>(typedData[index], timezone)); \
+                    } \
+                    values[index].Data.String = TzStringHolder_.back().c_str(); \
+                    values[index].Length = TzStringHolder_.back().size(); \
+                } else
+
+            TZ_XX(Date, UInt16)
+            TZ_XX(Date32, Int32)
+            TZ_XX(DateTime, UInt32)
+            TZ_XX(DateTime64, DateTime64)
+            /* else */ {
+                THROW_ERROR_EXCEPTION(
+                    "Conversion of ClickHouse type %Qv to YT type system is not supported",
+                    DataType_->getName());
+            }
+
+            #undef TZ_XX
+        }
+    }
+
+    void ExtractNextValueYson(TCheckedInDebugYsonTokenWriter* writer) override
+    {
+        YT_ASSERT(CurrentValueIndex_ < std::ssize(*ValueColumn_));
+
+        if (!writer) {
+            ++CurrentValueIndex_;
+            return;
+        }
+
+        auto writeValue = [&] {
+            ui16 timezone = TzData_[CurrentValueIndex_];
+
+            #define TZ_XX(typeId, TChType) \
+                if constexpr (TypeId == DB::TypeIndex::typeId) { \
+                    auto* typedData = reinterpret_cast<const DB::TChType*>(ValueData_); \
+                    if constexpr (LogicalType == ESimpleLogicalValueType::TzTimestamp) { \
+                        auto val = ConvertDateTime64ToYTTimestamp(typedData[CurrentValueIndex_]); \
+                        writer->WriteBinaryString(NTzTypes::MakeTzString<TTzIntegerType<LogicalType>>(val, timezone)); \
+                    } else { \
+                        writer->WriteBinaryString(NTzTypes::MakeTzString<TTzIntegerType<LogicalType>>(typedData[CurrentValueIndex_], timezone)); \
+                    } \
+                } else
+
+            TZ_XX(Date, UInt16)
+            TZ_XX(Date32, Int32)
+            TZ_XX(DateTime, UInt32)
+            TZ_XX(DateTime64, DateTime64)
+            /* else */ {
+                THROW_ERROR_EXCEPTION(
+                    "Conversion of ClickHouse type %Qv to YT type system is not supported",
+                    DataType_->getName());
+            }
+
+            #undef TZ_XX
+        };
+
+        if constexpr (isNullable) {
+            if (IsNull(CurrentValueIndex_)) {
+                writer->WriteEntity();
+            } else {
+                writeValue();
+            }
+        } else {
+            writeValue();
+        }
+
+        ++CurrentValueIndex_;
+    }
+
+    TLogicalTypePtr BuildLogicalType(bool /*annotateUnderlyingWithNativeType*/) const override
+    {
+        auto logicalType = SimpleLogicalType(LogicalType);
+        if constexpr (isNullable) {
+            return OptionalLogicalType(std::move(logicalType));
+        } else {
+            return logicalType;
+        }
+    }
+
+private:
+    const DB::DataTypePtr DataType_;
+
+    const DB::NullMap* ValueNullMap_ = nullptr;
+    const DB::NullMap* TzNullMap_ = nullptr;
+    const DB::IColumn* ValueColumn_ = nullptr;
+    const DB::IColumn* TzColumn_ = nullptr;
+    const char* ValueData_ = nullptr;
+    const DB::UInt16* TzData_ = nullptr;
+    i64 CurrentValueIndex_ = 0;
+    std::vector<std::string> TzStringHolder_;
+
+    bool IsNull(i64 index) const
+    {
+        if constexpr (isNullable) {
+            bool valueIsNull = (*ValueNullMap_)[index] != 0;
+            bool tzIsNull = (*TzNullMap_)[index] != 0;
+            if (valueIsNull != tzIsNull) {
+                THROW_ERROR_EXCEPTION("Cannot convert time zone tuple because both tuple elements must be NULL or be present")
+                    .With("index", index);
+            }
+            return valueIsNull;
+        }
+        return false;
+    }
 };
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -1042,18 +1465,20 @@ public:
         if (IsV1Type(logicalType) || isDecimal) {
             RootConverter_->FillValueRange(CurrentValues_);
         } else {
-            TBufferOutput output(Buffer_);
-            TZeroCopyOutputStreamWriter streamWriter(&output);
-            std::vector<size_t> offsets = {0};
-            for (size_t index = 0; index < column->size(); ++index) {
-                TCheckedInDebugYsonTokenWriter writer(&streamWriter);
-                RootConverter_->ExtractNextValueYson(&writer);
-                offsets.emplace_back(streamWriter.GetTotalWrittenSize());
-            }
-            for (size_t index = 0; index < column->size(); ++index) {
-                CurrentValues_[index].Type = EValueType::Composite;
-                CurrentValues_[index].Data.String = Buffer_.data() + offsets[index];
-                CurrentValues_[index].Length = offsets[index + 1] - offsets[index];
+            if (!RootConverter_->TryFillCompositeValueRange(CurrentValues_, &Buffer_)) {
+                TBufferOutput output(Buffer_);
+                TZeroCopyOutputStreamWriter streamWriter(&output);
+                std::vector<size_t> offsets = {0};
+                for (size_t index = 0; index < column->size(); ++index) {
+                    TCheckedInDebugYsonTokenWriter writer(&streamWriter);
+                    RootConverter_->ExtractNextValueYson(&writer);
+                    offsets.emplace_back(streamWriter.GetTotalWrittenSize());
+                }
+                for (size_t index = 0; index < column->size(); ++index) {
+                    CurrentValues_[index].Type = EValueType::Composite;
+                    CurrentValues_[index].Data.String = Buffer_.data() + offsets[index];
+                    CurrentValues_[index].Length = offsets[index + 1] - offsets[index];
+                }
             }
             #ifndef NDEBUG
 
@@ -1153,12 +1578,12 @@ private:
                 if (scale != 0 && scale != 6) {
                     if (Settings_->Composite->ConvertUnsupportedTypesToString) {
                         return CreateUnsupportedTypesToStringConverter(dataType, logicalTypeHint);
-                    } else {
-                        THROW_ERROR_EXCEPTION("ClickHouse type %Qv with scale %v is not representable as YT type: "
-                            "possible scales are 0 for YT Datetime64 and 6 for YT Timestamp64",
-                            DataType_->getName(),
-                            scale);
                     }
+
+                    THROW_ERROR_EXCEPTION("ClickHouse type %Qv with scale %v is not representable as YT type: "
+                        "possible scales are 0 for YT Datetime64 and 6 for YT Timestamp64",
+                        DataType_->getName(),
+                        scale);
                 }
 
                 if (auto elementType = ExtractSimpleTypeHint(logicalTypeHint); elementType.has_value()) {
@@ -1233,6 +1658,109 @@ private:
         }
         auto underlyingConverter = CreateConverter(dataTypeArray->getNestedType(), nestedLogicalTypeHint);
         return std::make_unique<TArrayConverter>(dataType, std::move(underlyingConverter));
+    }
+
+    template <DB::TypeIndex TypeId, ESimpleLogicalValueType LogicalType>
+    TConverterPtr DoCreateTzTupleConverter(const DB::DataTypePtr& dataType, bool isNullable) const
+    {
+        if (isNullable) {
+            return std::make_unique<TTzTupleConverter<TypeId, LogicalType, true>>(dataType);
+        } else {
+            return std::make_unique<TTzTupleConverter<TypeId, LogicalType, false>>(dataType);
+        }
+    }
+
+    TConverterPtr CreateTzTupleConverter(const DB::DataTypePtr& dataType, const TLogicalTypePtr& logicalTypeHint) const
+    {
+        auto dataTypeTuple = dynamic_pointer_cast<const DB::DataTypeTuple>(dataType);
+        YT_VERIFY(dataTypeTuple);
+        const auto& elements = dataTypeTuple->getElements();
+
+        auto targetType = *ExtractSimpleTypeHint(logicalTypeHint);
+        auto notRepresentableError = [&] () {
+            return TError("ClickHouse type %Qv is not representable as YT type %Qlv",
+                dataType->getName(),
+                targetType)
+                .With("docs", "https://ytsaurus.tech/docs/en/user-guide/storage/data-types#time_zones");
+        };
+        if (elements.size() != 2) {
+            THROW_ERROR notRepresentableError();
+        }
+
+        bool isValueNullable = elements[0]->isNullable();
+        bool isTzNullable = elements[1]->isNullable();
+        if (isValueNullable ^ isTzNullable) {
+            THROW_ERROR_EXCEPTION(
+                "ClickHouse type %Qv is not representable as YT type %Qlv"
+                ": both tuple elements must be NULL or be present",
+                dataType->getName(),
+                *logicalTypeHint);
+        }
+
+        auto tzNestedType = isTzNullable
+            ? dynamic_pointer_cast<const DB::DataTypeNullable>(elements[1])->getNestedType()
+            : elements[1];
+        if (tzNestedType->getTypeId() != DB::TypeIndex::UInt16) {
+            THROW_ERROR notRepresentableError();
+        }
+
+        auto valueNestedType = isValueNullable
+            ? dynamic_pointer_cast<const DB::DataTypeNullable>(elements[0])->getNestedType()
+            : elements[0];
+        switch (valueNestedType->getTypeId()) {
+            case DB::TypeIndex::Date:
+                if (targetType != ESimpleLogicalValueType::TzDate) {
+                    THROW_ERROR notRepresentableError();
+                }
+                return DoCreateTzTupleConverter<DB::TypeIndex::Date, ESimpleLogicalValueType::TzDate>(dataType, isValueNullable);
+            case DB::TypeIndex::Date32:
+                if (targetType != ESimpleLogicalValueType::TzDate32) {
+                    THROW_ERROR notRepresentableError();
+                }
+                return DoCreateTzTupleConverter<DB::TypeIndex::Date32, ESimpleLogicalValueType::TzDate32>(dataType, isValueNullable);
+            case DB::TypeIndex::DateTime:
+                if (targetType != ESimpleLogicalValueType::TzDatetime) {
+                    THROW_ERROR notRepresentableError();
+                }
+                return DoCreateTzTupleConverter<DB::TypeIndex::DateTime, ESimpleLogicalValueType::TzDatetime>(dataType, isValueNullable);
+            case DB::TypeIndex::DateTime64: {
+                int scale = DB::getDecimalScale(*valueNestedType);
+                if (scale != 0 && scale != 6) {
+                    THROW_ERROR_EXCEPTION("ClickHouse type %Qv with scale %v is not representable as YT type: "
+                        "possible scales are 0 for YT Datetime64 and 6 for YT Timestamp64",
+                        DataType_->getName(),
+                        scale);
+                }
+
+                auto validateTargetScale = [&] (int targetScale) {
+                    if (scale != targetScale) {
+                        THROW_ERROR_EXCEPTION("ClickHouse type %Qv (inside %Qv) with scale %v is not representable as "
+                            "YT type %Qlv with scale %v",
+                            valueNestedType->getName(),
+                            DataType_->getName(),
+                            scale,
+                            *logicalTypeHint,
+                            targetScale);
+                    }
+                };
+
+                switch (targetType) {
+                    case ESimpleLogicalValueType::TzDatetime64:
+                        validateTargetScale(/*targetScale*/ 0);
+                        return DoCreateTzTupleConverter<DB::TypeIndex::DateTime64, ESimpleLogicalValueType::TzDatetime64>(dataType, isValueNullable);
+                    case ESimpleLogicalValueType::TzTimestamp64:
+                        validateTargetScale(/*targetScale*/ 6);
+                        return DoCreateTzTupleConverter<DB::TypeIndex::DateTime64, ESimpleLogicalValueType::TzTimestamp64>(dataType, isValueNullable);
+                    case ESimpleLogicalValueType::TzTimestamp:
+                        validateTargetScale(/*targetScale*/ 6);
+                        return DoCreateTzTupleConverter<DB::TypeIndex::DateTime64, ESimpleLogicalValueType::TzTimestamp>(dataType, isValueNullable);
+                    default:
+                        THROW_ERROR notRepresentableError();
+                }
+            }
+            default:
+                THROW_ERROR notRepresentableError();
+        }
     }
 
     TConverterPtr CreateTupleConverter(const DB::DataTypePtr& dataType, const TLogicalTypePtr& logicalTypeHint) const
@@ -1356,9 +1884,171 @@ private:
             std::move(nestedConverter));
     }
 
+    TConverterPtr CreateMinMaxAggregateStateConverter(const DB::DataTypePtr& dataType, const TLogicalTypePtr& logicalTypeHint) const
+    {
+        const auto& stateType = static_cast<const DB::DataTypeAggregateFunction&>(*dataType);
+        auto function = stateType.getFunction();
+        auto argumentTypes = stateType.getArgumentsDataTypes();
+        if (!stateType.getParameters().empty() || argumentTypes.size() != 1) {
+            return nullptr;
+        }
+
+        const auto& argumentType = argumentTypes[0];
+        auto functionName = function->getName();
+        auto aggregateFunction = TryParseEnum<EAggregateFunction>(functionName);
+        const auto* typeHint = logicalTypeHint && logicalTypeHint->GetMetatype() == ELogicalMetatype::AggregateState
+            ? &logicalTypeHint->AsAggregateStateTypeRef()
+            : nullptr;
+
+        if (argumentType->onlyNull() && functionName == "nothingNull" && typeHint &&
+            (typeHint->GetFunction() == EAggregateFunction::Min || typeHint->GetFunction() == EAggregateFunction::Max))
+        {
+            auto logicalValueType = ExtractSimpleTypeHint(typeHint->GetArgumentType());
+            if (logicalValueType == ESimpleLogicalValueType::Null || logicalValueType == ESimpleLogicalValueType::Void) {
+                return std::make_unique<TMinMaxAggregateStateConverter>(
+                    dataType,
+                    argumentType,
+                    /*argumentConverter*/ nullptr,
+                    logicalTypeHint);
+            }
+            return nullptr;
+        }
+        if (!aggregateFunction ||
+            (*aggregateFunction != EAggregateFunction::Min && *aggregateFunction != EAggregateFunction::Max))
+        {
+            return nullptr;
+        }
+
+        auto argumentTypeId = argumentType->getTypeId();
+        TConverterPtr argumentConverter;
+        if (DB::isNativeNumber(argumentType)) {
+            argumentConverter = CreateSimpleValueConverter(argumentType, /*logicalTypeHint*/ nullptr);
+        } else if (argumentTypeId == DB::TypeIndex::String ||
+            argumentTypeId == DB::TypeIndex::Date ||
+            argumentTypeId == DB::TypeIndex::Date32 ||
+            argumentTypeId == DB::TypeIndex::DateTime ||
+            argumentTypeId == DB::TypeIndex::DateTime64 ||
+            argumentTypeId == DB::TypeIndex::Interval)
+        {
+            if (argumentTypeId == DB::TypeIndex::DateTime64 &&
+                DB::getDecimalScale(*argumentType) != 0 &&
+                DB::getDecimalScale(*argumentType) != 6)
+            {
+                return nullptr;
+            }
+            if (argumentTypeId == DB::TypeIndex::Interval &&
+                static_cast<const DB::DataTypeInterval&>(*argumentType).getKind() != DB::IntervalKind::Kind::Microsecond)
+            {
+                return nullptr;
+            }
+            argumentConverter = CreateSimpleValueConverter(argumentType, typeHint ? typeHint->GetArgumentType() : nullptr);
+        } else {
+            return nullptr;
+        }
+
+        auto logicalArgumentType = argumentConverter->GetLogicalType(/*annotateWithNativeType*/ false);
+        auto logicalValueType = logicalArgumentType->AsSimpleTypeRef().GetElement();
+        if (typeHint) {
+            auto hint = ExtractSimpleTypeHint(typeHint->GetArgumentType());
+            if ((logicalValueType == ESimpleLogicalValueType::String && hint == ESimpleLogicalValueType::Utf8) ||
+                (logicalValueType == ESimpleLogicalValueType::Interval64 && hint == ESimpleLogicalValueType::Interval))
+            {
+                logicalArgumentType = typeHint->GetArgumentType();
+            }
+        }
+        auto logicalType = AggregateStateLogicalType(*aggregateFunction, std::move(logicalArgumentType));
+        if (logicalTypeHint && *logicalTypeHint != *logicalType) {
+            THROW_ERROR_EXCEPTION("Cannot write ClickHouse aggregate state %Qv as YT type %Qv",
+                dataType->getName(),
+                *logicalTypeHint);
+        }
+        return std::make_unique<TMinMaxAggregateStateConverter>(
+            dataType,
+            argumentType,
+            std::move(argumentConverter),
+            std::move(logicalType));
+    }
+
     TConverterPtr CreateUnsupportedTypesToStringConverter(const DB::DataTypePtr& dataType, const TLogicalTypePtr& /*logicalTypeHint*/) const
     {
         return std::make_unique<TUnsupportedTypesToStringConverter>(dataType);
+    }
+
+    template <class TArgument>
+    TConverterPtr CreateNumericAggregateStateConverter(
+        const DB::DataTypePtr& dataType,
+        const DB::IAggregateFunction& function,
+        EAggregateFunction aggregateFunction,
+        TLogicalTypePtr logicalType) const
+    {
+        using TValue = DB::NearestFieldType<TArgument>;
+        if (aggregateFunction == EAggregateFunction::Sum) {
+            using TSum = DB::AggregateFunctionSum<
+                TArgument,
+                TValue,
+                DB::AggregateFunctionSumData<TValue>,
+                DB::AggregateFunctionTypeSum
+            >;
+            if (dynamic_cast<const TSum*>(&function)) {
+                return std::make_unique<TNumericAggregateStateConverter<TValue, false>>(dataType, std::move(logicalType));
+            }
+        } else if (dynamic_cast<const DB::AggregateFunctionAvg<TArgument>*>(&function)) {
+            return std::make_unique<TNumericAggregateStateConverter<TValue, true>>(dataType, std::move(logicalType));
+        }
+        return nullptr;
+    }
+
+    TConverterPtr CreateSumAvgAggregateStateConverter(const DB::DataTypePtr& dataType, const TLogicalTypePtr& logicalTypeHint) const
+    {
+        const auto& stateType = static_cast<const DB::DataTypeAggregateFunction&>(*dataType);
+        auto function = stateType.getFunction();
+        auto argumentTypes = stateType.getArgumentsDataTypes();
+        if (!stateType.getParameters().empty() || argumentTypes.size() != 1) {
+            return nullptr;
+        }
+
+        const auto& argumentType = argumentTypes[0];
+        auto aggregateFunction = TryParseEnum<EAggregateFunction>(function->getName());
+        if (!aggregateFunction ||
+            (*aggregateFunction != EAggregateFunction::Sum && *aggregateFunction != EAggregateFunction::Avg) ||
+            !DB::isNativeNumber(argumentType))
+        {
+            return nullptr;
+        }
+
+        auto argumentConverter = CreateSimpleValueConverter(argumentType, /*logicalTypeHint*/ nullptr);
+        auto logicalArgumentType = argumentConverter->GetLogicalType(/*annotateWithNativeType*/ false);
+        auto logicalValueType = logicalArgumentType->AsSimpleTypeRef().GetElement();
+        if (!IsIntegralType(logicalValueType) && !IsFloatingPointType(logicalValueType)) {
+            return nullptr;
+        }
+        auto logicalType = AggregateStateLogicalType(*aggregateFunction, std::move(logicalArgumentType));
+        if (logicalTypeHint && *logicalTypeHint != *logicalType) {
+            THROW_ERROR_EXCEPTION("Cannot write ClickHouse aggregate state %Qv as YT type %Qv",
+                dataType->getName(),
+                *logicalTypeHint);
+        }
+        switch (argumentType->getTypeId()) {
+            #define CASE(typeId) \
+                case DB::TypeIndex::typeId: \
+                    return CreateNumericAggregateStateConverter<DB::typeId>(dataType, *function, *aggregateFunction, std::move(logicalType));
+
+            CASE(Int8)
+            CASE(Int16)
+            CASE(Int32)
+            CASE(Int64)
+            CASE(UInt8)
+            CASE(UInt16)
+            CASE(UInt32)
+            CASE(UInt64)
+            CASE(Float32)
+            CASE(Float64)
+
+            #undef CASE
+
+            default:
+                return nullptr;
+        }
     }
 
     TConverterPtr CreateConverter(const DB::DataTypePtr& dataType, const TLogicalTypePtr& logicalTypeHint) const
@@ -1391,7 +2081,9 @@ private:
             case DB::TypeIndex::Array:
                 return CreateArrayConverter(dataType, logicalTypeHint);
             case DB::TypeIndex::Tuple:
-                return CreateTupleConverter(dataType, logicalTypeHint);
+                return logicalTypeHint && IsTzOrOptionalTzType(logicalTypeHint, /*checkForOptional*/ true)
+                    ? CreateTzTupleConverter(dataType, logicalTypeHint)
+                    : CreateTupleConverter(dataType, logicalTypeHint);
             case DB::TypeIndex::Decimal32:
             case DB::TypeIndex::Decimal64:
             case DB::TypeIndex::Decimal128:
@@ -1407,6 +2099,14 @@ private:
                 return CreateLowCardinalityConverter(dataType, logicalTypeHint);
             case DB::TypeIndex::Map:
                 return CreateMapConverter(dataType, logicalTypeHint);
+            case DB::TypeIndex::AggregateFunction:
+                if (auto converter = CreateMinMaxAggregateStateConverter(dataType, logicalTypeHint)) {
+                    return converter;
+                }
+                if (auto converter = CreateSumAvgAggregateStateConverter(dataType, logicalTypeHint)) {
+                    return converter;
+                }
+                [[fallthrough]];
             default:
                 if (Settings_->Composite->ConvertUnsupportedTypesToString) {
                     return CreateUnsupportedTypesToStringConverter(dataType, logicalTypeHint);

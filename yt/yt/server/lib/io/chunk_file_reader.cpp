@@ -293,7 +293,6 @@ TFuture<TRefCountedChunkMetaPtr> TChunkFileReader::GetMeta(
 {
     // Partition tag filtering not implemented here
     // because there is no practical need.
-    // Implement when necessary.
     YT_VERIFY(!partitionTags);
 
     try {

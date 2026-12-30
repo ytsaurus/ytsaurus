@@ -1233,37 +1233,6 @@ void TSequoiaMapNodeTypeHandlerImpl<TImpl>::DoMerge(
 }
 
 template <class TImpl>
-void TSequoiaMapNodeTypeHandlerImpl<TImpl>::DoClone(
-    TImpl* sourceNode,
-    TImpl* clonedTrunkNode,
-    IAttributeDictionary* inheritedAttributes,
-    ICypressNodeFactory* factory,
-    ENodeCloneMode mode,
-    TAccount* account)
-{
-    TBase::DoClone(sourceNode, clonedTrunkNode, inheritedAttributes, factory, mode, account);
-
-    auto* transaction = factory->GetTransaction();
-
-    const auto& cypressManager = this->GetBootstrap()->GetCypressManager();
-
-    TKeyToCypressNodeId keyToChildMapStorage;
-    const auto& keyToChildMap = GetMapNodeChildMap(
-        cypressManager,
-        sourceNode->GetTrunkNode()->template As<TSequoiaMapNode>(),
-        transaction,
-        &keyToChildMapStorage);
-    auto keyToChildList = SortHashMapByKeys(keyToChildMap);
-
-    auto& clonedChildren = clonedTrunkNode->MutableChildren();
-
-    for (const auto& [key, trunkChildNode] : keyToChildList) {
-        clonedChildren.Insert(key, trunkChildNode);
-        ++clonedTrunkNode->ChildCountDelta();
-    }
-}
-
-template <class TImpl>
 bool TSequoiaMapNodeTypeHandlerImpl<TImpl>::HasBranchedChangesImpl(
     TImpl* originatingNode,
     TImpl* branchedNode)

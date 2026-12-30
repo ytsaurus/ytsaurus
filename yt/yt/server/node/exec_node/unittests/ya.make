@@ -7,6 +7,7 @@ ALLOCATOR(TCMALLOC)
 INCLUDE(${ARCADIA_ROOT}/yt/opensource.inc)
 
 PEERDIR(
+    yt/yt/server/lib/nbd/memory
     yt/yt/server/node
     yt/yt/server/tools
 
@@ -15,6 +16,7 @@ PEERDIR(
 )
 
 SRCS(
+    gpu_manager_ut.cpp
     pending_downloads_tracker_ut.cpp
 )
 
@@ -32,6 +34,7 @@ TAG(
     ya:yt
     ya:fat
     ya:large_tests_on_single_slots
+    ya:strip_global_resources
 )
 
 ENV(ASAN_OPTIONS="detect_leaks=0")

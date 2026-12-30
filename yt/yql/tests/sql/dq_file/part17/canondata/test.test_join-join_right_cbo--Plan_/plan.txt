@@ -1,0 +1,283 @@
+{
+    "Detailed" = {
+        "Operations" = [
+            {
+                "Id" = 17u;
+                "Name" = "YtReadTable!";
+                "InputsCount" = 1u;
+                "Inputs" = [
+                    [
+                        1u;
+                        1u
+                    ]
+                ];
+                "InputColumns" = [
+                    "key";
+                    "value"
+                ]
+            };
+            {
+                "Id" = 16u;
+                "Name" = "DqStage";
+                "Streams" = {
+                    "Program" = [
+                        {
+                            "Name" = "YtReadTable!"
+                        };
+                        {
+                            "Name" = "DqReadWideWrap"
+                        };
+                        {
+                            "Name" = "NarrowMap"
+                        }
+                    ]
+                };
+                "DependsOn" = [
+                    17u
+                ]
+            };
+            {
+                "Id" = 20u;
+                "Name" = "YtReadTable!";
+                "InputsCount" = 1u;
+                "Inputs" = [
+                    [
+                        1u;
+                        2u
+                    ]
+                ];
+                "InputColumns" = [
+                    "key";
+                    "value"
+                ]
+            };
+            {
+                "Id" = 19u;
+                "Name" = "DqStage";
+                "Streams" = {
+                    "Program" = [
+                        {
+                            "Name" = "YtReadTable!"
+                        };
+                        {
+                            "Name" = "DqReadWideWrap"
+                        };
+                        {
+                            "Name" = "NarrowMap"
+                        }
+                    ]
+                };
+                "DependsOn" = [
+                    20u
+                ]
+            };
+            {
+                "Id" = 14u;
+                "Name" = "DqStage";
+                "Streams" = {
+                    "Program" = [
+                        {
+                            "Name" = "ExpandMap"
+                        };
+                        {
+                            "Name" = "NarrowSqueezeToDict"
+                        };
+                        {
+                            "Name" = "FlatMap";
+                            "Children" = [
+                                [
+                                    {
+                                        "Name" = "ExpandMap"
+                                    };
+                                    {
+                                        "Name" = "MapJoinCore"
+                                    }
+                                ]
+                            ]
+                        };
+                        {
+                            "Name" = "NarrowMap"
+                        };
+                        {
+                            "Name" = "Sort"
+                        }
+                    ]
+                };
+                "DependsOn" = [
+                    16u;
+                    19u
+                ]
+            };
+            {
+                "Id" = 12u;
+                "Name" = "DqStage";
+                "Streams" = {
+                    "Program" = []
+                };
+                "DependsOn" = [
+                    14u
+                ]
+            };
+            {
+                "Id" = 10u;
+                "Name" = "DqStage";
+                "Streams" = {
+                    "Program" = []
+                };
+                "DependsOn" = [
+                    12u
+                ]
+            };
+            {
+                "Id" = 3u;
+                "Name" = "ResPull!";
+                "DependsOn" = [
+                    10u
+                ]
+            };
+            {
+                "Id" = 1u;
+                "Name" = "Commit!";
+                "DependsOn" = [
+                    3u
+                ]
+            }
+        ];
+        "OperationRoot" = 1u;
+        "Providers" = [
+            {
+                "Id" = 1u;
+                "Name" = "yt";
+                "Cluster" = "plato";
+                "Pins" = [
+                    {
+                        "Id" = 1u;
+                        "Table" = "Input2"
+                    };
+                    {
+                        "Id" = 2u;
+                        "Table" = "Input1"
+                    }
+                ]
+            }
+        ];
+        "OperationStats" = {
+            "Commit!" = 1u;
+            "DqStage" = 5u;
+            "ResPull!" = 1u;
+            "YtReadTable!" = 2u
+        }
+    };
+    "Basic" = {
+        "nodes" = [
+            {
+                "id" = 21u;
+                "level" = 1u;
+                "name" = "plato.`Input2`";
+                "type" = "in"
+            };
+            {
+                "id" = 22u;
+                "level" = 1u;
+                "name" = "plato.`Input1`";
+                "type" = "in"
+            };
+            {
+                "id" = 17u;
+                "level" = 2u;
+                "name" = "YtReadTable!";
+                "type" = "op"
+            };
+            {
+                "id" = 16u;
+                "level" = 3u;
+                "name" = "DqStage #16";
+                "type" = "op"
+            };
+            {
+                "id" = 20u;
+                "level" = 2u;
+                "name" = "YtReadTable!";
+                "type" = "op"
+            };
+            {
+                "id" = 19u;
+                "level" = 3u;
+                "name" = "DqStage #19";
+                "type" = "op"
+            };
+            {
+                "id" = 14u;
+                "level" = 4u;
+                "name" = "DqStage #14";
+                "type" = "op"
+            };
+            {
+                "id" = 12u;
+                "level" = 5u;
+                "name" = "DqStage #12";
+                "type" = "op"
+            };
+            {
+                "id" = 10u;
+                "level" = 6u;
+                "name" = "DqStage #10";
+                "type" = "op"
+            };
+            {
+                "id" = 3u;
+                "level" = 7u;
+                "name" = "ResPull!";
+                "type" = "op"
+            };
+            {
+                "id" = 1u;
+                "level" = 8u;
+                "name" = "Commit! on plato #1";
+                "type" = "op"
+            }
+        ];
+        "links" = [
+            {
+                "source" = 21u;
+                "target" = 17u
+            };
+            {
+                "source" = 17u;
+                "target" = 16u
+            };
+            {
+                "source" = 22u;
+                "target" = 20u
+            };
+            {
+                "source" = 20u;
+                "target" = 19u
+            };
+            {
+                "source" = 16u;
+                "target" = 14u
+            };
+            {
+                "source" = 19u;
+                "target" = 14u
+            };
+            {
+                "source" = 14u;
+                "target" = 12u
+            };
+            {
+                "source" = 12u;
+                "target" = 10u
+            };
+            {
+                "source" = 10u;
+                "target" = 3u
+            };
+            {
+                "source" = 3u;
+                "target" = 1u
+            }
+        ]
+    }
+}

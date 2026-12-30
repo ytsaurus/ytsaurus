@@ -10,6 +10,7 @@ RECURSE(
 IF (OPENSOURCE_PROJECT != "yt-cpp-sdk")
     RECURSE(
         test_compact_output_messages
+        test_frontier_deduplication
         test_timer_pages
     )
 ENDIF()

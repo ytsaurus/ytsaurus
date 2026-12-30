@@ -1810,19 +1810,19 @@ public:
         size_t inputSlot,
         TTableSchemaPtr schema,
         bool mergeMode,
-        const TJoinProfilerRegistry& joinProfilerRegistry);
+        const TJoinProfilerRegistryPtr& joinProfilerRegistry);
 
     void Profile(
         TCodegenSource* codegenSource,
         const TConstQueryPtr& query,
         size_t* slotCount,
-        const TJoinProfilerRegistry& joinProfilerRegistry);
+        const TJoinProfilerRegistryPtr& joinProfilerRegistry);
 
     void Profile(
         TCodegenSource* codegenSource,
         const TConstFrontQueryPtr& query,
         size_t* slotCount,
-        const TJoinProfilerRegistry& joinProfilerRegistry);
+        const TJoinProfilerRegistryPtr& joinProfilerRegistry);
 
 private:
     void ProfileHierarchicalJoin(
@@ -1831,7 +1831,7 @@ private:
         size_t* currentSlot,
         TTableSchemaPtr* schema,
         const TConstHierarchicalJoinClausePtr& hierarchicalJoin,
-        const TJoinProfilerRegistry& joinProfilerRegistry);
+        const TJoinProfilerRegistryPtr& joinProfilerRegistry);
 
 protected:
     const i64 MaxJoinBatchSize_;
@@ -2112,7 +2112,7 @@ void TQueryProfiler::Profile(
     size_t inputSlot,
     TTableSchemaPtr schema,
     bool mergeMode,
-    const TJoinProfilerRegistry& joinProfilerRegistry)
+    const TJoinProfilerRegistryPtr& joinProfilerRegistry)
 {
     Fold(ExecutionBackend_);
     Fold(OptimizationLevel_);
@@ -2580,7 +2580,7 @@ void TQueryProfiler::ProfileHierarchicalJoin(
     size_t* currentSlot,
     TTableSchemaPtr* schema,
     const TConstHierarchicalJoinClausePtr& hierarchicalJoin,
-    const TJoinProfilerRegistry& joinProfilerRegistry)
+    const TJoinProfilerRegistryPtr& joinProfilerRegistry)
 {
     Fold(EFoldingObjectType::HierarchicalJoinOp);
     Fold(hierarchicalJoin->IsLeft);
@@ -2616,7 +2616,7 @@ void TQueryProfiler::ProfileHierarchicalJoin(
         .IsLeft = hierarchicalJoin->IsLeft,
         .IsPartiallySorted = false,
         .ForeignColumns = hierarchicalJoin->GetForeignColumnIndices(),
-        .JoinRowsProducer = joinProfilerRegistry.CreateHierarchicalJoinRowsProducer(hierarchicalJoin),
+        .JoinRowsProducer = joinProfilerRegistry->CreateHierarchicalJoinRowsProducer(hierarchicalJoin),
     });
 
     auto joiningSubqueryFragments = TExpressionFragments();
@@ -2665,7 +2665,7 @@ void TQueryProfiler::Profile(
     TCodegenSource* codegenSource,
     const TConstQueryPtr& query,
     size_t* slotCount,
-    const TJoinProfilerRegistry& joinProfilerRegistry)
+    const TJoinProfilerRegistryPtr& joinProfilerRegistry)
 {
     Fold(ExecutionBackend_);
     Fold(OptimizationLevel_);
@@ -2850,7 +2850,7 @@ void TQueryProfiler::Profile(
                 .IsLeft = joinClause->IsLeft,
                 .IsPartiallySorted = joinClause->ForeignKeyPrefix < joinKeySize,
                 .ForeignColumns = joinClause->GetForeignColumnIndices(),
-                .JoinRowsProducer = joinProfilerRegistry.GetJoinProfilerOrThrow(joinIndex)->Profile(),
+                .JoinRowsProducer = joinProfilerRegistry->GetJoinProfilerOrThrow(joinIndex)->Profile(),
             };
 
             joinParameters.Items.push_back(std::move(singleJoinParameters));
@@ -2934,7 +2934,7 @@ void TQueryProfiler::Profile(
     TCodegenSource* codegenSource,
     const TConstFrontQueryPtr& query,
     size_t* slotCount,
-    const TJoinProfilerRegistry& joinProfilerRegistry)
+    const TJoinProfilerRegistryPtr& joinProfilerRegistry)
 {
     Fold(ExecutionBackend_);
     Fold(OptimizationLevel_);
@@ -3017,7 +3017,7 @@ TCGQueryGenerator Profile(
     const TConstBaseQueryPtr& query,
     llvm::FoldingSetNodeID* id,
     TCGVariables* variables,
-    const TJoinProfilerRegistry& joinProfilerRegistry,
+    const TJoinProfilerRegistryPtr& joinProfilerRegistry,
     const TQueryFoldingProfilerOptions& options,
     const TConstFunctionProfilerMapPtr& functionProfilers,
     const TConstAggregateProfilerMapPtr& aggregateProfilers,

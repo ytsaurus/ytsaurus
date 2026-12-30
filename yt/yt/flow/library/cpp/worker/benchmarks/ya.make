@@ -11,9 +11,14 @@ SRCS(
 )
 
 PEERDIR(
+    library/cpp/testing/common
     yt/yt/flow/library/cpp/worker
 )
 
 SIZE(MEDIUM)
 
 END()
+
+RECURSE(
+    push_messages
+)

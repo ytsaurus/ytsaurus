@@ -175,3 +175,21 @@ def test_per_user_quota_contributes_to_global_quota(yt_env):  # noqa
         "root file must be removed (global quota exceeded after counting user_a's per-owner violation)"
     assert client.exists("//tmp/dir/a_file2"), "user_a younger file must be kept"
     assert client.exists("//tmp/dir/a_file3"), "user_a youngest file must be kept"
+
+
+def test_nested_tables_count_as_one_node_each(yt_env):  # noqa
+    client = yt_env.yt_client
+    root = "//tmp/nested_quota"
+    client.create("map_node", root + "/old/deep", recursive=True)
+    client.create("table", root + "/old/deep/table")
+    client.create("table", root + "/new")
+
+    args = COMMON_ARGS + ["--directory", root, "--safe-age", "0"]
+    proxy = yt_env.yt_instance.get_proxy_address()
+    run_clear_tmp(proxy, args + ["--max-node-count", "2"])
+    assert client.exists(root + "/old/deep/table")
+    assert client.exists(root + "/new")
+
+    run_clear_tmp(proxy, args + ["--max-node-count", "1"])
+    assert not client.exists(root + "/old")
+    assert client.exists(root + "/new")

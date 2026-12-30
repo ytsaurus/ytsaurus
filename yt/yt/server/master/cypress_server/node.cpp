@@ -17,6 +17,7 @@
 #include <yt/yt/server/lib/hydra/hydra_context.h>
 
 #include <yt/yt/core/phoenix/type_def.h>
+#include <yt/yt/core/phoenix/yson_def.h>
 
 namespace NYT::NCypressServer {
 
@@ -40,6 +41,7 @@ void TNullVersionedBuiltinAttribute::RegisterMetadata(auto&& /*registrar*/)
 { }
 
 PHOENIX_DEFINE_TYPE(TNullVersionedBuiltinAttribute);
+PHOENIX_DEFINE_YSON_DUMPABLE_TYPE_MIXIN(TNullVersionedBuiltinAttribute);
 
 ////////////////////////////////////////////////////////////////////////////////
 
@@ -47,12 +49,7 @@ void TTombstonedVersionedBuiltinAttribute::RegisterMetadata(auto&& /*registrar*/
 { }
 
 PHOENIX_DEFINE_TYPE(TTombstonedVersionedBuiltinAttribute);
-
-////////////////////////////////////////////////////////////////////////////////
-
-PHOENIX_DEFINE_TEMPLATE_TYPE(TVersionedBuiltinAttribute, (bool));
-PHOENIX_DEFINE_TEMPLATE_TYPE(TExpirationValue, (TInstant));
-PHOENIX_DEFINE_TEMPLATE_TYPE(TCypressNode::TExpirationProperties, (TInstant));
+PHOENIX_DEFINE_YSON_DUMPABLE_TYPE_MIXIN(TTombstonedVersionedBuiltinAttribute);
 
 ////////////////////////////////////////////////////////////////////////////////
 
@@ -475,8 +472,6 @@ void TCypressNode::RegisterMetadata(auto&& registrar)
         .template Serializer<TUniquePtrSerializer<>>());
 }
 
-PHOENIX_DEFINE_TYPE(TCypressNode);
-
 void TCypressNode::SaveEctoplasm(TStreamSaveContext& context) const
 {
     TObject::SaveEctoplasm(context);
@@ -501,6 +496,11 @@ void TCypressNode::VerifySequoia() const
     YT_VERIFY(MutableSequoiaProperties()->BeingCreated || ImmutableSequoiaProperties());
 }
 
+PHOENIX_DEFINE_TYPE(TCypressNode);
+PHOENIX_DEFINE_YSON_DUMPABLE_TYPE_MIXIN(TCypressNode);
+
+////////////////////////////////////////////////////////////////////////////////
+
 TCypressNode::TImmutableSequoiaProperties::TImmutableSequoiaProperties(
     std::string key,
     TYPath path,
@@ -517,6 +517,7 @@ void TCypressNode::TMutableSequoiaProperties::RegisterMetadata(auto&& registrar)
 }
 
 PHOENIX_DEFINE_TYPE(TCypressNode::TMutableSequoiaProperties);
+PHOENIX_DEFINE_YSON_DUMPABLE_TYPE_MIXIN(TCypressNode::TMutableSequoiaProperties);
 
 ////////////////////////////////////////////////////////////////////////////////
 
@@ -524,6 +525,12 @@ TVersionedObjectId GetObjectId(const TCypressNode* object)
 {
     return object ? object->GetVersionedId() : TVersionedObjectId(NullObjectId, NullTransactionId);
 }
+
+////////////////////////////////////////////////////////////////////////////////
+
+PHOENIX_DEFINE_TEMPLATE_TYPE(TVersionedBuiltinAttribute, (bool));
+PHOENIX_DEFINE_TEMPLATE_TYPE(TExpirationValue, (TInstant));
+PHOENIX_DEFINE_TEMPLATE_TYPE(TCypressNode::TExpirationProperties, (TInstant));
 
 ////////////////////////////////////////////////////////////////////////////////
 

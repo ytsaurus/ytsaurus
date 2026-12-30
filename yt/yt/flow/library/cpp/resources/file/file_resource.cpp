@@ -6,7 +6,7 @@ namespace NYT::NFlow {
 
 ////////////////////////////////////////////////////////////////////////////////
 
-void TFileResourceValidator::Validate(const TResourceSpec& spec)
+void TFileResourceValidator::Validate(const TResourceSpec& spec, const TSpecValidationContext& /*context*/)
 {
     THROW_ERROR_EXCEPTION_UNLESS(
         !spec.FileProviders.empty(),

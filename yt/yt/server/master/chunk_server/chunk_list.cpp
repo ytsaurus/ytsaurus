@@ -6,6 +6,7 @@
 #include <yt/yt/server/master/cell_master/serialize.h>
 
 #include <yt/yt/core/phoenix/type_def.h>
+#include <yt/yt/core/phoenix/yson_def.h>
 
 namespace NYT::NChunkServer {
 
@@ -32,6 +33,9 @@ void TChunkList::TMainTreeChunkListTraits::RegisterMetadata(auto&& registrar)
 }
 
 PHOENIX_DEFINE_TYPE(TChunkList::TMainTreeChunkListTraits);
+PHOENIX_DEFINE_YSON_DUMPABLE_TYPE_MIXIN(TChunkList::TMainTreeChunkListTraits);
+
+////////////////////////////////////////////////////////////////////////////////
 
 void TChunkList::THunkTreeChunkListTraits::RegisterMetadata(auto&& registrar)
 {
@@ -56,6 +60,7 @@ void TChunkList::THunkTreeChunkListTraits::RegisterMetadata(auto&& registrar)
 }
 
 PHOENIX_DEFINE_TYPE(TChunkList::THunkTreeChunkListTraits);
+PHOENIX_DEFINE_YSON_DUMPABLE_TYPE_MIXIN(TChunkList::THunkTreeChunkListTraits);
 
 ////////////////////////////////////////////////////////////////////////////////
 
@@ -280,8 +285,6 @@ void TChunkList::RegisterMetadata(auto&& registrar)
         }
     });
 }
-
-PHOENIX_DEFINE_TYPE(TChunkList);
 
 TRange<TChunkTreeRawPtr> TChunkList::Parents() const
 {
@@ -687,6 +690,9 @@ int TChunkList::GetRank() const
             YT_ABORT();
     }
 }
+
+PHOENIX_DEFINE_TYPE(TChunkList);
+PHOENIX_DEFINE_YSON_DUMPABLE_TYPE_MIXIN(TChunkList);
 
 ////////////////////////////////////////////////////////////////////////////////
 

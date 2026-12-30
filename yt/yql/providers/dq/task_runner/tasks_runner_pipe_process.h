@@ -1,11 +1,49 @@
 #pragma once
 
+#include <library/cpp/yt/system/notification_handle.h>
+
 #include <util/datetime/base.h>
+
+#include <util/stream/buffered.h>
+
+#include <util/system/pipe.h>
 
 #include <functional>
 #include <mutex>
 
 namespace NYql::NTaskRunnerProxy::NPrivate {
+
+// Returns false if the wakeup was signalled, even if the pipe is also ready.
+bool WaitForRunResponseData(PIPEHANDLE pipe, int wakeupFd);
+
+class TChildOutput final
+    : public IInputStream
+{
+public:
+    explicit TChildOutput(PIPEHANDLE fd);
+
+    void InterruptRun();
+    IInputStream& GetRunResponseStream();
+
+private:
+    class TRunInput final
+        : public IInputStream
+    {
+    public:
+        explicit TRunInput(TChildOutput* output);
+
+    private:
+        TChildOutput* const Output_;
+
+        size_t DoRead(void* buf, size_t len) override;
+    };
+
+    TPipeHandle Pipe_;
+    NYT::TNotificationHandle Wakeup_;
+    TBuffered<TRunInput> RunInput_;
+
+    size_t DoRead(void* buf, size_t len) override;
+};
 
 using TKillFunction = std::function<int(int, int)>;
 using TWaitPidFunction = std::function<int(int, int*, int)>;

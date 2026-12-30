@@ -4,6 +4,8 @@ message TInputMessage {
     optional bytes Acl = 1 [(NYT.column_name) = "acl", (NYT.flags) = ANY];
     required bool InheritAcl = 2 [(NYT.column_name) = "inherit_acl"];
     required string Path = 3 [(NYT.column_name) = "path"];
+    required string Id = 4 [(NYT.column_name) = "id"];
+    optional string CypressTransactionId = 5 [(NYT.column_name) = "cypress_transaction_id"];
 }
 
 message TOutputMessage {

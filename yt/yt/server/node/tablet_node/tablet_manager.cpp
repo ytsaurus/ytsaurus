@@ -675,7 +675,9 @@ public:
                 .With("BackingStoreId", backingStore->GetId());
 
             if (auto* tablet = FindTablet(store->GetTabletId())) {
-                tablet->GetStructuredLogger()->OnBackingStoreReleased(store, backingStore);
+                if (const auto& logger = tablet->GetStructuredLogger()) {
+                    logger->OnBackingStoreReleased(store, backingStore);
+                }
             }
         }
     }
@@ -2468,6 +2470,10 @@ private:
     void HydraTrimRows(TReqTrimRows* request)
     {
         auto tabletId = FromProto<TTabletId>(request->tablet_id());
+        auto minTimestamp = request->has_min_timestamp()
+            ? FromProto<TTimestamp>(request->min_timestamp())
+            : MinTimestamp;
+
         auto* tablet = FindTablet(tabletId);
         if (!tablet) {
             return;
@@ -2488,6 +2494,9 @@ private:
         NRpc::TCurrentAuthenticationIdentityGuard identityGuard(&identity);
 
         UpdateTrimmedRowCount(tablet, trimmedRowCount);
+        if (minTimestamp != MinTimestamp) {
+            tablet->ChaosData()->LastSuccessfulTrimTimestamp.store(minTimestamp);
+        }
     }
 
     void HydraRotateStore(TReqRotateStore* request)

@@ -140,6 +140,7 @@ struct IJob
     virtual void Initialize() = 0;
     virtual void PopulateInputNodeDirectory() const = 0;
 
+    virtual void PrepareExecution(const IJobProxyEnvironmentPtr& environment) = 0;
     virtual NControllerAgent::NProto::TJobResult Run() = 0;
 
     //! Tries to clean up (e.g. user processes), best effort guarantees.

@@ -8,6 +8,7 @@
 #include <yt/yt/core/misc/maybe_inf.h>
 
 #include <yt/yt/core/phoenix/type_decl.h>
+#include <yt/yt/core/phoenix/yson_decl.h>
 
 #include <library/cpp/yt/containers/default_map.h>
 
@@ -53,6 +54,7 @@ struct TMasterMemoryLimits
     using TLoadContext = TStreamLoadContext;
 
     PHOENIX_DECLARE_TYPE(TMasterMemoryLimits, 0x772c39d1);
+    PHOENIX_DECLARE_YSON_DUMPABLE_MIXIN(TMasterMemoryLimits);
 };
 
 void FormatValue(TStringBuilderBase* builder, const TMasterMemoryLimits& limits, TStringBuf /*spec*/);

@@ -9,7 +9,7 @@ namespace NYT::NFlow {
 ////////////////////////////////////////////////////////////////////////////////
 
 template <class TState, class TSnapshot>
-TYdbStateBridge<TState, TSnapshot>::TYdbStateBridge(std::string name)
+TYdbStateBridge<TState, TSnapshot>::TYdbStateBridge(TStateName name)
     : Name_(std::move(name))
 { }
 
@@ -47,7 +47,7 @@ void TYdbStateBridge<TState, TSnapshot>::Write(const TSnapshot& snapshot)
 }
 
 template <class TState, class TSnapshot>
-TYdbStateAccess<TSnapshot> CreateYdbStateAccess(std::string name)
+TYdbStateAccess<TSnapshot> CreateYdbStateAccess(TStateName name)
 {
     return New<TYdbStateBridge<TState, TSnapshot>>(std::move(name))->MakeAccess();
 }

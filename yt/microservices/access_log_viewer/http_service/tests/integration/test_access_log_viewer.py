@@ -37,8 +37,12 @@ class TestAccessLogViewer(ClickHouseTestBase):
         },
     }
 
+    @pytest.fixture
+    def logs_timezone(self) -> str:
+        return "UTC"
+
     @pytest.fixture(autouse=True)
-    def access_log_services(self) -> Iterator[None]:
+    def access_log_services(self, logs_timezone: str) -> Iterator[None]:
         """Run a local clique and viewer, stopping both even if setup or the test fails."""
         self._token, _ = issue_token("root")
         self._proxy = self.Env.get_http_proxy_address()
@@ -50,12 +54,12 @@ class TestAccessLogViewer(ClickHouseTestBase):
             viewer_log = resources.enter_context(
                 open(yatest.common.test_output_path("access_log_viewer.log"), "w"),
             )
-            resources.enter_context(Clique(1, alias=CHYT_ALIAS))
+            self._clique = resources.enter_context(Clique(1, alias=CHYT_ALIAS))
             resources.callback(self._stop_access_log_viewer)
-            self._start_access_log_viewer(viewer_log)
+            self._start_access_log_viewer(viewer_log, logs_timezone)
             yield
 
-    def _start_access_log_viewer(self, viewer_log):
+    def _start_access_log_viewer(self, viewer_log, logs_timezone):
         environment = os.environ.copy()
         environment.update({"YT_ACCESS_LOG_VIEWER_TOKEN": self._token, "YT_PROXY": self._proxy})
         command = [
@@ -73,7 +77,7 @@ class TestAccessLogViewer(ClickHouseTestBase):
             "--snapshot-root",
             ACCESS_LOG_SNAPSHOT_ROOT,
             "--logs-timezone",
-            "UTC",
+            logs_timezone,
             "--debug-login",
             DEBUG_LOGIN,
         ]
@@ -188,3 +192,28 @@ class TestAccessLogViewer(ClickHouseTestBase):
             updated_range,
             json=cluster_request,
         )
+
+    @authors("atalmenev")
+    @pytest.mark.parametrize("logs_timezone", ["Europe/Moscow"])
+    def test_log_table_selection(self) -> None:
+        """Select only the 12:30 table for the 12:30–13:00 Moscow time range."""
+        for time in ["09:30", "12:00", "12:30", "13:00"]:
+            self._create_access_log_table("30min", f"2024-01-02T{time}:00")
+
+        self._wait_for_response("GET", "readiness", {"status": "ok"})
+
+        begin = int(datetime.fromisoformat("2024-01-02T12:30:00+03:00").timestamp())
+        end = int(datetime.fromisoformat("2024-01-02T13:00:00+03:00").timestamp())
+        response = self._request(
+            "POST",
+            "chquery",
+            json={"cluster": self._proxy, "path": "//tmp/t", "begin": begin, "end": end},
+        )
+        assert response.status_code == 200, response.text
+
+        query = response.json()["query"]
+
+        from_clause = query[query.index("FROM"):query.index("WHERE")]
+        assert self._clique.make_query(f"SELECT $table_path {from_clause}") == [
+            {"$table_path": f"{ACCESS_LOG_SNAPSHOT_ROOT}/{self._proxy}/30min/2024-01-02T12:30:00"},
+        ]

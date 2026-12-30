@@ -54,6 +54,14 @@ IF (NOT OPENSOURCE)
     TEST_SRCS(
         test_query_webassembly.py
     )
+
+    FROM_SANDBOX(
+        FILE 9512287245 OUT_NOAUTO libemscripten-system-libraries-dll.so
+    )
+
+    RESOURCE(
+        libemscripten-system-libraries-dll.so /query_test_webassembly_sdk
+    )
 ENDIF()
 
 END()

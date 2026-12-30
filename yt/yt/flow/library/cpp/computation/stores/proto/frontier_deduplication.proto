@@ -1,0 +1,39 @@
+package NYT.NFlow.NProto;
+
+import "yt_proto/yt/core/misc/proto/guid.proto";
+
+// The newest committed message of one source in one input stream.
+message TFrontierDeduplicationEntry
+{
+    optional string stream_id = 1;
+    optional NYT.NProto.TGuid source_id = 2;
+    optional bytes frontier = 3;
+    optional uint64 max_system_timestamp = 4;
+}
+
+// A retired row pending deletion. The owner deletes it during epoch cleanup once the GC watermark
+// exceeds the row's maximum system timestamp plus the deletion delay.
+message TFrontierDeduplicationPredecessor
+{
+    optional NYT.NProto.TGuid partition_id = 1;
+    optional uint64 max_system_timestamp = 2;
+}
+
+message TFrontierDeduplicationState
+{
+    optional int32 format_version = 1;
+    // Valid on the whole partition range.
+    repeated TFrontierDeduplicationEntry own = 2;
+    reserved 3, 4;
+    // Full partition range. An absent bound is unbounded.
+    optional bytes lower_key = 5;
+    optional bytes upper_key = 6;
+}
+
+// Stored separately so loading a parent's own entries never reads its references.
+message TFrontierDeduplicationReferences
+{
+    repeated NYT.NProto.TGuid owned = 1;
+    repeated NYT.NProto.TGuid shared = 2;
+    repeated TFrontierDeduplicationPredecessor pending_deletion = 3;
+}

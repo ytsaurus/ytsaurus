@@ -10,6 +10,7 @@
 #include <yt/yt/flow/library/cpp/common/time_provider.h>
 
 #include <yt/yt/flow/library/cpp/resources/resource_base.h>
+#include <yt/yt/flow/library/cpp/status_profiler/public.h>
 
 #include <contrib/ydb/public/api/grpc/ydb_discovery_v1.grpc.pb.h>
 #include <contrib/ydb/public/api/grpc/ydb_topic_v1.grpc.pb.h>
@@ -204,11 +205,11 @@ class TFailingInitContext
 {
 public:
     IInitContextPtr WithPrefix(TStringBuf prefix) const override;
-    const std::string& GetPrefix() const override;
+    const TStateName& GetPrefix() const override;
     TFuture<IMutableStateProviderPtr> CreateMutableStateProvider(std::function<IStateHolderPtr()> ctor) const override;
 
 private:
-    const std::string Prefix_;
+    const TStateName Prefix_;
 };
 
 void AddSinkParameter(const TSinkSpecPtr& spec, const std::string& name, const NYTree::INodePtr& value);

@@ -67,6 +67,10 @@
 
 #include <yt/yt/server/master/orchid_server/cypress_integration.h>
 
+#include <yt/yt/server/master/plugin_server/plugin_manager.h>
+#include <yt/yt/server/master/plugin_server/plugin_node.h>
+#include <yt/yt/server/master/plugin_server/plugin_node_type_handler.h>
+
 #include <yt/yt/server/master/scheduler_pool_server/cypress_integration.h>
 
 #include <yt/yt/server/master/security_server/access_log.h>
@@ -121,6 +125,8 @@
 
 #include <yt/yt/client/chunk_client/data_statistics.h>
 
+#include <yt/yt/core/actions/callback.h>
+
 #include <yt/yt/core/misc/sync_expiring_cache.h>
 
 #include <yt/yt/core/ytree/ephemeral_node_factory.h>
@@ -154,6 +160,7 @@ using namespace NObjectClient;
 using namespace NObjectClient::NProto;
 using namespace NObjectServer;
 using namespace NOrchidServer;
+using namespace NPluginServer;
 using namespace NRpc;
 using namespace NSecurityClient;
 using namespace NSecurityServer;
@@ -294,6 +301,14 @@ public:
     void Rollback() noexcept override
     {
         TTransactionalNodeFactoryBase::Rollback();
+
+        // Clone events are queued before attachment; undo them in reverse creation order.
+        for (auto it = CreatedNodes_.rbegin(); it != CreatedNodes_.rend(); ++it) {
+            auto* node = *it;
+            if (node->GetType() == EObjectType::Plugin && !node->GetReachable()) {
+                Bootstrap_->GetPluginManager()->RollbackLastClone(node->As<TPluginNode>());
+            }
+        }
 
         ReleaseStagedObjects();
     }
@@ -627,6 +642,18 @@ public:
         IAttributeDictionary* inheritedAttributes,
         TNodeId hintId = NullObjectId) override
     {
+        if (sourceNode->GetType() == EObjectType::Plugin) {
+            // Nested plugins must be authorized against the destination namespace,
+            // not against ACLs brought along with the copied subtree.
+            auto* intendedParentNode = ServiceTrunkNode_;
+            if (UnresolvedPathSuffix_.empty()) {
+                intendedParentNode = intendedParentNode->GetParent();
+            }
+            Bootstrap_->GetSecurityManager()->ValidatePermission(
+                intendedParentNode,
+                EPermission::Administer);
+        }
+
         // INodeTypeHandler::Clone and ::FillAttributes may modify the attributes.
         IAttributeDictionaryPtr replicationInheritedAttributes;
         // NB: Cloned node will be located on source node's cell, that means cloned node will be external iff source node is external.
@@ -667,6 +694,8 @@ public:
                 .ReplicationInheritedAttributes = std::move(replicationInheritedAttributes),
             });
         }
+
+        NodeCloned_.Fire(sourceNode, clonedNode);
 
         return clonedNode;
     }
@@ -784,6 +813,8 @@ public:
                 /*skipIsAlreadyIndexCheck*/ true);
         }
     }
+
+    DEFINE_SIGNAL_OVERRIDE(void(TCypressNode*, TCypressNode*), NodeCloned);
 
 private:
     NCellMaster::TBootstrap* const Bootstrap_;
@@ -1316,6 +1347,7 @@ public:
         RegisterHandler(CreateTransactionMapTypeHandler(Bootstrap_));
         RegisterHandler(CreateLockMapTypeHandler(Bootstrap_));
         RegisterHandler(CreateOrchidTypeHandler(Bootstrap_));
+        RegisterHandler(CreatePluginNodeTypeHandler(Bootstrap_));
         RegisterHandler(CreateClusterNodeNodeTypeHandler(Bootstrap_));
         RegisterHandler(CreateHostMapTypeHandler(Bootstrap_));
         RegisterHandler(CreateRackMapTypeHandler(Bootstrap_));
@@ -1963,10 +1995,7 @@ public:
                 THROW_ERROR std::move(error).Error;
             });
 
-        auto enableRecursiveNodeRemovalLocking = GetDynamicConfig()->EnableRecursiveNodeRemovalLocking;
-        if ((!transaction || !recursive || !enableRecursiveNodeRemovalLocking) &&
-            IsLockRedundant(trunkNode, transaction, request))
-        {
+        if ((!transaction || !recursive) && IsLockRedundant(trunkNode, transaction, request)) {
             return GetVersionedNode(trunkNode, transaction);
         }
 
@@ -3660,6 +3689,7 @@ private:
         ComputeNodeRefCountersFromBranches(nodeToRefCounter);
         ComputeNodeRefCountersFromTableNodes(nodeToRefCounter);
         ComputeNodeRefCountersFromMapNodes(nodeToRefCounter);
+        ComputeNodeRefCountersFromPluginEvents(&nodeToRefCounter);
 
         return nodeToRefCounter;
     }
@@ -3684,23 +3714,14 @@ private:
 
     void ComputeNodeRefCountersFromTableNodes(THashMap<TCypressNode*, int>& nodeToRefCounter) const
     {
-        auto tryAddRefForHunkStorageNode = [&] (THunkStorageNode* hunkStorageNode) {
-            if (hunkStorageNode) {
-                ++nodeToRefCounter[hunkStorageNode->GetTrunkNode()];
-            }
-        };
-
         for (auto [nodeId, node] : NodeMap_) {
-            if (node->GetType() == EObjectType::Table) {
-                auto* tableNode = node->As<TTableNode>();
-
-                tryAddRefForHunkStorageNode(tableNode->GetHunkStorage());
+            if (!IsTableType(node->GetType())) {
+                continue;
             }
 
-            if (node->GetType() == EObjectType::ReplicatedTable) {
-                auto* replicatedTableNode = node->As<TReplicatedTableNode>();
-
-                tryAddRefForHunkStorageNode(replicatedTableNode->GetHunkStorage());
+            auto* tableNode = node->As<TTableNode>();
+            if (auto* hunkStorageNode = tableNode->GetHunkStorage()) {
+                ++nodeToRefCounter[hunkStorageNode->GetTrunkNode()];
             }
         }
     }
@@ -3725,6 +3746,14 @@ private:
             for (const auto& [child, _] : childrenMap->ChildToKey()) {
                 ++nodeToRefCounter[child.Get()];
             }
+        }
+    }
+
+    void ComputeNodeRefCountersFromPluginEvents(THashMap<TCypressNode*, int>* nodeToRefCounter) const
+    {
+        for (const auto& [nodeId, refCounter] : Bootstrap_->GetPluginManager()->GetNodeRefCounters()) {
+            auto* node = NodeMap_.Get(TVersionedNodeId(nodeId));
+            GetOrCrash(*nodeToRefCounter, node) += refCounter;
         }
     }
 
@@ -4065,6 +4094,36 @@ private:
     {
         YT_ASSERT(trunkNode->IsTrunk());
         YT_VERIFY(transaction || request.Mode != ELockMode::Snapshot);
+
+        if (trunkNode->GetType() == EObjectType::Plugin) {
+            if (transaction) {
+                return TCheckLockErrorInvalidLockRequest(TError("Plugin nodes do not support transactions"));
+            }
+
+            auto* pluginNode = trunkNode->As<TPluginNode>();
+            if (pluginNode->GetPluginState() == EPluginState::Broken) {
+                return TCheckLockErrorInvalidLockRequest(TError("Plugin node is broken")
+                    .With("node_id", pluginNode->GetId())
+                    .With("plugin_id", pluginNode->GetPluginId()));
+            }
+
+            if (Bootstrap_->GetPluginManager()->IsNodeBeingCloned(trunkNode->GetId())) {
+                return TCheckLockErrorInvalidLockRequest(TError("Plugin node is the source of a pending copy or move")
+                    .With("node_id", trunkNode->GetId()));
+            }
+
+            // Even without a transaction, AddChild takes an exclusive lock on the new plugin,
+            // which is already BeingCreated but not yet reachable. Allow that lock so creation
+            // can attach the node. Once reachable, reject exclusive locks (e.g. for removal)
+            // until the plugin acknowledges creation.
+            if (request.Mode == ELockMode::Exclusive &&
+                trunkNode->GetReachable() &&
+                pluginNode->GetPluginState() == EPluginState::BeingCreated)
+            {
+                return TCheckLockErrorInvalidLockRequest(TError("Plugin node is being created")
+                    .With("node_id", trunkNode->GetId()));
+            }
+        }
 
         const auto& objectManager = Bootstrap_->GetObjectManager();
         const auto& handler = objectManager->GetHandler(trunkNode);

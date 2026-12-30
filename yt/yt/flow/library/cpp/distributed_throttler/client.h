@@ -1,6 +1,7 @@
 #pragma once
 
 #include <yt/yt/flow/library/cpp/distributed_throttler/prefetching/client.h>
+#include <yt/yt/flow/library/cpp/status_profiler/public.h>
 
 namespace NYT::NFlow::NDistributedThrottler {
 

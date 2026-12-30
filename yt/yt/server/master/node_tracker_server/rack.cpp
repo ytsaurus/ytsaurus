@@ -4,12 +4,18 @@
 #include <yt/yt/server/master/cell_master/serialize.h>
 
 #include <yt/yt/core/phoenix/type_def.h>
+#include <yt/yt/core/phoenix/yson_def.h>
 
 namespace NYT::NNodeTrackerServer {
 
 using namespace NYTree;
 
 ////////////////////////////////////////////////////////////////////////////////
+
+std::string_view TRack::GetNameView() const
+{
+    return Name_;
+}
 
 std::string TRack::GetLowercaseObjectName() const
 {
@@ -36,6 +42,7 @@ void TRack::RegisterMetadata(auto&& registrar)
 }
 
 PHOENIX_DEFINE_TYPE(TRack);
+PHOENIX_DEFINE_YSON_DUMPABLE_TYPE_MIXIN(TRack);
 
 ////////////////////////////////////////////////////////////////////////////////
 

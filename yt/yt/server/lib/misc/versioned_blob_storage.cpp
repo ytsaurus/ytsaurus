@@ -29,11 +29,11 @@ struct TSnapshotHeader
 {
     static constexpr ui64 ExpectedSignature = 0x3130424c42565459ull; // YTVBLB01
 
-    ui32 HeaderChecksum;
-    ui64 Signature;
-    ui32 FormatVersion;
-    ui64 Generation;
-    ui32 BodyChecksum;
+    ui32 HeaderChecksum = 0;
+    ui64 Signature = 0;
+    ui32 FormatVersion = 0;
+    ui64 Generation = 0;
+    ui32 BodyChecksum = 0;
 };
 
 #pragma pack(pop)
@@ -158,7 +158,7 @@ void TVersionedBlobStorage::Save(ui32 formatVersion, std::string_view blob)
                 .With("path", parentPath);
         }
 
-        NFS::MakeDirRecursive(Path_, 0700);
+        NFS::MakeDirRecursive(Path_, /*mode*/ 0700);
         NFS::FlushDirectory(parentPath);
         NFS::CleanTempFiles(Path_);
         DirectoryPrepared_ = true;

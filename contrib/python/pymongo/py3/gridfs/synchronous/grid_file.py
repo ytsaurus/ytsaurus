@@ -21,8 +21,7 @@ import inspect
 import io
 import math
 from collections import abc
-from collections.abc import Iterable, Mapping
-from typing import Any, NoReturn, Optional, cast
+from typing import TYPE_CHECKING, Any, NoReturn, Self, cast
 
 from bson.int64 import Int64
 from bson.objectid import ObjectId
@@ -44,7 +43,7 @@ from gridfs.grid_file_shared import (
     _grid_out_property,
 )
 from pymongo import ASCENDING, DESCENDING, WriteConcern, _csot
-from pymongo.common import validate_string
+from pymongo.common import validate_string, validate_string_or_none
 from pymongo.errors import (
     BulkWriteError,
     ConfigurationError,
@@ -55,16 +54,21 @@ from pymongo.errors import (
 )
 from pymongo.helpers_shared import _check_write_command_response
 from pymongo.read_preferences import ReadPreference, _ServerMode
-from pymongo.synchronous.client_session import ClientSession
 from pymongo.synchronous.collection import Collection
 from pymongo.synchronous.cursor import Cursor
 from pymongo.synchronous.database import Database
 from pymongo.synchronous.helpers import next
 
+if TYPE_CHECKING:
+    from collections.abc import Iterable, Mapping
+    from types import TracebackType
+
+    from pymongo.synchronous.client_session import ClientSession
+
 _IS_SYNC = True
 
 
-def _disallow_transactions(session: Optional[ClientSession]) -> None:
+def _disallow_transactions(session: ClientSession | None) -> None:
     if session and session.in_transaction:
         raise InvalidOperation("GridFS does not support multi-document transactions")
 
@@ -158,7 +162,7 @@ class GridFS:
             grid_file.write(data)
             return grid_file._id
 
-    def get(self, file_id: Any, session: Optional[ClientSession] = None) -> GridOut:
+    def get(self, file_id: Any, session: ClientSession | None = None) -> GridOut:
         """Get a file from GridFS by ``"_id"``.
 
         Returns an instance of :class:`~gridfs.grid_file.GridOut`,
@@ -179,9 +183,9 @@ class GridFS:
 
     def get_version(
         self,
-        filename: Optional[str] = None,
-        version: Optional[int] = -1,
-        session: Optional[ClientSession] = None,
+        filename: str | None = None,
+        version: int | None = -1,
+        session: ClientSession | None = None,
         **kwargs: Any,
     ) -> GridOut:
         """Get a file from GridFS by ``"filename"`` or metadata fields.
@@ -201,6 +205,8 @@ class GridFS:
         ``-3``, version ``1`` is the same as version ``-2``, and
         version ``2`` is the same as version ``-1``.
 
+        Raises :class:`TypeError` if `filename` is not a string or `None`.
+
         Raises :class:`~gridfs.errors.NoFile` if no such version of
         that file exists.
 
@@ -211,12 +217,16 @@ class GridFS:
             :class:`~pymongo.client_session.ClientSession`
         :param kwargs: find files by custom metadata.
 
+        .. versionchanged:: 4.20.2
+           Raise :class:`TypeError` if `filename` is not a string or `None`.
+
         .. versionchanged:: 3.6
            Added ``session`` parameter.
 
         .. versionchanged:: 3.1
            ``get_version`` no longer ensures indexes.
         """
+        validate_string_or_none("filename", filename)
         query = kwargs
         if filename is not None:
             query["filename"] = filename
@@ -238,20 +248,25 @@ class GridFS:
 
     def get_last_version(
         self,
-        filename: Optional[str] = None,
-        session: Optional[ClientSession] = None,
+        filename: str | None = None,
+        session: ClientSession | None = None,
         **kwargs: Any,
     ) -> GridOut:
-        """Get the most recent version of a file in GridFS by ``"filename"``
-        or metadata fields.
+        """Get the most recent version of a file in GridFS.
 
+        The file is matched by ``"filename"`` or metadata fields.
         Equivalent to calling :meth:`get_version` with the default
         `version` (``-1``).
+
+        Raises :class:`TypeError` if `filename` is not a string or `None`.
 
         :param filename: ``"filename"`` of the file to get, or `None`
         :param session: a
             :class:`~pymongo.client_session.ClientSession`
         :param kwargs: find files by custom metadata.
+
+        .. versionchanged:: 4.20.2
+           Raise :class:`TypeError` if `filename` is not a string or `None`.
 
         .. versionchanged:: 3.6
            Added ``session`` parameter.
@@ -259,7 +274,7 @@ class GridFS:
         return self.get_version(filename=filename, session=session, **kwargs)
 
     # TODO add optional safe mode for chunk removal?
-    def delete(self, file_id: Any, session: Optional[ClientSession] = None) -> None:
+    def delete(self, file_id: Any, session: ClientSession | None = None) -> None:
         """Delete a file from GridFS by ``"_id"``.
 
         Deletes all data belonging to the file with ``"_id"``:
@@ -287,9 +302,8 @@ class GridFS:
         self._files.delete_one({"_id": {"$eq": file_id}}, session=session)
         self._chunks.delete_many({"files_id": {"$eq": file_id}}, session=session)
 
-    def list(self, session: Optional[ClientSession] = None) -> list[str]:
-        """List the names of all files stored in this instance of
-        :class:`GridFS`.
+    def list(self, session: ClientSession | None = None) -> list[str]:
+        """List the names of all files stored in this instance of :class:`GridFS`.
 
         :param session: a
             :class:`~pymongo.client_session.ClientSession`
@@ -309,11 +323,11 @@ class GridFS:
 
     def find_one(
         self,
-        filter: Optional[Any] = None,
-        session: Optional[ClientSession] = None,
+        filter: Any | None = None,
+        session: ClientSession | None = None,
         *args: Any,
         **kwargs: Any,
-    ) -> Optional[GridOut]:
+    ) -> GridOut | None:
         """Get a single file from gridfs.
 
         All arguments to :meth:`find` are also valid arguments for
@@ -354,8 +368,7 @@ class GridFS:
         arbitrary queries on the files collection. Can be combined
         with other modifiers for additional control. For example::
 
-          for grid_out in fs.find({"filename": "lisa.txt"},
-                                  no_cursor_timeout=True):
+          for grid_out in fs.find({"filename": "lisa.txt"}, no_cursor_timeout=True):
               data = grid_out.read()
 
         would iterate through all versions of "lisa.txt" stored in GridFS.
@@ -409,8 +422,8 @@ class GridFS:
 
     def exists(
         self,
-        document_or_id: Optional[Any] = None,
-        session: Optional[ClientSession] = None,
+        document_or_id: Any | None = None,
+        session: ClientSession | None = None,
         **kwargs: Any,
     ) -> bool:
         """Check if a file exists in this instance of :class:`GridFS`.
@@ -468,8 +481,8 @@ class GridFSBucket:
         db: Database[Any],
         bucket_name: str = "fs",
         chunk_size_bytes: int = DEFAULT_CHUNK_SIZE,
-        write_concern: Optional[WriteConcern] = None,
-        read_preference: Optional[_ServerMode] = None,
+        write_concern: WriteConcern | None = None,
+        read_preference: _ServerMode | None = None,
     ) -> None:
         """Create a new instance of :class:`GridFSBucket`.
 
@@ -529,12 +542,11 @@ class GridFSBucket:
     def open_upload_stream(
         self,
         filename: str,
-        chunk_size_bytes: Optional[int] = None,
-        metadata: Optional[Mapping[str, Any]] = None,
-        session: Optional[ClientSession] = None,
+        chunk_size_bytes: int | None = None,
+        metadata: Mapping[str, Any] | None = None,
+        session: ClientSession | None = None,
     ) -> GridIn:
-        """Opens a Stream that the application can write the contents of the
-        file to.
+        """Open a Stream that the application can write the contents of the file to.
 
         The user must specify the filename, and can choose to add any
         additional information in the metadata field of the file document or
@@ -544,8 +556,8 @@ class GridFSBucket:
           my_db = MongoClient().test
           fs = GridFSBucket(my_db)
           with fs.open_upload_stream(
-                "test_file", chunk_size_bytes=4,
-                metadata={"contentType": "text/plain"}) as grid_in:
+              "test_file", chunk_size_bytes=4, metadata={"contentType": "text/plain"}
+          ) as grid_in:
               grid_in.write("data I want to store!")
           # uploaded on close
 
@@ -584,12 +596,11 @@ class GridFSBucket:
         self,
         file_id: Any,
         filename: str,
-        chunk_size_bytes: Optional[int] = None,
-        metadata: Optional[Mapping[str, Any]] = None,
-        session: Optional[ClientSession] = None,
+        chunk_size_bytes: int | None = None,
+        metadata: Mapping[str, Any] | None = None,
+        session: ClientSession | None = None,
     ) -> GridIn:
-        """Opens a Stream that the application can write the contents of the
-        file to.
+        """Open a Stream that the application can write the contents of the file to.
 
         The user must specify the file id and filename, and can choose to add
         any additional information in the metadata field of the file document
@@ -599,10 +610,8 @@ class GridFSBucket:
           my_db = MongoClient().test
           fs = GridFSBucket(my_db)
           with fs.open_upload_stream_with_id(
-                ObjectId(),
-                "test_file",
-                chunk_size_bytes=4,
-                metadata={"contentType": "text/plain"}) as grid_in:
+              ObjectId(), "test_file", chunk_size_bytes=4, metadata={"contentType": "text/plain"}
+          ) as grid_in:
               grid_in.write("data I want to store!")
           # uploaded on close
 
@@ -645,11 +654,11 @@ class GridFSBucket:
         self,
         filename: str,
         source: Any,
-        chunk_size_bytes: Optional[int] = None,
-        metadata: Optional[Mapping[str, Any]] = None,
-        session: Optional[ClientSession] = None,
+        chunk_size_bytes: int | None = None,
+        metadata: Mapping[str, Any] | None = None,
+        session: ClientSession | None = None,
     ) -> ObjectId:
-        """Uploads a user file to a GridFS bucket.
+        """Upload a user file to a GridFS bucket.
 
         Reads the contents of the user file from `source` and uploads
         it to the file `filename`. Source can be a string or file-like object.
@@ -661,7 +670,8 @@ class GridFSBucket:
               "test_file",
               "data I want to store!",
               chunk_size_bytes=4,
-              metadata={"contentType": "text/plain"})
+              metadata={"contentType": "text/plain"},
+          )
 
         Returns the _id of the uploaded file.
 
@@ -686,7 +696,7 @@ class GridFSBucket:
         with self.open_upload_stream(filename, chunk_size_bytes, metadata, session=session) as gin:
             gin.write(source)
 
-        return cast(ObjectId, gin._id)
+        return cast("ObjectId", gin._id)
 
     @_csot.apply
     def upload_from_stream_with_id(
@@ -694,11 +704,11 @@ class GridFSBucket:
         file_id: Any,
         filename: str,
         source: Any,
-        chunk_size_bytes: Optional[int] = None,
-        metadata: Optional[Mapping[str, Any]] = None,
-        session: Optional[ClientSession] = None,
+        chunk_size_bytes: int | None = None,
+        metadata: Mapping[str, Any] | None = None,
+        session: ClientSession | None = None,
     ) -> None:
-        """Uploads a user file to a GridFS bucket with a custom file id.
+        """Upload a user file to a GridFS bucket with a custom file id.
 
         Reads the contents of the user file from `source` and uploads
         it to the file `filename`. Source can be a string or file-like object.
@@ -711,7 +721,8 @@ class GridFSBucket:
               "test_file",
               "data I want to store!",
               chunk_size_bytes=4,
-              metadata={"contentType": "text/plain"})
+              metadata={"contentType": "text/plain"},
+          )
 
         Raises :exc:`~gridfs.errors.NoFile` if no such version of
         that file exists.
@@ -738,11 +749,8 @@ class GridFSBucket:
         ) as gin:
             gin.write(source)
 
-    def open_download_stream(
-        self, file_id: Any, session: Optional[ClientSession] = None
-    ) -> GridOut:
-        """Opens a Stream from which the application can read the contents of
-        the stored file specified by file_id.
+    def open_download_stream(self, file_id: Any, session: ClientSession | None = None) -> GridOut:
+        """Open a Stream from which the application can read the stored file specified by file_id.
 
         For example::
 
@@ -772,10 +780,9 @@ class GridFSBucket:
 
     @_csot.apply
     def download_to_stream(
-        self, file_id: Any, destination: Any, session: Optional[ClientSession] = None
+        self, file_id: Any, destination: Any, session: ClientSession | None = None
     ) -> None:
-        """Downloads the contents of the stored file specified by file_id and
-        writes the contents to `destination`.
+        """Download the contents of the stored file specified by file_id to `destination`.
 
         For example::
 
@@ -784,7 +791,7 @@ class GridFSBucket:
           # Get _id of file to read
           file_id = fs.upload_from_stream("test_file", "data I want to store!")
           # Get file to write to
-          file = open('myfile','wb+')
+          file = open("myfile", "wb+")
           fs.download_to_stream(file_id, file)
           file.seek(0)
           contents = file.read()
@@ -807,9 +814,10 @@ class GridFSBucket:
                 destination.write(chunk)
 
     @_csot.apply
-    def delete(self, file_id: Any, session: Optional[ClientSession] = None) -> None:
-        """Given an file_id, delete this stored file's files collection document
-        and associated chunks from a GridFS bucket.
+    def delete(self, file_id: Any, session: ClientSession | None = None) -> None:
+        """Given an file_id, delete this stored file from a GridFS bucket.
+
+        Deletes the stored file's files collection document and associated chunks.
 
         For example::
 
@@ -835,9 +843,10 @@ class GridFSBucket:
             raise NoFile(f"no file could be deleted because none matched {file_id}")
 
     @_csot.apply
-    def delete_by_name(self, filename: str, session: Optional[ClientSession] = None) -> None:
-        """Given a filename, delete this stored file's files collection document(s)
-        and associated chunks from a GridFS bucket.
+    def delete_by_name(self, filename: str, session: ClientSession | None = None) -> None:
+        """Given a filename, delete this stored file from a GridFS bucket.
+
+        Deletes the stored file's files collection document(s) and associated chunks.
 
         For example::
 
@@ -848,13 +857,16 @@ class GridFSBucket:
 
         Raises :exc:`~gridfs.errors.NoFile` if no file with the given filename exists.
 
+        Raises :exc:`~TypeError` if `filename` is not a string.
+
         :param filename: The name of the file to be deleted.
         :param session: a :class:`~pymongo.client_session.ClientSession`
 
         .. versionadded:: 4.12
         """
+        validate_string("filename", filename)
         _disallow_transactions(session)
-        files = self._files.find({"filename": filename}, {"_id": 1}, session=session)
+        files = self._files.find({"filename": {"$eq": filename}}, {"_id": 1}, session=session)
         file_ids = [file["_id"] for file in files]
         res = self._files.delete_many({"_id": {"$in": file_ids}}, session=session)
         self._chunks.delete_many({"files_id": {"$in": file_ids}}, session=session)
@@ -862,7 +874,7 @@ class GridFSBucket:
             raise NoFile(f"no file could be deleted because none matched filename {filename!r}")
 
     def find(self, *args: Any, **kwargs: Any) -> GridOutCursor:
-        """Find and return the files collection documents that match ``filter``
+        """Find and return the files collection documents that match ``filter``.
 
         Returns a cursor that iterates across files matching
         arbitrary queries on the files collection. Can be combined
@@ -870,8 +882,7 @@ class GridFSBucket:
 
         For example::
 
-          for grid_data in fs.find({"filename": "lisa.txt"},
-                                  no_cursor_timeout=True):
+          for grid_data in fs.find({"filename": "lisa.txt"}, no_cursor_timeout=True):
               data = grid_data.read()
 
         would iterate through all versions of "lisa.txt" stored in GridFS.
@@ -909,10 +920,9 @@ class GridFSBucket:
         return GridOutCursor(self._collection, *args, **kwargs)
 
     def open_download_stream_by_name(
-        self, filename: str, revision: int = -1, session: Optional[ClientSession] = None
+        self, filename: str, revision: int = -1, session: ClientSession | None = None
     ) -> GridOut:
-        """Opens a Stream from which the application can read the contents of
-        `filename` and optional `revision`.
+        """Open a Stream from which the application can read `filename` and optional `revision`.
 
         For example::
 
@@ -968,17 +978,16 @@ class GridFSBucket:
         filename: str,
         destination: Any,
         revision: int = -1,
-        session: Optional[ClientSession] = None,
+        session: ClientSession | None = None,
     ) -> None:
-        """Write the contents of `filename` (with optional `revision`) to
-        `destination`.
+        """Write the contents of `filename` (with optional `revision`) to `destination`.
 
         For example::
 
           my_db = MongoClient().test
           fs = GridFSBucket(my_db)
           # Get file to write to
-          file = open('myfile','wb')
+          file = open("myfile", "wb")
           fs.download_to_stream_by_name("test_file", file)
 
         Raises :exc:`~gridfs.errors.NoFile` if no such version of
@@ -1013,10 +1022,8 @@ class GridFSBucket:
                     break
                 destination.write(chunk)
 
-    def rename(
-        self, file_id: Any, new_filename: str, session: Optional[ClientSession] = None
-    ) -> None:
-        """Renames the stored file with the specified file_id.
+    def rename(self, file_id: Any, new_filename: str, session: ClientSession | None = None) -> None:
+        """Rename the stored file with the specified file_id.
 
         For example::
 
@@ -1046,9 +1053,9 @@ class GridFSBucket:
             )
 
     def rename_by_name(
-        self, filename: str, new_filename: str, session: Optional[ClientSession] = None
+        self, filename: str, new_filename: str, session: ClientSession | None = None
     ) -> None:
-        """Renames the stored file with the specified filename.
+        """Rename the stored file with the specified filename.
 
         For example::
 
@@ -1059,19 +1066,23 @@ class GridFSBucket:
 
         Raises :exc:`~gridfs.errors.NoFile` if no file with the given filename exists.
 
+        Raises :exc:`~TypeError` if `filename` is not a string.
+
         :param filename: The filename of the file to be renamed.
         :param new_filename: The new name of the file.
         :param session: a :class:`~pymongo.client_session.ClientSession`
 
         .. versionadded:: 4.12
         """
+        validate_string("filename", filename)
         _disallow_transactions(session)
         result = self._files.update_many(
-            {"filename": filename}, {"$set": {"filename": new_filename}}, session=session
+            {"filename": {"$eq": filename}}, {"$set": {"filename": new_filename}}, session=session
         )
         if not result.matched_count:
             raise NoFile(
-                f"no files could be renamed {new_filename!r} because none matched filename {filename!r}"
+                f"no files could be renamed {new_filename!r} "
+                f"because none matched filename {filename!r}"
             )
 
 
@@ -1081,10 +1092,10 @@ class GridIn:
     def __init__(
         self,
         root_collection: Collection[Any],
-        session: Optional[ClientSession] = None,
+        session: ClientSession | None = None,
         **kwargs: Any,
     ) -> None:
-        """Write a file to GridFS
+        """Write a file to GridFS.
 
         Application developers should generally not need to
         instantiate this class directly - instead see the methods
@@ -1196,13 +1207,13 @@ class GridIn:
 
     @property
     def closed(self) -> bool:
-        """Is this file closed?"""
+        """Whether this file is closed."""
         return self._closed
 
     _id: Any = _grid_in_property("_id", "The ``'_id'`` value for this file.", read_only=True)
-    filename: Optional[str] = _grid_in_property("filename", "Name of this file.")
-    name: Optional[str] = _grid_in_property("filename", "Alias for `filename`.")
-    content_type: Optional[str] = _grid_in_property(
+    filename: str | None = _grid_in_property("filename", "Name of this file.")
+    name: str | None = _grid_in_property("filename", "Alias for `filename`.")
+    content_type: str | None = _grid_in_property(
         "contentType", "DEPRECATED, will be removed in PyMongo 5.0. Mime-type for this file."
     )
     length: int = _grid_in_property("length", "Length (in bytes) of this file.", closed_only=True)
@@ -1210,9 +1221,10 @@ class GridIn:
     upload_date: datetime.datetime = _grid_in_property(
         "uploadDate", "Date that this file was uploaded.", closed_only=True
     )
-    md5: Optional[str] = _grid_in_property(
+    md5: str | None = _grid_in_property(
         "md5",
-        "DEPRECATED, will be removed in PyMongo 5.0. MD5 of the contents of this file if an md5 sum was created.",
+        "DEPRECATED, will be removed in PyMongo 5.0. MD5 of the contents of this file "
+        "if an md5 sum was created.",
         closed_only=True,
     )
 
@@ -1245,7 +1257,8 @@ class GridIn:
                     )
                 else:
                     raise AttributeError(
-                        "GridIn does not support __setattr__ after being closed(). Set the attribute before closing the file or use GridIn.set() instead"
+                        "GridIn does not support __setattr__ after being closed(). "
+                        "Set the attribute before closing the file or use GridIn.set() instead"
                     )
 
     def set(self, name: str, value: Any) -> None:
@@ -1424,11 +1437,16 @@ class GridIn:
     def writeable(self) -> bool:
         return True
 
-    def __enter__(self) -> GridIn:
+    def __enter__(self) -> Self:
         """Support for the context manager protocol."""
         return self
 
-    def __exit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> Any:
+    def __exit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc_val: BaseException | None,
+        exc_tb: TracebackType | None,
+    ) -> Any:
         """Support for the context manager protocol.
 
         Close the file if no exceptions occur and allow exceptions to propagate.
@@ -1453,11 +1471,11 @@ class GridOut(GRIDOUT_BASE_CLASS):  # type: ignore
     def __init__(
         self,
         root_collection: Collection[Any],
-        file_id: Optional[int] = None,
-        file_document: Optional[Any] = None,
-        session: Optional[ClientSession] = None,
+        file_id: int | None = None,
+        file_document: Any | None = None,
+        session: ClientSession | None = None,
     ) -> None:
-        """Read a file from GridFS
+        """Read a file from GridFS.
 
         Application developers should generally not need to
         instantiate this class directly - instead see the methods
@@ -1515,7 +1533,7 @@ class GridOut(GRIDOUT_BASE_CLASS):  # type: ignore
     _id: Any = _grid_out_property("_id", "The ``'_id'`` value for this file.")
     filename: str = _grid_out_property("filename", "Name of this file.")
     name: str = _grid_out_property("filename", "Alias for `filename`.")
-    content_type: Optional[str] = _grid_out_property(
+    content_type: str | None = _grid_out_property(
         "contentType", "DEPRECATED, will be removed in PyMongo 5.0. Mime-type for this file."
     )
     length: int = _grid_out_property("length", "Length (in bytes) of this file.")
@@ -1523,15 +1541,16 @@ class GridOut(GRIDOUT_BASE_CLASS):  # type: ignore
     upload_date: datetime.datetime = _grid_out_property(
         "uploadDate", "Date that this file was first uploaded."
     )
-    aliases: Optional[list[str]] = _grid_out_property(
+    aliases: list[str] | None = _grid_out_property(
         "aliases", "DEPRECATED, will be removed in PyMongo 5.0. List of aliases for this file."
     )
-    metadata: Optional[Mapping[str, Any]] = _grid_out_property(
+    metadata: Mapping[str, Any] | None = _grid_out_property(
         "metadata", "Metadata attached to this file."
     )
-    md5: Optional[str] = _grid_out_property(
+    md5: str | None = _grid_out_property(
         "md5",
-        "DEPRECATED, will be removed in PyMongo 5.0. MD5 of the contents of this file if an md5 sum was created.",
+        "DEPRECATED, will be removed in PyMongo 5.0. MD5 of the contents of this file "
+        "if an md5 sum was created.",
     )
 
     _file: Any
@@ -1601,8 +1620,10 @@ class GridOut(GRIDOUT_BASE_CLASS):  # type: ignore
         return True
 
     def readchunk(self) -> bytes:
-        """Reads a chunk at a time. If the current position is within a
-        chunk the remainder of the chunk is returned.
+        """Read a chunk at a time.
+
+        If the current position is within a chunk the remainder of the
+        chunk is returned.
         """
         self.open()
         received = len(self._buffer) - self._buffer_pos
@@ -1630,7 +1651,7 @@ class GridOut(GRIDOUT_BASE_CLASS):  # type: ignore
         return chunk_data
 
     def _read_size_or_line(self, size: int = -1, line: bool = False) -> bytes:
-        """Internal read() and readline() helper."""
+        """Implement read() and readline()."""
         self.open()
         remainder = int(self.length) - self._position
         if size < 0 or size > remainder:
@@ -1681,8 +1702,7 @@ class GridOut(GRIDOUT_BASE_CLASS):  # type: ignore
         return b"".join(data)
 
     def read(self, size: int = -1) -> bytes:
-        """Read at most `size` bytes from the file (less if there
-        isn't enough data).
+        """Read at most `size` bytes from the file (less if there isn't enough data).
 
         The bytes are returned as an instance of :class:`bytes`
         If `size` is negative or omitted all data is read.
@@ -1743,9 +1763,9 @@ class GridOut(GRIDOUT_BASE_CLASS):  # type: ignore
         return True
 
     def __iter__(self) -> GridOut:
-        """Return an iterator over all of this file's data.
+        r"""Return an iterator over all of this file's data.
 
-        The iterator will return lines (delimited by ``b'\\n'``) of
+        The iterator will return lines (delimited by ``b'\n'``) of
         :class:`bytes`. This can be useful when serving files
         using a webserver that handles such an iterator efficiently.
 
@@ -1782,16 +1802,17 @@ class GridOut(GRIDOUT_BASE_CLASS):  # type: ignore
     def writable(self) -> bool:
         return False
 
-    def __enter__(self) -> GridOut:
-        """Makes it possible to use :class:`GridOut` files
-        with the async context manager protocol.
-        """
+    def __enter__(self) -> Self:
+        """Enable using :class:`GridOut` files with the async context manager protocol."""
         return self
 
-    def __exit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> Any:
-        """Makes it possible to use :class:`GridOut` files
-        with the async context manager protocol.
-        """
+    def __exit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc_val: BaseException | None,
+        exc_tb: TracebackType | None,
+    ) -> Any:
+        """Enable using :class:`GridOut` files with the async context manager protocol."""
         self.close()
         return False
 
@@ -1805,7 +1826,7 @@ class GridOut(GRIDOUT_BASE_CLASS):  # type: ignore
     def isatty(self) -> bool:
         return False
 
-    def truncate(self, size: Optional[int] = None) -> NoReturn:
+    def truncate(self, size: int | None = None) -> NoReturn:
         # See https://docs.python.org/3/library/io.html#io.IOBase.writable
         # for why truncate has to raise.
         raise io.UnsupportedOperation("truncate")
@@ -1828,7 +1849,7 @@ class GridOutChunkIterator:
         self,
         grid_out: GridOut,
         chunks: Collection[Any],
-        session: Optional[ClientSession],
+        session: ClientSession | None,
         next_chunk: Any,
     ) -> None:
         self._id = grid_out._id
@@ -1840,7 +1861,7 @@ class GridOutChunkIterator:
         self._num_chunks = math.ceil(float(self._length) / self._chunk_size)
         self._cursor = None
 
-    _cursor: Optional[Cursor[Any]]
+    _cursor: Cursor[Any] | None
 
     def expected_chunk_length(self, chunk_n: int) -> int:
         if chunk_n < self._num_chunks - 1:
@@ -1932,23 +1953,23 @@ class GridOutIterator:
 
 
 class GridOutCursor(Cursor):  # type: ignore[type-arg]
-    """A cursor / iterator for returning GridOut objects as the result
-    of an arbitrary query against the GridFS files collection.
+    """A cursor / iterator for returning GridOut objects.
+
+    The GridOut objects are the result of an arbitrary query against the GridFS files collection.
     """
 
     def __init__(
         self,
         collection: Collection[Any],
-        filter: Optional[Mapping[str, Any]] = None,
+        filter: Mapping[str, Any] | None = None,
         skip: int = 0,
         limit: int = 0,
         no_cursor_timeout: bool = False,
-        sort: Optional[Any] = None,
+        sort: Any | None = None,
         batch_size: int = 0,
-        session: Optional[ClientSession] = None,
+        session: ClientSession | None = None,
     ) -> None:
-        """Create a new cursor, similar to the normal
-        :class:`~pymongo.cursor.Cursor`.
+        """Create a new cursor, similar to the normal :class:`~pymongo.cursor.Cursor`.
 
         Should not be called directly by application developers - see
         the :class:`~gridfs.GridFS` method :meth:`~gridfs.GridFS.find` instead.
@@ -1980,16 +2001,13 @@ class GridOutCursor(Cursor):  # type: ignore[type-arg]
         next_file = super().next()
         return GridOut(self._root_collection, file_document=next_file, session=self.session)
 
-    def to_list(self, length: Optional[int] = None) -> list[GridOut]:
+    def to_list(self, length: int | None = None) -> list[GridOut]:
         """Convert the cursor to a list."""
         if length is None:
             return [x for x in self]  # noqa: C416,RUF100
         if length < 1:
             raise ValueError("to_list() length must be greater than 0")
-        ret = []
-        for _ in range(length):
-            ret.append(self.next())
-        return ret
+        return [self.next() for _ in range(length)]
 
     __next__ = next
 
@@ -1999,6 +2017,6 @@ class GridOutCursor(Cursor):  # type: ignore[type-arg]
     def remove_option(self, *args: Any, **kwargs: Any) -> NoReturn:
         raise NotImplementedError("Method does not exist for GridOutCursor")
 
-    def _clone_base(self, session: Optional[ClientSession]) -> GridOutCursor:
-        """Creates an empty GridOutCursor for information to be copied into."""
+    def _clone_base(self, session: ClientSession | None) -> GridOutCursor:
+        """Create an empty GridOutCursor for information to be copied into."""
         return GridOutCursor(self._root_collection, session=session)

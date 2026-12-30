@@ -140,7 +140,7 @@ protected:
                     frontQuery,
                     reader,
                     writer,
-                    TJoinProfilerRegistry({}, {}, nullptr, {}),
+                    CreateNullJoinProfilerRegistry(),
                     FunctionProfilers_,
                     AggregateProfilers_,
                     NWebAssembly::GetBuiltinSdk(),

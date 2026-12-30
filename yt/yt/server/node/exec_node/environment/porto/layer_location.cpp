@@ -21,6 +21,7 @@
 #include <yt/yt/server/lib/misc/private.h>
 
 #include <yt/yt/library/containers/porto_executor.h>
+#include <yt/yt/library/containers/porto_helpers.h>
 
 #include <yt/yt/core/concurrency/delayed_executor.h>
 
@@ -52,12 +53,6 @@ namespace {
 
 constexpr TDuration LayerArchiveLockRetryInterval = TDuration::MilliSeconds(100);
 
-std::string MakePortoPlacePath(const std::string& path)
-{
-    // See PORTO-460 for "//" prefix.
-    return path.starts_with("//") ? path : "//" + path;
-}
-
 } // namespace
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -83,11 +78,7 @@ TLayerLocation::TLayerLocation(
     , VolumesMetaPath_(NFS::CombinePaths(Config_->Path, VolumesMetaName))
     , LayersPath_(NFS::CombinePaths(Config_->Path, LayersName))
     , LayersMetaPath_(NFS::CombinePaths(Config_->Path, LayersMetaName))
-    // If true, location is placed on a YT-specific drive, bound into container from dom0 host,
-    // so it has absolute path relative to dom0 root.
-    // Otherwise, location is placed inside a persistent volume, and should be treated differently.
-    // More details here: PORTO-460.
-    , PlacePath_((Config_->LocationIsAbsolute ? "" : "//") + Config_->Path)
+    , PlacePath_(MakePortoPlacePath(NFS::GetRealPath(Config_->Path)))
 {
     auto profiler = ExecNodeProfiler()
         .WithPrefix("/layer")
@@ -228,6 +219,7 @@ TFuture<IVolumePtr> TLayerLocation::RbindRootVolume(
 
     THashMap<std::string, std::string> volumeProperties {
         {"backend", "rbind"},
+        {"place", PlacePath_},
         {"storage", slotPath},
     };
 
@@ -1127,6 +1119,8 @@ TVolumeMeta TLayerLocation::DoCreateVolume(
     } catch (const std::exception& ex) {
         TVolumeProfilerCounters::Get()->GetCounter(tagSet, "/create_errors").Increment(1);
 
+        auto innerError = TError(ex);
+
         YT_TLOG_ERROR("Failed to create volume")
             .With(ex);
 
@@ -1137,8 +1131,8 @@ TVolumeMeta TLayerLocation::DoCreateVolume(
             volumeId)
             .With(ex);
 
-        // Don't disable location in case of InvalidImage or NBD errors.
-        switch (static_cast<EPortoErrorCode>(TError(ex).GetCode())) {
+        // Don't disable location in case of InvalidImage, NBD errors, or a too small loop volume.
+        switch (static_cast<EPortoErrorCode>(innerError.GetCode())) {
             case EPortoErrorCode::InvalidFilesystem:
                 THROW_ERROR_EXCEPTION(
                     NExecNode::EErrorCode::InvalidImage,
@@ -1153,6 +1147,22 @@ TVolumeMeta TLayerLocation::DoCreateVolume(
             case EPortoErrorCode::NbdSocketUnavailable:
             case EPortoErrorCode::NbdUnknownExport:
                 break;
+
+            case EPortoErrorCode::Unknown: {
+                // Porto includes mkfs.ext4's stderr in its Unknown error.
+                auto portoErrorMessage = innerError.Attributes().Get<std::string>("porto_error_message", /*defaultValue*/ "");
+                if (volumeProperties.Value("backend", "") == "loop" &&
+                    (portoErrorMessage.find("Device size reported to be zero") != std::string::npos ||
+                     portoErrorMessage.find("Not enough space to build proposed filesystem") != std::string::npos))
+                {
+                    THROW_ERROR_EXCEPTION(
+                        NExecNode::EErrorCode::VolumeSizeLimitExceeded,
+                        "Porto loop volume %v is too small for ext4",
+                        volumeId)
+                        .With(ex);
+                }
+                [[fallthrough]];
+            }
 
             default:
                 Disable(error);
@@ -1293,6 +1303,7 @@ TVolumeMeta TLayerLocation::DoCreateSquashFSVolume(
 
     THashMap<std::string, std::string> volumeProperties {
         {"backend", "squash"},
+        {"place", PlacePath_},
         {"read_only", "true"},
         {"layers", squashFSFilePath}
     };
@@ -1320,6 +1331,13 @@ TVolumeMeta TLayerLocation::DoCreateLoopVolume(
     ValidateEnabled();
 
     YT_VERIFY(volumeParams->Size);
+    if (*volumeParams->Size <= 0) {
+        THROW_ERROR_EXCEPTION(
+            NExecNode::EErrorCode::VolumeSizeLimitExceeded,
+            "Disk space for a Porto loop volume must be positive")
+            .With("volume_id", volumeParams->VolumeId)
+            .With("disk_space", *volumeParams->Size);
+    }
 
     THashMap<std::string, std::string> volumeProperties {
         {"backend", "loop"},
@@ -1595,7 +1613,7 @@ void TLayerLocation::RemoveLayers(
             /*async*/ false));
     }
 
-    auto removeResults = WaitFor(AllSetWithTimeout(std::move(removeFutures), timeout))
+    auto removeResults = WaitFor(AllSet(std::move(removeFutures), {.Timeout = timeout}))
         .ValueOrThrow();
 
     for (const auto& removeError : removeResults) {

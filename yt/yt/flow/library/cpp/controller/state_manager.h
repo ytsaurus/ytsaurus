@@ -17,26 +17,26 @@ public:
 
     explicit TStateManager(TJobManagerStatePtr remoteState);
 
-    IInitContextPtr CreateContext(const TComputationId& computationId, std::string prefix = "");
+    IInitContextPtr CreateContext(const TComputationId& computationId, TStateName prefix = "");
 
     //! Context for a resource controller. Its states share the computation-state namespace
     //! under a "resource:<id>" key; spec validation forbids colons in computation ids, so the
     //! key cannot collide with one.
-    IInitContextPtr CreateResourceContext(const TResourceId& resourceId, std::string prefix = "");
+    IInitContextPtr CreateResourceContext(const TResourceId& resourceId, TStateName prefix = "");
 
     //! Context for pipeline-wide partitioning state. Its reserved computation id cannot collide
     //! with a user computation because spec validation forbids colons in computation ids.
-    IInitContextPtr CreatePartitioningContext(std::string prefix = "");
+    IInitContextPtr CreatePartitioningContext(TStateName prefix = "");
 
     THashMap<TComputationId, NYson::TYsonString> GetUnclaimedLegacyPartitioningStates() const;
 
     TJobManagerStatePtr Sync(const THashMap<TComputationId, NYson::TYsonString>& legacySinkStates = {});
 
-    IStateHolderPtr CreateState(const TComputationId& computationId, const std::string& name, std::function<IStateHolderPtr()> ctor);
+    IStateHolderPtr CreateState(const TComputationId& computationId, const TStateName& name, std::function<IStateHolderPtr()> ctor);
 
 private:
     const TJobManagerStatePtr RemoteState_;
-    THashMap<TComputationId, THashMap<std::string, TWeakPtr<IStateHolder>>> States_;
+    THashMap<TComputationId, THashMap<TStateName, TWeakPtr<IStateHolder>>> States_;
 
     bool HasLegacyPartitioningStateHolder(const TComputationId& computationId) const;
 };
@@ -68,17 +68,17 @@ public:
     explicit TInitContext(
         TStateManagerPtr stateManager,
         TComputationId computationId,
-        std::string prefix);
+        TStateName prefix);
 
     IInitContextPtr WithPrefix(TStringBuf prefix) const override;
-    const std::string& GetPrefix() const override;
+    const TStateName& GetPrefix() const override;
 
     TFuture<IMutableStateProviderPtr> CreateMutableStateProvider(std::function<IStateHolderPtr()> ctor) const override;
 
 private:
     const TStateManagerPtr StateManager_;
     const TComputationId ComputationId_;
-    const std::string Prefix_;
+    const TStateName Prefix_;
 };
 
 using TInitContextPtr = TIntrusivePtr<TInitContext>;

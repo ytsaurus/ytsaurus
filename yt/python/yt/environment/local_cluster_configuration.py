@@ -211,6 +211,9 @@ DYNAMIC_NODE_CONFIG_PATCHES = [
             },
         },
         "exec_node": {
+            "chunk_cache": {
+                "disk_space_gap_bytes": 0,
+            },
             "job_proxy": {
                 "job_proxy_heartbeat_period": 100,
             },

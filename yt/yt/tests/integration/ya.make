@@ -29,6 +29,7 @@ IF (NOT SANITIZER_TYPE)
         s3
         scheduler_simulator
         fake_blackbox
+        test_plugin_server
         yt_cli
         stress
     )

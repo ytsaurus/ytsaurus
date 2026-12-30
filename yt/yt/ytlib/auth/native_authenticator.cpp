@@ -19,10 +19,10 @@ class TNativeAuthenticator
     : public IAuthenticator
 {
 public:
-    explicit TNativeAuthenticator(std::function<TError(TTvmId)> sourceValidator)
+    explicit TNativeAuthenticator(std::function<TError(TTvmId)> sourceChecker)
         : AuthenticationManager_(TNativeAuthenticationManager::Get())
-        , TvmService_(AuthenticationManager_->GetTvmService())
-        , SourceValidator_(std::move(sourceValidator))
+        , TvmService_(AuthenticationManager_->TryGetTvmService())
+        , SourceChecker_(std::move(sourceChecker))
     { }
 
     bool CanAuthenticate(const TAuthenticationContext& context) override
@@ -56,7 +56,7 @@ public:
 private:
     TNativeAuthenticationManager* const AuthenticationManager_;
     const ITvmServicePtr TvmService_;
-    const std::function<TError(TTvmId)> SourceValidator_;
+    const std::function<TError(TTvmId)> SourceChecker_;
 
     bool NeedsAuthentication(const TAuthenticationContext& context) const
     {
@@ -99,7 +99,7 @@ private:
 
         try {
             auto ticket = TvmService_->ParseServiceTicket(ext.service_ticket());
-            SourceValidator_(ticket.TvmId)
+            SourceChecker_(ticket.TvmId)
                 .ThrowOnError();
             return TError();
         } catch (const std::exception& ex) {
@@ -113,9 +113,9 @@ private:
 
 ////////////////////////////////////////////////////////////////////////////////
 
-NRpc::IAuthenticatorPtr CreateNativeAuthenticator(std::function<TError(TTvmId)> sourceValidator)
+NRpc::IAuthenticatorPtr CreateNativeAuthenticator(std::function<TError(TTvmId)> sourceChecker)
 {
-    return New<TNativeAuthenticator>(std::move(sourceValidator));
+    return New<TNativeAuthenticator>(std::move(sourceChecker));
 }
 
 ////////////////////////////////////////////////////////////////////////////////

@@ -10,6 +10,8 @@
 
 #include <yt/yt/library/signature/components/config.h>
 
+#include <yt/yt/client/chunk_client/config.h>
+
 #include <yt/yt/core/misc/config.h>
 
 #include <yt/yt/core/ytree/convert.h>
@@ -716,6 +718,9 @@ void TJobCommonConfig::Register(TRegistrar registrar)
     registrar.Parameter("node_directory_prepare_backoff_time", &TThis::NodeDirectoryPrepareBackoffTime)
         .Default(TDuration::Seconds(3));
 
+    registrar.Parameter("filter_input_node_directory", &TThis::FilterInputNodeDirectory)
+        .Default(false);
+
     registrar.Parameter("job_proxy_preparation_timeout", &TThis::JobProxyPreparationTimeout)
         .Default(TDuration::Minutes(3));
 
@@ -887,6 +892,8 @@ void TNbdConfig::Register(TRegistrar registrar)
         .DefaultNew();
     registrar.Parameter("server", &TThis::Server)
         .DefaultNew();
+    registrar.Parameter("reader", &TThis::Reader)
+        .Default();
     registrar.Parameter("block_cache_compressed_data_capacity", &TThis::BlockCacheCompressedDataCapacity)
         .Default(512_MB);
     registrar.Parameter("page_cache", &TThis::PageCache)

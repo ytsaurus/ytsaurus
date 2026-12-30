@@ -42,7 +42,9 @@ target_link_libraries(yt-flow-library-cpp-worker-unittests PUBLIC
   yt-core-test_framework
   common-unittests-mock
   library-cpp-misc
+  library-cpp-status_profiler
   library-cpp-worker
+  library-profiling-solomon
 )
 
 target_allocator(yt-flow-library-cpp-worker-unittests

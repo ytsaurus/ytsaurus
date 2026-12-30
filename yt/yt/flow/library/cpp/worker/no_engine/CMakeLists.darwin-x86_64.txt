@@ -51,6 +51,7 @@ target_link_libraries(cpp-worker-no_engine PUBLIC
 target_sources(cpp-worker-no_engine PRIVATE
   ${PROJECT_SOURCE_DIR}/yt/yt/flow/library/cpp/worker/buffer_state_manager.cpp
   ${PROJECT_SOURCE_DIR}/yt/yt/flow/library/cpp/worker/config.cpp
+  ${PROJECT_SOURCE_DIR}/yt/yt/flow/library/cpp/worker/connection_grants.cpp
   ${PROJECT_SOURCE_DIR}/yt/yt/flow/library/cpp/worker/controller_connector.cpp
   ${PROJECT_SOURCE_DIR}/yt/yt/flow/library/cpp/worker/file_storage.cpp
   ${PROJECT_SOURCE_DIR}/yt/yt/flow/library/cpp/worker/input_buffer.cpp
@@ -63,6 +64,7 @@ target_sources(cpp-worker-no_engine PRIVATE
   ${PROJECT_SOURCE_DIR}/yt/yt/flow/library/cpp/worker/message_distributor.cpp
   ${PROJECT_SOURCE_DIR}/yt/yt/flow/library/cpp/worker/message_distributor_detail.cpp
   ${PROJECT_SOURCE_DIR}/yt/yt/flow/library/cpp/worker/message_service.cpp
+  ${PROJECT_SOURCE_DIR}/yt/yt/flow/library/cpp/worker/parallel_push.cpp
   ${PROJECT_SOURCE_DIR}/yt/yt/flow/library/cpp/worker/traced_invoker.cpp
 )
 

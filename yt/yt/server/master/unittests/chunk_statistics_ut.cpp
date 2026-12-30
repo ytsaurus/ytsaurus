@@ -1731,7 +1731,7 @@ TEST_F(TChunkStatisticsCalculatorTest, ErasureMediumWiseLostGrid)
 
 TEST_F(TChunkStatisticsCalculatorTest, ErasureAllTransientMediaAreNotPrecarious)
 {
-    constexpr int TransientMediumIndex = MaxMediumCount - 1;
+    constexpr int TransientMediumIndex = 200;
 
     CreateMedium(TransientMediumIndex, /*transient*/ true);
     auto chunk = CreateErasureChunk({

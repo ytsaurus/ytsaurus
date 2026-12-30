@@ -767,7 +767,7 @@ IChunkReaderPtr CreateRemoteReader(
     if (IsErasureChunkId(chunkId)) {
         if (chunkSpec.striped_erasure()) {
             THROW_ERROR_EXCEPTION(
-                NChunkClient::EErrorCode::UnsupportedChunkFeature,
+                EErrorCode::UnsupportedChunkFeature,
                 "Reading striped erasure chunk %v is not supported",
                 chunkId);
         }

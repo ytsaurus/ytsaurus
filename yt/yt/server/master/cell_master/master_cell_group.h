@@ -39,6 +39,7 @@ public:
 
 private:
     PHOENIX_DECLARE_TYPE(TMasterCellGroup, 0x527c11d6);
+    PHOENIX_DECLARE_YSON_DUMPABLE_POLYMORPHIC_MIXIN(TMasterCellGroup);
 };
 
 DEFINE_MASTER_OBJECT_TYPE(TMasterCellGroup)

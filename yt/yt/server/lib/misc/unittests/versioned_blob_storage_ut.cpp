@@ -20,8 +20,8 @@ TEST(TVersionedBlobStorageTest, LoadsGenerationsNewestFirst)
     TTempDir directory;
     TVersionedBlobStorage storage(directory.Name(), New<TVersionedBlobStorageConfig>());
 
-    storage.Save(1, "first");
-    storage.Save(2, "second");
+    storage.Save(/*formatVersion*/ 1, "first");
+    storage.Save(/*formatVersion*/ 2, "second");
 
     auto latest = storage.LoadLatest();
     ASSERT_TRUE(latest);
@@ -43,8 +43,8 @@ TEST(TVersionedBlobStorageTest, IgnoresCorruptedLatestGeneration)
     TTempDir directory;
     TVersionedBlobStorage storage(directory.Name(), New<TVersionedBlobStorageConfig>());
 
-    storage.Save(1, "first");
-    storage.Save(1, "second");
+    storage.Save(/*formatVersion*/ 1, "first");
+    storage.Save(/*formatVersion*/ 1, "second");
 
     std::string path = directory.Path().Child("versioned_blobs").Child("blob-2.snapshot").GetPath();
     TFile file(path.c_str(), OpenExisting | RdWr);
@@ -64,7 +64,7 @@ TEST(TVersionedBlobStorageTest, RejectsCorruptedHeader)
     TTempDir directory;
     TVersionedBlobStorage storage(directory.Name(), New<TVersionedBlobStorageConfig>());
 
-    storage.Save(1, "state");
+    storage.Save(/*formatVersion*/ 1, "state");
 
     std::string path = directory.Path().Child("versioned_blobs").Child("blob-1.snapshot").GetPath();
     TFile file(path.c_str(), OpenExisting | RdWr);
@@ -82,16 +82,16 @@ TEST(TVersionedBlobStorageTest, KeepsOnePreviousValidGenerationPastRetention)
     config->RetentionPeriod = TDuration::Hours(1);
     TVersionedBlobStorage storage(directory.Name(), config);
 
-    storage.Save(1, "first");
+    storage.Save(/*formatVersion*/ 1, "first");
     auto oldTime = std::filesystem::file_time_type::clock::now() - std::chrono::hours(2);
     std::string firstPath = directory.Path().Child("versioned_blobs").Child("blob-1.snapshot").GetPath();
     std::filesystem::last_write_time(firstPath, oldTime);
 
-    storage.Save(1, "second");
+    storage.Save(/*formatVersion*/ 1, "second");
     std::string secondPath = directory.Path().Child("versioned_blobs").Child("blob-2.snapshot").GetPath();
     std::filesystem::last_write_time(secondPath, oldTime);
 
-    storage.Save(1, "third");
+    storage.Save(/*formatVersion*/ 1, "third");
 
     auto candidates = storage.LoadCandidates();
     ASSERT_EQ(2, candidates.size());

@@ -19,7 +19,7 @@ public:
 
     YT_FLOW_EXTEND_SPEC_VALIDATION(ValidateSpec);
 
-    static void ValidateSpec(const TComputationSpec& spec);
+    static void ValidateSpec(const TComputationSpec& spec, const TSpecValidationContext& context);
 
     //! Adds the epoch watermarks of the input streams to |request|.
     static void AddWatermarks(
@@ -32,7 +32,7 @@ public:
     void DoInit(IJobInitContextPtr initContext) override;
 
 private:
-    THashMap<std::string, ICompanionStateAdapterPtr> JoinedStateAdapters_;
+    THashMap<TStateName, ICompanionStateAdapterPtr> JoinedStateAdapters_;
 };
 
 DEFINE_REFCOUNTED_TYPE(TSwiftMapCompanionComputation);

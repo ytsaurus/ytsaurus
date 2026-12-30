@@ -16,6 +16,7 @@
 #include <yt/yt/core/misc/maybe_inf.h>
 
 #include <yt/yt/core/phoenix/type_def.h>
+#include <yt/yt/core/phoenix/yson_def.h>
 
 namespace NYT::NTabletServer {
 
@@ -197,8 +198,6 @@ void TTabletCellBundle::RegisterMetadata(auto&& registrar)
     PHOENIX_REGISTER_FIELD(6, BundleControllerTargetConfig_);
 }
 
-PHOENIX_DEFINE_TYPE(TTabletCellBundle);
-
 void TTabletCellBundle::OnProfiling(TTabletCellBundleProfilingCounters* counters)
 {
     counters->TabletCountLimit.Update(ResourceLimits_.GetTabletCount());
@@ -206,6 +205,9 @@ void TTabletCellBundle::OnProfiling(TTabletCellBundleProfilingCounters* counters
     counters->TabletStaticMemoryLimit.Update(ResourceLimits_.GetTabletStaticMemory());
     counters->TabletStaticMemoryUsage.Update(ResourceUsage_.Cluster().GetTabletStaticMemory());
 }
+
+PHOENIX_DEFINE_TYPE(TTabletCellBundle);
+PHOENIX_DEFINE_YSON_DUMPABLE_TYPE_MIXIN(TTabletCellBundle);
 
 ////////////////////////////////////////////////////////////////////////////////
 

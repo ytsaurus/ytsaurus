@@ -227,9 +227,10 @@ def get_data(args):
         message_lag = 0
         not_drained_streams = 0
 
-        for stream_id, stream in (
-            status.get("from_partition_traverse_data", {}).get("node", {}).get("streams", {}).items()
-        ):
+        streams = status.get("stream_reports")
+        if not streams:
+            streams = status.get("from_partition_traverse_data", {}).get("node", {}).get("streams", {})
+        for stream_id, stream in streams.items():
             stream_message_lag = stream["inflight_metrics"]["count"]
             stream_not_drained = int(stream["state"] != "drained")
 

@@ -39,7 +39,7 @@ from yt_dashboards import flow
 
 from yt_dashboards import queue_agent
 from yt_dashboards import queue_and_consumer_metrics
-from yt_dashboards.cluster_workloads import build_cluster_reference_workload_performance
+from yt_dashboards.cluster_workloads import build_cluster_reference_workload_performance, build_cluster_workloads
 
 
 logging.basicConfig(
@@ -417,6 +417,15 @@ dashboards = {
             "args": ["grafana"],
         },
     },
+    "flow-frontier-deduplication": {
+        "func": flow.build_flow_frontier_deduplication,
+        "monitoring": {
+            "args": ["monitoring"],
+        },
+        "grafana": {
+            "args": ["grafana"],
+        },
+    },
     "queue-metrics": {
         "func": queue_and_consumer_metrics.build_queue_metrics,
         "monitoring": {
@@ -476,6 +485,10 @@ dashboards = {
     },
     "cluster-reference-workload-performance": {
         "func": build_cluster_reference_workload_performance,
+        "monitoring": {},
+    },
+    "cluster-workloads": {
+        "func": build_cluster_workloads,
         "monitoring": {},
     },
     "multimetric": {

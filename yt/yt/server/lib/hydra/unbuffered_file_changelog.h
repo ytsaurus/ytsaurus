@@ -117,12 +117,17 @@ DEFINE_REFCOUNTED_TYPE(IUnbufferedFileChangelog)
 
 ////////////////////////////////////////////////////////////////////////////////
 
+struct TUnbufferedFileChangelogOptions
+{
+    IMemoryUsageTrackerPtr MemoryUsageTracker;
+    TWorkloadDescriptor WorkloadDescriptor;
+};
+
 IUnbufferedFileChangelogPtr CreateUnbufferedFileChangelog(
     NIO::IIOEnginePtr ioEngine,
-    IMemoryUsageTrackerPtr memoryUsageTracker,
     std::string fileName,
-    const TWorkloadDescriptor& workloadDescriptor,
-    TFileChangelogConfigPtr config);
+    TFileChangelogConfigPtr config,
+    TUnbufferedFileChangelogOptions options = {});
 
 ////////////////////////////////////////////////////////////////////////////////
 

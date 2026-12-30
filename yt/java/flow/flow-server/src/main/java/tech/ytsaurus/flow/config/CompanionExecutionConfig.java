@@ -17,7 +17,7 @@ import static tech.ytsaurus.flow.config.EnvironmentReader.ENV_VAR_FLOW_MODE;
  * Environment contract for {@link #fromEnvironment(EnvironmentReader)}:
  * <ul>
  *   <li>{@code YT_FLOW_COMPANION_CONFIG} — YSON text, required.</li>
- *   <li>{@code YT_FLOW_MODE} — required, must be {@code Worker}.</li>
+ *   <li>{@code YT_FLOW_MODE} — required, must be {@code Worker} or {@code Controller}.</li>
  * </ul>
  *
  * @param port           companion port.
@@ -75,7 +75,8 @@ public record CompanionExecutionConfig(
      * <p> Reads {@code YT_FLOW_COMPANION_CONFIG} (YSON text) and {@code YT_FLOW_MODE}.
      */
     public static CompanionExecutionConfig fromEnvironment(EnvironmentReader envReader) {
-        validateRunMode(envReader);
+        FlowRunMode.fromEnvironment(envReader).orElseThrow(() -> new IllegalArgumentException(
+                "%s environment variable must name the companion host".formatted(ENV_VAR_FLOW_MODE)));
         return loadFromEnv(envReader);
     }
 
@@ -130,17 +131,6 @@ public record CompanionExecutionConfig(
      */
     public static Builder builder() {
         return new Builder();
-    }
-
-    private static void validateRunMode(EnvironmentReader envReader) {
-        String raw = envReader.getVarOptional(ENV_VAR_FLOW_MODE)
-                .orElseThrow(() -> new IllegalArgumentException(
-                        "%s environment variable is not set".formatted(ENV_VAR_FLOW_MODE)));
-        FlowRunMode runMode = FlowRunMode.valueOf(raw);
-        if (runMode != FlowRunMode.Worker) {
-            throw new IllegalArgumentException(
-                    "Companion process started in non-worker mode: %s".formatted(runMode));
-        }
     }
 
     private static CompanionExecutionConfig loadFromEnv(EnvironmentReader envReader) {

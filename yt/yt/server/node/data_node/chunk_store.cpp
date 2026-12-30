@@ -253,7 +253,7 @@ TFuture<void> TChunkStore::InitializeLocation(const TStoreLocationPtr& location)
 
             location->InitializeIds();
 
-            if (location->GetState() == ELocationState::Crashed) {
+            if (location->GetState() != ELocationState::Enabling) {
                 return;
             }
 

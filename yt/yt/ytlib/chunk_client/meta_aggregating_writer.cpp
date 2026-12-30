@@ -106,7 +106,6 @@ public:
         const TWorkloadDescriptor& workloadDescriptor,
         const TBlock& block) override
     {
-        LargestBlockSize_ = std::max<i64>(LargestBlockSize_, block.Size());
         return UnderlyingWriter_->WriteBlock(options, workloadDescriptor, block);
     }
 
@@ -115,9 +114,6 @@ public:
         const TWorkloadDescriptor& workloadDescriptor,
         const std::vector<TBlock>& blocks) override
     {
-        for (const auto& block : blocks) {
-            LargestBlockSize_ = std::max<i64>(LargestBlockSize_, block.Size());
-        }
         return UnderlyingWriter_->WriteBlocks(options, workloadDescriptor, blocks);
     }
 
@@ -305,6 +301,7 @@ public:
             ToProto(newBlock, block);
             newBlock->set_block_index(BlockIndex_++);
             newBlock->set_chunk_row_count(RowCount_ + newBlock->chunk_row_count());
+            LargestBlockSize_ = std::max<i64>(LargestBlockSize_, block.uncompressed_size());
         }
 
         auto miscExt = GetProtoExtension<NProto::TMiscExt>(meta->extensions());

@@ -66,7 +66,6 @@ DEFINE_ENUM(EFailureHandlerMode,
 
 DECLARE_REFCOUNTED_CLASS(TUniversalComputationController);
 
-DECLARE_REFCOUNTED_STRUCT(TKeyVisitorInterval);
 DECLARE_REFCOUNTED_CLASS(TKeyVisitorStore);
 DECLARE_REFCOUNTED_STRUCT(TKeyVisitorContext);
 DECLARE_REFCOUNTED_STRUCT(TDynamicKeyVisitorContext);

@@ -18,7 +18,7 @@
 #include <yt/yt/flow/library/cpp/connectors/common/ordered_source.h>
 #include <yt/yt/flow/library/cpp/misc/ordered_memory.h>
 #include <yt/yt/flow/library/cpp/misc/prefetch.h>
-#include <yt/yt/flow/library/cpp/misc/status_profiler.h>
+#include <yt/yt/flow/library/cpp/status_profiler/status_profiler.h>
 
 #include <yt/yt/core/ytree/ephemeral_node_factory.h>
 
@@ -71,7 +71,7 @@ void TSwiftOrderedSourceComputation::TExtendedDynamicParameters::Register(TRegis
 
 ////////////////////////////////////////////////////////////////////////////////
 
-void TSwiftOrderedSourceComputation::ValidateSpec(const TComputationSpec& spec)
+void TSwiftOrderedSourceComputation::ValidateSpec(const TComputationSpec& spec, const TSpecValidationContext& /*context*/)
 {
     ValidateOrderedSourceSpec(spec, "TSwiftOrderedSourceComputation");
 }
@@ -209,18 +209,21 @@ void TSwiftOrderedSourceComputation::DoExecute(const IComputationRunContextPtr& 
                 TTraceContextGuard traceGuard(Tracer_->CreateEpochPartTraceContext("Input.InjectionDelay", EEpochPartKind::Waiting));
                 YT_TLOG_INFO("Injection delayed epoch")
                     .With("ReadDelay", ConvertToYsonString(ReadDelayStatus_.Acquire(), EYsonFormat::Text));
-                TDelayedExecutor::WaitForDuration(dynamicSpec->EmptyBatchBackoff);
+
+                WaitForEpochBackoff(dynamicSpec->EmptyBatchBackoff);
             } else if (!alignmentCheck) {
                 TTraceContextGuard traceGuard(Tracer_->CreateEpochPartTraceContext("Input.WatermarkAlignment", EEpochPartKind::Waiting));
                 YT_TLOG_INFO("Watermark unaligned epoch")
                     .With("PartitionReadWatermark", partitionReadWatermark);
-                TDelayedExecutor::WaitForDuration(dynamicSpec->EmptyBatchBackoff);
+
+                WaitForEpochBackoff(dynamicSpec->EmptyBatchBackoff);
             } else if (!windowCheck) {
                 TTraceContextGuard traceGuard(Tracer_->CreateEpochPartTraceContext("Input.ReadWindow", EEpochPartKind::Waiting));
                 YT_TLOG_INFO("Read window by alignment timestamp is too long")
                     .With("Window", OrderedSource_->GetAlignmentTimestampWindow())
                     .With("MaxWindow", GetDynamicParameters()->MaxReadWindow);
-                TDelayedExecutor::WaitForDuration(dynamicSpec->EmptyBatchBackoff);
+
+                WaitForEpochBackoff(dynamicSpec->EmptyBatchBackoff);
             } else {
                 WaitForBackoff(dynamicSpec, outputLimitsCheckResult, /*emptyInput*/ true);
             }

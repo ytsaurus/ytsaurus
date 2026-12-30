@@ -92,10 +92,6 @@ void TDynamicCypressManagerConfig::Register(TRegistrar registrar)
         .GreaterThan(0)
         .DontSerializeDefault();
 
-    registrar.Parameter("use_better_check_when_rewriting_path", &TThis::UseBetterCheckWhenRewritingPath)
-        .Default(false)
-        .DontSerializeDefault();
-
     registrar.Parameter("graft_synchronization_period", &TThis::GraftSynchronizationPeriod)
         .Alias("portal_synchronization_period")
         .Default(TDuration::Minutes(1));
@@ -128,6 +124,10 @@ void TDynamicCypressManagerConfig::Register(TRegistrar registrar)
     registrar.Parameter("enable_preserve_acl_during_move", &TThis::EnablePreserveAclDuringMove)
         .Default(true);
 
+    registrar.Parameter("enable_acl_reset_on_copy_to_sequoia", &TThis::EnableAclResetOnCopyToSequoia)
+        .Default(false)
+        .DontSerializeDefault();
+
     registrar.Parameter("max_attribute_filter_size_to_log", &TThis::MaxAttributeFilterSizeToLog)
         .Default(20)
         .GreaterThan(0);
@@ -147,10 +147,6 @@ void TDynamicCypressManagerConfig::Register(TRegistrar registrar)
 
     registrar.Parameter("check_pending_locks_after_prelock_release", &TThis::CheckPendingLocksAfterPrelockRelease)
         .Default(true);
-
-    registrar.Parameter("enable_recursive_node_removal_locking", &TThis::EnableRecursiveNodeRemovalLocking)
-        .Default(false)
-        .DontSerializeDefault();
 
     registrar.Parameter("default_optimize_for", &TThis::DefaultOptimizeFor)
         .Default(NTableClient::EOptimizeFor::Lookup);

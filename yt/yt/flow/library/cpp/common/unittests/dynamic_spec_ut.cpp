@@ -12,6 +12,8 @@
 #include <yt/yt/core/ytree/fluent.h>
 #include <yt/yt/core/ytree/ypath_client.h>
 
+#include <util/generic/size_literals.h>
+
 namespace NYT::NFlow {
 namespace {
 
@@ -113,6 +115,98 @@ TDynamicSpecPatchChange MakeChange(std::string path, int value)
 }
 
 ////////////////////////////////////////////////////////////////////////////////
+
+TEST_F(TDynamicSpecPatchTest, OfferTimingMultipliersAreIndependent)
+{
+    SetBase("{}");
+    const std::string period = "/message_distributor/offer_recalculation_period_multiplier";
+    const std::string timeout = "/message_distributor/offer_gc_timeout_multiplier";
+    EXPECT_EQ(3, GetInt(period));
+    EXPECT_EQ(2, GetInt(timeout));
+    for (const auto& path : {period, timeout}) {
+        Set(path, "4");
+        EXPECT_EQ(path == period ? 4 : 3, GetInt(period));
+        EXPECT_EQ(path == timeout ? 4 : 2, GetInt(timeout));
+        CancelPatch(State_->GetVersion());
+        EXPECT_EQ(3, GetInt(period));
+        EXPECT_EQ(2, GetInt(timeout));
+        for (auto invalid : {"0", "-1"}) {
+            EXPECT_THROW_WITH_SUBSTRING(Set(path, invalid), path.substr(path.rfind('/') + 1));
+        }
+    }
+}
+
+TEST_F(TDynamicSpecPatchTest, RepairedMessagesPollPeriodIsGlobalAndValidated)
+{
+    SetBase("{}");
+    EXPECT_EQ(State_->GetValue()->FailureHandler->RepairedMessagesPollPeriod, TDuration::Minutes(1));
+
+    Set("/failure_handler/repaired_messages_poll_period", "\"5s\"");
+    EXPECT_EQ(State_->GetValue()->FailureHandler->RepairedMessagesPollPeriod, TDuration::Seconds(5));
+    auto restored = ConvertTo<TDynamicPipelineSpecPtr>(ConvertToYsonString(State_->GetValue()));
+    EXPECT_EQ(restored->FailureHandler->RepairedMessagesPollPeriod, TDuration::Seconds(5));
+
+    EXPECT_THROW_WITH_SUBSTRING(
+        Set("/failure_handler/repaired_messages_poll_period", "\"0s\""),
+        "repaired_messages_poll_period");
+    EXPECT_EQ(State_->GetValue()->FailureHandler->RepairedMessagesPollPeriod, TDuration::Seconds(5));
+}
+
+TEST_F(TDynamicSpecPatchTest, RepairedMessagesReadLimitIsGlobalAndValidated)
+{
+    SetBase("{}");
+    EXPECT_EQ(State_->GetValue()->FailureHandler->RepairedMessagesMaxRowsPerRead, 1);
+    for (auto limit : {100, 2}) {
+        Set("/failure_handler/repaired_messages_max_rows_per_read", ToString(limit));
+        EXPECT_EQ(State_->GetValue()->FailureHandler->RepairedMessagesMaxRowsPerRead, limit);
+        auto restored = ConvertTo<TDynamicPipelineSpecPtr>(ConvertToYsonString(State_->GetValue()));
+        EXPECT_EQ(restored->FailureHandler->RepairedMessagesMaxRowsPerRead, limit);
+    }
+    for (auto invalid : {"0", "-1"}) {
+        EXPECT_THROW_WITH_SUBSTRING(
+            Set("/failure_handler/repaired_messages_max_rows_per_read", invalid),
+            "repaired_messages_max_rows_per_read");
+        EXPECT_EQ(State_->GetValue()->FailureHandler->RepairedMessagesMaxRowsPerRead, 2);
+    }
+}
+
+TEST_F(TDynamicSpecPatchTest, DrainedBatchPeriodSurvivesWorkerClone)
+{
+    SetBase("{computations={first={};};}");
+    auto getComputation = [&] {
+        return GetOrCrash(State_->GetValue()->Computations, TComputationId("first"));
+    };
+    EXPECT_EQ(getComputation()->DrainedBatchPeriod, TDuration::Seconds(15));
+    Set("/computations/first/drained_batch_period", "#");
+    EXPECT_FALSE(CloneYsonStruct(getComputation())->DrainedBatchPeriod);
+    Set("/computations/first/drained_batch_period", "\"1ms\"");
+    EXPECT_EQ(CloneYsonStruct(getComputation())->DrainedBatchPeriod, TDuration::MilliSeconds(1));
+
+    auto version = State_->GetVersion();
+    for (auto invalid : {"\"20us\"", "\"0s\""}) {
+        EXPECT_THROW_WITH_SUBSTRING(
+            Set("/computations/first/drained_batch_period", invalid),
+            "drained_batch_period");
+        EXPECT_EQ(State_->GetVersion(), version);
+        EXPECT_EQ(getComputation()->DrainedBatchPeriod, TDuration::MilliSeconds(1));
+    }
+}
+
+TEST_F(TDynamicSpecPatchTest, ComputationBatchLimitsAreIndependent)
+{
+    SetBase("{computations={first={};second={};};}");
+    for (auto limit : {100, 2}) {
+        Set("/computations/first/max_rows_per_batch", ToString(limit));
+        Set("/computations/first/max_bytes_per_batch", ToString(limit * 1024));
+        auto restored = ConvertTo<TDynamicPipelineSpecPtr>(ConvertToYsonString(State_->GetValue()));
+        const auto& first = restored->Computations.at(TComputationId("first"));
+        const auto& second = restored->Computations.at(TComputationId("second"));
+        EXPECT_EQ(first->MaxRowsPerBatch, limit);
+        EXPECT_EQ(first->MaxBytesPerBatch, limit * 1024);
+        EXPECT_EQ(second->MaxRowsPerBatch, 1'000);
+        EXPECT_EQ(second->MaxBytesPerBatch, 10_MB);
+    }
+}
 
 TEST_F(TDynamicSpecPatchTest, EqualBaseValueIsPinnedAcrossRelease)
 {

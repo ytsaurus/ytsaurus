@@ -6,11 +6,7 @@
 
 #include <yt/yt/client/ypath/public.h>
 
-#include <yt/yt/core/logging/public.h>
-
 #include <yt/yt/core/ytree/yson_struct.h>
-
-#include <yt/yt/library/query/engine_api/public.h>
 
 namespace NYT::NFlow::NTables {
 
@@ -23,7 +19,7 @@ struct TFailedMessageActionArg
     std::optional<TStreamId> StreamId;
     std::optional<TKey> Key;
     TMessageId MessageId;
-    std::optional<NYson::TYsonString> Payload;
+    std::optional<std::string> Payload;
     std::optional<ui64> EventTimestamp;
 
     REGISTER_YSON_STRUCT_LITE(TFailedMessageActionArg);
@@ -39,15 +35,13 @@ TFailedMessageActionArg ResolveFailedMessageActionArg(
 
 //! Reads the current status and stages an atomic repair or discard in |transaction|.
 //! Requires the complete key returned by #ResolveFailedMessageActionArg().
-//! Returns the resulting status; an identical repeated action leaves its audit unchanged.
+//! Identical Queued/Discarded actions leave the audit unchanged; Failed accepts a new action.
 std::string ApplyFailedMessageAction(
     const NApi::ITransactionPtr& transaction,
     const NYPath::TYPath& pipelinePath,
     const TFailedMessageActionArg& argument,
     bool repair,
-    const TComputationStreamSpecStoragePtr& streamSpecs,
-    const NQueryClient::IColumnEvaluatorCachePtr& evaluatorCache,
-    const NLogging::TLogger& logger);
+    const TComputationStreamSpecStoragePtr& streamSpecs);
 
 ////////////////////////////////////////////////////////////////////////////////
 

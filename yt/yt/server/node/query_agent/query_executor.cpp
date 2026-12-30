@@ -63,7 +63,6 @@
 
 #include <yt/yt/core/misc/collection_helpers.h>
 #include <yt/yt/core/misc/configurable_singleton_def.h>
-#include <yt/yt/core/misc/mpsc_queue.h>
 #include <yt/yt/core/misc/tls_cache.h>
 
 #include <yt/yt/core/rpc/authentication_identity.h>
@@ -815,10 +814,6 @@ private:
 
                 auto pipe = CreateSchemafulPipe(MemoryChunkProvider_);
 
-                // MPSC stack is an overkill in the current implementation but sequential execution of join
-                // subqueries is not specified anywhere and they might get parallelized later in the future.
-                auto subqueryResults = New<TMpscStack<TQueryStatistics>>();
-
                 // This refers to the Node execution level.
                 // There is only NodeThread execution level below,
                 // so we can set the most recent feature flags.
@@ -828,19 +823,13 @@ private:
                 auto queryEngineConfig = singletonsConfig
                     ? singletonsConfig->GetSingletonConfig<TQueryEngineDynamicConfig>()
                     : nullptr;
-                bool allowHeavyRangeInferenceInJoins = queryEngineConfig
-                    ? queryEngineConfig->AllowHeavyRangeInferenceInJoins.value_or(false)
-                    : false;
+                bool allowHeavyRangeInferenceInJoins = queryEngineConfig &&
+                    queryEngineConfig->AllowHeavyRangeInferenceInJoins.value_or(false);
                 bool multipleJoinSubqueriesAllowed = queryEngineConfig
                     && queryEngineConfig->AllowMultipleJoinSubqueriesForNonLookupJoins.value_or(false);
 
-                auto joinProfilerRegistry = TJoinProfilerRegistry(
+                auto joinProfilerRegistry = New<TJoinProfilerRegistry>(
                     joinExecutePlanBuilder.Build({.MaxSubqueries = 1}),
-                    [=, Logger = Logger] (TQueryStatistics statistics) mutable {
-                        YT_TLOG_DEBUG("Remote subquery statistics")
-                            .With("Statistics", statistics);
-                        subqueryResults->Enqueue(std::move(statistics));
-                    },
                     MemoryChunkProvider_,
                     Logger);
                 for (int joinIndex = 0; joinIndex < std::ssize(Query_->JoinClauses); ++joinIndex) {
@@ -878,16 +867,13 @@ private:
                         auto rowBuffer = New<TRowBuffer>(TQuerySubexecutorBufferTag(), MemoryChunkProvider_);
 
                         while (auto batch = reader->Read()) {
-                            if (!batch) {
-                                break;
-                            }
                             auto range = batch->MaterializeRows();
                             for (auto row : range) {
                                 rows.push_back(rowBuffer->CaptureRow(row));
                             }
                         }
 
-                        joinProfilerRegistry.InsertJoinProfilerOrThrow(joinIndex, CreateJoinRowsetProfiler(
+                        joinProfilerRegistry->InsertJoinProfilerOrThrow(joinIndex, CreateJoinRowsetProfiler(
                             MakeSharedRange(std::move(rows), std::move(rowBuffer)),
                             joinClause->ForeignKeyPrefix,
                             joinClause->ForeignEquations.size(),
@@ -895,14 +881,9 @@ private:
                                 ? Logger
                                 : NLogging::TLogger(/*logManager*/ nullptr, "NullLogger")));
                     } else {
-                        joinProfilerRegistry.InsertJoinProfilerOrThrow(joinIndex, CreateJoinSubqueryProfiler(
+                        joinProfilerRegistry->InsertJoinProfilerOrThrow(joinIndex, CreateJoinSubqueryProfiler(
                             joinClause,
                             executePlanCallback,
-                            [=, Logger = Logger] (TQueryStatistics statistics) mutable {
-                                YT_TLOG_DEBUG("Remote subquery reports statistics")
-                                    .With("Statistics", statistics);
-                                subqueryResults->Enqueue(std::move(statistics));
-                            },
                             [=] () {
                                 return getPrefetchJoinDataSource(subqueryIndex, joinIndex);
                             },
@@ -934,26 +915,32 @@ private:
                 asyncStatistics = asyncStatistics.AsUnique().Apply(BIND([
                     =,
                     Logger = Logger
-                ] (TErrorOr<TQueryStatistics>&& result) {
+                ] (TErrorOr<TQueryStatistics>&& result) -> TFuture<TQueryStatistics> {
                     if (!result.IsOK()) {
                         pipe->Fail(result);
+
                         YT_TLOG_DEBUG("Bottom query failed")
                             .With("SubqueryId", bottomQuery->Id)
                             .With(result);
-                        return result;
-                    } else {
-                        auto& statistics = result.Value();
 
-                        YT_TLOG_DEBUG("Bottom query finished")
-                            .With("SubqueryId", bottomQuery->Id)
-                            .With("Statistics", statistics);
-
-                        subqueryResults->DequeueAll(/*reverse*/ true, [&] (TQueryStatistics& innerStatistics) {
-                            statistics.AddInnerStatistics(std::move(innerStatistics));
-                        });
-
-                        return result;
+                        return MakeFuture<TQueryStatistics>(std::move(result));
                     }
+
+                    YT_TLOG_DEBUG("Bottom query finished")
+                        .With("SubqueryId", bottomQuery->Id)
+                        .With("Statistics", result.Value());
+
+                    return joinProfilerRegistry->GetStatistics().AsUnique().Apply(BIND([
+                        statistics = std::move(result.Value())
+                    ] (std::vector<TErrorOr<TQueryStatistics>>&& innerStatisticsList) mutable {
+                        for (auto& errorOrStatistics : innerStatisticsList) {
+                            if (errorOrStatistics.IsOK()) {
+                                statistics.AddInnerStatistics(std::move(errorOrStatistics.Value()));
+                            }
+                        }
+                        // RVO won't work on captured value.
+                        return std::move(statistics);
+                    }));
                 }));
 
                 return {
@@ -973,7 +960,7 @@ private:
                     frontQuery,
                     reader,
                     Writer_,
-                    TJoinProfilerRegistry({}, {}, MemoryChunkProvider_, Logger),
+                    CreateNullJoinProfilerRegistry(),
                     functionGenerators,
                     aggregateGenerators,
                     sdk,
@@ -1743,7 +1730,6 @@ private:
                             .With("Weight", currentGroupWeight);
 
                         groupedReadRanges.push_back(std::move(tabletBoundsGroup));
-                        // NB: we plan to reuse this buffer for the next group, but C++ moved-from containers are formally in "valid but unspecified state".
                         tabletBoundsGroup = {};
 
                         // Initialize new group.
@@ -1778,7 +1764,6 @@ private:
                         tabletBoundsGroup.push_back(tabletReadItems);
                     } else {
                         regroupedReadRanges.push_back(std::move(tabletBoundsGroup));
-                        // NB: we plan to reuse this buffer, but C++ moved-from containers are formally in "valid but unspecified state".
                         tabletBoundsGroup = {};
                     }
                 }

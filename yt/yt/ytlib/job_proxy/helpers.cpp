@@ -97,7 +97,7 @@ void RunQuery(
         query,
         reader,
         writer,
-        TJoinProfilerRegistry({}, {}, GetDefaultMemoryChunkProvider(), Logger()),
+        CreateNullJoinProfilerRegistry(),
         functionGenerators,
         aggregateGenerators,
         /*sdk*/ {},

@@ -19,6 +19,7 @@
 #include <yt/yt/server/lib/misc/interned_attributes.h>
 
 #include <yt/yt/core/phoenix/type_def.h>
+#include <yt/yt/core/phoenix/yson_def.h>
 
 namespace NYT::NCypressServer {
 
@@ -120,10 +121,12 @@ TCompositeCypressNode::TAttributes<Transient>::Clone() const
     return result;
 }
 
+PHOENIX_DEFINE_TEMPLATE_TYPE(TCompositeCypressNode::TAttributes, (false));
+
+////////////////////////////////////////////////////////////////////////////////
+
 template struct TCompositeCypressNode::TAttributes<true>;
 template struct TCompositeCypressNode::TAttributes<false>;
-
-PHOENIX_DEFINE_TEMPLATE_TYPE(TCompositeCypressNode::TAttributes, (false));
 
 ////////////////////////////////////////////////////////////////////////////////
 
@@ -131,18 +134,16 @@ void TCompositeCypressNode::RegisterMetadata(auto&& registrar)
 {
     registrar.template BaseType<TCypressNode>();
 
-    PHOENIX_REGISTER_FIELD(1, Attributes_,
+    PHOENIX_REGISTER_FIELD(1, InheritableAttributes_,
         .template Serializer<TUniquePtrSerializer<>>());
 }
-
-PHOENIX_DEFINE_TYPE(TCompositeCypressNode);
 
 bool TCompositeCypressNode::HasInheritableAttributes() const
 {
     auto* node = this;
     for (;;) {
-        if (node->Attributes_) {
-            YT_ASSERT(!node->Attributes_->AreEmpty());
+        if (node->InheritableAttributes_) {
+            YT_ASSERT(!node->InheritableAttributes_->AreEmpty());
             return true;
         }
         auto* originator = node->GetOriginator();
@@ -156,7 +157,7 @@ bool TCompositeCypressNode::HasInheritableAttributes() const
 
 const TCompositeCypressNode::TPersistentAttributes* TCompositeCypressNode::FindAttributes() const
 {
-    return Attributes_.get();
+    return InheritableAttributes_.get();
 }
 
 bool TCompositeCypressNode::CompareInheritableAttributes(
@@ -230,11 +231,11 @@ void TCompositeCypressNode::FillInheritableAttributes(TTransientAttributes* attr
 void TCompositeCypressNode::SetAttributes(const TPersistentAttributes* attributes)
 {
     if (!attributes || attributes->AreEmpty()) {
-        Attributes_.reset();
-    } else if (Attributes_) {
-        *Attributes_ = attributes->Clone();
+        InheritableAttributes_.reset();
+    } else if (InheritableAttributes_) {
+        *InheritableAttributes_ = attributes->Clone();
     } else {
-        Attributes_ = std::make_unique<TPersistentAttributes>(attributes->Clone());
+        InheritableAttributes_ = std::make_unique<TPersistentAttributes>(attributes->Clone());
     }
 }
 
@@ -251,22 +252,27 @@ void TCompositeCypressNode::MergeAttributesFrom(const TCompositeCypressNode* bra
         return;
     }
 
-    if (!Attributes_) {
+    if (!InheritableAttributes_) {
         SetAttributes(attributes);
         return;
     }
 
 #define XX(FieldName, AttributeKey) \
-    Attributes_->FieldName.Merge(attributes->FieldName, IsTrunk());
+    InheritableAttributes_->FieldName.Merge(attributes->FieldName, IsTrunk());
 
     FOR_EACH_INHERITABLE_ATTRIBUTE(XX)
 #undef XX
 }
 
+PHOENIX_DEFINE_TYPE(TCompositeCypressNode);
+PHOENIX_DEFINE_YSON_DUMPABLE_TYPE_MIXIN(TCompositeCypressNode);
+
+////////////////////////////////////////////////////////////////////////////////
+
 #define XX(FieldName, AttributeKey) \
 const decltype(std::declval<TCompositeCypressNode::TPersistentAttributes>().FieldName)* TCompositeCypressNode::DoTryGet##FieldName() const \
 { \
-    return Attributes_ ? &Attributes_->FieldName : nullptr; \
+    return InheritableAttributes_ ? &InheritableAttributes_->FieldName : nullptr; \
 } \
 \
 auto TCompositeCypressNode::TryGet##FieldName() const -> std::optional<TRawVersionedBuiltinAttributeType<T##FieldName>> \
@@ -282,26 +288,26 @@ bool TCompositeCypressNode::Has##FieldName() const \
 \
 void TCompositeCypressNode::Set##FieldName(TCompositeCypressNode::T##FieldName value) \
 { \
-    if (!Attributes_) { \
-        Attributes_ = std::make_unique<TPersistentAttributes>(); \
+    if (!InheritableAttributes_) { \
+        InheritableAttributes_ = std::make_unique<TPersistentAttributes>(); \
     } \
-    Attributes_->FieldName.Set(std::move(value)); \
+    InheritableAttributes_->FieldName.Set(std::move(value)); \
 } \
 \
 void TCompositeCypressNode::Remove##FieldName() \
 { \
-    if (!Attributes_) { \
+    if (!InheritableAttributes_) { \
         return; \
     } \
 \
     if (IsTrunk()) { \
-        Attributes_->FieldName.Reset(); \
+        InheritableAttributes_->FieldName.Reset(); \
     } else { \
-        Attributes_->FieldName.Remove(); \
+        InheritableAttributes_->FieldName.Remove(); \
     } \
 \
-    if (Attributes_->AreEmpty()) { \
-        Attributes_.reset(); \
+    if (InheritableAttributes_->AreEmpty()) { \
+        InheritableAttributes_.reset(); \
     } \
 }
 
@@ -565,7 +571,6 @@ const TCompositeCypressNode::TTransientAttributes& TInheritedAttributeDictionary
 {
     return InheritedAttributes_;
 }
-
 
 TInheritedAttributeDictionaryPtr TInheritedAttributeDictionary::ToNonTransferableView() const
 {

@@ -124,6 +124,7 @@ private:
     NHttp::IHttpHandlerPtr CypressCookieLoginHandler_;
 
     IDynamicConfigManagerPtr DynamicConfigManager_;
+    TPersistentStateManagerPtr PersistentStateManager_;
 
     TProxyHeapUsageProfilerPtr HttpProxyHeapUsageProfiler_;
 
@@ -168,6 +169,9 @@ private:
     void OnDynamicConfigChanged(
         const TProxyDynamicConfigPtr& /*oldConfig*/,
         const TProxyDynamicConfigPtr& newConfig);
+
+    void OnDynamicConfigApplied(const TProxyDynamicConfigPtr& oldConfig);
+    void OnInitialDynamicConfigLoaded(const TError& error);
 
     void ReconfigureMemoryUsageTracker(
         i64 memoryLimit,

@@ -4,7 +4,7 @@
 
 #include <yt/yt/flow/library/cpp/distributed_throttler/service_proxy.h>
 
-#include <yt/yt/flow/library/cpp/misc/status_profiler.h>
+#include <yt/yt/flow/library/cpp/status_profiler/status_profiler.h>
 
 #include <yt/yt/core/rpc/helpers.h>
 

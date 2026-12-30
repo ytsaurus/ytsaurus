@@ -5,16 +5,10 @@
 
 #include <yt/yt/library/re2/re2.h>
 
-#include <util/string/cast.h>
-
 #include <Access/AccessControl.h>
 #include <Access/User.h>
 
 #include <Common/Exception.h>
-
-#include <DBPoco/Util/LayeredConfiguration.h>
-
-#include <DBPoco/URI.h>
 
 #include <IO/Operators.h>
 
@@ -23,6 +17,12 @@
 #include <Server/StaticRequestHandler.h>
 
 #include <base/getFQDNOrHostName.h>
+
+#include <DBPoco/Util/LayeredConfiguration.h>
+
+#include <DBPoco/URI.h>
+
+#include <util/string/cast.h>
 
 namespace NYT::NClickHouseServer {
 

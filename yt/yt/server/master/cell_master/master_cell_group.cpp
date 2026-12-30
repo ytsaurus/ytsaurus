@@ -5,6 +5,7 @@
 #include <yt/yt/core/ypath/token.h>
 
 #include <yt/yt/core/phoenix/type_def.h>
+#include <yt/yt/core/phoenix/yson_def.h>
 
 namespace NYT::NCellMaster {
 
@@ -41,6 +42,7 @@ void TMasterCellGroup::RegisterMetadata(auto&& registrar)
 }
 
 PHOENIX_DEFINE_TYPE(TMasterCellGroup);
+PHOENIX_DEFINE_YSON_DUMPABLE_TYPE_MIXIN(TMasterCellGroup);
 
 ////////////////////////////////////////////////////////////////////////////////
 

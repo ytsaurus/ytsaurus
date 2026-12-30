@@ -548,7 +548,7 @@ IUnversionedRowBatchPtr TSchemalessMultiChunkReader::Read(const TRowBatchReadOpt
 {
     auto readGuard = TTimerGuard<TConcurrentTimer<TWallTimer>>(&ReadTimer_);
 
-    if (!MultiReaderManager_->GetReadyEvent().IsSet() || !MultiReaderManager_->GetReadyEvent().GetOrCrash().IsOK()) {
+    if (!MultiReaderManager_->GetReadyEvent().IsSetOK()) {
         return CreateEmptyUnversionedRowBatch();
     }
 
@@ -614,7 +614,7 @@ void TSchemalessMultiChunkReader::Interrupt()
 
 void TSchemalessMultiChunkReader::SkipCurrentReader()
 {
-    if (!MultiReaderManager_->GetReadyEvent().IsSet() || !MultiReaderManager_->GetReadyEvent().GetOrCrash().IsOK()) {
+    if (!MultiReaderManager_->GetReadyEvent().IsSetOK()) {
         return;
     }
 

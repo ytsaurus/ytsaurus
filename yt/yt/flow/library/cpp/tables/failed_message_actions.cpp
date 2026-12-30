@@ -50,51 +50,10 @@ struct TPreparedRepair
     i64 StreamSpecId = 0;
 };
 
-TPayload ParseRepairedPayload(
-    const TYsonString& payload,
-    const TTableSchemaPtr& schema,
-    const NQueryClient::IColumnEvaluatorCachePtr& evaluatorCache,
-    const NLogging::TLogger& logger)
-{
-    auto node = ConvertToNode(payload);
-    // Normalize nested maps identically in both payload forms.
-    TYsonString namedPayload;
-    if (node->GetType() == ENodeType::List) {
-        auto values = node->AsList()->GetChildren();
-
-        THROW_ERROR_EXCEPTION_UNLESS(std::ssize(values) == schema->GetColumnCount(), "Payload and stream schema column count mismatch");
-
-        // clang-format off
-        namedPayload = BuildYsonStringFluently()
-            .BeginMap()
-                .Do([&] (TFluentMap fluent) {
-                    for (int index = 0; index < schema->GetColumnCount(); ++index) {
-                        fluent.Item(schema->Columns()[index].Name()).Value(values[index]);
-                    }
-                })
-            .EndMap();
-        // clang-format on
-    } else {
-        THROW_ERROR_EXCEPTION_UNLESS(node->GetType() == ENodeType::Map, "Payload must be a list or a map");
-
-        auto fields = node->AsMap();
-        for (const auto& column : schema->Columns()) {
-            // clang-format off
-            THROW_ERROR_EXCEPTION_UNLESS(fields->FindChild(column.Name()), "Missing column %Qv in payload",
-                column.Name());
-            // clang-format on
-        }
-        namedPayload = ConvertToYsonString(node);
-    }
-    return TPayload(BuildKeyFromYson(namedPayload, schema, evaluatorCache, logger).Underlying());
-}
-
 TPreparedRepair PrepareRepairedMessage(
     const TFailedMessageActionArg& argument,
     const IUnversionedRowsetPtr& failedRows,
-    const TComputationStreamSpecStoragePtr& streamSpecs,
-    const NQueryClient::IColumnEvaluatorCachePtr& evaluatorCache,
-    const NLogging::TLogger& logger)
+    const TComputationStreamSpecStoragePtr& streamSpecs)
 {
     const auto& schema = failedRows->GetSchema();
     auto failed = failedRows->GetRows()[0];
@@ -103,8 +62,14 @@ TPreparedRepair PrepareRepairedMessage(
     THROW_ERROR_EXCEPTION_UNLESS(streamSpecs->GetStreamSpecs()->GetStreamId(TStreamSpecId(streamSpecId)) == *argument.StreamId, "Stored stream spec does not belong to the requested stream");
 
     TMessage message;
+    message.MessageId = argument.MessageId;
+    message.StreamId = *argument.StreamId;
     message.PayloadSchema = streamSpecs->GetSchema(TStreamSpecId(streamSpecId));
-    message.Payload = ParseRepairedPayload(*argument.Payload, message.PayloadSchema, evaluatorCache, logger);
+    const auto& bytes = *argument.Payload;
+    THROW_ERROR_EXCEPTION_IF(std::ssize(bytes) > MaxStringValueLength, "Repair message is too big");
+    const auto* end = bytes.data() + bytes.size();
+    ValidateSerializedRow(bytes.data(), end, message.PayloadSchema->GetColumnCount());
+    DeserializeFromBuffer(bytes.data(), end, &message.Payload.Underlying());
     DoValidatePayload("payload", message.Payload, "stream schema", message.PayloadSchema)
         .ThrowOnError();
 
@@ -115,8 +80,11 @@ TPreparedRepair PrepareRepairedMessage(
 
     THROW_ERROR_EXCEPTION_UNLESS(eventTimestamp > 0 && eventTimestamp <= MaxAdequateTimestamp.Underlying(), "Repair event timestamp is outside the supported message timestamp range");
 
+    auto messageByteSize = GetMessageByteSize(message);
+    THROW_ERROR_EXCEPTION_IF(messageByteSize > MaxStringValueLength, "Repair message is too big: size %v, limit %v", messageByteSize, MaxStringValueLength);
+
     return {
-        .Payload = ToProto<TProtobufString>(message.Payload),
+        .Payload = *argument.Payload,
         .EventTimestamp = eventTimestamp,
         .StreamSpecId = streamSpecId,
     };
@@ -215,9 +183,7 @@ std::string ApplyFailedMessageAction(
     const NYPath::TYPath& pipelinePath,
     const TFailedMessageActionArg& argument,
     bool repair,
-    const TComputationStreamSpecStoragePtr& streamSpecs,
-    const NQueryClient::IColumnEvaluatorCachePtr& evaluatorCache,
-    const NLogging::TLogger& logger)
+    const TComputationStreamSpecStoragePtr& streamSpecs)
 {
     THROW_ERROR_EXCEPTION_UNLESS(argument.StreamId && argument.Key, "Failed message key must be resolved");
     THROW_ERROR_EXCEPTION_UNLESS(repair == argument.Payload.has_value(), "Repair requires payload; discard does not accept payload");
@@ -242,7 +208,7 @@ std::string ApplyFailedMessageAction(
         TLookupRowsOptions options;
         options.KeepMissingRows = true;
         options.Timestamp = transaction->GetStartTimestamp();
-        options.ColumnFilter = TColumnFilter(std::move(columnIds));
+        options.ColumnFilter = TColumnFilter(columnIds);
         return WaitFor(transaction->LookupRows(path, names, keys, options))
             .ValueOrThrow()
             .Rowset;
@@ -260,7 +226,8 @@ std::string ApplyFailedMessageAction(
     const std::string targetStatus = repair ? "Queued" : "Discarded";
     const std::string targetAction = repair ? "Repair" : "Discard";
 
-    THROW_ERROR_EXCEPTION_IF(status && (status != targetStatus || action != targetAction), "Failed message already has a different or terminal action")
+    const auto failedReplay = status == "Failed" && action == "Repair";
+    THROW_ERROR_EXCEPTION_IF(status && !failedReplay && (status != targetStatus || action != targetAction), "Failed message already has a different or terminal action")
         .With("replay_status", status)
         .With("replay_action", action);
     THROW_ERROR_EXCEPTION_IF(!status && action, "Failed message has an action without a status");
@@ -271,12 +238,12 @@ std::string ApplyFailedMessageAction(
     auto repaired = repairedRows->GetRows()[0];
     std::optional<TPreparedRepair> preparedRepair;
     if (repair) {
-        preparedRepair = PrepareRepairedMessage(argument, failedRows, streamSpecs, evaluatorCache, logger);
-        if (status) {
+        preparedRepair = PrepareRepairedMessage(argument, failedRows, streamSpecs);
+        if (status == "Queued") {
             ValidateQueuedRepair(*preparedRepair, failedRows, repairedRows);
             return targetStatus;
         }
-    } else if (status) {
+    } else if (status == "Discarded") {
         THROW_ERROR_EXCEPTION_IF(repaired, "Discarded message has a repair request");
 
         return targetStatus;

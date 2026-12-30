@@ -51,6 +51,8 @@ void TDynamicSecurityManagerConfig::Register(TRegistrar registrar)
         .Default(TDuration::Seconds(3));
     registrar.Parameter("enable_access_log", &TThis::EnableAccessLog)
         .Default(true);
+    registrar.Parameter("enable_recursive_copy_access_log", &TThis::EnableRecursiveCopyAccessLog)
+        .Default(false);
     registrar.Parameter("enable_master_memory_usage_validation", &TThis::EnableMasterMemoryUsageValidation)
         .Default(false);
     registrar.Parameter("enable_master_memory_usage_account_overcommit_validation", &TThis::EnableMasterMemoryUsageAccountOvercommitValidation)
@@ -97,6 +99,10 @@ void TDynamicSecurityManagerConfig::Register(TRegistrar registrar)
         .DontSerializeDefault();
 
     registrar.Parameter("sync_clusterwide_and_default_limits", &TThis::SyncClusterwideAndDefaultLimits)
+        .Default(false)
+        .DontSerializeDefault();
+
+    registrar.Parameter("fix_object_type_in_authorization_error", &TThis::FixObjectTypeInAuthorizationError)
         .Default(false)
         .DontSerializeDefault();
 }

@@ -25,6 +25,7 @@
 
 #include <yt/yt/client/table_client/name_table.h>
 
+#include <yt/yt/client/tablet_client/public.h>
 #include <yt/yt/client/tablet_client/watermark_runtime_data.h>
 
 namespace NYT::NFlow::NController {
@@ -89,8 +90,19 @@ std::vector<std::optional<TYsonString>> ReadObsoleteStateRowsAsYson(
     lookupRowsOptions.Timeout = timeout;
     lookupRowsOptions.Timestamp = NTransactionClient::SyncLastCommittedTimestamp;
 
-    auto future = client->LookupRows(path, nameTable, range, lookupRowsOptions);
-    auto result = WaitFor(std::move(future)).ValueOrThrow();
+    auto resultOrError = WaitFor(client->LookupRows(path, nameTable, range, lookupRowsOptions));
+    if (!resultOrError.IsOK()) {
+        auto tabletError = resultOrError.FindMatching(NTabletClient::EErrorCode::TabletNotMounted);
+        if (tabletError && tabletError->Attributes().Get<bool>("is_tablet_unmounted", false)) {
+            THROW_ERROR_EXCEPTION("Mount pipeline table %v to read the pipeline state", path)
+                .With(resultOrError);
+        }
+
+        THROW_ERROR_EXCEPTION("Failed to read pipeline table %v", path)
+            .With(resultOrError);
+    }
+
+    auto result = std::move(resultOrError).Value();
     const auto& rowset = result.Rowset;
     const auto& rows = rowset->GetRows();
     auto schema = rowset->GetSchema();
@@ -690,24 +702,41 @@ public:
         // clang-format on
 
         std::vector<TFuture<void>> updates;
-        for (const auto& tableName : {InputMessagesTableName, CompactInputMessagesTableName}) {
+        auto schedule = [&] (const TYPath& path, const TYPath& attributeSuffix, const TYsonString& data, bool optional) {
             updates.push_back(BIND(
                 &TPersistedStateManager::AdvanceTableWatermark,
                 MakeStrong(this),
-                tableName,
-                runtimeData)
+                path,
+                attributeSuffix,
+                data,
+                optional)
                     .AsyncVia(GetCurrentInvoker())
-                    .Run());
+                    .Run()
+                    .Apply(BIND([path, watermark] (const TError& error) {
+                        if (!error.IsOK()) {
+                            YT_TLOG_EVENT(PublicControllerLogger, NLogging::ELogLevel::Warning, "Failed to advance table watermark")
+                                .With("TablePath", path)
+                                .With("Watermark", watermark)
+                                .With(error);
+                        }
+                    })));
+        };
+
+        auto pipelinePath = Connector_->GetPipelinePath().GetPath();
+        auto runtimeDataSuffix = Format("/@%v", CustomRuntimeDataAttribute);
+        for (const auto& name : {InputMessagesTableName, CompactInputMessagesTableName}) {
+            schedule(YPathJoin(pipelinePath, name), runtimeDataSuffix, runtimeData, name == CompactInputMessagesTableName);
         }
-        auto results = WaitFor(AllSet(updates))
-            .ValueOrThrow();
-        for (const auto& error : results) {
-            if (!error.IsOK()) {
-                YT_TLOG_EVENT(PublicControllerLogger, NLogging::ELogLevel::Warning, "Failed to advance input messages watermark")
-                    .With("Watermark", watermark)
-                    .With(error);
-            }
+
+        auto watermarkSuffix = YPathJoin(runtimeDataSuffix, CustomRuntimeDataWatermarkKey);
+        auto additionalTableWatermarkRuntimeData = watermarkRuntimeData;
+        for (const auto& [path, column] : Config_->AdditionalSystemWatermarkTables) {
+            additionalTableWatermarkRuntimeData.ColumnName = column;
+            schedule(path, watermarkSuffix, ConvertToYsonString(additionalTableWatermarkRuntimeData), /*optional*/ false);
         }
+
+        WaitFor(AllSucceeded(updates))
+            .ThrowOnError();
     }
 
     void PersistFlowCoreTarget(
@@ -751,15 +780,18 @@ private:
     const TPersistedStateManagerConfigPtr Config_;
     const TIntrusivePtr<TPersistedStateStorageHandler> PersistedStateStorageHandler_;
 
-    void AdvanceTableWatermark(TStringBuf tableName, const TYsonString& runtimeData)
+    void AdvanceTableWatermark(
+        const TYPath& tablePath,
+        const TYPath& attributeSuffix,
+        const TYsonString& runtimeData,
+        bool optional)
     {
-        auto tablePath = YPathJoin(Connector_->GetPipelinePath().GetPath(), tableName);
         auto client = Connector_->GetClient();
         TGetNodeOptions getOptions;
         getOptions.Timeout = Config_->Timeout;
         getOptions.Attributes = {"type", "replicas"};
         auto tableResult = WaitFor(client->GetNode(tablePath, getOptions));
-        if (tableName == CompactInputMessagesTableName && tableResult.FindMatching(NYTree::EErrorCode::ResolveError)) {
+        if (optional && tableResult.FindMatching(NYTree::EErrorCode::ResolveError)) {
             // Pipelines without compact deduplication can work without this table.
             return;
         }
@@ -769,7 +801,7 @@ private:
         setOptions.Timeout = Config_->Timeout;
         if (table->Attributes().Get<NObjectClient::EObjectType>("type") != NObjectClient::EObjectType::ChaosReplicatedTable) {
             WaitFor(client->SetNode(
-                Format("%v/@%v", tablePath, CustomRuntimeDataAttribute),
+                tablePath + attributeSuffix,
                 runtimeData,
                 setOptions))
                 .ThrowOnError();
@@ -789,10 +821,10 @@ private:
             }
             auto cluster = replica->GetChildValueOrThrow<std::string>("cluster_name");
             auto path = replica->GetChildValueOrThrow<TYPath>("replica_path");
-            updates.push_back(BIND([clientsCache, cluster, path, runtimeData, setOptions] {
+            updates.push_back(BIND([clientsCache, cluster, path, attributeSuffix, runtimeData, setOptions] {
                 auto replicaClient = clientsCache->GetClient(cluster);
                 WaitFor(replicaClient->SetNode(
-                    Format("%v/@%v", path, CustomRuntimeDataAttribute),
+                    path + attributeSuffix,
                     runtimeData,
                     setOptions))
                     .ThrowOnError();
@@ -813,7 +845,7 @@ private:
             .ValueOrThrow();
         for (const auto& error : results) {
             if (!error.IsOK()) {
-                YT_TLOG_EVENT(PublicControllerLogger, NLogging::ELogLevel::Warning, "Failed to advance input messages replica watermark")
+                YT_TLOG_EVENT(PublicControllerLogger, NLogging::ELogLevel::Warning, "Failed to advance replica watermark")
                     .With("TablePath", tablePath)
                     .With(error);
             }

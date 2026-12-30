@@ -18,9 +18,10 @@ add_library(tools-logslice-lib)
 target_link_libraries(tools-logslice-lib PUBLIC
   contrib-libs-cxxsupp
   yutil
-  cpp-streams-zstd
+  yt-library-log_parser
   cpp-yt-assert
   cpp-yt-error
+  cpp-yt-misc
 )
 
 target_sources(tools-logslice-lib PRIVATE

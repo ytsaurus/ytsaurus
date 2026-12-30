@@ -6,6 +6,18 @@ This page describes the Python API for working with states. For general state co
 
 {% endnote %}
 
+## Reading a message payload {#payload}
+
+A message's `Payload` gives you access to fields by column name. Indexing decodes text as UTF-8 and raises `KeyError` for a missing or NULL field. Use `get_raw()` for binary data. It returns the stored value without decoding it, or `None` if the field is missing or NULL.
+
+```python
+payload = message.payload
+word = payload["word"]
+data = payload.get_raw("data")
+```
+
+`payload.as_mapping()` gives you a read-only view with the same decoding as indexing. It omits missing and NULL columns and supports `view.get(name, default)`. For `payload.get(name, value_type)`, the second argument specifies the type, for example `str` to decode bytes as UTF-8.
+
 ## YSON State {#yson-state}
 
 The simplest way to work with a state is using the YSON format. You store the state as a Python Map, which is automatically serialized to YSON:
@@ -22,9 +34,9 @@ This returns a `YsonStateAccessor` with the following methods:
 
 Example from [WordCount](../../../flow/python/examples/wordcount.md):
 
-{% code '/yt/yt/flow/examples/python/word_count/word_count_mapper.py' lang='python' lines='[BEGIN word_count_mapper]-[END word_count_mapper]' %}
+{% code '/yt/yt/flow/examples/python/word_count/__main__.py' lang='python' %}
 
-Here, the state is tied to the message key, which is defined via `group_by_schema` in the [spec](../../../flow/concepts/glossary.md#spec-and-dynamic-spec). Each unique key has its own independent state.
+Here, the state is tied to the message key, which is defined via `group_by_schema` in the [spec](../../../flow/concepts/glossary.md#spec-and-dynamic-spec). Each key has its own state. The SDK saves changes made to the dictionary in place at the end of the batch.
 
 ## Raw State {#raw-state}
 
@@ -56,9 +68,9 @@ This returns a `ProtoStateAccessor` with the following methods:
 
 {% if audience == "internal" %}
 
-Example from [Logbroker WaitClickJoin](../../../yandex-specific/flow/python/examples/lb_wait_click_join.md) — `JoinFunction.on_message`. The `TJoinState` class is imported from the proto module that’s shared between Java and Python: `yt.yt.flow.yandex.extensions.logbroker.examples.java.lb_wait_click_join.proto.message_pb2`:
+Example from [Logbroker WaitClickJoin](../../../flow/python/examples/lb_wait_click_join.md) — `JoinFunction.on_message`. The `TJoinState` class is imported from the proto module that’s shared between Java and Python: `yt.yt.flow.yandex.extensions.logbroker.examples.java.lb_wait_click_join.proto.message_pb2`:
 
-{% code '/yt/yt/flow/yandex/extensions/logbroker/examples/python/lb_wait_click_join/join_function.py' lang='python' lines='[BEGIN on_message]-[END on_message]' keep-indents %}
+{% code '/yt/yt/flow/yandex/extensions/logbroker/examples/python/lb_wait_click_join/__main__.py' lang='python' lines='[BEGIN on_message]-[END on_message]' keep-indents %}
 
 {% endif %}
 
@@ -75,19 +87,16 @@ The state name must start with `/` and match the key in `external_state_managers
 This returns an `ExternalStateAccessor`, which is also a `Payload`:
 - `state.get("field")` — read a field.
 - `state["field"]` — dict-like read of a field.
+- `state.update(...)` — update selected columns, preserving the other columns.
 - `state.to_builder()` — get a `PayloadBuilder` with the current values.
 - `state.set(payload)` — save a new value (it accepts a Payload from `builder.finish()`).
 - `state.clear()` — delete the state.
 
-Example from [Shuffle](../../../flow/python/examples/shuffle.md) (EventReducer):
+Example from [Shuffle](../../../flow/python/examples/shuffle.md) (`reduce_event`):
 
-{% code '/yt/yt/flow/examples/python/shuffle/event_reducer.py' lang='python' lines='[BEGIN event_reducer]-[END event_reducer]' %}
+{% code '/yt/yt/flow/examples/python/shuffle/__main__.py#shuffle_reducer' lang='python' %}
 
-The pattern for working with an external state is:
-1. Get the current state using `ctx.external_state(...)`.
-2. Create a builder with `state.to_builder()`.
-3. Update the required fields with `builder.set(...)`.
-4. Save the changes with `state.set(builder.finish())`.
+`reduce_event` reads the current count, using zero if the row has no count yet, and saves the incremented value with `state.update(...)`. The SDK preserves all other columns. To build a replacement row explicitly, call `state.to_builder()`, set the required fields, and pass `builder.finish()` to `state.set()`.
 
 For protobuf external state, use `ctx.proto_external_state(name, message_or_timer, proto_class)`. Its `get()` returns an independent message snapshot or `None`; `get_or_default()` returns a snapshot or a fresh empty message without creating state. Save edits explicitly with `set(value)`; `clear()` resets the state. This requires a protobuf-capable manager and a matching message class. Choosing this accessor does not change a row-format manager. See [protobuf external state](../../../flow/python/external-state.md#proto-external-state) for prerequisites, availability, and errors.
 
@@ -109,7 +118,7 @@ def on_timer(self, timer, output, ctx):
 
 Example from [WaitClickJoin](../../../flow/python/examples/wait_click_join.md) (JoinProcessFunction):
 
-{% code '/yt/yt/flow/examples/python/wait_click_join/join_process_function.py' lang='python' lines='[BEGIN on_timer]-[END on_timer]' keep-indents %}
+{% code '/yt/yt/flow/examples/python/wait_click_join/__main__.py' lang='python' lines='[BEGIN on_timer]-[END on_timer]' keep-indents %}
 
 ## Binding a state to a key {#group-by-schema}
 

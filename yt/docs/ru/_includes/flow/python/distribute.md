@@ -24,35 +24,19 @@
 
 ## Использование {#usage}
 
-Логика фильтрации переносится в функцию обработки: вместо отдельного шага фильтрации сообщение эмитится с нужным флагом.
+Передайте `distribute=False` в обработчике источника для выходного сообщения, которое хотите отфильтровать. Например, если обработчик определил, что сообщение повторяется, отправьте его в выходной стрим с этим флагом.
 
 ```python
-from yt.yt.flow.library.python.companion.computation import AddMessageOptions, RowFunction
-
-
-class HitParsingFunction(RowFunction):
-    def on_message(self, message, output, ctx):
-        builder = ctx.message_builder("hit")
-        builder.set("hit_id", message.payload["hit_id"])
-        builder.set("hit_payload", message.payload["hit_payload"])
-        # Дубликаты эмитятся, но не публикуются дальше.
-        is_duplicate = message.payload["hit_payload"] == "duplicate_payload"
-        output.add_message(
-            builder.finish(),
-            AddMessageOptions(distribute=not is_duplicate),
-        )
+output.emit("hits", {"data": message.payload.get_raw("data")}, distribute=False)
 ```
+
+Генератор вотермарка учтёт это сообщение. Для публикации используйте значение по умолчанию `distribute=True`. Если вы уже построили `Message` с помощью builder, передайте тот же флаг в `output.add_message(message, distribute=False)`.
 
 ## Регистрация source-компьютейшена {#registration}
 
-Source-компьютейшен регистрируется через `Pipeline.add()` с `source=True`. Отдельный параметр фильтрации больше не требуется — решение о публикации принимается в функции обработки.
+Укажите `source=True` при регистрации функции декоратором или через `pipeline.add(...)`. В примере [Shuffle](../../../flow/python/examples/shuffle.md) источник публикует каждое разобранное событие.
 
-```python
-from yt.yt.flow.library.python.companion import Pipeline
-
-pipeline = Pipeline()
-pipeline.add("hit_reader", HitParsingFunction(), source=True)
-```
+{% code '/yt/yt/flow/examples/python/shuffle/__main__.py#shuffle_reader' lang='python' %}
 
 ## См. также
 

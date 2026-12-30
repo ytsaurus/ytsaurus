@@ -1,4 +1,5 @@
 #include <yql/essentials/providers/config/yql_config_provider.h>
+#include <yql/essentials/providers/config/yql_config_flags.h>
 #include <yql/essentials/providers/common/proto/gateways_config.pb.h>
 #include <yql/essentials/core/yql_type_annotation.h>
 #include <yql/essentials/ast/yql_expr.h>
@@ -36,10 +37,45 @@ IGraphTransformer::TStatus ApplyPragma(IDataProvider& provider, TExprContext& ct
 } // namespace
 
 Y_UNIT_TEST_SUITE(TConfigProviderFlagsTest) {
+Y_UNIT_TEST(DedicatedPragmasAreNotEnumeratedAsFlags) {
+    TTypeAnnotationContext types;
+    TConfigFlags flags(types, {}, /*forPartialTypeCheck=*/false);
+    THashSet<TString> names;
+    flags.Enumerate([&](TStringBuf name, TConfigFlags::TPragmaMeta) {
+        UNIT_ASSERT(!name.StartsWith("Impl_"));
+        names.emplace(name);
+    });
+    UNIT_ASSERT(!names.contains("EmptyStructDistinctFix"));
+    UNIT_ASSERT(!names.contains("StructMergeFix"));
+    UNIT_ASSERT(names.contains("DisableMatchRecognize"));
+    UNIT_ASSERT(names.contains("DisableStreamLookupJoin"));
+}
+
+Y_UNIT_TEST(ValidatesRegisteredArgumentBounds) {
+    TTypeAnnotationContext types;
+    TExprContext ctx;
+    auto provider = CreateConfigProvider(types, /*config=*/nullptr, "testuser", {});
+    UNIT_ASSERT(provider->Initialize(ctx));
+    const auto apply = [&](TStringBuf name, const TVector<TString>& args) {
+        return ApplyPragma(*provider, ctx, name, args);
+    };
+    UNIT_ASSERT(apply("DisableStreamLookupJoin", {}) == IGraphTransformer::TStatus::Ok);
+    UNIT_ASSERT(apply("UdfSupportsYield", {}) == IGraphTransformer::TStatus::Ok);
+    UNIT_ASSERT(apply("UdfSupportsYield", {"false"}) == IGraphTransformer::TStatus::Ok);
+    UNIT_ASSERT(apply("OptimizerFlags", {}) == IGraphTransformer::TStatus::Ok);
+    UNIT_ASSERT(apply("DisableConstraintCheck", {"a", "b", "c"}) == IGraphTransformer::TStatus::Ok);
+    UNIT_ASSERT(apply("DisableConstraintCheck", {}) == IGraphTransformer::TStatus::Error);
+    UNIT_ASSERT_STRING_CONTAINS(ctx.IssueManager.GetIssues().ToString(), "Expected at least 1 argument");
+    UNIT_ASSERT(apply("DisableStreamLookupJoin", {"extra"}) == IGraphTransformer::TStatus::Error);
+    UNIT_ASSERT_STRING_CONTAINS(ctx.IssueManager.GetIssues().ToString(), "Expected 0 arguments");
+    UNIT_ASSERT(apply("UdfSupportsYield", {"false", "extra"}) == IGraphTransformer::TStatus::Error);
+    UNIT_ASSERT_STRING_CONTAINS(ctx.IssueManager.GetIssues().ToString(), "Expected at most 1 argument");
+}
+
 Y_UNIT_TEST(DeferredPragmaStopsFollowingConfiguration) {
     TTypeAnnotationContext types;
     TExprContext ctx;
-    auto provider = CreateConfigProvider(types, nullptr, "testuser", {});
+    auto provider = CreateConfigProvider(types, /*config=*/nullptr, "testuser", {});
     UNIT_ASSERT(provider->Initialize(ctx));
     const auto pos = ctx.AppendPosition(TPosition(1, 1));
     const auto source = ctx.NewCallable(pos, "DataSource", {ctx.NewAtom(pos, "config")});
@@ -61,7 +97,7 @@ Y_UNIT_TEST(DeferredPragmaStopsFollowingConfiguration) {
 Y_UNIT_TEST(PartialTypeCheckKeepsDeferredConfigurationInGraph) {
     TTypeAnnotationContext types;
     TExprContext ctx;
-    auto provider = CreateConfigProvider(types, nullptr, "testuser", {}, /*forPartialTypeCheck=*/true);
+    auto provider = CreateConfigProvider(types, /*config=*/nullptr, "testuser", {}, /*forPartialTypeCheck=*/true);
     UNIT_ASSERT(provider->Initialize(ctx));
     const auto pos = ctx.AppendPosition(TPosition(1, 1));
     const auto deferred = ctx.NewCallable(pos, "EvaluateAtom", {ctx.NewCallable(pos, "String", {ctx.NewAtom(pos, "true")})});
@@ -76,7 +112,7 @@ Y_UNIT_TEST(PartialTypeCheckKeepsDeferredConfigurationInGraph) {
 Y_UNIT_TEST(DynamicLibraryPartialTypeCheckDoesNotCompileContent) {
     TTypeAnnotationContext types;
     TExprContext ctx;
-    auto provider = CreateConfigProvider(types, nullptr, "testuser", {}, /*forPartialTypeCheck=*/true);
+    auto provider = CreateConfigProvider(types, /*config=*/nullptr, "testuser", {}, /*forPartialTypeCheck=*/true);
     UNIT_ASSERT(provider->Initialize(ctx));
     const auto status = ApplyPragma(*provider, ctx, "DynamicLibrary", {"module", "not a library"});
     UNIT_ASSERT_C(status == IGraphTransformer::TStatus::Ok, ctx.IssueManager.GetIssues().ToString());
@@ -88,7 +124,7 @@ Y_UNIT_TEST(DynamicLibraryRegistersModule) {
     types.Modules = std::make_shared<TModuleResolver>(NSQLTranslation::TTranslators(nullptr, nullptr, nullptr),
                                                       TModulesTable{}, 0, THashMap<TString, TString>{}, NSQLTranslation::TExtendedSqlFlags{});
     TExprContext ctx;
-    auto provider = CreateConfigProvider(types, nullptr, "testuser", {});
+    auto provider = CreateConfigProvider(types, /*config=*/nullptr, "testuser", {});
     UNIT_ASSERT(provider->Initialize(ctx));
     const auto status = ApplyPragma(*provider, ctx, "DynamicLibrary", {"module", "((let value (Int32 '42)) (export value))", "yqls"});
     UNIT_ASSERT_C(status == IGraphTransformer::TStatus::Ok, ctx.IssueManager.GetIssues().ToString());

@@ -62,4 +62,39 @@ private:
 
 ////////////////////////////////////////////////////////////////////////////////
 
+class TProfileKeeperFunction
+    : public IProcessFunction
+{
+public:
+    void Init(const IRuntimeInitContextPtr& initContext) override;
+
+    void ProcessMessage(
+        const TInputMessageConstPtr& message,
+        const IOutputCollectorPtr& output,
+        const IRuntimeContextPtr& context) override;
+
+private:
+    TMutableStateKeyClient<std::string> Profile_;
+};
+
+////////////////////////////////////////////////////////////////////////////////
+
+class TActiveProfileJoinerFunction
+    : public IBatchProcessFunction
+{
+public:
+    void Init(const IRuntimeInitContextPtr& initContext) override;
+
+    void Process(
+        const IInputContextPtr& input,
+        const IOutputCollectorPtr& output,
+        const IRuntimeContextPtr& context) override;
+
+private:
+    TJoinedStateKeyClient<std::string> Profile_;
+    TMutableStateKeyClient<i64> ExportCount_;
+};
+
+////////////////////////////////////////////////////////////////////////////////
+
 } // namespace NYT::NFlow::NStateJoinerTest

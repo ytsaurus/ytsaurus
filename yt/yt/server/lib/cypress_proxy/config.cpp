@@ -1,5 +1,7 @@
 #include "config.h"
 
+#include <yt/yt/ytlib/api/internal_proxy/config.h>
+
 #include <yt/yt/ytlib/api/native/config.h>
 
 namespace NYT::NCypressProxy {
@@ -134,6 +136,8 @@ void TCypressProxyDynamicConfig::Register(TRegistrar registrar)
         .DefaultNew();
     registrar.Parameter("api_service", &TThis::ApiService)
         .DefaultNew();
+    registrar.Parameter("queue_export", &TThis::QueueExport)
+        .DefaultNew();
     registrar.Parameter("thread_pool_size", &TThis::ThreadPoolSize)
         .Default(DefaultThreadPoolSize);
     registrar.Parameter("default_get_response_size_limit", &TThis::DefaultGetResponseSizeLimit)
@@ -146,6 +150,8 @@ void TCypressProxyDynamicConfig::Register(TRegistrar registrar)
     registrar.Parameter("vectorized_subbatch_size_overrides", &TThis::VectorizedSubbatchSizeOverrides)
         .Default();
     registrar.Parameter("enable_access_log", &TThis::EnableAccessLog)
+        .Default(false);
+    registrar.Parameter("enable_recursive_copy_access_log", &TThis::EnableRecursiveCopyAccessLog)
         .Default(false);
     registrar.Parameter("solomon_exporter", &TThis::SolomonExporter)
         .DefaultNew();

@@ -1,7 +1,11 @@
 """Tests for context classes: state accessors, RuntimeContext, Payload.to_builder()."""
 
-import pytest
+from collections.abc import Mapping
 
+import pytest
+from yt.yson import YsonBoolean, YsonInt64, YsonUint64
+
+from yt.yt.flow.library.python.companion import context
 from yt.yt.flow.library.python.companion.context import (
     ExternalStateAccessor,
     PipelineContext,
@@ -22,7 +26,9 @@ from yt.yt.flow.library.python.companion.row import (
     Timer,
 )
 from yt.yt.flow.library.python.companion.state import (
+    ExternalState,
     State,
+    StateTimestamp,
     StatesHolder,
 )
 from yt.yt.flow.library.python.companion.stream import (
@@ -36,6 +42,7 @@ from yt.yt.flow.library.python.companion.wire_protocol import (
     ColumnValueType,
     UnversionedRow,
     UnversionedValue,
+    WireProtocolWriter,
 )
 from yt.yt.flow.library.python.companion.test.proto.message_pb2 import (
     TJoinState,
@@ -121,6 +128,47 @@ def _make_ctx(
 
 
 # ---------- Payload.to_builder ----------
+
+
+class TestPayloadMapping:
+    def test_decoded_read_only_mapping(self):
+        schema = TableSchema([ColumnSchema(name, ti.String) for name in ("", "word", "null", "absent")])
+        values = PayloadBuilder(schema).set("", "").set("word", "hello").finish().row.values
+        payload = Payload(UnversionedRow(values[:3]), schema)
+        mapping = payload.as_mapping()
+
+        assert isinstance(mapping, Mapping)
+        assert hash(payload) == object.__hash__(payload)
+        assert list(mapping) == ["", "word"]
+        assert len(mapping) == 2
+        assert list(mapping.items()) == [("", ""), ("word", "hello")]
+        assert dict(mapping) == payload.to_dict()
+        assert mapping.get("word", "fallback") == "hello"
+        assert mapping.get("null", "fallback") == "fallback"
+        assert mapping.get("absent", "fallback") == "fallback"
+        assert mapping.get("missing", "fallback") == "fallback"
+        assert payload.get("word", str) == "hello"
+        assert payload.get("word") == payload.get_raw("word") == b"hello"
+        assert payload.get_raw("") == b""
+        assert payload.get_raw("null") is None
+        assert payload.get_raw("absent") is None
+        assert payload.get_raw("missing") is None
+        with pytest.raises(KeyError):
+            mapping["null"]
+        with pytest.raises(TypeError):
+            mapping["word"] = "changed"
+
+    def test_non_utf8_from_raw_stream(self):
+        stream = RawStream("input", _STREAM_SCHEMA)
+        outgoing = PayloadBuilder(_STREAM_SCHEMA).set("word", b"\xff\x00").finish()
+        payload = stream.from_proto(stream.to_proto(outgoing))
+        mapping = payload.as_mapping()
+
+        assert "word" in mapping
+        assert list(mapping) == ["word"]
+        assert payload.get_raw("word") == payload.get("word") == b"\xff\x00"
+        with pytest.raises(UnicodeDecodeError):
+            mapping["word"]
 
 
 class TestPayloadToBuilder:
@@ -344,21 +392,251 @@ class TestExternalStateAccessor:
         assert accessor.get("count") is None
         assert accessor.get("name") is None
 
+    def test_reads_normalize_key_once_and_fetch_one_current_row(self, monkeypatch):
+        class CountingStates(dict):
+            lookups = 0
+
+            def get(self, key):
+                self.lookups += 1
+                return super().get(key)
+
+        holder = _make_external_holder()
+        key = _make_key_payload()
+        writer = ExternalStateAccessor(holder, key)
+        writer.set(_make_state_payload(count=7, name="first"))
+        states = CountingStates(holder._states)
+        monkeypatch.setattr(holder, "_states", states)
+        normalize = holder._row_key
+        normalizations = []
+
+        def count_normalization(row):
+            normalizations.append(row)
+            return normalize(row)
+
+        monkeypatch.setattr(holder, "_row_key", count_normalization)
+        reader = ReadOnlyExternalStateAccessor(holder, key)
+        assert reader.get("count") == 7
+        assert reader.get("name", str) == "first"
+        assert reader.get("name") == b"first"
+        assert len(normalizations) == 1
+        assert states.lookups == 3
+
+        view = reader.as_mapping()
+        writer.update(count=9, name="second")
+        for read, expected in (
+            (lambda: reader.get_raw("name"), b"second"),
+            (lambda: reader.get_by_id(0), 9),
+            (lambda: reader["name"], "second"),
+            (lambda: "count" in reader, True),
+            (reader.keys, ["count", "name"]),
+            (reader.to_dict, {"count": 9, "name": "second"}),
+            (lambda: reader.to_builder().finish().to_dict(), {"count": 9, "name": "second"}),
+            (lambda: view["count"], 9),
+        ):
+            previous = states.lookups
+            assert read() == expected
+            assert states.lookups == previous + 1
+        writer.clear()
+        assert not view
+        assert len(normalizations) == 1
+
+    def test_mutable_key_bytes_keep_the_original_state_key(self):
+        holder = _make_external_holder()
+        key = _make_key_payload()
+        key_bytes = bytearray(key.get_raw("id"))
+        key.row.values[0].value = key_bytes
+        original_key = _make_key_payload()
+        holder.load(original_key.row, ExternalState(state=_make_state_payload(count=1)))
+        accessor = ExternalStateAccessor(holder, key)
+        assert accessor["count"] == 1
+
+        key_bytes[:] = b"other-key"
+        accessor.update(count=2)
+        [(written_key, state)] = holder.modified_items()
+        wire = RawStream("key", _KEY_SCHEMA)
+        decoded_key = wire.from_proto(wire.to_proto(Payload(written_key, _KEY_SCHEMA)))
+        assert decoded_key.get_raw("id") == b"test-key"
+        assert state.state["count"] == 2
+        assert holder.get(original_key.row).state["count"] == 2
+        assert holder.get(key.row) is None
+
     def test_set_and_read_back(self):
         holder = _make_external_holder()
         key = _make_key_payload()
-        ExternalStateAccessor(holder, key).set(_make_state_payload(count=7, name="test"))
+        accessor = ExternalStateAccessor(holder, key)
         accessor2 = ExternalStateAccessor(holder, key)
+        mapping = accessor.as_mapping()
+        accessor.set(_make_state_payload(count=7, name="test"))
+        assert accessor["count"] == 7
         assert accessor2.get("count") == 7
         assert accessor2.get("name", str) == "test"
+        assert dict(mapping) == {"count": 7, "name": "test"}
 
     def test_clear(self):
         holder = _make_external_holder()
         key = _make_key_payload()
-        ExternalStateAccessor(holder, key).set(_make_state_payload(count=5))
-        ExternalStateAccessor(holder, key).clear()
         accessor = ExternalStateAccessor(holder, key)
+        accessor.set(_make_state_payload(count=5))
+        mapping = accessor.as_mapping()
+        accessor.clear()
         assert accessor.get("count") is None
+        assert not mapping
+        assert accessor.to_builder().finish().to_dict() == {}
+
+    def test_update_preserves_other_columns_and_timestamp(self):
+        schema = TableSchema([*_STATE_SCHEMA.columns, ColumnSchema("changed", ti.Uint64)])
+        holder = StatesHolder("ext", _KEY_SCHEMA, schema, timestamp=StateTimestamp("changed", 1000))
+        accessor = ExternalStateAccessor(holder, _make_key_payload())
+        accessor.update({"count": 1, "name": "old"})
+        accessor.set_timestamp(17)
+        accessor.update({"count": 2}, count=3)
+        assert accessor.to_dict() == {"count": 3, "name": "old", "changed": 17000}
+        assert accessor.get_timestamp() == 17
+
+        accessor.update(name=None)
+        assert list(accessor.as_mapping()) == ["count", "changed"]
+        assert accessor.get_raw("name") is None
+
+    def test_update_validates_without_encoding_a_temporary_row(self, monkeypatch):
+        schema = TableSchema(
+            [ColumnSchema("data", ti.String), ColumnSchema("text", ti.Utf8), ColumnSchema("number", ti.Double)]
+        )
+        holder = StatesHolder("ext", _KEY_SCHEMA, schema)
+        accessor = ExternalStateAccessor(holder, _make_key_payload())
+        data = b"\xff" * (64 * 1024)
+
+        def fail_if_encoded(*args):
+            pytest.fail("update encoded a temporary row")
+
+        with monkeypatch.context() as patch:
+            patch.setattr(WireProtocolWriter, "write_unversioned_row", fail_if_encoded)
+            accessor.update(data=data, text="текст", number=7)
+
+        assert accessor.get_raw("data") is data
+        assert type(accessor.get("number")) is float
+        wire = RawStream("state", schema)
+        decoded = wire.from_proto(wire.to_proto(accessor))
+        assert decoded.get_raw("data") == data
+        assert decoded["text"] == "текст"
+        assert decoded["number"] == 7.0
+
+    @pytest.mark.parametrize(
+        "invalid,error",
+        [(b"12345", ValueError), ("ééé", ValueError), pytest.param("\ud800", UnicodeError, id="unpaired-surrogate")],
+    )
+    def test_update_validates_string_like_data_before_writing(self, monkeypatch, invalid, error):
+        monkeypatch.setitem(context._STRING_LIKE_LIMITS, ColumnValueType.STRING, 4)
+        holder = _make_external_holder()
+        key = _make_key_payload()
+        initial = ExternalState(state=_make_state_payload(count=1, name="old"))
+        holder.load(key.row, initial)
+        accessor = ExternalStateAccessor(holder, key)
+
+        with pytest.raises(error):
+            accessor.update(count=2, name=invalid)
+        assert holder.get(key.row) is initial
+        assert not holder.has_modified()
+
+        accessor.update(count=3, name="éé")
+        assert accessor.to_dict() == {"count": 3, "name": "éé"}
+
+    @pytest.mark.parametrize("integer_type", [ti.Int64, ti.Uint64])
+    @pytest.mark.parametrize(
+        "invalid",
+        [True, False, YsonBoolean(True), YsonBoolean(False), 1.5, "1", pytest.param("\ud800", id="unpaired-surrogate")],
+    )
+    def test_update_strict_integer_write_is_atomic(self, integer_type, invalid):
+        schema = TableSchema([ColumnSchema("name", ti.String), ColumnSchema("changed", integer_type)])
+        holder = StatesHolder("ext", _KEY_SCHEMA, schema, timestamp=StateTimestamp("changed", 1000))
+        key = _make_key_payload()
+        initial = ExternalState(state=PayloadBuilder(schema).set("name", "old").set("changed", 1000).finish())
+        holder.load(key.row, initial)
+        accessor = ExternalStateAccessor(holder, key)
+
+        with pytest.raises(TypeError, match="changed"):
+            accessor.update(name="discard", changed=invalid)
+        assert holder.get(key.row) is initial
+        assert not holder.has_modified()
+
+        accessor.update(name="saved", changed=2000)
+        saved = list(holder.modified_items())
+        with pytest.raises(TypeError, match="changed"):
+            accessor.update(name="discard again", changed=invalid)
+        assert list(holder.modified_items()) == saved
+        assert accessor["name"] == "saved"
+        assert accessor.get_timestamp() == 2
+
+    @pytest.mark.parametrize(
+        "integer_type,yson_type,lower,upper",
+        [(ti.Int64, YsonInt64, -(1 << 63), (1 << 63) - 1), (ti.Uint64, YsonUint64, 0, (1 << 64) - 1)],
+    )
+    def test_update_normalizes_yson_integers_before_wire_roundtrip(self, integer_type, yson_type, lower, upper):
+        schema = TableSchema([ColumnSchema("value", integer_type), ColumnSchema("changed", integer_type)])
+        holder = StatesHolder("ext", _KEY_SCHEMA, schema, timestamp=StateTimestamp("changed", 1000))
+        key = _make_key_payload()
+        accessor = ExternalStateAccessor(holder, key)
+        timestamp = yson_type(17001)
+        timestamp.attributes = {"source": "test"}
+        wire = RawStream("state", schema)
+
+        for expected in (lower, upper):
+            accessor.update(value=yson_type(expected), changed=timestamp)
+            assert type(accessor.get_raw("value")) is int
+            assert type(accessor.get_raw("changed")) is int
+            before = accessor.to_dict(), accessor.get_timestamp()
+            assert before == ({"value": expected, "changed": 17001}, 17)
+            holder.load(key.row, ExternalState(state=wire.from_proto(wire.to_proto(accessor))))
+            assert (accessor.to_dict(), accessor.get_timestamp()) == before
+
+    @pytest.mark.parametrize(
+        "fields,error",
+        [
+            ({"count": 2, "unknown": 3}, ValueError),
+            ({"name": "new", "count": "bad"}, TypeError),
+            ({"name": "new", "count": 1 << 64}, OverflowError),
+            ({"name": "new", "count": -(1 << 63) - 1}, OverflowError),
+        ],
+    )
+    def test_invalid_update_leaves_row_untouched(self, fields, error):
+        holder = _make_external_holder()
+        key = _make_key_payload()
+        initial = ExternalState(state=_make_state_payload(count=1, name="old"))
+        holder.load(key.row, initial)
+        accessor = ExternalStateAccessor(holder, key)
+        with pytest.raises(error):
+            accessor.update(fields)
+        assert accessor.to_dict() == {"count": 1, "name": "old"}
+        assert holder.get(key.row) is initial
+        assert not holder.has_modified()
+
+    @pytest.mark.parametrize("value", [-1, 1 << 64])
+    def test_invalid_uint64_update_leaves_row_untouched(self, value):
+        schema = TableSchema([ColumnSchema("count", ti.Uint64), ColumnSchema("name", ti.String)])
+        holder = StatesHolder("ext", _KEY_SCHEMA, schema)
+        key = _make_key_payload()
+        initial = ExternalState(state=PayloadBuilder(schema).set("count", 1).set("name", "old").finish())
+        holder.load(key.row, initial)
+        accessor = ExternalStateAccessor(holder, key)
+
+        with pytest.raises(OverflowError, match="out of uint64 range"):
+            accessor.update(name="new", count=value)
+
+        assert accessor.to_dict() == {"count": 1, "name": "old"}
+        assert not holder.has_modified()
+
+    def test_empty_row_is_a_valid_key(self):
+        holder = _make_external_holder()
+        key = Payload()
+        external = ExternalStateAccessor(holder, key)
+        external.update(count=2)
+        assert external["count"] == 2
+        assert holder.get(key.row).state["count"] == 2
+
+        internal = YsonStateAccessor(key, _make_internal_holder())
+        value = internal.get_or_default({"count": 1})
+        value["count"] += 1
+        assert internal.get()["count"] == 2
+        assert internal._states_holder.collect_modified()
 
     def test_to_builder_modify_and_set(self):
         holder = _make_external_holder()
@@ -376,6 +654,11 @@ class TestExternalStateAccessor:
         holder = _make_external_holder()
         accessor = ExternalStateAccessor(holder, None)
         assert accessor.get("count") is None
+        with pytest.raises(AttributeError):
+            accessor.update(count=1)
+        with pytest.raises(AttributeError):
+            accessor.clear()
+        assert not holder.has_modified()
 
     def test_dict_access(self):
         holder = _make_external_holder()
@@ -576,6 +859,12 @@ class TestReadOnlyExternalStateAccessor:
         accessor = self._make_accessor(count=5)
         with pytest.raises(ReadOnlyExternalStateError, match="read-only"):
             accessor.clear()
+
+    def test_update_raises(self):
+        accessor = self._make_accessor(count=5)
+        with pytest.raises(ReadOnlyExternalStateError, match="read-only"):
+            accessor.update({"count": 6})
+        assert accessor["count"] == 5
 
 
 class TestDefaultRuntimeContextJoinedExternalState:

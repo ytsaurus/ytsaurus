@@ -12,7 +12,7 @@ from yt_commands import (
     insert_rows, raises_yt_error, remount_table, select_rows, delete_rows, sorted_dicts, generate_timestamp, generate_uuid,
     write_local_file, reshard_table, sync_create_cells, sync_mount_table, sync_unmount_table, sync_flush_table,
     WaitFailed, create_table_replica, sync_enable_table_replica, update_nodes_dynamic_config,
-    mount_table, freeze_table, unfreeze_table, wait_for_tablet_state, print_debug)
+    mount_table, freeze_table, unfreeze_table, wait_for_tablet_state)
 
 
 from yt_type_helpers import (
@@ -3983,7 +3983,6 @@ class TestQueryRpcProxy(TestQuery):
                 f"{group_by} {order_by} limit 500"
             )
             for merge_versioned_rows, range_expansion_limit in product([False, True], [1, 1000]):
-                print_debug("Tablet boundary case:", key_kind, ordered, merge_versioned_rows, range_expansion_limit)
                 result = select_rows(
                     query,
                     merge_versioned_rows=merge_versioned_rows,
@@ -4107,7 +4106,6 @@ class TestQueryRpcProxy(TestQuery):
         # Collect every baseline before enabling the optimization once for all cases.
         for (path, storage, computed), ordered, merge_versioned_rows in product(tables, [False, True], [False, True]):
             case = (storage, computed, ordered, merge_versioned_rows)
-            print_debug("Sparse prefix baseline:", case)
             order_by = "order by payload desc, prefix desc" if ordered else ""
             query = (
                 f"prefix, first(suffix) as suffix, first(payload) as payload from [{path}] "
@@ -4120,7 +4118,6 @@ class TestQueryRpcProxy(TestQuery):
         group_by_first_prefix_optimization(True)
         expected = [{"prefix": prefix, "suffix": 0, "payload": "x" * 128} for prefix in prefixes]
         for case, (query, baseline_rows, baseline) in baselines.items():
-            print_debug("Sparse prefix optimized:", case)
             _, _, ordered, merge_versioned_rows = case
             result, optimized = self._select_group_by_prefix_with_statistics(
                 query, merge_versioned_rows=merge_versioned_rows)

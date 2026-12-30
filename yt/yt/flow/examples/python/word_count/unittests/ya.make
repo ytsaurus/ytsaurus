@@ -3,7 +3,6 @@ PY3TEST()
 NO_CHECK_IMPORTS()
 
 TEST_SRCS(
-    conftest.py
     test_word_count_mapper.py
 )
 

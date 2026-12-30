@@ -10,7 +10,7 @@
 
 #include <yt/yt/flow/library/cpp/common/resource_manager.h>
 
-#include <yt/yt/flow/library/cpp/misc/status_profiler.h>
+#include <yt/yt/flow/library/cpp/status_profiler/status_profiler.h>
 
 #include <yt/yt/library/profiling/solomon/registry.h>
 

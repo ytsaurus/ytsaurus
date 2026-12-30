@@ -165,7 +165,7 @@ TError TTransactionManager::DoCommitWithRetriesSync(TDynamicRetryableRequestSpec
 
                 lastError = exception.Error();
 
-                if (!IsFlowRetriableError(lastError)) {
+                if (!IsFlowRetriableError(lastError, /*retryProxyBanned*/ true, Context_->LeaseId).value_or(spec->RetryUnknownErrors)) {
                     return enrichError(TError("Commit attempt failed, error is not retryable")).With(lastError);
                 }
 
@@ -389,7 +389,8 @@ void TTransactionManager::ClearTransactionStartTimestamp(IDynamicTableTransactio
 
 TFuture<void> TTransactionManager::Cleanup()
 {
-    return BIND([this, this_ = MakeStrong(this)] {
+    auto spec = Spec_.Acquire();
+    return BIND([this, this_ = MakeStrong(this), spec] {
         auto committer = [&] (TDuration innerTimeout) {
             auto ordinaryTransaction = CreateOrdinaryTransactionSync(innerTimeout);
             ClearTransactionStartTimestamp(ordinaryTransaction);
@@ -400,13 +401,18 @@ TFuture<void> TTransactionManager::Cleanup()
                 .With("TransactionStartTimestamp", ordinaryTransaction->GetStartTimestamp());
             return TError();
         };
-        if (auto error = DoCommitWithRetriesSync(Spec_.Acquire(), committer); !error.IsOK()) {
+        if (auto error = DoCommitWithRetriesSync(spec, committer); !error.IsOK()) {
             return MakeFuture<void>(std::move(error));
         }
         return OKFuture;
     })
         .AsyncVia(GetCurrentInvoker())
-        .Run();
+        .Run()
+        .WithTimeout(
+            spec->Timeout,
+            TFutureTimeoutOptions{
+                .Error = TError(NYT::EErrorCode::Canceled, "Canceled"),
+            });
 }
 
 ////////////////////////////////////////////////////////////////////////////////

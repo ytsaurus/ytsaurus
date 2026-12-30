@@ -11,6 +11,7 @@
 #include <yt/yt/core/ytree/yson_struct.h>
 
 #include <yt/yt/core/phoenix/type_decl.h>
+#include <yt/yt/core/phoenix/yson_decl.h>
 
 namespace NYT::NTabletServer {
 
@@ -39,6 +40,7 @@ struct TTabletCellStatisticsBase
     using TLoadContext = NCellMaster::TLoadContext;
 
     PHOENIX_DECLARE_TYPE(TTabletCellStatisticsBase, 0xb09150a6);
+    PHOENIX_DECLARE_YSON_DUMPABLE_MIXIN(TTabletCellStatisticsBase);
 };
 
 struct TTabletCellStatistics
@@ -48,6 +50,7 @@ struct TTabletCellStatistics
     using TLoadContext = NCellMaster::TLoadContext;
 
     PHOENIX_DECLARE_TYPE(TTabletCellStatistics, 0x490aba59);
+    PHOENIX_DECLARE_YSON_DUMPABLE_MIXIN(TTabletCellStatistics);
 };
 
 struct TTabletStatisticsBase
@@ -58,6 +61,7 @@ struct TTabletStatisticsBase
     using TLoadContext = NCellMaster::TLoadContext;
 
     PHOENIX_DECLARE_TYPE(TTabletStatisticsBase, 0x645b3c05);
+    PHOENIX_DECLARE_YSON_DUMPABLE_MIXIN(TTabletStatisticsBase);
 };
 
 struct TTabletStatistics
@@ -68,6 +72,7 @@ struct TTabletStatistics
     using TLoadContext = NCellMaster::TLoadContext;
 
     PHOENIX_DECLARE_TYPE(TTabletStatistics, 0xf11f1c0c);
+    PHOENIX_DECLARE_YSON_DUMPABLE_MIXIN(TTabletStatistics);
 };
 
 class TTabletStatisticsAggregate
@@ -91,6 +96,8 @@ private:
 
     PHOENIX_DECLARE_TYPE(TTabletStatisticsAggregate, 0x21c3d803);
 };
+
+void Serialize(const TTabletStatisticsAggregate& statistics, NYson::IYsonConsumer* consumer);
 
 ////////////////////////////////////////////////////////////////////////////////
 
@@ -197,6 +204,19 @@ public:
     using NYTree::TYsonStruct::Save;
     using NYTree::TYsonStruct::Load;
 };
+
+void Serialize(
+    const TSerializableTabletCellStatisticsBase& statistics,
+    NYson::IYsonConsumer* consumer);
+void Serialize(
+    const TSerializableTabletStatisticsBase& statistics,
+    NYson::IYsonConsumer* consumer);
+void Serialize(
+    const TSerializableTabletCellStatistics& statistics,
+    NYson::IYsonConsumer* consumer);
+void Serialize(
+    const TSerializableTabletStatistics& statistics,
+    NYson::IYsonConsumer* consumer);
 
 ////////////////////////////////////////////////////////////////////////////////
 

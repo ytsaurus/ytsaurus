@@ -21,6 +21,8 @@
 
 #include <yt/yt/core/yson/public.h>
 
+#include <yt/yt/core/phoenix/yson_decl.h>
+
 #include <library/cpp/yt/compact_containers/compact_vector.h>
 
 #include <library/cpp/yt/memory/ref_tracked.h>
@@ -85,6 +87,7 @@ public:
         TError LastHydraRestartReason;
 
         PHOENIX_DECLARE_TYPE(TPeer, 0xbb865d18);
+        PHOENIX_DECLARE_YSON_DUMPABLE_MIXIN(TPeer);
     };
 
     using TPeerList = TCompactVector<TPeer, TypicalPeerCount>;
@@ -201,6 +204,7 @@ protected:
     ECellHealth GetCumulativeDependentPeersHealth() const;
 
     PHOENIX_DECLARE_VIRTUAL_TYPE(TCellBase, 0x1965e554);
+    PHOENIX_DECLARE_YSON_DUMPABLE_POLYMORPHIC_MIXIN(TCellBase);
 };
 
 DEFINE_MASTER_OBJECT_TYPE(TCellBase)

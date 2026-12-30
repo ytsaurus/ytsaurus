@@ -10,7 +10,7 @@ namespace NYT::NFlow::NController {
 
 namespace {
 
-constexpr char LegacyPartitioningStatePath[] = "/partitioning/v0";
+const TStateName LegacyPartitioningStatePath = "/partitioning/v0";
 
 IYsonSerializable& AsSerializable(const IStateHolderPtr& state)
 {
@@ -27,17 +27,17 @@ TStateManager::TStateManager(TJobManagerStatePtr remoteState)
     : RemoteState_(std::move(remoteState))
 { }
 
-IInitContextPtr TStateManager::CreateContext(const TComputationId& computationId, std::string prefix)
+IInitContextPtr TStateManager::CreateContext(const TComputationId& computationId, TStateName prefix)
 {
     return New<TInitContext>(MakeStrong(this), computationId, prefix);
 }
 
-IInitContextPtr TStateManager::CreateResourceContext(const TResourceId& resourceId, std::string prefix)
+IInitContextPtr TStateManager::CreateResourceContext(const TResourceId& resourceId, TStateName prefix)
 {
     return CreateContext(TComputationId(Format("resource:%v", resourceId.Underlying())), std::move(prefix));
 }
 
-IInitContextPtr TStateManager::CreatePartitioningContext(std::string prefix)
+IInitContextPtr TStateManager::CreatePartitioningContext(TStateName prefix)
 {
     return CreateContext(TComputationId(PartitioningStateComputationId), std::move(prefix));
 }
@@ -63,7 +63,7 @@ THashMap<TComputationId, NYson::TYsonString> TStateManager::GetUnclaimedLegacyPa
 TJobManagerStatePtr TStateManager::Sync(const THashMap<TComputationId, NYson::TYsonString>& legacySinkStates)
 {
     for (auto& [computationId, states] : States_) {
-        std::vector<std::string> badNames;
+        std::vector<TStateName> badNames;
         for (auto& [name, state] : states) {
             if (auto strongState = state.Lock()) {
                 if (auto serialized = AsSerializable(strongState).Serialize()) {
@@ -106,7 +106,7 @@ TJobManagerStatePtr TStateManager::Sync(const THashMap<TComputationId, NYson::TY
     return snapshot;
 }
 
-IStateHolderPtr TStateManager::CreateState(const TComputationId& computationId, const std::string& name, std::function<IStateHolderPtr()> ctor)
+IStateHolderPtr TStateManager::CreateState(const TComputationId& computationId, const TStateName& name, std::function<IStateHolderPtr()> ctor)
 {
     YT_VERIFY(!States_[computationId].contains(name) || States_[computationId][name].IsExpired());
     auto state = ctor();
@@ -136,7 +136,7 @@ IStateHolderPtr TMutableStateProvider::GetState()
 TInitContext::TInitContext(
     TStateManagerPtr stateManager,
     TComputationId computationId,
-    std::string prefix)
+    TStateName prefix)
     : StateManager_(std::move(stateManager))
     , ComputationId_(std::move(computationId))
     , Prefix_(std::move(prefix))
@@ -147,7 +147,7 @@ IInitContextPtr TInitContext::WithPrefix(TStringBuf prefix) const
     return New<TInitContext>(StateManager_, ComputationId_, ExtendStateNamePrefix(Prefix_, prefix));
 }
 
-const std::string& TInitContext::GetPrefix() const
+const TStateName& TInitContext::GetPrefix() const
 {
     return Prefix_;
 }

@@ -74,6 +74,7 @@ public class TestComputationHarness implements AutoCloseable {
             YTreeNode pipelineSpec,
             PipelineContextSnapshot pipelineContextSnapshot,
             Map<String, TableSchema> externalStateSchemas,
+            Map<String, Integer> protoTimestampFields,
             Map<String, TableSchema> groupBySchemas,
             List<TCompanionResourceInstanceReference> companionResources
     ) {
@@ -84,7 +85,9 @@ public class TestComputationHarness implements AutoCloseable {
         this.groupBySchemas = Collections.unmodifiableMap(groupBySchemas);
         // The converter uses the JVM-wide CodecRegistry singleton, which is consistent
         // with what the server-side mappers will use to decode.
-        this.requestConverter = new ProtobufRequestConverter().setCompanionResources(companionResources);
+        this.requestConverter = new ProtobufRequestConverter()
+                .setCompanionResources(companionResources)
+                .setProtoTimestampFields(protoTimestampFields);
     }
 
     /**
@@ -216,6 +219,7 @@ public class TestComputationHarness implements AutoCloseable {
         private @Nullable String pipelineSpecStr;
         private @Nullable YTreeNode pipelineSpecYTree;
         private Map<String, TableSchema> externalStateSchemas = new HashMap<>();
+        private final Map<String, Integer> protoTimestampFields = new HashMap<>();
         private final Map<String, FlowResource> resources = new LinkedHashMap<>();
         private @Nullable Map<String, Object> jinjaContext;
 
@@ -380,6 +384,22 @@ public class TestComputationHarness implements AutoCloseable {
         }
 
         /**
+         * Supplies the profile field number that the worker maps to the configured timestamp column.
+         * The column name and units come from the pipeline specification.
+         *
+         * @param name external state name
+         * @param fieldNumber protobuf field number
+         * @return this builder
+         */
+        public Builder addProtoTimestampField(String name, int fieldNumber) {
+            if (fieldNumber <= 0) {
+                throw new IllegalArgumentException("Invalid timestamp field number: " + fieldNumber);
+            }
+            protoTimestampFields.put(name, fieldNumber);
+            return this;
+        }
+
+        /**
          * Replaces all companion-hosted resources with the provided map.
          *
          * @param resources resources keyed by the alias the computation looks them up under
@@ -478,6 +498,7 @@ public class TestComputationHarness implements AutoCloseable {
                     pipelineSpec,
                     snapshot,
                     externalStateSchemas,
+                    protoTimestampFields,
                     groupBySchemas,
                     references
             );

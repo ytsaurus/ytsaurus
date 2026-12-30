@@ -164,6 +164,7 @@ SRCS(
     chunk_server/sequoia_chunk_refresher.cpp
     chunk_server/sequoia_replicas_modifier.cpp
     chunk_server/stored_chunk_replica.cpp
+    chunk_server/used_medium_index_set.cpp
 
     cypress_server/access_control_object_namespace_type_handler.cpp
     cypress_server/access_control_object_namespace.cpp
@@ -305,6 +306,15 @@ SRCS(
     object_server/yson_intern_registry.cpp
 
     orchid_server/cypress_integration.cpp
+
+    plugin_server/config.cpp
+    plugin_server/helpers.cpp
+    plugin_server/plugin_manager.cpp
+    plugin_server/plugin_node.cpp
+    plugin_server/plugin_node_proxy.cpp
+    plugin_server/plugin_node_type_handler.cpp
+    plugin_server/plugin_ypath_service.cpp
+    plugin_server/proto/plugin_manager.proto
 
     scheduler_pool_server/config.cpp
     scheduler_pool_server/cypress_integration.cpp
@@ -474,6 +484,7 @@ PEERDIR(
     yt/yt/core/https
 
     yt/yt/library/orchid
+    yt/yt/library/plugin
     yt/yt/library/server_program
     yt/yt/library/monitoring
     yt/yt/library/tracing/jaeger

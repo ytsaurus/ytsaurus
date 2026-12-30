@@ -59,7 +59,9 @@
 
 ## Раннее отсечение партиций {#early-partition-pruning}
 
-Прагма [yt.EarlyPartitionPruning](../pragma/yt.md#early-partition-pruning) заставляет запрос пропускать партиции, полученные через `PARTITIONS` и `PARTITION_LIST`, которые заведомо не подходят под условие `WHERE` по добавленным колонкам. Отсечение происходит до чтения данных, поэтому запрос по большому числу партиций обрабатывает только нужные. По умолчанию прагма выключена, так как может изменить схему результата, — подробнее в [описании прагмы](../pragma/yt.md#early-partition-pruning). Пример с этой прагмой смотрите ниже.
+Прагма [yt.EarlyPartitionPruning](../pragma/yt.md#early-partition-pruning) включает раннее отсечение партиций для функций `PARTITIONS` и `PARTITION_LIST`. Если по значениям дополнительных колонок видно, что условие `WHERE` заведомо ложно, YQL может исключить таблицу до чтения данных. Для исключённых таблиц YQL не загружает схемы и другие метаданные, необходимые для чтения.
+
+По умолчанию прагма выключена, так как отсечение партиций может изменить схему результата. Подробнее об ограничениях читайте в [описании прагмы](../pragma/yt.md#early-partition-pruning-limitations).
 
 ## Примеры
 
@@ -153,22 +155,22 @@ SELECT * FROM some_cluster.PARTITION_LIST($part_list);
 -- SELECT 2 as idx, "2" as idx_str, t2.* WITHOUT idx, idx_str FROM some_cluster.`path/to/table2` AS t2
 ```
 
+В следующем примере таблицы с числовой колонкой `event_id` хранятся по пути `//home/daily_logs/<дата>/<название компании>/event_log`. Дата в пути задана в формате `YYYY-MM-DD`. Запрос подсчитывает строки для каждой пары `company` и `event_id`.
+
 ```yql
--- предположим, что директория //home/daily_log имеет следующую структуру: //home/daily_logs/<дата в формате YYYY-MM-DD>/<название компании>/event_log
-use some_cluster;
+USE some_cluster;
 
-pragma yt.EarlyPartitionPruning;
+PRAGMA yt.EarlyPartitionPruning;
 
-SELECT company, event_id, count(*) as events_count
+SELECT company, event_id, COUNT(*) AS events_count
 FROM PARTITIONS(`//home/daily_logs`, "${event_date:Date}/${company}/event_log")
--- с yt.EarlyPartitionPruning YQL проанализирует предикат в WHERE и исключит все таблицы старше 2025-01-01.
--- для исключенных таблиц не будут загружаться метаданные.
-WHERE event_date >= Date("2025-10-01") OR event_id = 123 AND event_date >= Date("2025-01-01")
+WHERE event_date >= Date("2025-10-01")
+    OR (event_id = 123 AND event_date >= Date("2025-01-01"))
 GROUP BY company, event_id;
 ```
 
-YQL разберёт условие по датам из путей:
+Для каждой партиции YQL проверяет дату из пути.
 
-* Таблицы за даты до 2025-01-01 исключаются: оба варианта условия для них ложны.
-* Таблицы с января по сентябрь 2025 года остаются: чтобы проверить `event_id = 123`, нужно прочитать данные.
-* Таблицы с 2025-10-01 остаются, потому что подходят под условие по дате независимо от `event_id`.
+* До `2025-01-01` обе части условия с `OR` ложны. Эти таблицы можно исключить.
+* С января по сентябрь 2025 года нужно прочитать данные, чтобы проверить `event_id = 123`.
+* Начиная с `2025-10-01` подходят все строки независимо от `event_id`.

@@ -6,6 +6,7 @@
 #include <yt/yt/server/http_proxy/clickhouse/public.h>
 
 #include <yt/yt/server/lib/misc/config.h>
+#include <yt/yt/server/lib/misc/versioned_blob_storage.h>
 
 #include <yt/yt/server/lib/cypress_registrar/public.h>
 
@@ -395,6 +396,10 @@ struct TProxyBootstrapConfig
     THashMap<std::string, std::vector<NNet::TIP6Network>> Networks;
 
     NDynamicConfig::TDynamicConfigManagerConfigPtr DynamicConfigManager;
+
+    std::optional<std::string> PersistentStatePath;
+    TDuration PersistentStateMasterCheckTimeout;
+    NServer::TVersionedBlobStorageConfigPtr VersionedBlobStorage;
 
     // COMPAT(gritukan): Drop it after migration to tagged configs.
     NYPath::TYPath DynamicConfigPath;

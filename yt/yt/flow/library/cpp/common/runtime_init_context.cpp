@@ -4,6 +4,17 @@ namespace NYT::NFlow {
 
 ////////////////////////////////////////////////////////////////////////////////
 
+TFuture<IMutableStateKeyProviderPtr> IRuntimeInitContext::CreateMutableStateKeyProviderWithOptions(
+    std::function<IStateHolderPtr()> ctor,
+    TMutableStateKeyClientOptions options) const
+{
+    if (!options.AutoPreload) {
+        return MakeFuture<IMutableStateKeyProviderPtr>(TError("Manual preload for built-in keyed state is not supported by this host")
+                .With("state_name", GetPrefix()));
+    }
+    return CreateMutableStateKeyProvider(std::move(ctor));
+}
+
 void IRuntimeInitContext::RegisterAsyncProcessor(TAsyncProcessorDescriptorPtr descriptor) const
 {
     THROW_ERROR_EXCEPTION("Async processors are not supported by this host of the process function")
@@ -17,7 +28,7 @@ IRuntimeContextPtr IRuntimeInitContext::GetResultHandlerContext() const
 
 IExternalStateJoinerPtr IRuntimeInitContext::ForwardExternalStateJoiner(
     const IRuntimeInitContextPtr& context,
-    const std::string& name)
+    const TStateName& name)
 {
     return context->GetExternalStateJoinerOrThrow(name);
 }

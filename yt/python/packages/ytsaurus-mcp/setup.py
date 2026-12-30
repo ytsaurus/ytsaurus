@@ -4,7 +4,7 @@ MAJOR_VERSION = "0.1"
 
 
 def main():
-    from yt_setup.helpers import recursive, get_package_version
+    from yt_setup.helpers import get_package_version
 
     from setuptools import setup
 
@@ -30,7 +30,8 @@ def main():
         long_description="Implements some YTsaurus methods via MCP",
 
         install_requires=[
-            "mcp >= 1.7.1",
+            # mcp 2 replaced FastMCP with MCPServer.
+            "mcp >= 1.7.1, < 2",
             "pydantic >= 2.10.4",
             "ytsaurus-client",
         ],

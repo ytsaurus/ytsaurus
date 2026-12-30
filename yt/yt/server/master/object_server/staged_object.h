@@ -33,6 +33,7 @@ public:
 
 private:
     PHOENIX_DECLARE_TYPE(TStagedObject, 0x0da03e5f);
+    PHOENIX_DECLARE_YSON_DUMPABLE_POLYMORPHIC_MIXIN(TStagedObject);
 };
 
 ////////////////////////////////////////////////////////////////////////////////

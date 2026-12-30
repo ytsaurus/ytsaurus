@@ -74,10 +74,9 @@ protected:
 
         auto changelog = CreateUnbufferedFileChangelog(
             IOEngine_,
-            /*memoryUsageTracker*/ nullptr,
             TempFile_->Name(),
-            TWorkloadDescriptor(EWorkloadCategory::UserBatch),
-            config);
+            config,
+            {.WorkloadDescriptor = TWorkloadDescriptor(EWorkloadCategory::UserBatch)});
         changelog->Create(/*meta*/ {}, GetFormatParam());
         AppendRecords(changelog, 0, recordCount);
         return changelog;
@@ -130,10 +129,9 @@ protected:
 
         auto changelog = CreateUnbufferedFileChangelog(
             IOEngine_,
-            /*memoryUsageTracker*/ nullptr,
             TempFile_->Name(),
-            TWorkloadDescriptor(EWorkloadCategory::UserBatch),
-            config);
+            config,
+            {.WorkloadDescriptor = TWorkloadDescriptor(EWorkloadCategory::UserBatch)});
         changelog->Open();
         return changelog;
     }
@@ -248,20 +246,18 @@ TEST_P(TUnbufferedFileChangelogTest, Empty)
     {
         auto changelog = CreateUnbufferedFileChangelog(
             IOEngine_,
-            /*memoryUsageTracker*/ nullptr,
             TempFile_->Name(),
-            TWorkloadDescriptor(EWorkloadCategory::UserBatch),
-            New<TFileChangelogConfig>());
+            New<TFileChangelogConfig>(),
+            {.WorkloadDescriptor = TWorkloadDescriptor(EWorkloadCategory::UserBatch)});
         changelog->Create(/*meta*/ {}, GetFormatParam());
         EXPECT_EQ(0, changelog->GetRecordCount());
     }
     {
         auto changelog = CreateUnbufferedFileChangelog(
             IOEngine_,
-            /*memoryUsageTracker*/ nullptr,
             TempFile_->Name(),
-            TWorkloadDescriptor(EWorkloadCategory::UserBatch),
-            New<TFileChangelogConfig>());
+            New<TFileChangelogConfig>(),
+            {.WorkloadDescriptor = TWorkloadDescriptor(EWorkloadCategory::UserBatch)});
         changelog->Open();
         EXPECT_EQ(0, changelog->GetRecordCount());
     }

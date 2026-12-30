@@ -1,0 +1,138 @@
+LIBRARY(clicommands)
+
+ADDINCL(
+    contrib/ydb/public/sdk/cpp
+)
+
+SRCS(
+    benchmark_utils.cpp
+    parameters.cpp
+    topic_operations_scenario.cpp
+    topic_read_scenario.cpp
+    topic_write_scenario.cpp
+    topic_readwrite_scenario.cpp
+    ydb_admin.cpp
+    ydb_benchmark.cpp
+    ydb_bridge.cpp
+    ydb_bridge_list.cpp
+    ydb_cluster.cpp
+    ydb_database.cpp
+    ydb_database_attribute.cpp
+    ydb_database_config.cpp
+    ydb_config.cpp
+    ydb_debug.cpp
+    ydb_diagnostics.cpp
+    ydb_diagnostics.h
+    ydb_default_codecs.cpp
+    ydb_dynamic_config.cpp
+    ydb_embedded.cpp
+    ydb_latency.cpp
+    ydb_maintenance.cpp
+    ydb_node_config.cpp
+    ydb_ping.cpp
+    ydb_profile.cpp
+    ydb_root_common.cpp
+    ydb_service_auth.cpp
+    ydb_service_export.cpp
+    ydb_service_import.cpp
+    ydb_service_monitoring.cpp
+    ydb_service_operation.cpp
+    ydb_service_scheme.cpp
+    ydb_service_scripting.cpp
+    ydb_service_topic.cpp
+    ydb_service_table.cpp
+    ydb_sql.cpp
+    ydb_storage_config.cpp
+    ydb_tablet.cpp
+    ydb_tools_infer.cpp
+    ydb_tools.cpp
+    ydb_workload.cpp
+    ydb_workload_import.cpp
+    ydb_workload_testshard.cpp
+    ydb_workload_tpcc.cpp
+    ydb_yql.cpp
+)
+
+PEERDIR(
+    contrib/libs/fmt
+    contrib/restricted/patched/replxx
+    library/cpp/histogram/hdr
+    library/cpp/protobuf/json
+    library/cpp/regex/pcre
+    library/cpp/retry
+    library/cpp/threading/local_executor
+    contrib/ydb/library/arrow_inference
+    contrib/ydb/library/backup
+    contrib/ydb/library/formats/arrow/csv/table
+    contrib/ydb/library/sql_identifier
+    contrib/ydb/library/workload
+    contrib/ydb/library/yaml_config/public
+    contrib/ydb/library/yverify_stream
+    contrib/ydb/public/lib/json_value
+    contrib/ydb/public/lib/stat_visualization
+    contrib/ydb/public/lib/ydb_cli/commands/command_base
+    contrib/ydb/public/lib/ydb_cli/commands/interactive
+    contrib/ydb/public/lib/ydb_cli/commands/sdk_core_access
+    contrib/ydb/public/lib/ydb_cli/commands/topic_workload
+    contrib/ydb/public/lib/ydb_cli/commands/transfer_workload
+    contrib/ydb/public/lib/ydb_cli/commands/ydb_discovery
+    contrib/ydb/public/lib/ydb_cli/commands/yql_parser
+    contrib/ydb/public/lib/ydb_cli/common
+    contrib/ydb/public/lib/ydb_cli/dump
+    contrib/ydb/public/lib/ydb_cli/dump/files
+    contrib/ydb/public/lib/ydb_cli/import
+    contrib/ydb/public/lib/ydb_cli/topic
+    contrib/ydb/public/sdk/cpp/src/client/cms
+    contrib/ydb/public/sdk/cpp/src/client/config
+    contrib/ydb/public/sdk/cpp/src/client/coordination
+    contrib/ydb/public/sdk/cpp/src/client/debug
+    contrib/ydb/public/sdk/cpp/src/client/draft
+    contrib/ydb/public/sdk/cpp/src/client/export
+    contrib/ydb/public/sdk/cpp/src/client/iam
+    contrib/ydb/public/sdk/cpp/src/client/import
+    contrib/ydb/public/sdk/cpp/src/client/monitoring
+    contrib/ydb/public/sdk/cpp/src/client/operation
+    contrib/ydb/public/sdk/cpp/src/client/persqueue_public
+    contrib/ydb/public/sdk/cpp/src/client/proto
+    contrib/ydb/public/sdk/cpp/src/client/scheme
+    contrib/ydb/public/sdk/cpp/src/client/table
+    contrib/ydb/public/sdk/cpp/src/client/test_shard
+    contrib/ydb/public/sdk/cpp/src/client/topic
+    contrib/ydb/public/sdk/cpp/src/client/types/credentials/login
+    contrib/ydb/public/sdk/cpp/src/library/operation_id
+    yql/essentials/public/decimal
+)
+
+IF (NOT OS_WINDOWS)
+PEERDIR(
+    contrib/ydb/core/base
+    contrib/ydb/public/lib/ydb_cli/commands/sqs_workload
+)
+ENDIF()
+
+GENERATE_ENUM_SERIALIZATION(parameters.h)
+GENERATE_ENUM_SERIALIZATION(tx_mode.h)
+GENERATE_ENUM_SERIALIZATION(ydb_ping.h)
+GENERATE_ENUM_SERIALIZATION(ydb_latency.h)
+
+END()
+
+RECURSE(
+    command_base
+    interactive
+    sdk_core_access
+    topic_workload
+    transfer_workload
+    ydb_discovery
+    yql_parser
+)
+
+IF (NOT OS_WINDOWS)
+RECURSE(
+    sqs_workload
+)
+ENDIF()
+
+RECURSE_FOR_TESTS(
+    ut
+)

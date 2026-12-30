@@ -24,12 +24,12 @@ SRCS(
     node_address_provider.cpp
     node_info.cpp
     ordered_memory.cpp
+    read_plan.cpp
     reconfigurable.cpp
     retryable_client_spec.cpp
     retryable_client.cpp
     retryable_transaction.cpp
     self_signed_certificate.cpp
-    status_profiler.cpp
     weighted_random.cpp
 )
 
@@ -38,6 +38,7 @@ PEERDIR(
     contrib/libs/openssl
     contrib/libs/pdqsort
     library/cpp/build_info
+    library/cpp/int128
     library/cpp/yt/error
     library/cpp/yt/memory
     library/cpp/yt/misc
@@ -45,6 +46,7 @@ PEERDIR(
     yt/yt/core
     yt/yt/flow/library/cpp/misc/proto
     yt/yt/flow/library/cpp/client
+    yt/yt/flow/library/cpp/status_profiler
     yt/yt/library/backtrace_introspector
 )
 

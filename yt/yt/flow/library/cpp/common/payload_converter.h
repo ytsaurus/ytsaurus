@@ -17,8 +17,9 @@ namespace NYT::NFlow {
 struct IPayloadConverter
     : public TRefCounted
 {
-    //! Converts a row. Source schema must match the schema this converter was built for.
-    virtual TCompactUnversionedOwningRow Convert(const TCompactUnversionedOwningRow& row) const = 0;
+    //! Converts a row whose schema matches the source schema of this converter.
+    virtual TCompactUnversionedOwningRow Convert(
+        const TCompactUnversionedOwningRow& row) const = 0;
 
     //! Convenience overloads — same conversion, with strong typedefs preserved.
     TPayload Convert(const TPayload& payload) const
@@ -50,6 +51,12 @@ struct IPayloadConverterCache
         const TCompactUnversionedOwningRow& row,
         const NTableClient::TTableSchemaPtr& sourceSchema,
         const NTableClient::TTableSchemaPtr& targetSchema) = 0;
+
+    //! Computes a grouping key for |message|.
+    //! Expressions in |groupBySchema| may reference virtual metadata columns.
+    virtual TKey ComputeGroupingKey(
+        const TMessage& message,
+        const NTableClient::TTableSchemaPtr& groupBySchema) = 0;
 
     //! Convenience overloads — same conversion, with strong typedefs preserved.
     TPayload Convert(

@@ -4,6 +4,8 @@
 
 #include <yt/yt/core/actions/invoker_util.h>
 
+#include <yt/yt/core/concurrency/serialized_invoker.h>
+
 #include <library/cpp/yt/misc/guid.h>
 
 namespace NYT::NFlow::NController {
@@ -17,7 +19,7 @@ IDyntableElectionManagerPtr CreateManager()
     // leadership bookkeeping is under test.
     return CreateDyntableElectionManager(
         /*client*/ nullptr,
-        GetSyncInvoker(),
+        NConcurrency::CreateSerializedInvoker(GetSyncInvoker()),
         TDyntableElectionManagerOptions{
             .FlowControlTablePath = "//tmp/flow_control",
             .LeasesTablePath = "//tmp/leases",

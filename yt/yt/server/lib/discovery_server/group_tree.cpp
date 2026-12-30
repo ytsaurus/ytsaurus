@@ -157,16 +157,16 @@ void BuildMemberAttributesFragment(
     attributeFilter.ValidateKeysOnly("discovery");
 
     if (attributeFilter.AdmitsKeySlow(PriorityAttribute)) {
-        fluent.Item(PriorityAttribute).Value(member->GetPriority());
+        fluent.Item(PriorityAttribute).Value(reader.GetPriority());
     }
     if (attributeFilter.AdmitsKeySlow(RevisionAttribute)) {
         fluent.Item(RevisionAttribute).Value(reader.GetRevision());
     }
     if (attributeFilter.AdmitsKeySlow(LastHeartbeatTimeAttribute)) {
-        fluent.Item(LastHeartbeatTimeAttribute).Value(member->GetLastHeartbeatTime());
+        fluent.Item(LastHeartbeatTimeAttribute).Value(reader.GetLastHeartbeatTime());
     }
     if (attributeFilter.AdmitsKeySlow(LastAttributesUpdateTimeAttribute)) {
-        fluent.Item(LastAttributesUpdateTimeAttribute).Value(member->GetLastAttributesUpdateTime());
+        fluent.Item(LastAttributesUpdateTimeAttribute).Value(reader.GetLastAttributesUpdateTime());
     }
     // User attributes.
     for (auto [attributeKey, attributeValue] : attributes->ListPairs()) {
@@ -186,10 +186,10 @@ void BuildMemberAttributesAsMap(
 
     fluent
         .BeginMap()
-            .Item(PriorityAttribute).Value(member->GetPriority())
+            .Item(PriorityAttribute).Value(reader.GetPriority())
             .Item(RevisionAttribute).Value(reader.GetRevision())
-            .Item(LastHeartbeatTimeAttribute).Value(member->GetLastHeartbeatTime())
-            .Item(LastAttributesUpdateTimeAttribute).Value(member->GetLastAttributesUpdateTime())
+            .Item(LastHeartbeatTimeAttribute).Value(reader.GetLastHeartbeatTime())
+            .Item(LastAttributesUpdateTimeAttribute).Value(reader.GetLastAttributesUpdateTime())
             .Items(*attributes)
         .EndMap();
 }
@@ -644,7 +644,7 @@ public:
         // get /group_id/@members/member_id/@systemAttribute
         if (memberAttributeKey == PriorityAttribute) {
             tokenizer.Expect(NYPath::ETokenType::EndOfStream);
-            return ConvertToYsonString(member->GetPriority());
+            return ConvertToYsonString(reader.GetPriority());
         }
         if (memberAttributeKey == RevisionAttribute) {
             tokenizer.Expect(NYPath::ETokenType::EndOfStream);
@@ -652,11 +652,11 @@ public:
         }
         if (memberAttributeKey == LastHeartbeatTimeAttribute) {
             tokenizer.Expect(NYPath::ETokenType::EndOfStream);
-            return ConvertToYsonString(member->GetLastHeartbeatTime());
+            return ConvertToYsonString(reader.GetLastHeartbeatTime());
         }
         if (memberAttributeKey == LastAttributesUpdateTimeAttribute) {
             tokenizer.Expect(NYPath::ETokenType::EndOfStream);
-            return ConvertToYsonString(member->GetLastAttributesUpdateTime());
+            return ConvertToYsonString(reader.GetLastAttributesUpdateTime());
         }
 
         auto userAttributeYson = memberAttributes->GetYson(memberAttributeKey);

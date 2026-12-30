@@ -398,6 +398,43 @@ func TestACLUpdate(t *testing.T) {
 	waitOpACL(t, env, "test8", customACL)
 }
 
+func TestRootACLUpdateForInactiveOplet(t *testing.T) {
+	env, agent := helpers.PrepareAgent(t)
+	const alias = "inactive-acl"
+	createStrawberryOp(t, env, alias)
+	setSpecletOption(t, env, alias, "active", false)
+
+	customACL := []yt.ACE{
+		{
+			Action:          yt.ActionAllow,
+			Subjects:        []string{"everyone"},
+			Permissions:     []yt.Permission{yt.PermissionRead},
+			InheritanceMode: yt.InheritanceModeObjectAndDescendants,
+		},
+	}
+	setACL(t, env, alias, customACL)
+
+	agent.Start()
+	defer agent.Stop()
+
+	aclPath := env.StrawberryRoot.Child(alias).Attr("acl")
+	waitRootACL := func(expected []yt.ACE) {
+		helpers.Wait(t, func() bool {
+			var actual []yt.ACE
+			require.NoError(t, env.YT.GetNode(env.Ctx, aclPath, &actual, nil))
+			return reflect.DeepEqual(actual, expected)
+		})
+	}
+	waitRootACL(customACL)
+
+	setAttr(t, env, alias, "acl", []yt.ACE{})
+	waitRootACL(customACL)
+
+	setACL(t, env, alias, []yt.ACE{})
+	waitRootACL(nil)
+	require.Nil(t, getOp(t, env, alias))
+}
+
 func TestForceRestart(t *testing.T) {
 	env, agent := helpers.PrepareAgent(t)
 	agent.Start()
@@ -655,17 +692,52 @@ func TestDQConfigPreservesPoolUpdatesAndResume(t *testing.T) {
 type controllerWithNeedsRestart struct {
 	strawberry.Controller
 	needsRestart bool
+	checkErr     error
 }
 
 func (c *controllerWithNeedsRestart) CheckState(ctx context.Context, oplet *strawberry.Oplet) (strawberry.ControllerOpletState, error) {
 	return strawberry.ControllerOpletState{
 		Health:       strawberry.OpletHealthGood,
 		NeedsRestart: c.needsRestart,
-	}, nil
+	}, c.checkErr
 }
 
 func (c *controllerWithNeedsRestart) setNeedsRestart(v bool) {
 	c.needsRestart = v
+}
+
+func TestOpletReconciliationOrder(t *testing.T) {
+	env := helpers.PrepareEnv(t, "sleep")
+	alias := helpers.GenerateAlias()
+	createStrawberryOp(t, env, alias)
+	controller := &controllerWithNeedsRestart{
+		Controller: sleep.NewController(env.L.Logger(), env.YT, env.StrawberryRoot, "test", nil),
+	}
+	oplet := strawberry.NewOplet(strawberry.OpletOptions{
+		AgentInfo:    strawberry.AgentInfo{StrawberryRoot: env.StrawberryRoot, Stage: "default"},
+		Alias:        alias,
+		Controller:   controller,
+		Logger:       env.L.Logger(),
+		SystemClient: env.YT,
+	})
+	require.NoError(t, oplet.Pass(env.Ctx, true))
+	originalID, _ := oplet.OperationInfo()
+
+	controller.setNeedsRestart(true)
+	oplet.SetPendingScaling(0)
+	require.NoError(t, oplet.Pass(env.Ctx, true))
+	replacementID, _ := oplet.OperationInfo()
+	require.NotEqual(t, originalID, replacementID)
+	require.True(t, oplet.Suspended())
+
+	controller.checkErr = yterrors.Err("controller check failed")
+	setSpecletOption(t, env, alias, "active", false)
+	oplet.OnCypressNodeChanged()
+	require.NoError(t, oplet.Pass(env.Ctx, true))
+	require.False(t, oplet.HasYTOperation())
+	op, err := env.YT.GetOperation(env.Ctx, replacementID, nil)
+	require.NoError(t, err)
+	require.Equal(t, yt.StateAborted, op.State)
 }
 
 func TestOpletBrokenAfterControllerRequestedRestartFails(t *testing.T) {

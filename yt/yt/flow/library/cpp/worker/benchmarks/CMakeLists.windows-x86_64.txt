@@ -12,6 +12,8 @@
 # Please refer to the build instructions in the repository for more information about manual
 # changes in this file.
 
+add_subdirectory(push_messages)
+
 add_executable(yt-flow-library-cpp-worker-benchmarks)
 
 
@@ -25,6 +27,7 @@ target_link_libraries(yt-flow-library-cpp-worker-benchmarks PUBLIC
   build-cow-off
   library-cpp-cpuid_check
   cpp-testing-gbenchmark
+  cpp-testing-common
   library-cpp-worker
 )
 

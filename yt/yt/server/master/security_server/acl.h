@@ -140,6 +140,8 @@ private:
     PHOENIX_DECLARE_TYPE(TAccessControlDescriptor, 0xc8902123);
 };
 
+void Serialize(const TAccessControlDescriptor& acd, NYson::IYsonConsumer* consumer);
+
 ////////////////////////////////////////////////////////////////////////////////
 
 namespace NDetail {

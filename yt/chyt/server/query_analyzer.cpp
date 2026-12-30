@@ -21,55 +21,59 @@
 #include <yt/yt_proto/yt/client/chunk_client/proto/chunk_meta.pb.h>
 
 #include <Analyzer/Passes/QueryAnalysisPass.h>
-#include <Analyzer/IQueryTreeNode.h>
-#include <Analyzer/InDepthQueryTreeVisitor.h>
-#include <Analyzer/QueryTreeBuilder.h>
+
+#include <Analyzer/AggregationUtils.h>
 #include <Analyzer/ArrayJoinNode.h>
 #include <Analyzer/ColumnNode.h>
-#include <Analyzer/MatcherNode.h>
-#include <Analyzer/JoinNode.h>
-#include <Analyzer/SortNode.h>
-#include <Analyzer/QueryNode.h>
-#include <Analyzer/TableNode.h>
-#include <Analyzer/TableFunctionNode.h>
 #include <Analyzer/ConstantNode.h>
 #include <Analyzer/FunctionNode.h>
+#include <Analyzer/InDepthQueryTreeVisitor.h>
+#include <Analyzer/IQueryTreeNode.h>
+#include <Analyzer/JoinNode.h>
+#include <Analyzer/MatcherNode.h>
+#include <Analyzer/QueryNode.h>
+#include <Analyzer/QueryTreeBuilder.h>
+#include <Analyzer/SortNode.h>
+#include <Analyzer/TableFunctionNode.h>
+#include <Analyzer/TableNode.h>
 #include <Analyzer/Utils.h>
 #include <Analyzer/WindowFunctionsUtils.h>
-#include <Analyzer/AggregationUtils.h>
 
-#include <Core/Joins.h>
 #include <Core/InterpolateDescription.h>
+#include <Core/Joins.h>
 
 #include <Planner/Planner.h>
 #include <Planner/PlannerJoins.h>
 #include <Planner/Utils.h>
 
 #include <Interpreters/CollectJoinOnKeysVisitor.h>
-#include <Interpreters/JoinedTables.h>
-#include <Interpreters/QueryAliasesVisitor.h>
-#include <Interpreters/InterpreterSelectQueryAnalyzer.h>
-
-
-#include <DataTypes/DataTypeString.h>
 #include <Interpreters/DatabaseAndTableWithAlias.h>
 #include <Interpreters/DatabaseCatalog.h>
 #include <Interpreters/ExpressionActions.h>
 #include <Interpreters/IdentifierSemantic.h>
 #include <Interpreters/InDepthNodeVisitor.h>
+#include <Interpreters/InterpreterSelectQueryAnalyzer.h>
+#include <Interpreters/JoinedTables.h>
 #include <Interpreters/misc.h>
+#include <Interpreters/QueryAliasesVisitor.h>
 #include <Interpreters/TableJoin.h>
 #include <Interpreters/TranslateQualifiedNamesVisitor.h>
 #include <Interpreters/TreeRewriter.h>
+
+#include <DataTypes/DataTypeString.h>
+
 #include <Parsers/ASTFunction.h>
 #include <Parsers/ASTIdentifier.h>
 #include <Parsers/ASTLiteral.h>
-#include <Parsers/ASTSelectQuery.h>
 #include <Parsers/ASTOrderByElement.h>
+#include <Parsers/ASTSelectQuery.h>
+#include <Parsers/ASTSetQuery.h>
 #include <Parsers/ASTSubquery.h>
 #include <Parsers/ASTTablesInSelectQuery.h>
 #include <Parsers/IAST.h>
 #include <Parsers/makeASTForLogicalFunction.h>
+
+#include <Common/checkStackSize.h>
 
 #include <Storages/buildQueryTreeForShard.h>
 #include <Storages/KeyDescription.h>
@@ -572,6 +576,42 @@ private:
     bool HasMinMax_ = false;
 };
 
+DB::ASTSetQuery& GetOrCreateSelectSettings(DB::ASTSelectQuery* select)
+{
+    if (!select->settings()) {
+        auto settings = std::make_shared<DB::ASTSetQuery>();
+        settings->is_standalone = false;
+        select->setExpression(DB::ASTSelectQuery::Expression::SETTINGS, std::move(settings));
+    }
+
+    return select->settings()->as<DB::ASTSetQuery&>();
+}
+
+void ResetNestedPagination(DB::IAST* node, bool parentHasProfile)
+{
+    checkStackSize();
+    if (auto* select = node->as<DB::ASTSelectQuery>(); select && (parentHasProfile || select->settings())) {
+        auto& changes = GetOrCreateSelectSettings(select).changes;
+        std::erase_if(changes, [] (const DB::SettingChange& change) {
+            return change.name == "limit" || change.name == "offset";
+        });
+
+        // The analyzer consumes inherited pagination at the next SELECT.
+        if (parentHasProfile) {
+            changes.insert(changes.end(), {{"limit", 0u}, {"offset", 0u}});
+        }
+
+        parentHasProfile = changes.tryGet("profile");
+        if (changes.empty()) {
+            select->setExpression(DB::ASTSelectQuery::Expression::SETTINGS, nullptr);
+        }
+    }
+
+    for (const auto& child : node->children) {
+        ResetNestedPagination(child.get(), parentHasProfile);
+    }
+}
+
 int ConvertSortDirectionToInt(DB::SortDirection sortDirection)
 {
     return sortDirection == DB::SortDirection::ASCENDING ? 1 : -1;
@@ -688,6 +728,11 @@ TSecondaryQuery TSecondaryQueryBuilder::CreateSecondaryQuery(
     }
 
     auto secondaryQueryAst = DB::queryNodeToDistributedSelectQuery(secondaryQuery);
+    ResetNestedPagination(secondaryQueryAst.get(), /*parentHasProfile*/ false);
+
+    // A worker profile can restore pagination already folded into the SELECT.
+    auto& settings = GetOrCreateSelectSettings(secondaryQueryAst->as<DB::ASTSelectQuery>());
+    settings.default_settings = {"limit", "offset"};
 
     YT_TLOG_DEBUG("Query was created")
         .With("NewQuery", *secondaryQueryAst);
@@ -1249,6 +1294,15 @@ void TQueryAnalyzer::OptimizeQueryProcessingStage()
         return;
     }
 
+    for (const auto& node : queryNode.getOrderBy().getNodes()) {
+        // For a query such as
+        // ```ORDER BY ... WITH FILL FROM 0 TO 100 LIMIT 100```
+        // the first worker can fill the entire limit before later ranges contribute real rows.
+        if (node->as<DB::SortNode>()->withFill()) {
+            return;
+        }
+    }
+
     // All aggregations can be performed on instances, switching to 'AfterAggregation' stage.
     YT_VERIFY(KeyColumnCount_ == 0 || keyColumnCount <= KeyColumnCount_);
     KeyColumnCount_ = keyColumnCount;
@@ -1257,13 +1311,7 @@ void TQueryAnalyzer::OptimizeQueryProcessingStage()
     }
     OptimizedQueryProcessingStage_ = DB::QueryProcessingStage::WithMergeableStateAfterAggregationAndLimit;
 
-    if (queryNode.hasLimit() || queryNode.hasOffset()) {
-        return;
-    }
-    if (queryNode.hasOrderBy()) {
-        // TODO(dakovalkov): We can also analyze orderBy node.
-        // This information won't help to optimize query processing stage,
-        // but it could be used to perform distributed insert into sorted table.
+    if (queryNode.hasLimit() || queryNode.hasOffset() || queryNode.hasOrderBy()) {
         return;
     }
 
@@ -1623,11 +1671,8 @@ std::shared_ptr<TSecondaryQueryBuilder> TQueryAnalyzer::GetSecondaryQueryBuilder
         .With("QueryTree", queryTreeToDistribute->formatConvertedASTForErrorMessage());
 
     TBoundJoinOptions boundJoinOptions{};
-    const auto& executionSettings = StorageContext_->Settings->Execution;
-    if (!TwoYTTableJoin_ &&
-        (executionSettings->FilterJoinedSubqueryBySortKey || RightOrFullJoin_) &&
-        JoinedByKeyColumns_)
-    {
+    if (ShouldFilterJoinedSubqueryBySortKey()) {
+        const auto& executionSettings = StorageContext_->Settings->Execution;
         auto newTableExpressions = extractTableExpressionSequentially(queryTreeToDistribute->as<DB::QueryNode>()->getJoinTree());
 
         boundJoinOptions.FilterJoinedSubqueryBySortKey = true;
@@ -1673,6 +1718,14 @@ bool TQueryAnalyzer::IsJoinedByKeyColumns() const
             "this is a bug; please, file an issue in CHYT queue");
     }
     return JoinedByKeyColumns_;
+}
+
+bool TQueryAnalyzer::ShouldFilterJoinedSubqueryBySortKey() const
+{
+    const bool joinedByKeyColumns = IsJoinedByKeyColumns();
+    return !TwoYTTableJoin_ &&
+        (StorageContext_->Settings->Execution->FilterJoinedSubqueryBySortKey || RightOrFullJoin_) &&
+        joinedByKeyColumns;
 }
 
 bool TQueryAnalyzer::NeedOnlyDistinct() const

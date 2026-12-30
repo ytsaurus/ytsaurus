@@ -3,5 +3,16 @@
 <!-- Before using doc generation tool check readme: yt/yt/flow/yandex/tools/generate_yson_struct_doc/README.md -->
 Источник: [yt/yt/flow/library/cpp/common/spec.h]({{source-root}}/yt/yt/flow/library/cpp/common/spec.h)
 
-**В структуре нет основных параметров.**
+#|
+|| **Параметр** | **Описание** ||
+|| `table_request` | **Тип**: `NYT::TIntrusivePtr<`[NYT::NFlow::TDynamicTableRequestSpec](./all_yson_structs#NYT_NFlow_TDynamicTableRequestSpec)`>`
+**Значение по умолчанию**: `{}`
+Лимиты чтения при дедупликации по фронтирам. Для каталога диапазонов `frontier_deduplication_ranges` ограничивается число строк в запросе. При чтении состояний нескольких партиций из `frontier_deduplication` дополнительно действует лимит `select_max_data_weight`. Все эти запросы учитываются в общем лимите загрузки воркера `job_tracker.load_throughput_throttler`. ||
+|| `state_codec` | **Тип**: [NYT::NCompression::ECodec](./all_yson_structs#NYT_NCompression_ECodec)
+**Значение по умолчанию**: `zstd_1`
+Кодек сжатия собственного состояния партиции при дедупликации по фронтирам. Ссылки на строки предков хранятся без сжатия. ||
+|| `retired_frontier_deduplication_delay` | **Тип**: [TDuration](./all_yson_structs#TDuration)
+**Значение по умолчанию**: `1h`
+Запас времени для хранения фронтиров завершённой партиции. Flow может удалить строку, когда системный watermark пройдёт последнюю системную метку времени в строке плюс этот запас. ||
+|#
 

@@ -44,6 +44,7 @@ std::unordered_map<std::string, DB::ColumnSize> TYtStorageBase::EstimateColumnSi
             .data_compressed = columnWeight,
         });
     }
+
     return columnSizes;
 }
 

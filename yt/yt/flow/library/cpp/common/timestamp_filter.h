@@ -22,6 +22,8 @@ struct TTimestampFilter
     std::optional<ui64> UpperBound;
 };
 
+ui32 GetTimestampUnitsPerSecond(ETimestampFormat format);
+
 std::optional<TTimestampFilter> BuildTimestampFilter(
     const TExternalStateTimestampSpecPtr& spec,
     std::optional<TSystemTimestamp> upperBound);

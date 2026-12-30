@@ -17,10 +17,11 @@
 #include <library/cpp/yt/system/rw_spin_lock.h>
 
 #include <Interpreters/IExternalLoaderConfigRepository.h>
-
 #include <Interpreters/StorageID.h>
 
 #include <Parsers/IAST_fwd.h>
+
+#include <Storages/IStorage_fwd.h>
 
 #include <functional>
 
@@ -66,11 +67,16 @@ public:
         NObjectClient::TObjectId ObjectId;
         NObjectClient::TObjectId SourceObjectId;
         NHydra::TRevision Revision;
+        bool TargetDynamic = false;
+
+        std::string BrokerSourceIdentity;
+        std::optional<std::string> BrokerTopicId;
     };
 
     struct TPersistedTable
     {
         DB::ASTPtr CreateQuery;
+        NObjectClient::TObjectId ObjectId;
         NHydra::TRevision Revision;
     };
 
@@ -105,8 +111,8 @@ public:
 
     void WriteMaterializedView(
         const DB::ContextPtr& context,
-        const DB::StorageID& storageId,
-        const TMaterializedViewConfiguration& config);
+        const DB::StoragePtr& table,
+        const DB::ASTPtr& query);
 
     void WritePersistedTable(
         const DB::ContextPtr& context,

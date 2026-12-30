@@ -241,6 +241,49 @@ class Test(FlowTestCppCompanionBase):
             assert all(row["tag_weight"] == tag_weight(row["word"][::-1]) for row in output_rows)
             logging.info("check completed")
 
+    @pytest.mark.authors(["sergeypozdeev"])
+    def test_alignment_group_watermarks(self):
+        config_path = yatest.common.source_path(f"{yatest.common.context.project_path}/alignment_watermarks.yson")
+        config = get_yson_config(config_path)
+        output_columns = [
+            column for column in config["spec"]["streams"]["observed"]["schema"] if column["name"] != "word"
+        ]
+        run_yt_sync(self.primary_cluster_name, self.work_yt_path, 1, output_columns=output_columns)
+        input_queue = f"{self.work_yt_path}/input_queue"
+        output_queue = f"{self.work_yt_path}/unique_words_queue"
+        computations = config["spec"]["computations"]
+        source = computations["reader"]["source_streams"]["queue"]["parameters"]
+        source["queue_path"] = f"<cluster={self.primary_cluster_name}>{input_queue}"
+        source["consumer_path"] = f"<cluster={self.primary_cluster_name}>{self.work_yt_path}/consumer"
+        computations["probe"]["sinks"]["queue"]["parameters"]["queue_path"] = output_queue
+        self.patch_config(config)
+        config_path = self.dump_config_to_log_dir(config, "alignment_watermarks.yson")
+
+        sent_probes = 0
+        rows = []
+
+        def check_watermarks():
+            nonlocal sent_probes, rows
+            rows = list(self.client.select_rows(f"* FROM [{output_queue}]"))
+            for row in rows:
+                # Wait until the worker has a snapshot with progress on the reader's output stream.
+                if row["stream_event_watermark"] > 0 and row["stream_system_watermark"] > 0:
+                    assert row["group_event_watermark"] == row["stream_event_watermark"], row
+                    assert row["group_system_watermark"] == row["stream_system_watermark"], row
+                    return True
+            if len(rows) == sent_probes:
+                self.client.insert_rows(input_queue, [{"word": "probe"}])
+                sent_probes += 1
+            return False
+
+        with self.start_flow_process_federation(pipeline_binary_args={"--config": config_path}):
+            wait(
+                check_watermarks,
+                timeout=90,
+                sleep_backoff=1,
+                error_message=lambda: f"Reader watermarks did not advance after {sent_probes} probes: {rows[-1:]}",
+            )
+
     def _prepare_swift_join_config(self, release, observations, relaxed):
         config = get_yson_config(PIPELINE_CONFIG_PATH)
         spec = config["spec"]

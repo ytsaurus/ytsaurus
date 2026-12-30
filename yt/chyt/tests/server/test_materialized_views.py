@@ -3,10 +3,10 @@ from base import ClickHouseTestBase, Clique, QueryFailedError, with_tablet_cell
 from helpers import get_breakpoint_node, release_breakpoint, wait_breakpoint
 
 from yt_commands import (abort_transaction, advance_consumer, authors, create, create_user,
-                         delete_rows, exists, get, insert_rows, list_queue_consumer_registrations,
+                         delete_rows, exists, get, get_tablet_infos, insert_rows, list_queue_consumer_registrations,
                          lock, ls, make_ace, move, raises_yt_error, read_table, remove, retry,
-                         select_rows, set, start_transaction, sync_mount_table, sync_unmount_table,
-                         unregister_queue_consumer, wait, write_table)
+                         select_rows, set, start_transaction, sync_mount_table, sync_reshard_table,
+                         sync_unmount_table, trim_rows, unregister_queue_consumer, wait, write_table)
 from yt_queue_agent_test_base import TestQueueAgentBase as _QueueAgentTestBase
 
 from yt.common import update
@@ -125,6 +125,59 @@ class ClickHouseQueueAgentTestBase(_QueueAgentTestBase):
 class TestMaterializedViews(MaterializedViewsTestBase, ClickHouseTestBase):
     NUM_TEST_PARTITIONS = 4
 
+    @authors("buyval01")
+    @pytest.mark.parametrize("select, expected_error", [
+        pytest.param(
+            "SELECT key, value FROM {source} "
+            "SETTINGS max_block_size = 1, max_rows_to_read = 1, read_overflow_mode = 'break'",
+            "Limit for rows or bytes to read exceeded",
+            id="read_limit",
+        ),
+        pytest.param(
+            "SELECT DISTINCT key, value FROM {source} "
+            "SETTINGS max_rows_in_distinct = 1, distinct_overflow_mode = 'break'",
+            "Limit for DISTINCT exceeded",
+            id="distinct_limit",
+        ),
+        pytest.param(
+            "SELECT DISTINCT key, value FROM {source} SETTINGS profile = 'distinct_limit'",
+            "Limit for DISTINCT exceeded",
+            id="profile",
+        ),
+        pytest.param(
+            "SELECT key, value FROM {source} WHERE key IN ("
+            "SELECT DISTINCT toInt64(number % 3) FROM numbers(6) SETTINGS profile = 'distinct_limit')",
+            "Limit for DISTINCT exceeded",
+            id="nested_profile",
+        ),
+    ])
+    def test_refresh_overflow_fails(self, select: str, expected_error: str) -> None:
+        """Check that overflow leaves the target and checkpoint unchanged."""
+        config_patch = {
+            "yt": {"materialized_views": {"scan_period": 100, "max_rows_per_refresh": 3}},
+            "clickhouse": {
+                "users": {
+                    "profiles": {
+                        "default": {"read_overflow_mode": "break", "distinct_overflow_mode": "break"},
+                        "distinct_limit": {"max_rows_in_distinct": 1, "distinct_overflow_mode": "break"},
+                    },
+                },
+            },
+        }
+        with self._make_clique(1, config_patch=config_patch) as clique:
+            source = f"\"{self.tmp_path}/source\""
+            clique.make_query(
+                f"CREATE MATERIALIZED VIEW mv TO \"{self.tmp_path}/target\" AS " + select.format(source=source)
+            )
+            view_id = get(self._statement_path(clique) + "/@id")
+            progress_path = f"{clique.materialized_views_path}/progress/{view_id}"
+
+            write_table(f"{self.tmp_path}/source", [{"key": i, "value": str(i)} for i in range(3)])
+
+            wait(lambda: expected_error in get(progress_path)["partitions"][0].get("last_error", ""))
+            assert get(progress_path)["partitions"][0]["next_row_index"] == 0
+            assert read_table(f"{self.tmp_path}/target") == []
+
     @authors("ivanzhukov", "buyval01")
     @pytest.mark.parametrize("table_range", [False, True])
     def test_populate(self, table_range):
@@ -137,6 +190,24 @@ class TestMaterializedViews(MaterializedViewsTestBase, ClickHouseTestBase):
             create("table", f"{self.tmp_path}/source_directory/empty", attributes={"schema": self.SCHEMA})
             source_expression = f'concatYtTablesRange("{self.tmp_path}/source_directory")'
         self._check_populate(source_expression, lambda rows: write_table("<append=%true>" + source_path, rows))
+
+    @with_tablet_cell
+    @authors("buyval01")
+    def test_dynamic_target_backlog_exceeds_transaction_limit(self):
+        target = f"{self.tmp_path}/target"
+        create("table", target, attributes={"dynamic": True, "schema": self.SCHEMA}, force=True)
+        set(target + "/@acl/end", make_ace("allow", Clique.base_config["yt"]["user"], "write"))
+        sync_mount_table(target)
+
+        row_count = 100_001
+        write_table(f"{self.tmp_path}/source", [{"key": i, "value": "v"} for i in range(row_count)])
+        config_patch = {"yt": {"materialized_views": {"scan_period": 100}}}
+        with self._make_clique(1, config_patch=config_patch) as clique:
+            clique.make_query(self._create_mv_query(), settings={"chyt.materialized_view_populate": 1})
+            view_id = get(self._statement_path(clique) + "/@id")
+            progress_path = clique.materialized_views_path + "/progress/" + view_id
+            wait(lambda: get(progress_path)["partitions"][0]["next_row_index"] == row_count)
+            assert get_tablet_infos(target, [0])["tablets"][0]["total_row_count"] == row_count
 
     @with_tablet_cell
     @authors("ivanzhukov", "buyval01")
@@ -433,8 +504,8 @@ class TestMaterializedViews(MaterializedViewsTestBase, ClickHouseTestBase):
             profiler = clique.get_profiler()
             tags = {"view": "YT.mv", "view_id": view_id}
             processed = profiler.counter(
-                "clickhouse/yt/materialized_views/processed_row_count", tags=tags)
-            lag = profiler.gauge("clickhouse/yt/materialized_views/lag_row_count", fixed_tags=tags)
+                "clickhouse/yt/materialized_views/processed_offset_count", tags=tags)
+            lag = profiler.gauge("clickhouse/yt/materialized_views/lag_offset_count", fixed_tags=tags)
 
             wait(lambda: refreshes.get(default=0) >= 3)
             wait(lambda: processed.get() == 0 and lag.get() == 0)
@@ -860,7 +931,7 @@ class TestMaterializedViews(MaterializedViewsTestBase, ClickHouseTestBase):
             profiler = clique.get_profiler()
             tags = {"view": "YT.mv", "view_id": view_id}
             max_partition_lag = profiler.gauge(
-                "clickhouse/yt/materialized_views/max_partition_lag_row_count", fixed_tags=tags)
+                "clickhouse/yt/materialized_views/max_partition_lag_offset_count", fixed_tags=tags)
             pending_partitions = profiler.gauge(
                 "clickhouse/yt/materialized_views/pending_partition_count", fixed_tags=tags)
             failed_partitions = profiler.gauge(
@@ -1345,6 +1416,50 @@ class TestMaterializedViewsQueue(MaterializedViewsTestBase, ClickHouseTestBase, 
             wait(lambda: read_table(f"{self.tmp_path}/target") == rows, timeout=10)
 
     @authors("ivanzhukov", "buyval01")
+    @pytest.mark.parametrize("source_change", ["trim", "replace", "add_tablet_and_trim"])
+    def test_queue_fails_if_source_rows_are_lost(self, source_change: str) -> None:
+        source_path = f"{self.tmp_path}/source"
+        self._create_queue_source()
+        config_patch = {"yt": {"materialized_views": {"scan_period": 100}}}
+
+        with self._make_clique(1, config_patch=config_patch) as clique:
+            clique.make_query(self._create_mv_query())
+            view_id = get(self._statement_path(clique) + "/@id")
+            progress_path = clique.materialized_views_path + "/progress/" + view_id
+            consumer_path = clique.materialized_views_path + "/consumers/" + view_id
+            wait(lambda: get(progress_path + "/queue_consumer_initialized"))
+            wait(lambda: any(registration["vital"] for registration in list_queue_consumer_registrations(
+                queue_path=source_path,
+                consumer_path=consumer_path,
+            )))
+
+            transaction_id = start_transaction()
+            try:
+                retry(lambda: lock(progress_path, mode="exclusive", tx=transaction_id))
+                initial_partitions = get(progress_path + "/partitions")
+                tablet_index = 0
+                if source_change == "replace":
+                    sync_unmount_table(source_path)
+                    self._create_queue_source()
+                    message = "source queue has been replaced"
+                else:
+                    if source_change == "add_tablet_and_trim":
+                        sync_unmount_table(source_path)
+                        sync_reshard_table(source_path, 2)
+                        sync_mount_table(source_path)
+                        tablet_index = 1
+                    insert_rows(source_path, [{"$tablet_index": tablet_index, "key": 0, "value": "trimmed"}])
+                    trim_rows(source_path, tablet_index, 1)
+                    message = "source rows were trimmed"
+                insert_rows(source_path, [{"$tablet_index": tablet_index, "key": 1, "value": "new"}])
+            finally:
+                abort_transaction(transaction_id)
+
+            wait(lambda: message in get(progress_path + "/last_error"))
+            assert get(progress_path + "/partitions") == initial_partitions
+            assert read_table(f"{self.tmp_path}/target") == []
+
+    @authors("ivanzhukov", "buyval01")
     def test_missing_queue_consumer_fails_refresh(self):
         self._create_queue_source()
         config_patch = {"yt": {"materialized_views": {"scan_period": 3000}}}
@@ -1430,35 +1545,62 @@ class TestMaterializedViewsQueue(MaterializedViewsTestBase, ClickHouseTestBase, 
             ) == [3, 3])
 
     @authors("ivanzhukov", "buyval01")
-    def test_background_refresh_from_queue_handles_partition_failure(self):
+    @pytest.mark.parametrize("target_kind", ["static", "ordered", "sorted"])
+    def test_background_refresh_from_queue_handles_partition_failure(self, target_kind):
         self._create_queue_source(partition_count=2)
+        target = f"{self.tmp_path}/int_target"
+        dynamic = target_kind != "static"
         int_schema = [
             {"name": "key", "type": "int64"},
             {"name": "value", "type": "int64"},
         ]
-        create("table", f"{self.tmp_path}/int_target", attributes={"schema": int_schema})
-        config_patch = {"yt": {"materialized_views": {"scan_period": 100}}}
+        key_expression = "key"
+        bad_value = "not-an-integer"
+        if target_kind == "sorted":
+            # A NaN key fails during tablet commit, after both INSERTs have finished.
+            int_schema[0] = {"name": "key", "type": "double", "sort_order": "ascending"}
+            key_expression = "if(key = 1, nan, toFloat64(key)) AS key"
+            bad_value = "1"
+        attributes = {"schema": int_schema}
+        if dynamic:
+            attributes.update(dynamic=True, enable_dynamic_store_read=False)
+        create("table", target, attributes=attributes)
+        if dynamic:
+            set(target + "/@acl/end", make_ace("allow", Clique.base_config["yt"]["user"], "write"))
+            sync_mount_table(target)
+        config_patch = {"yt": {"materialized_views": {"scan_period": 100, "transaction_timeout": 5000}}}
 
         with self._make_clique(1, config_patch=config_patch) as clique:
             clique.make_query(
-                f'CREATE MATERIALIZED VIEW mv TO "{self.tmp_path}/int_target" '
-                f'AS SELECT key, accurateCast(value, \'Int64\') AS value FROM "{self.tmp_path}/source"',
+                f"CREATE MATERIALIZED VIEW mv TO \"{target}\" "
+                f"AS SELECT {key_expression}, accurateCast(value, 'Int64') AS value FROM \"{self.tmp_path}/source\"",
                 settings={"chyt.dynamic_table.enable_dynamic_store_read": 1})
             view_id = get(self._statement_path(clique) + "/@id")
             progress_path = clique.materialized_views_path + "/progress/" + view_id
             consumer_path = clique.materialized_views_path + "/consumers/" + view_id
 
             insert_rows(f"{self.tmp_path}/source", [
-                {"$tablet_index": 0, "key": 1, "value": "not-an-integer"},
+                {"$tablet_index": 0, "key": 1, "value": bad_value},
                 {"$tablet_index": 1, "key": 2, "value": "42"},
             ])
 
-            wait(lambda: read_table(f"{self.tmp_path}/int_target") == [{"key": 2, "value": 42}], timeout=10)
-            progress = get(progress_path)
-            partitions = {
-                partition["partition_index"]: partition
-                for partition in progress["partitions"]
-            }
+            def read_target():
+                return select_rows(f"[key], [value] from [{target}]") if dynamic else read_table(target)
+
+            def get_partitions():
+                return {
+                    partition["partition_index"]: partition
+                    for partition in get(progress_path)["partitions"]
+                }
+
+            def progress_published():
+                partitions = get_partitions()
+                return partitions[0]["last_error"] and partitions[1]["next_row_index"] == 1
+
+            expected_key = 2.0 if target_kind == "sorted" else 2
+            wait(lambda: read_target() == [{"key": expected_key, "value": 42}], timeout=10)
+            wait(progress_published, timeout=10)
+            partitions = get_partitions()
             assert partitions[0]["next_row_index"] == 0
             assert partitions[0]["last_error"]
             assert partitions[1]["next_row_index"] == 1
@@ -1472,6 +1614,14 @@ class TestMaterializedViewsQueue(MaterializedViewsTestBase, ClickHouseTestBase, 
 
             wait(lambda: get_consumer_offsets().get(1) == 1)
             assert get_consumer_offsets().get(0, 0) == 0
+            if dynamic:
+                checkpoint_path = clique.materialized_views_path + "/progress/checkpoints"
+                checkpoint_query = f"[part_index], [progress] from [{checkpoint_path}] where [view_id] = '{view_id}'"
+                data = select_rows(checkpoint_query, output_format="yson")
+                row, = yson.loads(data, yson_type="list_fragment", encoding=None)
+                assert row[b"part_index"] == 0
+                checkpoint = yson.loads(row[b"progress"])
+                assert {p["partition_index"]: p["next_row_index"] for p in checkpoint["partitions"]} == {0: 0, 1: 1}
 
     @authors("ivanzhukov", "buyval01")
     def test_background_refresh_lost_query_response(self):
@@ -1528,8 +1678,18 @@ class TestMaterializedViewsQueue(MaterializedViewsTestBase, ClickHouseTestBase, 
             assert get_consumer_offsets().get(0, 0) == 0
 
     @authors("ivanzhukov", "buyval01")
-    def test_queue_consumer_recovers_after_master_commit(self):
+    @pytest.mark.parametrize("dynamic", [False, True])
+    def test_queue_consumer_recovers_after_refresh_commit(self, dynamic):
         self._create_queue_source()
+        target = f"{self.tmp_path}/target"
+        if dynamic:
+            create("table", target, attributes={"dynamic": True, "schema": self.SCHEMA}, force=True)
+            set(target + "/@acl/end", make_ace("allow", Clique.base_config["yt"]["user"], "write"))
+            sync_mount_table(target)
+
+        def read_target():
+            return select_rows(f"[key], [value] from [{target}]") if dynamic else read_table(target)
+
         config_patch = {
             "yt": {
                 "settings": {
@@ -1550,7 +1710,7 @@ class TestMaterializedViewsQueue(MaterializedViewsTestBase, ClickHouseTestBase, 
             rows = [{"key": 1, "value": "new"}]
             insert_rows(f"{self.tmp_path}/source", rows)
 
-            wait(lambda: read_table(f"{self.tmp_path}/target") == rows)
+            wait(lambda: read_target() == rows)
 
             def offset_is_restored():
                 offsets = select_rows("[offset] from [{}]".format(consumer_path))
@@ -1576,7 +1736,11 @@ class TestMaterializedViewsQueue(MaterializedViewsTestBase, ClickHouseTestBase, 
                 "[queue_cluster], [queue_path], [partition_index] from [{}]".format(consumer_path))
             delete_rows(consumer_path, keys)
             wait(offset_is_restored)
-            assert read_table(f"{self.tmp_path}/target") == rows
+            assert read_target() == rows
+            processed = clique.get_profiler().counter(
+                "clickhouse/yt/materialized_views/processed_offset_count",
+                tags={"view": "YT.mv", "view_id": view_id})
+            wait(lambda: processed.get() == 1)
 
     @authors("ivanzhukov", "buyval01")
     def test_delayed_refresh_does_not_overwrite_consumer_offset(self):

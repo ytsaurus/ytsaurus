@@ -18,6 +18,7 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import tech.ytsaurus.core.tables.TableSchema;
+import tech.ytsaurus.flow.config.EnvironmentReader;
 import tech.ytsaurus.flow.row.FlowMessage;
 import tech.ytsaurus.flow.stream.FlowStreams;
 import tech.ytsaurus.flow.testutils.MockEnvironmentReader;
@@ -138,6 +139,10 @@ class FlowLauncherTest {
     }
 
     private YTreeMapNode controller() {
+        return controller(config);
+    }
+
+    private static YTreeMapNode controller(YTreeNode config) {
         return config.mapNode().getOrThrow("vanilla").mapNode().getOrThrow("controller").mapNode();
     }
 
@@ -165,6 +170,15 @@ class FlowLauncherTest {
 
     private static YTreeMapNode companionParameters(YTreeNode config) {
         return companionResource(config).getOrThrow("parameters").mapNode();
+    }
+
+    private void setRequiredResources(String requirements) {
+        var spec = config.mapNode().getOrThrow("spec").mapNode();
+        spec.put("computations", YTree.mapBuilder()
+                .key("Computation").beginMap()
+                .key("required_resource_ids").value(YTreeTextSerializer.deserialize(requirements))
+                .endMap()
+                .buildMap());
     }
 
     @Test
@@ -290,6 +304,26 @@ class FlowLauncherTest {
         assertEquals(
                 "tech.ytsaurus.flow.tests.PipelineMain",
                 parameters.getOrThrow("main_class").stringValue());
+    }
+
+    @Test
+    void testShipsJarsOnlyForJavaResourcesWithoutClasspath() {
+        var resources = config.mapNode().getOrThrow("spec").mapNode().getOrThrow("resources").mapNode();
+        resources.put("PythonCompanion", YTreeTextSerializer.deserialize("""
+                {resource_class_name="NYT::NFlow::NCompanion::TCompanionManager"; parameters={};}
+                """));
+        companionParameters().put("classpath", YTree.stringNode("/app/pipeline/lib/*"));
+
+        enrich();
+
+        assertFalse(worker().containsKey("local_files"));
+        assertFalse(resources.getOrThrow("PythonCompanion").mapNode().getOrThrow("parameters").mapNode()
+                .containsKey("classpath"));
+
+        companionParameters().remove("classpath");
+        enrich();
+
+        assertEquals(2, worker().getOrThrow("local_files").asMap().size());
     }
 
     @Test
@@ -543,6 +577,7 @@ class FlowLauncherTest {
     @Test
     void testHandWrittenSystemLayerPathSurvivesInjection() {
         declareController();
+        controller().put("system_layer_path", YTree.entityNode());
         worker().put("system_layer_path", YTree.stringNode("//porto_layers/custom_base.tar.gz"));
 
         enrich();
@@ -550,7 +585,7 @@ class FlowLauncherTest {
         assertEquals(
                 "//porto_layers/custom_base.tar.gz",
                 worker().getOrThrow("system_layer_path").stringValue());
-        assertEquals(EXPECTED_SYSTEM_LAYER, controller().getOrThrow("system_layer_path").stringValue());
+        assertTrue(controller().getOrThrow("system_layer_path").isEntityNode());
     }
 
     @Test
@@ -709,6 +744,178 @@ class FlowLauncherTest {
     }
 
     @Test
+    void testWorkerOnlyCompanionLeavesControllerFilesAlone() {
+        declareController();
+        setRequiredResources("{CompanionManager={controller=false;alias=companion;};}");
+
+        enrich();
+
+        assertEquals(2, worker().getOrThrow("local_files").asMap().size());
+        assertFalse(controller().containsKey("local_files"));
+    }
+
+    @Test
+    void testControllerOnlyCompanionThroughTransitiveAliasedDependencies() throws IOException {
+        setRequiredResources("{Root={worker=0;alias=root;};}");
+        var resources = config.mapNode().getOrThrow("spec").mapNode().getOrThrow("resources").mapNode();
+        resources.put("Root", YTreeTextSerializer.deserialize("{dependencies={Middle={alias=middle;};};}"));
+        resources.put("Middle", YTreeTextSerializer.deserialize(
+                "{dependencies={CompanionManager={controller=%false;alias=companion;};};}"));
+
+        Path preview = tempDir.resolve("preview.yson");
+        launcher.writeConfig(writeConfig(config).toString(), preview, UnaryOperator.identity());
+        config = loadConfig(preview.toString());
+
+        assertFalse(worker().containsKey("local_files"));
+        assertEquals(1, controller().getOrThrow("count").intValue());
+        assertEquals(2, controller().getOrThrow("local_files").asMap().size());
+        assertEquals(List.of(EXPECTED_JDK_LAYER),
+                controller().getOrThrow("layers").asList().stream().map(YTreeNode::stringValue).toList());
+        assertEquals(EXPECTED_JAVA_BIN_PATH, companionParameters().getOrThrow("jdk_bin_path").stringValue());
+    }
+
+    @Test
+    void testSharedCompanionShipsToBothTasksAndKeepsFixedControllerPorts() {
+        setRequiredResources("{CompanionManager={};}");
+        declareController();
+        controller().put("port_count", YTree.integerNode(0));
+        worker().put("docker_image", YTree.stringNode("ghcr.io/ytsaurus/flow-java:test"));
+
+        enrich();
+
+        assertEquals(worker().getOrThrow("local_files"), controller().getOrThrow("local_files"));
+        assertEquals(worker().getOrThrow("docker_image"), controller().getOrThrow("docker_image"));
+        assertEquals(0, controller().getOrThrow("port_count").intValue());
+        assertFalse(controller().containsKey("layers"));
+        assertEquals(LAUNCHER_JAVA_HOME + "/bin/java", companionParameters().getOrThrow("jdk_bin_path").stringValue());
+    }
+
+    @Test
+    void testEntityControllerDockerImageFallsBackToWorkerImage() {
+        setRequiredResources("{CompanionManager={};}");
+        declareController();
+        controller().put("docker_image", YTree.entityNode());
+        worker().put("docker_image", YTree.stringNode("ghcr.io/ytsaurus/flow-java:test"));
+
+        enrich();
+
+        assertEquals(worker().getOrThrow("docker_image"), controller().getOrThrow("docker_image"));
+        assertFalse(controller().containsKey("layers"));
+    }
+
+    @Test
+    void testControllerOnlyShipmentReservesWorkerLocalFilesButNotCypressFiles() {
+        setRequiredResources("{CompanionManager={worker=%false;};}");
+        worker().put("local_files", YTree.mapBuilder()
+                .key("java_companion/flow-runner.jar").value("/custom/runner.jar")
+                .buildMap());
+        worker().put("cypress_files", YTree.mapBuilder()
+                .key("java_companion/flow-core.jar").value("//custom/core.jar")
+                .buildMap());
+
+        enrich();
+
+        var controllerFiles = controller().getOrThrow("local_files").asMap();
+        assertEquals("/build/lib/flow-core.jar", controllerFiles.get("java_companion/flow-core.jar").stringValue());
+        assertFalse(controllerFiles.containsKey("java_companion/flow-runner.jar"));
+        assertEquals(
+                "/build/lib/flow-runner.jar",
+                controllerFiles.get("java_companion/2-flow-runner.jar").stringValue());
+        assertEquals("/custom/runner.jar", worker().getOrThrow("local_files").asMap()
+                .get("java_companion/flow-runner.jar").stringValue());
+    }
+
+    @Test
+    void testSharedCompanionCanUseTheWorkerCustomLayersOnBothTasks() {
+        setRequiredResources("{CompanionManager={};}");
+        var customLayers = YTree.listBuilder().value("//porto_layers/custom_jdk.tar.gz").buildList();
+        worker().put("layers", customLayers);
+        var customSystemLayer = YTree.stringNode("//porto_layers/custom_base.tar.gz");
+        worker().put("system_layer_path", customSystemLayer);
+        companionParameters().put("jdk_bin_path", YTree.stringNode("/opt/custom/jdk/bin/java"));
+
+        enrich();
+
+        assertEquals(customLayers, worker().getOrThrow("layers"));
+        assertEquals(customLayers, controller().getOrThrow("layers"));
+        assertEquals(customSystemLayer, controller().getOrThrow("system_layer_path"));
+        assertEquals("/opt/custom/jdk/bin/java", companionParameters().getOrThrow("jdk_bin_path").stringValue());
+    }
+
+    @Test
+    void testDisabledJdkLayersDoNotCopyWorkerLayersToController() {
+        setRequiredResources("{CompanionManager={};}");
+        var customLayers = YTree.listBuilder().value("//porto_layers/custom_jdk.tar.gz").buildList();
+        worker().put("layers", customLayers);
+        worker().put("system_layer_path", YTree.stringNode("//porto_layers/custom_base.tar.gz"));
+        env.setVar(JobEnvironmentResolver.ENV_VAR_JDK_LAYERS, "[]");
+
+        enrich();
+
+        assertEquals(customLayers, worker().getOrThrow("layers"));
+        assertFalse(controller().containsKey("layers"));
+        assertFalse(controller().containsKey("system_layer_path"));
+    }
+
+    @Test
+    void testOverriddenJdkLayersDoNotCopyWorkerSystemLayerToController() {
+        setRequiredResources("{CompanionManager={};}");
+        worker().put("layers", YTree.listBuilder().value("//porto_layers/custom_jdk.tar.gz").buildList());
+        var customSystemLayer = YTree.stringNode("//porto_layers/custom_base.tar.gz");
+        worker().put("system_layer_path", customSystemLayer);
+        env.setVar(JobEnvironmentResolver.ENV_VAR_JDK_LAYERS, "[\"//porto_layers/override_jdk.tar.gz\"]");
+
+        enrich();
+
+        var overrideLayers = YTree.listBuilder().value("//porto_layers/override_jdk.tar.gz").buildList();
+        assertEquals(overrideLayers, worker().getOrThrow("layers"));
+        assertEquals(overrideLayers, controller().getOrThrow("layers"));
+        assertEquals(customSystemLayer, worker().getOrThrow("system_layer_path"));
+        assertEquals(EXPECTED_SYSTEM_LAYER, controller().getOrThrow("system_layer_path").stringValue());
+    }
+
+    @Test
+    void testInheritedControllerLayersCanBeTransformedIndependently() throws IOException {
+        setRequiredResources("{CompanionManager={};}");
+        var workerLayers = YTree.listBuilder().value("//porto_layers/custom_jdk.tar.gz").buildList();
+        worker().put("layers", workerLayers);
+        companionParameters().put("jdk_bin_path", YTree.stringNode("/opt/custom/jdk/bin/java"));
+        Path preview = tempDir.resolve("preview.yson");
+
+        launcher.writeConfig(writeConfig(config).toString(), preview, enriched -> {
+            controller(enriched).getOrThrow("layers").listNode().add(
+                    YTree.stringNode("//porto_layers/controller_extra.tar.gz"));
+            return enriched;
+        });
+
+        var submitted = loadConfig(preview.toString());
+        assertEquals(workerLayers, worker(submitted).getOrThrow("layers"));
+        assertEquals(YTree.listBuilder()
+                        .value("//porto_layers/custom_jdk.tar.gz")
+                        .value("//porto_layers/controller_extra.tar.gz")
+                        .buildList(),
+                controller(submitted).getOrThrow("layers"));
+    }
+
+    @Test
+    void testControllerOnlyCompanionUsesItsOwnJdkAndClasspath() {
+        setRequiredResources("{CompanionManager={worker=%false;};}");
+        declareController();
+        var controllerLayers = YTree.listBuilder().value("//porto_layers/custom_jdk.tar.gz").buildList();
+        controller().put("layers", controllerLayers);
+        companionParameters().put("jdk_bin_path", YTree.stringNode("/opt/custom/jdk/bin/java"));
+        companionParameters().put("classpath", YTree.stringNode("/app/lib/*"));
+
+        enrich();
+
+        assertFalse(controller().containsKey("local_files"));
+        assertFalse(worker().containsKey("local_files"));
+        assertEquals(controllerLayers, controller().getOrThrow("layers"));
+        assertEquals("/opt/custom/jdk/bin/java", companionParameters().getOrThrow("jdk_bin_path").stringValue());
+        assertEquals("/app/lib/*", companionParameters().getOrThrow("classpath").stringValue());
+    }
+
+    @Test
     void testAbsentControllerSectionStaysAbsentWithHostJdk() {
         env.setVar(JobEnvironment.ENV_VAR_JDK_BIN_PATH, "/usr/bin/java");
         env.setVar(JobEnvironmentResolver.ENV_VAR_JDK_LAYERS, "[]");
@@ -757,6 +964,23 @@ class FlowLauncherTest {
         assertEquals(0, launcher.launch(pipelinePath, "/bin/true", Map.of(), List.of()));
     }
 
+    @Test
+    void testNodeCannotLaunchPipeline() {
+        for (String role : List.of("Worker", "Controller")) {
+            env.setVar(EnvironmentReader.ENV_VAR_FLOW_MODE, role);
+            var error = assertThrows(IllegalArgumentException.class,
+                    () -> launcher.launch(pipelinePath, "/bin/true", Map.of(), List.of()));
+            assertTrue(error.getMessage().contains("YT_FLOW_MODE"));
+        }
+    }
+
+    @Test
+    void testNativeRunnerReceivesNoModeWhenParentModeIsBlank() throws Exception {
+        var builder = new ProcessBuilder("/bin/sh", "-c", "test -z \"${YT_FLOW_MODE+x}\"");
+        builder.environment().put(EnvironmentReader.ENV_VAR_FLOW_MODE, "   ");
+        assertEquals(0, FlowLauncher.startNativeRunner(builder).waitFor());
+    }
+
     private Path recordingFlowServer() throws IOException {
         Path script = tempDir.resolve("flow_server");
         Files.writeString(script, """
@@ -785,6 +1009,31 @@ class FlowLauncherTest {
         assertArrayEquals(original, Files.readAllBytes(Path.of(pipelinePath)));
         Path temporary = Path.of(Files.readString(Path.of(script + ".config-path")));
         assertFalse(Files.exists(temporary.getParent()));
+    }
+
+    @Test
+    void testFinalTransformControlsCompanionPlacementAndJobEnvironment() throws IOException {
+        setRequiredResources("{CompanionManager={controller=false;};}");
+        Path preview = tempDir.resolve("preview.yson");
+        var controllerTask = YTree.node(Map.of(
+                "count", 1,
+                "docker_image", "controller-image",
+                "local_files", Map.of("custom.jar", "/app/custom.jar")));
+        launcher.writeConfig(writeConfig(config).toString(), preview, enriched -> {
+            var spec = enriched.mapNode().getOrThrow("spec").mapNode();
+            var computation = spec.getOrThrow("computations").mapNode().getOrThrow("Computation").mapNode();
+            computation.put("required_resource_ids",
+                    YTreeTextSerializer.deserialize("{CompanionManager={worker=false;};}"));
+            enriched.mapNode().getOrThrow("vanilla").mapNode().put("controller", controllerTask);
+            companionParameters(enriched).put("classpath", YTree.stringNode("custom.jar"));
+            companionParameters(enriched).put("jdk_bin_path", YTree.stringNode("/custom/bin/java"));
+            return enriched;
+        });
+
+        var submitted = loadConfig(preview.toString());
+        assertEquals(controllerTask, submitted.mapNode().getOrThrow("vanilla").mapNode().getOrThrow("controller"));
+        assertEquals("custom.jar", companionParameters(submitted).getOrThrow("classpath").stringValue());
+        assertEquals("/custom/bin/java", companionParameters(submitted).getOrThrow("jdk_bin_path").stringValue());
     }
 
     @Test

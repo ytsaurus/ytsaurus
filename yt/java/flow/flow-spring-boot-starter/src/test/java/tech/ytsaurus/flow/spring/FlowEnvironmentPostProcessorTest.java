@@ -13,7 +13,6 @@ import tech.ytsaurus.flow.testutils.MockEnvironmentReader;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNull;
-import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
@@ -109,12 +108,12 @@ class FlowEnvironmentPostProcessorTest {
     }
 
     @Test
-    void controllerModeFailsTheEnvironmentPreparation() {
+    void controllerModeKeepsTheCompanionAlive() {
         ConfigurableEnvironment environment = new StandardEnvironment();
 
-        assertThrows(
-                IllegalStateException.class,
-                () -> processorFor("Controller").postProcessEnvironment(environment, new SpringApplication()));
+        processorFor("Controller").postProcessEnvironment(environment, new SpringApplication());
+
+        assertEquals("true", environment.getProperty("spring.main.keep-alive"));
     }
 
     @Test

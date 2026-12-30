@@ -176,10 +176,11 @@ private:
                     ETableToIndexCorrespondence::Unknown);
 
                 if (newCorrespondence == ETableToIndexCorrespondence::Injective &&
-                    secondaryIndex->GetKind() == ESecondaryIndexKind::Unique)
+                    (secondaryIndex->GetKind() == ESecondaryIndexKind::Unique ||
+                        secondaryIndex->GetKind() == ESecondaryIndexKind::Projection))
                 {
                     THROW_ERROR_EXCEPTION("Secondary indices of %Qlv kind cannot have %Qlv correspondence",
-                        ESecondaryIndexKind::Unique,
+                        secondaryIndex->GetKind(),
                         ETableToIndexCorrespondence::Injective);
                 }
 

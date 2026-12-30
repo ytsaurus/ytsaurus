@@ -19,6 +19,16 @@ TSystemTimestamp ParseToSystemTimestamp(
     const google::protobuf::FieldDescriptor* field,
     ETimestampFormat format);
 
+NTableClient::TUnversionedValue MakeStateTimestampValue(
+    TSystemTimestamp timestamp,
+    ETimestampFormat format,
+    NTableClient::EValueType type);
+void SetProtoStateTimestamp(
+    google::protobuf::Message* message,
+    const google::protobuf::FieldDescriptor* field,
+    TSystemTimestamp timestamp,
+    ETimestampFormat format);
+
 ////////////////////////////////////////////////////////////////////////////////
 
 } // namespace NYT::NFlow

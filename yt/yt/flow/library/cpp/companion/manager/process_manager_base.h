@@ -3,6 +3,7 @@
 #include "public.h"
 
 #include <yt/yt/flow/library/cpp/companion/client/companion_client.h>
+#include <yt/yt/flow/library/cpp/status_profiler/public.h>
 
 #include <yt/yt/core/misc/backoff_strategy.h>
 

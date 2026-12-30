@@ -12,6 +12,8 @@
 
 #include <yt/yt/core/concurrency/public.h>
 
+#include <yt/yt/core/misc/public.h>
+
 #include <yt/yt/core/rpc/public.h>
 
 #include <library/cpp/yt/logging/public.h>
@@ -28,6 +30,7 @@ IBlockDevicePtr CreateChunkBlockDevice(
     IInvokerPtr invoker,
     NRpc::IChannelPtr channel,
     NChunkClient::TSessionId sessionId,
+    IMemoryUsageTrackerPtr pageCacheMemoryTracker,
     NLogging::TLogger logger);
 
 ////////////////////////////////////////////////////////////////////////////////

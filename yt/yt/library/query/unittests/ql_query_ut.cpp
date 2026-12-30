@@ -772,9 +772,9 @@ TEST_F(TQueryPrepareTest, SplitWherePredicateWithJoin)
         )");
         auto query = ParseAndPreparePlanFragment(&PrepareMock_, queryString)->Query;
 
-        auto joinProfilerRegistry1 = TJoinProfilerRegistry({}, {}, nullptr, {});
+        auto joinProfilerRegistry1 = CreateNullJoinProfilerRegistry();
         for (int joinIndex = 0; joinIndex < std::ssize(query->JoinClauses); ++joinIndex) {
-            joinProfilerRegistry1.InsertJoinProfilerOrThrow(joinIndex, MakeNullJoinSubqueryProfiler());
+            joinProfilerRegistry1->InsertJoinProfilerOrThrow(joinIndex, MakeNullJoinSubqueryProfiler());
         }
         TCGVariables variables;
         ProfileForBothExecutionBackends(query, &id1, &variables, std::move(joinProfilerRegistry1));
@@ -792,9 +792,9 @@ TEST_F(TQueryPrepareTest, SplitWherePredicateWithJoin)
         )");
         auto query = ParseAndPreparePlanFragment(&PrepareMock_, queryString)->Query;
 
-        auto joinProfilerRegistry2 = TJoinProfilerRegistry({}, {}, nullptr, {});
+        auto joinProfilerRegistry2 = CreateNullJoinProfilerRegistry();
         for (int joinIndex = 0; joinIndex < std::ssize(query->JoinClauses); ++joinIndex) {
-            joinProfilerRegistry2.InsertJoinProfilerOrThrow(joinIndex, MakeNullJoinSubqueryProfiler());
+            joinProfilerRegistry2->InsertJoinProfilerOrThrow(joinIndex, MakeNullJoinSubqueryProfiler());
         }
         TCGVariables variables;
         ProfileForBothExecutionBackends(query, &id2, &variables, std::move(joinProfilerRegistry2));
@@ -7410,6 +7410,27 @@ TEST_F(TQueryEvaluateTest, YPathGetAny)
         ResultMatcher(result));
 
     SUCCEED();
+}
+
+TEST_F(TQueryEvaluateTest, CompareOptionalLists)
+{
+    if (DefaultExpressionBuilderVersion != 1) {
+        GTEST_SKIP();
+    }
+
+    auto listType = OptionalLogicalType(ListLogicalType(SimpleLogicalType(ESimpleLogicalValueType::String)));
+    auto split = MakeSplit({
+        {"a", listType},
+        {"b", listType},
+    });
+    auto source = TSource{
+        "a=[x;y];b=[x;y]",
+        "a=[x;y];b=[x;z]",
+    };
+
+    auto resultSplit = MakeSplit({{"r", EValueType::Boolean}});
+    auto result = YsonToRows({"r=%false", "r=%true"}, resultSplit);
+    Evaluate("a != b as r FROM [//t]", split, source, ResultMatcher(result));
 }
 
 TEST_F(TQueryEvaluateTest, CompareAny)

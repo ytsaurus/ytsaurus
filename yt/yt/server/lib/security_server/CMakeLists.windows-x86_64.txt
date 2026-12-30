@@ -38,6 +38,7 @@ target_link_libraries(server-lib-security_server PUBLIC
   yutil
   yt-yt-client
   server-lib-misc
+  server-lib-sequoia
   contrib-libs-protobuf
 )
 

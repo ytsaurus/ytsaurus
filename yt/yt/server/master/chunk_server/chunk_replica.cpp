@@ -12,6 +12,7 @@
 #include <yt/yt/core/ytree/fluent.h>
 
 #include <yt/yt/core/phoenix/type_def.h>
+#include <yt/yt/core/phoenix/yson_def.h>
 
 #include <library/cpp/yt/yson_string/string.h>
 
@@ -79,7 +80,7 @@ void FormatValue(TStringBuilderBase* builder, TChunkLocationPtrWithReplicaInfo v
 void ToProto(ui64* protoValue, TNodePtrWithReplicaAndMediumIndex value)
 {
     TChunkReplicaWithMedium replica(
-        value.GetPtr()->GetId(),
+        value.GetPtr() ? value.GetPtr()->GetId() : OffshoreNodeId,
         value.GetReplicaIndex(),
         value.GetMediumIndex());
     NChunkClient::ToProto(protoValue, replica);
@@ -183,6 +184,9 @@ void TSequoiaChunkReplica::RegisterMetadata(auto&& registrar)
 }
 
 PHOENIX_DEFINE_TYPE(TSequoiaChunkReplica);
+PHOENIX_DEFINE_YSON_DUMPABLE_TYPE_MIXIN(TSequoiaChunkReplica);
+
+////////////////////////////////////////////////////////////////////////////////
 
 void FromProto(TSequoiaChunkReplica* replica, const NProto::TSequoiaReplicaInfo& protoReplica)
 {

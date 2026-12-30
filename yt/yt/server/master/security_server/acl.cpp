@@ -13,8 +13,10 @@
 #include <yt/yt/core/ytree/fluent.h>
 #include <yt/yt/core/ytree/node.h>
 #include <yt/yt/core/ytree/permission.h>
+#include <yt/yt/core/ytree/serialize.h>
 
 #include <yt/yt/core/phoenix/type_def.h>
+#include <yt/yt/core/phoenix/yson_def.h>
 
 #include <library/cpp/yt/yson/public.h>
 
@@ -26,6 +28,8 @@ using namespace NObjectServer;
 using namespace NSecurityClient;
 using namespace NYTree;
 using namespace NYson;
+
+using NYTree::Serialize;
 
 ////////////////////////////////////////////////////////////////////////////////
 
@@ -61,8 +65,6 @@ void TAccessControlEntry::RegisterMetadata(auto&& registrar)
     PHOENIX_REGISTER_FIELD(8, RowAccessPredicate);
     PHOENIX_REGISTER_FIELD(9, InapplicableRowAccessPredicateMode);
 }
-
-PHOENIX_DEFINE_TYPE(TAccessControlEntry);
 
 void TAccessControlEntry::Save(NCypressServer::TSerializeNodeContext& context) const
 {
@@ -133,6 +135,10 @@ bool TAccessControlEntry::operator==(const TAccessControlEntry& rhs) const
     return lhsSubjects == rhsSubjects;
 }
 
+PHOENIX_DEFINE_TYPE(TAccessControlEntry);
+
+////////////////////////////////////////////////////////////////////////////////
+
 void Serialize(const TAccessControlEntry& ace, IYsonConsumer* consumer)
 {
     BuildYsonFluently(consumer)
@@ -158,8 +164,6 @@ void TAccessControlList::RegisterMetadata(auto&& registrar)
     PHOENIX_REGISTER_FIELD(1, Entries);
 }
 
-PHOENIX_DEFINE_TYPE(TAccessControlList);
-
 void TAccessControlList::Save(NCypressServer::TSerializeNodeContext& context) const
 {
     using NYT::Save;
@@ -171,6 +175,10 @@ void TAccessControlList::Load(NCypressServer::TMaterializeNodeContext& context)
     using NYT::Load;
     Load(context, Entries);
 }
+
+PHOENIX_DEFINE_TYPE(TAccessControlList);
+
+////////////////////////////////////////////////////////////////////////////////
 
 void Serialize(const TAccessControlList& acl, IYsonConsumer* consumer)
 {
@@ -412,8 +420,6 @@ void TAccessControlDescriptor::RegisterMetadata(auto&& registrar)
     PHOENIX_REGISTER_FIELD(3, Owner_);
 }
 
-PHOENIX_DEFINE_TYPE(TAccessControlDescriptor);
-
 void TAccessControlDescriptor::Save(NCypressServer::TSerializeNodeContext& context) const
 {
     using NYT::Save;
@@ -428,6 +434,20 @@ void TAccessControlDescriptor::Load(NCypressServer::TMaterializeNodeContext& con
     Load(context, Acl_);
     Load(context, Inherit_);
     Load(context, Owner_);
+}
+
+PHOENIX_DEFINE_TYPE(TAccessControlDescriptor);
+
+////////////////////////////////////////////////////////////////////////////////
+
+void Serialize(const TAccessControlDescriptor& acd, NYson::IYsonConsumer* consumer)
+{
+    BuildYsonFluently(consumer)
+        .BeginMap()
+            .Item("acl").Value(acd.Acl())
+            .Item("inherit").Value(acd.Inherit())
+            .Item("owner").Value(acd.GetOwner())
+        .EndMap();
 }
 
 ////////////////////////////////////////////////////////////////////////////////

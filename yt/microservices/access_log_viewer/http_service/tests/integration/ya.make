@@ -34,6 +34,7 @@ ENDIF()
 
 PEERDIR(
     library/python/port_manager
+    yt/microservices/bulk_acl_checker/testlib
     yt/python/yt/clickhouse
     yt/python/yt/wrapper/testlib
 )
@@ -42,6 +43,8 @@ DEPENDS(
     yt/chyt/server/bin
     yt/chyt/trampoline
     yt/microservices/access_log_viewer/http_service
+    yt/microservices/bulk_acl_checker/http_service_go
+    yt/microservices/bulk_acl_checker_roren
     yt/yt/server/log_tailer/bin
 )
 

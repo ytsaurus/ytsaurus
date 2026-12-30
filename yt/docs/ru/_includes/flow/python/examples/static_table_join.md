@@ -15,11 +15,9 @@
 
 ## Загрузка и join {#implementation}
 
-Загрузчик получает стейт через `ctx.external_state(...)` и сохраняет нормализованное значение. Обогатитель вызывает `ctx.joined_external_state(...)`; если `normalized_name` отсутствует, он не публикует результат.
+Загрузчик получает стейт через `ctx.external_state(...)` и сохраняет нормализованное значение. Обогатитель вызывает `ctx.joined_external_state(...)`. Если `normalized_name` отсутствует, обогатитель не публикует результат.
 
-{% code '/yt/yt/flow/examples/python/static_table_join/__main__.py' lang='python' lines='[BEGIN reference_loader]-[END reference_loader]' %}
-
-{% code '/yt/yt/flow/examples/python/static_table_join/__main__.py' lang='python' lines='[BEGIN enricher]-[END enricher]' %}
+{% code '/yt/yt/flow/examples/python/static_table_join/__main__.py' lang='python' %}
 
 ## См. также
 

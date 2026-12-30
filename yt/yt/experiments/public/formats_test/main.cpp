@@ -61,8 +61,9 @@ int main(int argc, char** argv)
                     MergeRefsToRef<TDefaultBlobTag>(attachments));
 
                 auto writer = CreateVersionedWriterForFormat(format, schema, output);
-                Y_UNUSED(writer->Write(rowset->GetRows()));
-                WaitFor(writer->Close())
+                WaitForFast(writer->WriteRows(rowset->GetRows()))
+                    .ThrowOnError();
+                WaitForFast(writer->Close())
                     .ThrowOnError();
             } else {
                 auto rowset = NApi::NRpcProxy::DeserializeRowset<TUnversionedRow>(
@@ -70,8 +71,9 @@ int main(int argc, char** argv)
                     MergeRefsToRef<TDefaultBlobTag>(attachments));
 
                 auto writer = CreateSchemafulWriterForFormat(format, schema, output);
-                Y_UNUSED(writer->Write(rowset->GetRows()));
-                WaitFor(writer->Close())
+                WaitForFast(writer->WriteRows(rowset->GetRows()))
+                    .ThrowOnError();
+                WaitForFast(writer->Close())
                     .ThrowOnError();
             }
         } else if (argv[1] == std::string{"towire"}) {

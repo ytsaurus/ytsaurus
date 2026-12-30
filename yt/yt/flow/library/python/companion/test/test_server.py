@@ -110,6 +110,29 @@ class TestServerLifecycle:
 
 
 class TestGrpcRoundTrip:
+    def test_unsupported_ordered_source_keeps_companion_available(self):
+        cs_pb2, cs_grpc, _, guid_pb2, grpc = _get_modules()
+        from yt.yt.flow.library.python.companion.server import GrpcServerExecution
+
+        server = GrpcServerExecution(PipelineContext(), port=0)
+        server.start_async()
+        try:
+            with grpc.insecure_channel(f"localhost:{server.port}") as channel:
+                stub = cs_grpc.CompanionServiceStub(channel)
+                request = cs_pb2.TReqOrderedSourceExecute(
+                    request_id=_make_guid(guid_pb2),
+                    connector_class="events",
+                    parameters=b"{}",
+                )
+                request.list_partitions.SetInParent()
+                with pytest.raises(grpc.RpcError) as exc_info:
+                    stub.OrderedSourceExecute(request, timeout=5)
+                assert exc_info.value.code() == grpc.StatusCode.UNIMPLEMENTED
+                assert "OrderedSourceExecute" in exc_info.value.details()
+                assert stub.CompanionInfo(cs_pb2.TReqCompanionInfo(), timeout=5).status == cs_pb2.RS_OK
+        finally:
+            server.stop()
+
     def test_companion_info(self):
         cs_pb2, cs_grpc, msg_pb2, guid_pb2, grpc = _get_modules()
         from yt.yt.flow.library.python.companion.server import GrpcServerExecution

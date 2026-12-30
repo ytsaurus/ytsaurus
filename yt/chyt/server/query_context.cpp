@@ -6,8 +6,6 @@
 #include "query_registry.h"
 #include "secondary_query_header.h"
 
-#include <thread>
-
 #include <yt/yt/ytlib/api/native/client.h>
 #include <yt/yt/ytlib/api/native/connection.h>
 #include <yt/yt/ytlib/api/native/rpc_helpers.h>
@@ -32,7 +30,11 @@
 #include <Interpreters/Context.h>
 #include <Interpreters/ProcessList.h>
 
+#include <Common/Exception.h>
+
 #include <util/generic/algorithm.h>
+
+#include <thread>
 
 namespace DB::Setting {
 
@@ -309,6 +311,10 @@ TQueryContext::~TQueryContext()
 
     if (TraceContext) {
         TraceContext->Finish();
+    }
+
+    if (!FinishTime_) {
+        return;
     }
 
     auto duration = FinishTime_ - StartTime_;
@@ -628,6 +634,7 @@ void TQueryContext::InitializeQueryWriteTransaction()
 ITransactionPtr TQueryContext::GetOrStartDynamicTableWriteTransaction()
 {
     YT_VERIFY(QueryKind == EQueryKind::InitialQuery);
+
     if (!DynamicTableWriteTransaction_) {
         DynamicTableWriteTransaction_ = WaitFor(Client()->StartTransaction(ETransactionType::Tablet))
             .ValueOrThrow();
@@ -635,12 +642,25 @@ ITransactionPtr TQueryContext::GetOrStartDynamicTableWriteTransaction()
         YT_TLOG_INFO("Dynamic table write transaction started")
             .With("WriteTransactionId", DynamicTableWriteTransaction_->GetId());
     }
+
     return DynamicTableWriteTransaction_;
+}
+
+void TQueryContext::SetExternalDynamicTableWriteTransaction(ITransactionPtr transaction)
+{
+    YT_VERIFY(transaction && !DynamicTableWriteTransaction_);
+    DynamicTableWriteTransaction_ = std::move(transaction);
+    HasExternalDynamicTableWriteTransaction_ = true;
+}
+
+ITransactionPtr TQueryContext::FindExternalDynamicTableWriteTransaction() const
+{
+    return HasExternalDynamicTableWriteTransaction_ ? DynamicTableWriteTransaction_ : nullptr;
 }
 
 void TQueryContext::CommitWriteTransaction()
 {
-    if (DynamicTableWriteTransaction_) {
+    if (DynamicTableWriteTransaction_ && !HasExternalDynamicTableWriteTransaction_) {
         auto timerGuard = CreateStatisticsTimerGuard("/sink_to_storage/commit_time"_SP);
         WaitFor(DynamicTableWriteTransaction_->Commit())
             .ThrowOnError();
@@ -1135,12 +1155,11 @@ void Serialize(const TQueryContext& queryContext, IYsonConsumer* consumer, const
 struct THostContext
     : public DB::IHostContext
 {
-    THost* Host;
+    THost* const Host;
     TQueryContextPtr QueryContext;
 
-    THostContext(THost* host, TQueryContextPtr queryContext)
+    explicit THostContext(THost* host)
         : Host(host)
-        , QueryContext(std::move(queryContext))
     { }
 
     // Destruction of query context should be done in control invoker as
@@ -1148,6 +1167,10 @@ struct THostContext
     // from control invoker.
     virtual ~THostContext() override
     {
+        if (!QueryContext) {
+            return;
+        }
+
         QueryContext->Finish();
         Host->GetControlInvoker()->Invoke(
             BIND([host = Host, queryContext = std::move(QueryContext)] () mutable {
@@ -1180,6 +1203,27 @@ void SetupHostContext(THost* host,
         std::move(httpHeaders),
         std::move(additionalQueryIds));
 
+    auto registeredHostContext = WaitFor(BIND([host, queryContext] () -> std::shared_ptr<THostContext> {
+        auto hostContext = std::make_shared<THostContext>(host);
+        if (!host->GetQueryRegistry()->TryRegister(queryContext)) {
+            return nullptr;
+        }
+        hostContext->QueryContext = queryContext;
+        return hostContext;
+    })
+        .AsyncVia(host->GetControlInvoker())
+        .Run())
+        .ValueOrThrow();
+
+    if (!registeredHostContext) {
+        throw DB::Exception(
+            DB::ErrorCodes::QUERY_WITH_SAME_ID_IS_ALREADY_RUNNING,
+            "Query with ID {} is already running",
+            ToString(queryId));
+    }
+
+    context->getHostContext() = std::move(registeredHostContext);
+
     auto prevCallback = context->getProgressCallback();
     auto curCallback = BIND(&TQueryContext::OnProgress, queryContext);
     context->setProgressCallback([prevCallback = std::move(prevCallback), curCallback = std::move(curCallback)](const DB::Progress& progress) {
@@ -1188,16 +1232,6 @@ void SetupHostContext(THost* host,
             prevCallback(progress);
         }
     });
-
-    WaitFor(BIND(
-        &TQueryRegistry::Register,
-        host->GetQueryRegistry(),
-        queryContext)
-        .AsyncVia(host->GetControlInvoker())
-        .Run())
-        .ThrowOnError();
-
-    context->getHostContext() = std::make_shared<THostContext>(host, std::move(queryContext));
 }
 
 TQueryContext* GetQueryContext(DB::ContextPtr context)

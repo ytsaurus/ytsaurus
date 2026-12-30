@@ -21,6 +21,7 @@ struct TPartitionBufferWarmup
     //! Estimated stream speeds, inflated bytes per second.
     THashMap<TStreamId, double> InputSpeeds;
     THashMap<TStreamId, double> OutputSpeeds;
+    //! Ignored. Kept for compatibility with persisted warmup records.
     double EpochCycleSeconds{};
 
     REGISTER_YSON_STRUCT_LITE(TPartitionBufferWarmup);

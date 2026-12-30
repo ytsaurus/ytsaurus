@@ -24,7 +24,7 @@ namespace {
 
 void CheckValuePath(TYPathBuf valuePath)
 {
-    TTokenizer tokenizer(valuePath);
+    TTokenizerWithoutDecoding tokenizer(valuePath);
     tokenizer.Advance();
     tokenizer.Expect(NYPath::ETokenType::Literal);
     tokenizer.Advance();

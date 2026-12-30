@@ -16,6 +16,7 @@ from yt.common import date_string_to_timestamp_mcs
 from yt.test_helpers import assert_items_equal
 
 from yt.wrapper import yson
+from yt.wrapper.driver import make_formatted_request
 import yt.packages.requests as requests
 
 from yt.common import YtResponseError
@@ -105,6 +106,16 @@ class TestQueriesMock(QueriesTestBase):
     }
     ENABLE_MULTIDAEMON = True
 
+    @authors("mpereskokova")
+    @pytest.mark.parametrize("settings", [None, {}, {"duration": 0}, {"cluster": "other", "duration": 0}])
+    def test_start_query_default_cluster(self, query_tracker, settings):
+        kwargs = {} if settings is None else {"settings": settings}
+        q = start_query("mock", "complete_after", **kwargs)
+        q.track()
+
+        expected_settings = {"cluster": "primary", **(settings or {})}
+        assert q.get()["settings"] == expected_settings
+
     @authors("max42")
     def test_fail(self, query_tracker):
         q = start_query("mock", "fail")
@@ -127,8 +138,7 @@ class TestQueriesMock(QueriesTestBase):
         q = start_query("mock", "run_forever")
         wait(lambda: q.get_state() == "running")
         q.abort()
-        with raises_yt_error("Query .* aborted"):
-            q.track()
+        q.track()
         assert q.get_state() == "aborted"
 
     @authors("ngc224")
@@ -392,8 +402,7 @@ class TestQueriesMock(QueriesTestBase):
         assert q.get()["settings"]["tokens"] == {"yql_auth_data": "secret_auth_data"}
 
         q.abort()
-        with raises_yt_error("Query .* aborted"):
-            q.track()
+        q.track()
 
         assert "tokens" not in q.get()["settings"]
         assert "tokens" not in self._get_stored_finished_query_settings(q.id)
@@ -406,8 +415,7 @@ class TestQueriesMock(QueriesTestBase):
 
         if finished:
             q.abort()
-            with raises_yt_error("Query .* aborted"):
-                q.track()
+            q.track()
 
         assert get_query(q.id)["progress"] == {}
         assert get_query(q.id, progress_options={})["progress"] == {}
@@ -652,14 +660,16 @@ class TestQueryTrackerQueryRestart(QueriesTestBase):
             "start_time": 0,
             "execution_start_time": 0,
             "progress": "",
+            "issues": {"code": 0, "message": "", "attributes": {}},
             "annotations": {},
             "state": state,
             "settings": settings,
         }
         if is_abort:
             query["abort_request"] = {"attributes": {}, "code": 100, "message": error}
-        else:
+        elif error:
             query["error"] = {"attributes": {}, "code": 100, "message": error}
+            query["issues"] = query["error"]
 
         insert_rows("//sys/query_tracker/active_queries", [query])
         return guid
@@ -670,12 +680,12 @@ class TestQueryTrackerQueryRestart(QueriesTestBase):
         guid = self._insert_query("aborting", error, is_abort=True)
 
         query = Query(guid)
-        with raises_yt_error("Query .* aborted"):
-            query.track()
+        query.track()
+        assert query.get_state() == "aborted"
 
     @authors("mpereskokova")
     def test_query_tracker_failing_query(self, query_tracker):
-        guid = self._insert_query("failing")
+        guid = self._insert_query("failing", error="Test query failed")
 
         query = Query(guid)
         with raises_yt_error("Query .* failed"):
@@ -1047,6 +1057,8 @@ class TestGetQueryTrackerInfo(QueriesTestBase):
         'tutorials_on_proxies': True,
         'progress_v2': True,
         'progress_v2_on_proxies': True,
+        'issues': True,
+        'issues_on_proxies': True,
     }
 
     @authors("aleksandr.gaev", "kirsiv40", "mpereskokova")
@@ -1903,6 +1915,7 @@ class TestGetQueryTrackerInfoRpcProxy(TestGetQueryTrackerInfo):
         'tutorials': True,
         'progress_v2': True,
         'progress_v2_on_proxies': True,
+        'issues': True,
     }
 
 
@@ -1936,6 +1949,20 @@ class TestQueriesHttpProxy(QueriesTestBase):
         if "X-YT-Error" in rsp.headers:
             raise YtResponseError(json.loads(rsp.headers["X-YT-Error"]))
         rsp.raise_for_status()
+
+    @authors("mpereskokova")
+    @pytest.mark.parametrize("settings", [None, {}, {"duration": 0}, {"cluster": "other", "duration": 0}])
+    def test_start_query_default_cluster_via_http_proxy(self, query_tracker, settings):
+        client = self.Env.create_client()
+        params = {"engine": "mock", "query": "complete_after"}
+        if settings is not None:
+            params["settings"] = settings
+        response = make_formatted_request("start_query", params, format=None, client=client)
+        q = Query(response["query_id"])
+        q.track()
+
+        expected_settings = {"cluster": "primary", **(settings or {})}
+        assert q.get()["settings"] == expected_settings
 
     # YTADMINREQ-60283: Core dump on uninitialized "engine" in driver.
     @authors("achains")

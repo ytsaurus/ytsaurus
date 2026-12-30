@@ -78,6 +78,11 @@ public:
     void ReleaseFile(const TString& /*objectId*/) override
     { }
 
+    std::shared_ptr<const TString> AcquireFileLink(const TString&, const TString&, TFileHandle&&) override
+    {
+        return {};
+    }
+
     bool Contains(const TString& /*objectId*/) override
     {
         return false;
@@ -122,11 +127,8 @@ TString SerializeProgram(bool includeInputs)
         env.GetNodeStack());
 }
 
-template <class TException>
-void CheckConstructorCleanup(
-    NDqProto::TDqTask task,
-    TStringBuf errorSubstring,
-    bool expectFailure = true)
+template <class TCheck>
+void CheckConstructorCleanup(NDqProto::TDqTask task, bool proportional, TCheck check)
 {
     TTempDir directory;
     const auto executable = directory.Path() / "executor";
@@ -149,6 +151,8 @@ void CheckConstructorCleanup(
     options.FileCache = MakeIntrusive<TStartedExecutorFileCache>(directory.Name(), pidFile);
     options.Env["PID_FILE"] = pidFile.GetPath();
     options.MaxProcesses = 0;
+    options.EnableProportionalRunnerPool = proportional;
+    options.Counters = MakeIntrusive<NMonitoring::TDynamicCounters>();
     auto factory = CreatePipeFactory(options);
     auto alloc = std::make_shared<NKikimr::NMiniKQL::TScopedAlloc>(__LOCATION__);
 
@@ -182,19 +186,19 @@ void CheckConstructorCleanup(
         } catch (...) { }
     };
     Y_DEFER {
+        factory.Reset();
         cleanup();
     };
 
-    if (expectFailure) {
-        UNIT_ASSERT_EXCEPTION_CONTAINS(
-            factory->GetOld(alloc, NDq::TDqTaskSettings(&task)),
-            TException,
-            errorSubstring);
-    } else {
-        UNIT_ASSERT_NO_EXCEPTION(factory->GetOld(alloc, NDq::TDqTaskSettings(&task)));
+    check(*factory, alloc, NDq::TDqTaskSettings(&task));
+    if (proportional) {
+        // Join the worker that stops and reaps retired executors.
+        factory.Reset();
+        const auto stops = options.Counters->FindCounter("PoolStopDelayCount");
+        UNIT_ASSERT(stops);
+        UNIT_ASSERT_VALUES_EQUAL(stops->Val(), 1);
     }
     cleanup();
-    factory = nullptr;
     UNIT_ASSERT_C(reaped, "Executor PID was not published or its process could not be reaped");
     UNIT_ASSERT_C(reapedByRunner, "Runner did not reap the executor before releasing ownership");
 }
@@ -254,7 +258,19 @@ Y_UNIT_TEST_SUITE(TPipeTaskRunnerConstructorTest) {
         NDqProto::TDqTask task;
         task.SetId(1);
         task.MutableProgram()->SetRaw(SerializeProgram(/*includeInputs*/ false));
-        CheckConstructorCleanup<yexception>(task, "programInputsIdx");
+        CheckConstructorCleanup(task, /*proportional*/ false, [] (auto& factory, const auto& alloc, const auto& settings) {
+            UNIT_ASSERT_EXCEPTION_CONTAINS(factory.GetOld(alloc, settings), yexception, "programInputsIdx");
+        });
+    }
+
+    Y_UNIT_TEST(ProportionalGetRetiresExecutorOnTaskMetaFailure)
+    {
+        NDqProto::TDqTask task;
+        task.SetId(1);
+        task.MutableProgram()->SetRaw(SerializeProgram(/*includeInputs*/ false));
+        CheckConstructorCleanup(task, /*proportional*/ true, [] (auto& factory, const auto& alloc, const auto& settings) {
+            UNIT_ASSERT_EXCEPTION_CONTAINS(factory.Get(alloc, settings, NDqProto::DQ_STATS_MODE_NONE), yexception, "programInputsIdx");
+        });
     }
 
     Y_UNIT_TEST(ChannelFailureKillsAndReapsExecutor)
@@ -263,7 +279,9 @@ Y_UNIT_TEST_SUITE(TPipeTaskRunnerConstructorTest) {
         task.SetId(1);
         task.MutableProgram()->SetRaw(SerializeProgram(/*includeInputs*/ true));
         task.AddInputs()->MutableSource();
-        CheckConstructorCleanup<std::out_of_range>(task, "");
+        CheckConstructorCleanup(task, /*proportional*/ false, [] (auto& factory, const auto& alloc, const auto& settings) {
+            UNIT_ASSERT_EXCEPTION_CONTAINS(factory.GetOld(alloc, settings), std::out_of_range, "");
+        });
     }
 
     Y_UNIT_TEST(SuccessfulRunnerDestructorReapsExecutor)
@@ -271,7 +289,9 @@ Y_UNIT_TEST_SUITE(TPipeTaskRunnerConstructorTest) {
         NDqProto::TDqTask task;
         task.SetId(1);
         task.MutableProgram()->SetRaw(SerializeProgram(/*includeInputs*/ true));
-        CheckConstructorCleanup<yexception>(task, "", /*expectFailure*/ false);
+        CheckConstructorCleanup(task, /*proportional*/ false, [] (auto& factory, const auto& alloc, const auto& settings) {
+            UNIT_ASSERT_NO_EXCEPTION(factory.GetOld(alloc, settings));
+        });
     }
 }
 

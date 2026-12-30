@@ -35,6 +35,7 @@ target_link_libraries(cpp-unittests-lib PUBLIC
   extensions-ydb-cpp
   extensions-ydb-sdk
   common-unittests-mock
+  library-cpp-status_profiler
   yt-core-test_framework
 )
 

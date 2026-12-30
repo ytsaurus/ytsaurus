@@ -198,6 +198,15 @@ class ChaosTestBase(DynamicTablesBase):
             [(replica["replica_path"], get_driver(cluster=replica["cluster_name"])) for replica in replicas]
         )
 
+    def _mount_replicas_with_hunk_storage(self, replicas, mount_hunk_storage=True):
+        def attach_hunk_storage(replica):
+            path = replica["replica_path"]
+            driver = get_driver(cluster=replica["cluster_name"])
+            self._attach_hunk_storage(path, path + "_hunks", driver=driver, mount=mount_hunk_storage)
+
+        map_in_parallel(attach_hunk_storage, replicas)
+        self._mount_replicas(replicas)
+
     def _sync_replication_card(self, card_id):
         def _check():
             card = get("#{0}/@".format(card_id))
@@ -488,7 +497,8 @@ class ChaosTestBase(DynamicTablesBase):
                 create(type, path, **kwargs)
                 return True
             except YtError as err:
-                if not err.contains_code(yt_error_codes.Unavailable):
+                if not (err.contains_code(yt_error_codes.Unavailable) or
+                        err.contains_code(yt_error_codes.SomeParticipantsAreDown)):
                     raise
                 print_debug("Create of {0} failed: ".format(path), err)
                 return False

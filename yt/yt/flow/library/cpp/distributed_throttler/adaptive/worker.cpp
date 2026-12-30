@@ -25,14 +25,16 @@ TAdaptiveThrottlerWorker::TAdaptiveThrottlerWorker(
     TThrottlerId id,
     NRpc::IChannelPtr controllerChannel,
     IInvokerPtr serializedInvoker,
-    const TDynamicThrottlerSpecPtr& spec)
+    const TDynamicThrottlerSpecPtr& spec,
+    NProfiling::TProfiler profiler)
     : Id_(std::move(id))
     , ParticipantId_(ToString(TGuid::Create()))
     , ControllerChannel_(std::move(controllerChannel))
     , AdmissionPool_(New<TInputAdmissionPool>(
         serializedInvoker,
         NLogging::TLogger("FlowThrottlerAdmission").WithTag("ThrottlerId", Id_),
-        BIND(&TAdaptiveThrottlerWorker::StartHeartbeats, MakeWeak(this))))
+        BIND(&TAdaptiveThrottlerWorker::StartHeartbeats, MakeWeak(this)),
+        profiler))
     , ReportControlRpcError_(BIND(&TInputAdmissionPool::SetControlRpcError, MakeWeak(AdmissionPool_))
             .Via(serializedInvoker))
     , Executor_(New<TPeriodicExecutor>(
@@ -43,6 +45,9 @@ TAdaptiveThrottlerWorker::TAdaptiveThrottlerWorker(
             .DelayMode = EPeriodicExecutorDelayMode::FromPreviousStart,
         }))
 {
+    profiler.AddFuncGauge("/allocated_rate", AdmissionPool_, [pool = AdmissionPool_.Get()] {
+        return pool->GetAllocatedRate();
+    });
     UpdateConfig(spec);
 }
 
@@ -53,7 +58,7 @@ TAdaptiveThrottlerWorker::~TAdaptiveThrottlerWorker()
 
 void TAdaptiveThrottlerWorker::UpdateConfig(const TDynamicThrottlerSpecPtr& spec)
 {
-    AdmissionPool_->Reconfigure(spec->GetEffectiveLimit().value(), spec->Adaptive);
+    AdmissionPool_->Reconfigure(spec);
     RpcSettings_.Store(TRpcSettings{
         .Timeout = spec->RpcTimeout,
         .Channel = NRpc::CreateRetryingChannel(
@@ -145,7 +150,7 @@ void TAdaptiveThrottlerWorker::SendHeartbeat()
         }
         AdmissionPool_->ApplyRate(
             sent + FromProto<TDuration>(response->lease_timeout()),
-            response->rate(),
+            YT_OPTIONAL_FROM_PROTO(*response, rate),
             FromProto<THashMap<TQuotaClassId, double>>(response->class_weights()),
             FromProto<THashMap<std::string, double>>(response->client_weights()));
     } catch (const std::exception& ex) {

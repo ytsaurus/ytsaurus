@@ -22,7 +22,7 @@ struct TPartitionTraverseResult
 
 TPartitionTraverseResult AggregatePartitionTraverse(
     const TComputationId& computationId,
-    const THashMap<TPartitionId, TNodeTraverseDataPtr>& traverseData,
+    const THashMap<TPartitionId, TTraverseSnapshot>& traverseData,
     const TNodeTraverseDataPtr& currentTraverseData,
     const TFlowViewPtr& flowView,
     const NPartitioning::TSourceProgress& sourceProgress);

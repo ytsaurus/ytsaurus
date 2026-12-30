@@ -1,5 +1,6 @@
 #include "yql_ytflow_pipeline_spec.h"
 #include "yql_ytflow_mkql_compiler.h"
+#include "yql_ytflow_prepare_common.h"
 #include "yql_ytflow_schema.h"
 #include "yql_ytflow_utils.h"
 
@@ -34,10 +35,13 @@
 #include <yt/yql/providers/ytflow/job/yql_ytflow_source_transformer.h>
 
 #include <util/generic/algorithm.h>
+#include <util/generic/guid.h>
+#include <util/generic/queue.h>
 #include <util/generic/yexception.h>
 #include <util/stream/str.h>
 #include <util/string/builder.h>
 #include <util/string/cast.h>
+#include <util/string/join.h>
 
 #include <google/protobuf/any.pb.h>
 
@@ -61,6 +65,17 @@ constexpr const char* FunctionRegistryResourceClassName =
 constexpr int ComputationPatternResourceRecipeVersion = 1;
 constexpr int FunctionRegistryResourceRecipeVersion = 1;
 
+TString MakeLambdaFileNameSuffix(const TYtflowSettings& settings)
+{
+    if (auto suffix = settings._LambdaFileNameSuffix.Get()) {
+        return suffix->empty() ? TString() : "." + *suffix;
+    }
+
+    // The static spec references files by name. Give each build its own suffix
+    // so even a redeploy of the same SQL changes the spec.
+    return "." + TGUID::Create().AsUuidString();
+}
+
 TString PrettyPrintLambda(
     const TExprNode& lambdaNode,
     TExprContext& ctx)
@@ -83,7 +98,7 @@ TString PrettyPrintLambda(
 
 void AddLambdaFiles(
     TStringBuf parameterName,
-    const TString& fileName,
+    const TString& baseName,
     TCoLambda lambda,
     const TVector<TLambdaArgument>& arguments,
     TYtflowLambdaBuilder& lambdaBuilder,
@@ -99,8 +114,18 @@ void AddLambdaFiles(
         ctx.RunOptions.Types()->LangVer,
         ctx.RunOptions.Types()->RuntimeSettings);
 
+    constexpr TStringBuf SourceFileExtension = ".yqls";
+    constexpr size_t MaxFileNameLength = 255;
+
+    // Both files must fit the sandbox file name limit, including the source extension.
+    auto fileName = baseName + ctx.LambdaFileNameSuffix;
+    if (fileName.size() + SourceFileExtension.size() > MaxFileNameLength) {
+        fileName = TStringBuilder() << "lambda_" << ctx.Files.size() << ctx.LambdaFileNameSuffix;
+    }
+
     computationSpec->Parameters->AddChild(
-        parameterName, NYT::NYTree::ConvertToNode(fileName));
+        parameterName,
+        NYT::NYTree::ConvertToNode(fileName));
 
     ctx.Files.push_back({
         .Name = fileName,
@@ -109,15 +134,107 @@ void AddLambdaFiles(
     });
 
     ctx.Files.push_back({
-        .Name = fileName + ".yqls",
+        .Name = fileName + SourceFileExtension,
         .Content = PrettyPrintLambda(lambda.Ref(), ctx.ExprContext),
         .Disposition = EFileDisposition::InlineData
     });
 }
 
-} // anonymous namespace
+THashMap<const TExprNode*, TString> ResolveComputationNamePrefixes(
+    const TVector<TYtflowOpBase>& operations,
+    const THashMap<const TExprNode*, TVector<TYtflowPersistentSink>>& sinks,
+    TBuildPipelineSpecContext& buildCtx)
+{
+    auto& ctx = buildCtx.ExprContext;
+    const auto& configuration = buildCtx.RunOptions.VersionedConfig();
+    const auto& types = *buildCtx.RunOptions.Types();
 
-namespace {
+    THashMap<const TExprNode*, TVector<const TExprNode*>> adjacentNodes;
+    for (const auto& operation : operations) {
+        for (const auto& source : operation.Sources()) {
+            if (auto output = source.Maybe<TYtflowOutput>()) {
+                const auto* producer = output.Cast().Operation().Raw();
+                adjacentNodes[operation.Raw()].push_back(producer);
+                adjacentNodes[producer].push_back(operation.Raw());
+            }
+        }
+    }
+
+    THashMap<const TExprNode*, TString> result;
+    for (const auto& operation : operations) {
+        if (!result.emplace(operation.Raw(), TString()).second) {
+            continue;
+        }
+
+        TQueue<const TExprNode*> component;
+        component.push(operation.Raw());
+
+        TVector<const TExprNode*> members;
+        TVector<TString> prefixes;
+
+        const auto addPrefix = [&] (const TExprNode::TPtr& world) {
+            YQL_ENSURE(configuration);
+            const auto config = configuration->GetSettingsForNode(*world);
+            const auto prefix = config->ComputationNamePrefix.Get(NCommon::ALL_CLUSTERS).GetOrElse(TString());
+            prefixes.push_back(prefix);
+        };
+
+        while (!component.empty()) {
+            const auto* member = component.front();
+            component.pop();
+            members.push_back(member);
+
+            for (const auto& source : TYtflowOpBase(member).Sources()) {
+                if (auto persistentSource = source.Maybe<TYtflowPersistentSource>()) {
+                    const auto read = persistentSource.Cast().Input()
+                        .Cast<TYtflowReadWrap>().Input();
+                    auto* integration = GetYtflowIntegration(read.Ref(), types);
+                    YQL_ENSURE(integration);
+                    addPrefix(integration->GetReadWorld(read.Ref(), ctx));
+                }
+            }
+
+            if (const auto* persistentSinks = sinks.FindPtr(member)) {
+                for (const auto& sink : *persistentSinks) {
+                    const auto write = sink.Write().Cast<TYtflowWriteWrap>().Input();
+                    auto* integration = GetYtflowIntegration(write.Ref(), types);
+                    YQL_ENSURE(integration);
+                    addPrefix(integration->GetWriteWorld(write.Ref(), ctx));
+                }
+            }
+
+            if (const auto* adjacent = adjacentNodes.FindPtr(member)) {
+                for (const auto* neighbour : *adjacent) {
+                    if (result.emplace(neighbour, TString()).second) {
+                        component.push(neighbour);
+                    }
+                }
+            }
+        }
+
+        SortUnique(prefixes);
+
+        if (prefixes.size() > 1) {
+            TVector<TString> quotedPrefixes;
+            for (const auto& prefix : prefixes) {
+                quotedPrefixes.push_back(prefix.Quote());
+            }
+            throw TErrorException(TIssuesIds::DEFAULT_ERROR)
+                << "Conflicting ComputationNamePrefix values in one connected component: "
+                << JoinSeq(", ", quotedPrefixes);
+        }
+
+        const auto prefix = prefixes.empty()
+            ? TString()
+            : prefixes.front();
+
+        for (const auto* member : members) {
+            result[member] = prefix;
+        }
+    }
+
+    return result;
+}
 
 void EnsureFunctionRegistryResource(
     NYT::NFlow::TComputationSpecPtr computationSpec,
@@ -252,6 +369,15 @@ void AddComputationPatternResource(
 }
 
 void AddHoppingComputationPatternResources(
+    const TString& computationName,
+    NYT::NFlow::TComputationSpecPtr computationSpec,
+    NYT::NFlow::TPipelineSpecPtr pipelineSpec,
+    TBuildPipelineSpecContext& ctx)
+{
+    AddStatefulAggregateComputationPatternResources(computationName, computationSpec, pipelineSpec, ctx);
+}
+
+void AddStatefulAggregateComputationPatternResources(
     const TString& computationName,
     NYT::NFlow::TComputationSpecPtr computationSpec,
     NYT::NFlow::TPipelineSpecPtr pipelineSpec,
@@ -431,11 +557,15 @@ void ProcessSource(
         parameters->AddChild(
             "queue_path", NYT::NYTree::ConvertToNode(queueRichPath));
 
-        auto consumerRichPath = MakeYtConsumerRichPath(
-            *config,
-            configClusters,
-            ytQueueSourceSettings.GetConsumerPath());
-
+        NYT::NYPath::TRichYPath consumerRichPath;
+        if (ctx.RunOptions.IsResultRun()) {
+            consumerRichPath = NYT::NYPath::TRichYPath(CanonizeYtPath(
+                NPrepare::NPrivate::GetResultConsumerPath(ctx.RunOptions), *config));
+            consumerRichPath.SetCluster(ResolvePipelineClusterName(*config, configClusters));
+        } else {
+            consumerRichPath = MakeYtConsumerRichPath(
+                *config, configClusters, ytQueueSourceSettings.GetConsumerPath());
+        }
         parameters->AddChild(
             "consumer_path", NYT::NYTree::ConvertToNode(consumerRichPath));
 
@@ -459,24 +589,26 @@ void ProcessSource(
         NProto::TPQSourceMessage pqSourceMessage;
         settings.UnpackTo(&pqSourceMessage);
 
-        auto maybeConsumerPath = config->LogbrokerConsumerPath.Get();
-        YQL_ENSURE(maybeConsumerPath, "Ytflow.LogbrokerConsumerPath pragma is not set");
+        auto consumerPath = ctx.RunOptions.IsResultRun()
+            ? NPrepare::NPrivate::GetResultLogbrokerConsumerPath(ctx.RunOptions)
+            : ResolveLogbrokerConsumerPath(*config, pqSourceMessage.GetConsumerPath());
 
         auto& parameters = sourceSpec->Parameters;
 
         parameters->AddChild(
             "endpoints", NYT::NYTree::ConvertToNode(pqSourceMessage.GetEndpoints()));
 
-        if (pqSourceMessage.GetClusterType() != TPqClusterConfig::CT_PERS_QUEUE || pqSourceMessage.GetDatabase() != "/Root") {
-            parameters->AddChild(
-                "database", NYT::NYTree::ConvertToNode(pqSourceMessage.GetDatabase()));
-        }
+        auto [databasePath, topicPath] = GetLogbrokerRuntimePaths(
+            pqSourceMessage.GetDatabase(), pqSourceMessage.GetTopicPath());
 
         parameters->AddChild(
-            "topic", NYT::NYTree::ConvertToNode(pqSourceMessage.GetTopicPath()));
+            "database", NYT::NYTree::ConvertToNode(databasePath));
 
         parameters->AddChild(
-            "consumer", NYT::NYTree::ConvertToNode(maybeConsumerPath.GetRef()));
+            "topic", NYT::NYTree::ConvertToNode(topicPath));
+
+        parameters->AddChild(
+            "consumer", NYT::NYTree::ConvertToNode(consumerPath));
 
         computationSpec->Parameters->AddChild(
             "source_type", NYT::NYTree::ConvertToNode(NYT::Format("%lv", ESourceType::Logbroker)));
@@ -658,13 +790,14 @@ void ProcessSink(
         parameters->AddChild(
             "logbroker", NYT::NYTree::ConvertToNode(pqSinkMessage.GetEndpoint()));
 
-        if (pqSinkMessage.GetClusterType() != TPqClusterConfig::CT_PERS_QUEUE || pqSinkMessage.GetDatabase() != "/Root") {
-            parameters->AddChild(
-                "database", NYT::NYTree::ConvertToNode(pqSinkMessage.GetDatabase()));
-        }
+        auto [databasePath, topicPath] = GetLogbrokerRuntimePaths(
+            pqSinkMessage.GetDatabase(), pqSinkMessage.GetTopicPath());
 
         parameters->AddChild(
-            "topic", NYT::NYTree::ConvertToNode(pqSinkMessage.GetTopicPath()));
+            "database", NYT::NYTree::ConvertToNode(databasePath));
+
+        parameters->AddChild(
+            "topic", NYT::NYTree::ConvertToNode(topicPath));
 
         auto schema = ConvertToQueueWriteSchema(BuildTableSchema(rowType));
         YQL_ENSURE(schema->GetColumnCount() == 1);
@@ -817,6 +950,43 @@ void ProcessSink(
         outputIndicesByOutputStreamId);
 }
 
+void ProcessResultSink(
+    TYtflowResultSink sink,
+    NYT::NFlow::TComputationSpecPtr computationSpec,
+    NYT::NFlow::TPipelineSpecPtr pipelineSpec,
+    THashMap<TString, TString>& outputIndicesByOutputStreamId,
+    TBuildPipelineSpecContext& ctx)
+{
+    const auto& streamName = GetStreamName(sink.Ref(), ctx);
+    const auto* rowType = sink.Output().Ref().GetTypeAnn()->Cast<TListExprType>()->GetItemType();
+    const auto& config = *ctx.RunOptions.Config();
+    auto path = NYT::NYPath::TRichYPath(CanonizeYtPath(
+        NPrepare::NPrivate::GetResultOutputPath(ctx.RunOptions, sink.OutputName().Value()), config));
+    path.SetCluster(ResolvePipelineClusterName(config, *ctx.ConfigClusters));
+
+    auto sinkSpec = NYT::New<NYT::NFlow::TSinkSpec>();
+    sinkSpec->SinkClassName = "NYT::NFlow::TSyncQueueSink";
+    sinkSpec->InputStreamIds.emplace(NYT::NFlow::TStreamId(streamName));
+    sinkSpec->Parameters->AddChild("queue_path", NYT::NYTree::ConvertToNode(path));
+    computationSpec->Sinks.emplace(NYT::NFlow::TSinkId(streamName), std::move(sinkSpec));
+
+    auto resourceDescription = NYT::New<NYT::NFlow::TResourceDescription>();
+    resourceDescription->Controller = true;
+    resourceDescription->Worker = true;
+    computationSpec->RequiredResourceIds[NYT::NFlow::YTClientFactoryDefaultResourceId] =
+        std::move(resourceDescription);
+
+    auto streamSpec = NYT::New<NYT::NFlow::TStreamSpec>();
+    streamSpec->Schema = ConvertToQueueWriteSchema(BuildTableSchema(rowType));
+    AddOutputStream(
+        streamName,
+        sink.Output().OutputIndex().StringValue(),
+        std::move(streamSpec),
+        computationSpec,
+        pipelineSpec,
+        outputIndicesByOutputStreamId);
+}
+
 void ProcessIntermediateOutput(
     TYtflowOutput output,
     NYT::NFlow::TComputationSpecPtr computationSpec,
@@ -843,17 +1013,6 @@ void ProcessIntermediateOutput(
         computationSpec,
         pipelineSpec,
         outputIndicesByOutputStreamId);
-}
-
-NYT::NTableClient::TTableSchemaPtr AppendInputMessageIdColumn(
-    NYT::NTableClient::TTableSchemaPtr schema)
-{
-    auto columnSchemas = schema->Columns();
-    columnSchemas.push_back(NYT::NTableClient::TColumnSchema(
-        "$input_message_id", NYT::NTableClient::ESimpleLogicalValueType::String));
-
-    return NYT::New<NYT::NTableClient::TTableSchema>(
-        std::move(columnSchemas));
 }
 
 void ProcessOpBase(
@@ -913,19 +1072,6 @@ void ProcessMapBase(
         ctx);
 
     auto& parameters = computationSpec->Parameters;
-
-    if (HasSetting(map.Settings().Ref(), "inject_input_message_id")) {
-        parameters->AddChild(
-            "inject_input_message_id",
-            NYT::NYTree::ConvertToNode(true));
-
-        for (const auto& [streamId, outputIndex] : outputIndicesByOutputStreamId) {
-            auto& streamSpec = pipelineSpec->Streams.at(
-                NYT::NFlow::TStreamId(streamId));
-
-            streamSpec->Schema = AppendInputMessageIdColumn(streamSpec->Schema);
-        }
-    }
 
     if (HasSetting(map.Settings().Ref(), EXTEND_SETTING)) {
         parameters->AddChild(
@@ -1038,7 +1184,9 @@ void ProcessGroupBySchema(
     NYT::NFlow::TComputationSpecPtr computationSpec,
     const TVector<TString>& groupByColumns)
 {
-    YQL_ENSURE(!groupByColumns.empty());
+    bool shuffleByMessageId = HasSetting(
+        opBase.Settings().Ref(),
+        SHUFFLE_BY_MESSAGE_ID_SETTING);
 
     {
         const auto& sources = opBase.Sources();
@@ -1047,13 +1195,6 @@ void ProcessGroupBySchema(
 
         auto schema = BuildTableSchema(
             source.GetTypeAnn()->Cast<TListExprType>()->GetItemType());
-
-        for (const auto& column : groupByColumns) {
-            if (column == "$input_message_id") {
-                schema = AppendInputMessageIdColumn(schema);
-                break;
-            }
-        }
 
         std::vector<NYT::NTableClient::TColumnSchema> groupByColumnSchemas;
         std::vector<std::string> hashExpressionParts;
@@ -1065,13 +1206,19 @@ void ProcessGroupBySchema(
             groupByColumnSchemas.push_back(columnSchema);
         }
 
+        if (shuffleByMessageId) {
+            hashExpressionParts.emplace_back("[$message_id]");
+        }
+
         groupByColumnSchemas.insert(
             groupByColumnSchemas.begin(),
             NYT::NTableClient::TColumnSchema(
                 "hash", NYT::NTableClient::ESimpleLogicalValueType::Uint64)
             .SetRequired(true)
             .SetExpression(
-                NYT::Format("farm_hash(%v)", JoinSeq(",", hashExpressionParts))));
+                hashExpressionParts.empty()
+                    ? "0u"
+                    : NYT::Format("farm_hash(%v)", JoinSeq(",", hashExpressionParts))));
 
         auto groupBySchema = NYT::New<NYT::NTableClient::TTableSchema>(
             std::move(groupByColumnSchemas));
@@ -1229,7 +1376,7 @@ void ProcessHoppingAggregate(
             {
                 {"YtflowInputKey", Nothing()},
                 {"YtflowInputState", ETypeAnnotationKind::List},
-                {"YtflowInputMaxHopStartTime", ETypeAnnotationKind::Data}
+                {"YtflowInputTime", ETypeAnnotationKind::Data}
             },
             lambdaBuilder,
             compiler,
@@ -1244,6 +1391,92 @@ void ProcessHoppingAggregate(
         ctx);
 }
 
+void ProcessSessionAggregate(
+    TYtflowSessionAggregate sessionAggregate,
+    TString computationName,
+    NYT::NFlow::TComputationSpecPtr computationSpec,
+    NYT::NFlow::TPipelineSpecPtr pipelineSpec,
+    const THashMap<TString, TString>& outputIndicesByOutputStreamId,
+    TBuildPipelineSpecContext& ctx)
+{
+    ProcessOpBase(
+        sessionAggregate,
+        computationName,
+        computationSpec,
+        pipelineSpec,
+        outputIndicesByOutputStreamId,
+        ctx);
+
+    auto keys = ParseTupleOfAtoms(
+        sessionAggregate.Keys().Ref());
+
+    ProcessTransformBase(
+        sessionAggregate,
+        computationName,
+        computationSpec,
+        pipelineSpec,
+        keys,
+        ctx);
+
+    computationSpec->ComputationClassName = "NYql::NYtflow::TSessionAggregate";
+
+    computationSpec->AllowTimerSelfDependency = true;
+    computationSpec->StreamsDependency["timer"] = computationSpec->InputStreamIds;
+    computationSpec->StreamsDependency["timer"].insert("timer");
+
+    auto timer = NYT::New<NYT::NFlow::TTimerSpec>();
+
+    // The default uses all StreamsDependency["timer"],
+    // which would create a cyclic watermark dependency.
+    timer->Streams = computationSpec->InputStreamIds;
+    computationSpec->TimerStreams["timer"] = std::move(timer);
+
+    {
+        NKikimr::NMiniKQL::TScopedAlloc scopedAlloc(__LOCATION__);
+        TYtflowLambdaBuilder lambdaBuilder(
+            ctx.FunctionRegistry,
+            scopedAlloc);
+
+        NYql::NCommon::TMkqlCommonCallableCompiler compiler;
+        RegisterYtflowMkqlCompiler(
+            compiler, *ctx.RunOptions.Types(), *ctx.RunOptions.Config());
+
+        AddLambdaFiles(
+            "update_state_lambda_file",
+            computationName + "_update_state_lambda",
+            sessionAggregate.UpdateStateLambda(),
+            {
+                {"YtflowInputStream", ETypeAnnotationKind::Stream},
+                {"YtflowInputState", ETypeAnnotationKind::List},
+                {"YtflowInputWatermark", ETypeAnnotationKind::Data}
+            },
+            lambdaBuilder,
+            compiler,
+            computationSpec,
+            ctx);
+
+        AddLambdaFiles(
+            "postprocess_lambda_file",
+            computationName + "_postprocess_lambda",
+            sessionAggregate.PostprocessLambda(),
+            {
+                {"YtflowInputKey", Nothing()},
+                {"YtflowInputState", ETypeAnnotationKind::List},
+                {"YtflowInputTime", ETypeAnnotationKind::Data}
+            },
+            lambdaBuilder,
+            compiler,
+            computationSpec,
+            ctx);
+    }
+
+    AddStatefulAggregateComputationPatternResources(
+        computationName,
+        computationSpec,
+        pipelineSpec,
+        ctx);
+}
+
 } // namespace NYql::NYtflow::NPrivate
 
 namespace NYql::NYtflow {
@@ -1252,7 +1485,7 @@ using namespace NNodes;
 
 TBuildPipelineSpecContext::TBuildPipelineSpecContext(
     NPrepare::TContext& prepareCtx,
-    THashMap<TStringBuf, ui32>& computationCounters,
+    TComputationCounters& computationCounters,
     const NKikimr::NMiniKQL::IFunctionRegistry* functionRegistry,
     const TUserDataTable& userDataBlocks,
     const THashMap<TString, TString>& secureParams)
@@ -1265,6 +1498,7 @@ TBuildPipelineSpecContext::TBuildPipelineSpecContext(
     , EnableComputationPatternResources(
         prepareCtx.RunOptions.Config()->GetEnableComputationPatternResources())
     , OptLLVM(prepareCtx.RunOptions.Types()->OptLLVM.GetOrElse(TString()))
+    , LambdaFileNameSuffix(NPrivate::MakeLambdaFileNameSuffix(*prepareCtx.RunOptions.Config()))
 { }
 
 TBuildPipelineSpecResult BuildPipelineSpec(
@@ -1272,10 +1506,14 @@ TBuildPipelineSpecResult BuildPipelineSpec(
 {
     TVector<TYtflowOpBase> operations;
     THashMap<const TExprNode*, TVector<TYtflowPersistentSink>> persistentSinksByOperation;
+    THashMap<const TExprNode*, TVector<TYtflowResultSink>> resultSinksByOperation;
     THashMap<const TExprNode*, TVector<TYtflowOutput>> intermediateOutputsByOperation;
     NPrivate::VisitExprCurrentEpoch(node, [&] (const TExprNode::TPtr& child) {
-        if (auto sink = TMaybeNode<TYtflowPersistentSink>(child)) {
+        if (auto sink = TMaybeNode<TYtflowPersistentSink>(child); sink && !ctx.RunOptions.IsResultRun()) {
             persistentSinksByOperation[sink.Cast().Output().Operation().Raw()]
+                .push_back(sink.Cast());
+        } else if (auto sink = TMaybeNode<TYtflowResultSink>(child); sink && ctx.RunOptions.IsResultRun()) {
+            resultSinksByOperation[sink.Cast().Output().Operation().Raw()]
                 .push_back(sink.Cast());
         } else if (auto operation = TMaybeNode<TYtflowOpBase>(child)) {
             operations.push_back(operation.Cast());
@@ -1289,6 +1527,11 @@ TBuildPipelineSpecResult BuildPipelineSpec(
 
         return true;
     });
+
+    const auto computationNamePrefixes = NPrivate::ResolveComputationNamePrefixes(
+        operations,
+        persistentSinksByOperation,
+        ctx);
 
     auto pipelineSpec = NYT::New<NYT::NFlow::TPipelineSpec>();
 
@@ -1324,9 +1567,14 @@ TBuildPipelineSpecResult BuildPipelineSpec(
         operationType.ChopSuffix("!");
 
         auto computationSpec = NYT::New<NYT::NFlow::TComputationSpec>();
+        const auto* computationNamePrefix = computationNamePrefixes.FindPtr(operation.Raw());
+        YQL_ENSURE(computationNamePrefix);
+
         auto computationName = TStringBuilder()
+            << *computationNamePrefix
+            << (computationNamePrefix->empty() ? "" : "_")
             << "computation_" << operationType
-            << "_" << ctx.ComputationCounters[operationType]++;
+            << "_" << ctx.ComputationCounters[{*computationNamePrefix, operationType}]++;
 
         for (const auto& source : persistentSources) {
             NPrivate::ProcessSource(
@@ -1349,6 +1597,17 @@ TBuildPipelineSpecResult BuildPipelineSpec(
                 outputIndicesByOutputStreamId,
                 requestedCredentials,
                 ctx);
+        }
+
+        if (const auto* sinks = resultSinksByOperation.FindPtr(operation.Raw())) {
+            for (const auto& sink : *sinks) {
+                NPrivate::ProcessResultSink(
+                    sink,
+                    computationSpec,
+                    pipelineSpec,
+                    outputIndicesByOutputStreamId,
+                    ctx);
+            }
         }
 
         for (const auto& output : intermediateOutputs) {
@@ -1401,6 +1660,9 @@ TBuildPipelineSpecResult BuildPipelineSpec(
                 ctx);
 
             supportsComputationPatternResource = true;
+        } else if (auto maybeSessionAggregate = operation.Maybe<TYtflowSessionAggregate>()) {
+            NPrivate::ProcessSessionAggregate(maybeSessionAggregate.Cast(), computationName,
+                computationSpec, pipelineSpec, outputIndicesByOutputStreamId, ctx);
         } else if (auto maybeHoppingAggregate = operation.Maybe<TYtflowHoppingAggregate>()) {
             NPrivate::ProcessHoppingAggregate(
                 maybeHoppingAggregate.Cast(),

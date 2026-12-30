@@ -12,6 +12,8 @@
 
 #include <library/cpp/yt/misc/property.h>
 
+#include <library/cpp/yt/yson/public.h>
+
 namespace NYT::NChunkServer {
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -71,6 +73,9 @@ private:
         const TImmutableChunkMetaPtr& meta,
         const THashSet<int>* tags,
         bool setMetaExtensions);
+    friend void Serialize(
+        const TImmutableChunkMetaPtr& meta,
+        NYson::IYsonConsumer* consumer);
 };
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -95,6 +100,13 @@ void ToProto(
     const TImmutableChunkMetaPtr& meta,
     const THashSet<int>* tags = nullptr,
     bool setMetaExtensions = true);
+
+////////////////////////////////////////////////////////////////////////////////
+
+//! Decodes known extensions by name.
+void Serialize(
+    const TImmutableChunkMetaPtr& meta,
+    NYson::IYsonConsumer* consumer);
 
 ////////////////////////////////////////////////////////////////////////////////
 

@@ -95,13 +95,18 @@ void TQueueExporterDynamicConfig::Register(TRegistrar registrar)
     registrar.Parameter("retry_backoff", &TThis::RetryBackoff)
         .Default(DefaultRetryBackoff);
     registrar.Parameter("implementation", &TThis::Implementation)
-        .Default(EQueueExporterImplementation::Old);
+        .Default(EQueueExporterImplementation::New);
     registrar.Parameter("enable_row_count_check", &TThis::EnableRowCountCheck)
         .Default(true);
     registrar.Parameter("max_hunk_chunk_count_per_fetch", &TThis::MaxHunkChunkCountPerFetch)
         .Default(1000)
         .GreaterThan(0)
         .DontSerializeDefault();
+    registrar.Parameter("export_via_cypress_proxy_clusters", &TThis::ExportViaCypressProxyClusters)
+        .Default();
+    registrar.Parameter("cypress_proxy_export_timeout", &TThis::CypressProxyExportTimeout)
+        .Default(TDuration::Minutes(1))
+        .GreaterThan(TDuration::Zero());
 
     registrar.Postprocessor([] (TQueueExporterDynamicConfig* config) {
         THROW_ERROR_EXCEPTION_UNLESS(config->RetryBackoff.InvocationCount == DefaultRetryBackoff.InvocationCount, "Invalid value of \"invocation_count\"");

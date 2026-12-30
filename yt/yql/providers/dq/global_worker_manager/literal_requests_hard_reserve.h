@@ -21,6 +21,7 @@ public:
     bool IsEnabled() const { return !Clusters.empty(); }
     const THashMap<TString, TClusterSettings>& GetClusters() const { return Clusters; }
     const TClusterSettings* Find(const TString& clusterName) const;
+    size_t CalculateTargetReservedSlots(const TVector<TResourceManagerOptions>& backendOptions) const;
 
 private:
     THashMap<TString, TClusterSettings> Clusters;

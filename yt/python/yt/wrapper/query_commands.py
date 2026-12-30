@@ -475,6 +475,13 @@ class Query:
         """Returns object that represents state of operation."""
         return QueryState(self.get_meta(attributes=["state"])["state"])
 
+    def get_issues(self) -> Optional[YtError]:
+        """Returns all issues reported for the query, including all warnings, if there are any."""
+        issues = self.get_meta(attributes=["issues"]).get("issues")
+        if issues is None:
+            return None
+        return YtError.from_dict(issues)
+
     def get_result(self, result_index: int = 0) -> QueryResult:
         """Returns query result with the given index."""
         return QueryResult(self.id, result_index, query_tracker_stage=self.query_tracker_stage, client=self.client)
@@ -490,7 +497,9 @@ class Query:
         return iter(self.get_result(0))
 
     def get_error(self, return_error_if_all_results_are_errors: bool = True) -> Optional[YtQueryFailedError]:
-        """If query has failed, or, if return_error_if_all_results_are_errors = True and
+        """Deprecated: use get_issues(). Does not contain all warnings.
+
+        If query has failed, or, if return_error_if_all_results_are_errors = True and
         all subqueries within a query resulted in errors, returns YtQueryFailed. Subquery errors
         are returned as inner errors. Otherwise, return None."""
         state = self.get_state()

@@ -243,6 +243,11 @@ public:
     {
         for (auto& timer : timers) {
             if (!Context_->TimerSpecs.contains(timer.StreamId)) {
+                if (restored) {
+                    // Keep timers of removed streams on disk for rollback, as in the paged store.
+                    continue;
+                }
+
                 THROW_ERROR_EXCEPTION("Unknown timer stream %Qv during register",
                     timer.StreamId);
             }

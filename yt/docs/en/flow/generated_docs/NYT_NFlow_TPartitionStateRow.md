@@ -12,7 +12,7 @@ ID of the Computation. May be absent if the partition is not bound to a specific
 || `partition_id` | **Type**: [NYT::NFlow::TPartitionId](./all_yson_structs#NYT_NFlow_TPartitionId)
 **Required parameter**
 Partition ID. ||
-|| `states` | **Type**: `THashMap<std::string, NYT::NYson::TYsonString>`
+|| `states` | **Type**: `THashMap<`[NYT::NFlow::TStateName](./all_yson_structs#NYT_NFlow_TStateName)`, NYT::NYson::TYsonString>`
 **Required parameter**
 Content of the partition states: a map `state_name → YSON value`. ||
 |#

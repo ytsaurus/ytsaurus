@@ -81,6 +81,8 @@
 #include <yt/yt/server/master/object_server/request_profiling_manager.h>
 #include <yt/yt/server/master/object_server/yson_intern_registry.h>
 
+#include <yt/yt/server/master/plugin_server/plugin_manager.h>
+
 #include <yt/yt/server/master/scheduler_pool_server/scheduler_pool.h>
 #include <yt/yt/server/master/scheduler_pool_server/scheduler_pool_manager.h>
 
@@ -172,6 +174,8 @@
 
 #include <yt/yt/ytlib/object_client/object_service_cache.h>
 
+#include <yt/yt/ytlib/sequoia_client/client_cache.h>
+#include <yt/yt/ytlib/sequoia_client/connection.h>
 #include <yt/yt/ytlib/sequoia_client/public.h>
 #include <yt/yt/ytlib/sequoia_client/table_descriptor.h>
 
@@ -196,10 +200,12 @@
 
 #include <yt/yt/core/http/server.h>
 
+#include <yt/yt/core/misc/cache_config.h>
 #include <yt/yt/core/misc/fs.h>
 #include <yt/yt/core/misc/ref_counted_tracker.h>
 #include <yt/yt/core/misc/configurable_singleton_def.h>
 
+#include <yt/yt/core/rpc/authentication_identity.h>
 #include <yt/yt/core/rpc/caching_channel_factory.h>
 #include <yt/yt/core/rpc/bus/channel.h>
 #include <yt/yt/core/rpc/local_channel.h>
@@ -243,6 +249,7 @@ using namespace NNodeTrackerServer;
 using namespace NObjectClient;
 using namespace NObjectServer;
 using namespace NOrchid;
+using namespace NPluginServer;
 using namespace NProfiling;
 using namespace NRpc;
 using namespace NSchedulerPoolServer;
@@ -403,9 +410,14 @@ bool TBootstrap::IsSequoiaConfigured() const
     return ClusterConnection_->IsSequoiaConfigured();
 }
 
-const ISequoiaConnectionPtr& TBootstrap::GetSequoiaConnection() const
+ISequoiaClientCachePtr TBootstrap::GetSequoiaClientCache() const
 {
-    return ClusterConnection_->GetSequoiaConnection();
+    return SequoiaClientCache_.Acquire();
+}
+
+ISequoiaClientPtr TBootstrap::GetRootSequoiaClient() const
+{
+    return GetSequoiaClientCache()->Get(GetRootAuthenticationIdentity());
 }
 
 const TCellManagerPtr& TBootstrap::GetCellManager() const
@@ -496,6 +508,11 @@ const ICypressManagerPtr& TBootstrap::GetCypressManager() const
 const IPortalManagerPtr& TBootstrap::GetPortalManager() const
 {
     return PortalManager_;
+}
+
+const IPluginManagerPtr& TBootstrap::GetPluginManager() const
+{
+    return PluginManager_;
 }
 
 const IGraftingManagerPtr& TBootstrap::GetGraftingManager() const
@@ -698,9 +715,11 @@ void TBootstrap::LoadSnapshot(
         .ThrowOnError();
 }
 
-void TBootstrap::ReplayChangelogs(std::vector<std::string> changelogFileNames)
+void TBootstrap::ReplayChangelogs(
+    std::vector<std::string> changelogFileNames,
+    std::optional<TReachableState> targetState)
 {
-    BIND(&TBootstrap::DoReplayChangelogs, MakeStrong(this), Passed(std::move(changelogFileNames)))
+    BIND(&TBootstrap::DoReplayChangelogs, MakeStrong(this), Passed(std::move(changelogFileNames)), targetState)
         .AsyncVia(GetControlInvoker())
         .Run()
         .BlockingGet()
@@ -833,6 +852,11 @@ void TBootstrap::DoInitialize()
     connectionOptions.CreateChaosCellDirectorySynchronizer = false;
 
     ClusterConnection_ = NNative::CreateConnection(Config_->ClusterConnection, connectionOptions);
+
+    ClusterConnection_->GetSequoiaConnection()->SubscribeOnReconfigured(BIND_NO_PROPAGATE(
+        &TBootstrap::OnSequoiaConnectionReconfigured,
+        MakeWeak(this)));
+    OnSequoiaConnectionReconfigured(ClusterConnection_->GetConfig()->SequoiaConnection);
 
     RootClient_ = ClusterConnection_->CreateNativeClient(NApi::NNative::TClientOptions::FromUser(NSecurityClient::RootUserName));
 
@@ -973,6 +997,8 @@ void TBootstrap::DoInitialize()
 
     PortalManager_ =  CreatePortalManager(this);
 
+    PluginManager_ = CreatePluginManager(this);
+
     GraftingManager_ = CreateGraftingManager(this);
 
     ExpirationTracker_ = CreateExpirationTracker(this);
@@ -1054,6 +1080,7 @@ void TBootstrap::DoInitialize()
     PrelockTracker_->Initialize();
     CypressManager_->Initialize();
     PortalManager_->Initialize();
+    PluginManager_->Initialize();
     ChunkManager_->Initialize();
     TamedCellManager_->Initialize();
     CellHydraJanitor_->Initialize();
@@ -1267,6 +1294,10 @@ void TBootstrap::DoStart()
         CreateVirtualNode(GroundUpdateQueueManager_->GetOrchidService()));
     SetNodeByYPath(
         orchidRoot,
+        "/plugin_manager",
+        CreateVirtualNode(PluginManager_->GetOrchidService()));
+    SetNodeByYPath(
+        orchidRoot,
         "/multicell_manager",
         CreateVirtualNode(MulticellManager_->GetOrchidService()));
     SetNodeByYPath(
@@ -1331,25 +1362,28 @@ void TBootstrap::DoLoadSnapshot(
     }
 }
 
-void TBootstrap::DoReplayChangelogs(const std::vector<std::string>& changelogFileNames)
+void TBootstrap::DoReplayChangelogs(
+    const std::vector<std::string>& changelogFileNames,
+    std::optional<TReachableState> targetState)
 {
     const auto& hydraManager = HydraFacade_->GetHydraManager();
     auto dryRunHydraManager = StaticPointerCast<IDryRunHydraManager>(hydraManager);
 
     dryRunHydraManager->Initialize();
 
-    auto changelogsConfig = Config_->Changelogs;
+    const auto& changelogsConfig = Config_->Changelogs;
+    IFileChangelogDispatcherPtr dispatcher;
+    if (!changelogFileNames.empty()) {
+        auto ioEngine = CreateIOEngine(changelogsConfig->IOEngineType, changelogsConfig->IOConfig);
+        dispatcher = CreateFileChangelogDispatcher(
+            std::move(ioEngine),
+            /*indexMemoryUsageTracker*/ nullptr,
+            "DryRunChangelogDispatcher",
+            /*profiler*/ {});
+    }
 
-    changelogsConfig->Path = NFS::GetDirectoryName(changelogFileNames.front());
-    auto ioEngine = CreateIOEngine(Config_->Changelogs->IOEngineType, Config_->Changelogs->IOConfig);
-
-    auto dispatcher = CreateFileChangelogDispatcher(
-        std::move(ioEngine),
-        /*indexMemoryUsageTracker*/ nullptr,
-        "DryRunChangelogDispatcher",
-        /*profiler*/ {});
-
-    for (auto changelogFileName : changelogFileNames) {
+    for (size_t index = 0; index < changelogFileNames.size(); ++index) {
+        const auto& changelogFileName = changelogFileNames[index];
         auto changelogId = TryFromString<int>(NFS::GetFileNameWithoutExtension(changelogFileName));
         if (changelogId.Empty()) {
             changelogId = InvalidSegmentId;
@@ -1359,7 +1393,21 @@ void TBootstrap::DoReplayChangelogs(const std::vector<std::string>& changelogFil
 
         auto changelog = WaitFor(dispatcher->OpenChangelog(*changelogId, changelogFileName, changelogsConfig))
             .ValueOrThrow();
-        dryRunHydraManager->DryRunReplayChangelog(changelog);
+        dryRunHydraManager->DryRunReplayChangelog(
+            changelog,
+            index + 1 == changelogFileNames.size() ? targetState : std::nullopt);
+    }
+
+    if (targetState) {
+        TReachableState recoveredState(
+            dryRunHydraManager->GetAutomatonVersion().GetSegmentId(),
+            dryRunHydraManager->GetSequenceNumber());
+        if (recoveredState != *targetState) {
+            THROW_ERROR_EXCEPTION("Could not recover master cell %v to state %v (recovered state: %v)",
+                GetCellId(),
+                *targetState,
+                recoveredState);
+        }
     }
 }
 
@@ -1384,6 +1432,14 @@ void TBootstrap::DoFinishDryRun()
     const auto& hydraManager = HydraFacade_->GetHydraManager();
     auto dryRunHydraManager = StaticPointerCast<IDryRunHydraManager>(hydraManager);
     dryRunHydraManager->DryRunShutdown();
+}
+
+void TBootstrap::OnSequoiaConnectionReconfigured(const NNative::TSequoiaConnectionConfigPtr& config)
+{
+    auto cache = CreateSequoiaClientCache(
+        config ? config->ClientCache : New<TSlruCacheConfig>(),
+        ClusterConnection_->GetSequoiaConnection());
+    SequoiaClientCache_.Store(std::move(cache));
 }
 
 void TBootstrap::OnDynamicConfigChanged(const TDynamicClusterConfigPtr& /*oldConfig*/)

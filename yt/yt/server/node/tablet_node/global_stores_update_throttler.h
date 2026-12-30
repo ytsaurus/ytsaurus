@@ -33,7 +33,7 @@ public:
 
     void Reconfigure(TGlobalStoresUpdateThrottlerConfigPtr newConfig);
 
-    bool IsEnabled() const;
+    bool IsEnabled(NTabletClient::ETabletStoresUpdateReason updateReason = NTabletClient::ETabletStoresUpdateReason::Unknown) const;
 
 private:
     TAtomicIntrusivePtr<TGlobalStoresUpdateThrottlerConfig> Config_;

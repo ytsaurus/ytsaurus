@@ -13,6 +13,7 @@
 #include <yt/yt/ytlib/object_client/public.h>
 
 #include <yt/yt/core/phoenix/type_decl.h>
+#include <yt/yt/core/phoenix/yson_decl.h>
 
 namespace NYT::NChunkServer {
 
@@ -77,6 +78,7 @@ private:
     using TLoadContext = NCellMaster::TLoadContext;
 
     PHOENIX_DECLARE_TYPE(TChunksSamples, 0xa0516e1f);
+    PHOENIX_DECLARE_YSON_DUMPABLE_MIXIN(TChunksSamples);
 };
 
 static_assert(NCellMaster::CMulticellStatisticsValue<TChunksSamples>);

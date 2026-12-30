@@ -8,7 +8,6 @@
 
 #include <library/cpp/testing/gtest/gtest.h>
 
-#include <util/generic/scope.h>
 #include <util/system/tempfile.h>
 
 using namespace NYT;
@@ -37,6 +36,8 @@ REGISTER_MAPPER(TDoNothingMapper)
 TEST(TFileCacheReplicationFactorTest, AffectsFileUploadViaOperation)
 {
     auto config = MakeIntrusive<TConfig>();
+    // The SDK uses replication factor 1 for file uploads in local mode.
+    config->EnableLocalModeOptimization = false;
     TTestFixture fixture(TCreateClientOptions().Config(config));
 
     auto client = fixture.GetClient();
@@ -48,16 +49,6 @@ TEST(TFileCacheReplicationFactorTest, AffectsFileUploadViaOperation)
 
     client->Create(configPath, ENodeType::NT_MAP);
     client->Create(configProfilePath, ENodeType::NT_DOCUMENT);
-
-    // Drop local mode: in local mode the cluster always forces replication_factor=1,
-    // which would mask the effect we are testing.
-    auto localModeFqdn = client->Get("//sys/@local_mode_fqdn").AsString();
-    client->Remove("//sys/@local_mode_fqdn");
-    // Restore local_mode_fqdn on scope exit so subsequent tests are not affected
-    // even if this test fails or throws.
-    Y_DEFER {
-        client->Set("//sys/@local_mode_fqdn", localModeFqdn);
-    };
 
     config->ConfigRemotePatchPath = configPath;
 
@@ -90,7 +81,9 @@ TEST(TFileCacheReplicationFactorTest, AffectsFileUploadViaOperation)
             .AddOutput<TNode>(outputTable)
             .MapperSpec(TUserJobSpec()
                 .AddLocalFile(tempFile.Name(), TAddLocalFileOptions().PathInJob("test_file.txt"))),
-        new TDoNothingMapper());
+        new TDoNothingMapper(),
+        // Use a fresh cache so the job binary is also uploaded by this test.
+        TOperationOptions().FileStorage(workingDir + "/file_storage"));
 
     // Retrieve the full operation spec from the cluster.
     auto fullSpec = *operation->GetAttributes().FullSpec;
@@ -110,7 +103,8 @@ TEST(TFileCacheReplicationFactorTest, AffectsFileUploadViaOperation)
     for (const auto& richPath : filePaths) {
         auto replicationFactor = client->Get(richPath.Path_ + "/@replication_factor").AsInt64();
         EXPECT_EQ(replicationFactor, 2)
-            << "File " << richPath.Path_ << " has unexpected replication_factor";
+            << "File " << richPath.FileName_.GetOrElse("<unnamed>")
+            << " at " << richPath.Path_ << " has unexpected replication_factor";
     }
 
 }

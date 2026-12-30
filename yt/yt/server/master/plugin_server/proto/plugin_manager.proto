@@ -1,0 +1,15 @@
+package NYT.NPluginServer.NProto;
+
+import "yt_proto/yt/core/misc/proto/guid.proto";
+import "yt_proto/yt/core/misc/proto/error.proto";
+
+////////////////////////////////////////////////////////////////////////////////
+
+message TReqRecordPluginEventResult
+{
+    required int64 sequence_number = 1;
+    required NYT.NProto.TGuid node_id = 2;
+    required int32 event_type = 3;
+    required int64 error_count = 4;
+    required NYT.NProto.TError error = 5;
+}

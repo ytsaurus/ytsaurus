@@ -39,6 +39,8 @@
 #include <yt/yt/server/master/chaos_server/chaos_cell_bundle.h>
 #include <yt/yt/server/master/chaos_server/chaos_manager.h>
 
+#include <yt/yt/server/lib/security_server/access_log_helpers.h>
+
 #include <yt/yt/server/lib/sequoia/helpers.h>
 
 #include <yt/yt/ytlib/cypress_client/cypress_ypath_proxy.h>
@@ -53,6 +55,7 @@
 
 #include <yt/yt/client/object_client/helpers.h>
 
+#include <yt/yt/core/ypath/token.h>
 #include <yt/yt/core/ypath/tokenizer.h>
 
 #include <yt/yt/core/ytree/convert.h>
@@ -71,6 +74,8 @@
 #include <yt/yt/core/compression/codec.h>
 
 #include <yt/yt/core/misc/collection_helpers.h>
+
+#include <library/cpp/yt/compact_containers/compact_vector.h>
 
 namespace NYT::NCypressServer {
 
@@ -736,6 +741,11 @@ bool TNontemplateCypressNodeProxyBase::GetBuiltinAttribute(
     auto isNative = node->IsNative();
 
     switch (key) {
+        case EInternedAttributeKey::SnapshotDump:
+            ValidateSuperuserOnAttributeAccess(Bootstrap_->GetSecurityManager(), key.Unintern());
+            Serialize(*node, consumer);
+            return true;
+
         case EInternedAttributeKey::ParentId:
             if (!NodeHasParentId(node)) {
                 break;
@@ -1356,7 +1366,7 @@ void TNontemplateCypressNodeProxyBase::DoRemoveSelf(bool recursive, bool force)
 {
     auto* node = GetThisImpl();
 
-    if (node->GetType() == EObjectType::PortalExit || node->GetType() == EObjectType::Scion) {
+    if (node->GetType() == EObjectType::PortalExit) {
         // TODO(babenko, gritukan)
         if (Transaction_) {
             THROW_ERROR_EXCEPTION("Removing %v in transaction is not supported",
@@ -1675,17 +1685,6 @@ bool TNontemplateCypressNodeProxyBase::ValidatePrimaryMediumChange(
     YT_VERIFY(newReplication);
 
     ValidateNoTransaction();
-
-    if (newPrimaryMedium.IsOffshore()) {
-        THROW_ERROR_EXCEPTION("Cannot change media to offshore");
-    }
-
-    if (oldPrimaryMediumIndex) {
-        const auto* oldPrimaryMedium = Bootstrap_->GetChunkManager()->FindMediumByIndex(*oldPrimaryMediumIndex);
-        if (IsObjectAlive(oldPrimaryMedium) && oldPrimaryMedium->IsOffshore()) {
-            THROW_ERROR_EXCEPTION("Cannot change media if offshore media is involved");
-        }
-    }
 
     auto tweakReplicationOnPrimaryMediumChange = [] (
         int newPrimaryMediumIndex,
@@ -2182,15 +2181,26 @@ DEFINE_YPATH_SERVICE_METHOD(TNontemplateCypressNodeProxyBase, Copy)
     auto loggedSourcePath = YT_EVALUATE_FOR_ACCESS_LOG(sourceProxy->GetPath());
     auto thisNodePath = YT_EVALUATE_FOR_ACCESS_LOG(GetPath());
 
-    TNodeId clonedTrunkNodeId;
+    auto logSubtree = IsRecursiveCopyAccessLogEnabled(Bootstrap_) &&
+        loggedSourcePath &&
+        thisNodePath &&
+        !GetSuppressAccessLogging(context->RequestHeader());
+    THashMap<TNodeId, TNodeId> clonedNodeIdToSourceNodeId;
     CopyCore(
         context,
         [&] (ICypressNodeFactory* factory, IAttributeDictionary* inheritedAttributes) {
-            auto* clonedNode = factory->CloneNode(sourceNode, mode, inheritedAttributes);
-            auto* clonedTrunkNode = clonedNode->GetTrunkNode();
-            clonedTrunkNodeId = clonedTrunkNode->GetId();
-            return clonedNode;
+            if (logSubtree) {
+                factory->SubscribeNodeCloned(BIND_NO_PROPAGATE(
+                    [&clonedNodeIdToSourceNodeId] (TCypressNode* originalNode, TCypressNode* clonedNode) {
+                        clonedNodeIdToSourceNodeId.emplace(clonedNode->GetId(), originalNode->GetId());
+                    }));
+            }
+
+            return factory->CloneNode(sourceNode, mode, inheritedAttributes);
         });
+
+    auto clonedTrunkNodeId = FromProto<TNodeId>(response->node_id());
+    clonedNodeIdToSourceNodeId.erase(clonedTrunkNodeId);
 
     if (mode == ENodeCloneMode::Move) {
         sourceParentProxy->RemoveChild(sourceProxy);
@@ -2208,7 +2218,78 @@ DEFINE_YPATH_SERVICE_METHOD(TNontemplateCypressNodeProxyBase, Copy)
          {"destination_path", *thisNodePath}},
         mode == ENodeCloneMode::Move ? "Move" : "Copy");
 
+    if (logSubtree && !clonedNodeIdToSourceNodeId.empty()) {
+        LogClonedSubtree(
+            context,
+            mode,
+            *loggedSourcePath,
+            *thisNodePath,
+            clonedTrunkNodeId,
+            std::move(clonedNodeIdToSourceNodeId));
+    }
+
     context->Reply();
+}
+
+void TNontemplateCypressNodeProxyBase::LogClonedSubtree(
+    const TCtxCopyPtr& context,
+    ENodeCloneMode mode,
+    TYPathBuf sourcePath,
+    TYPathBuf destinationPath,
+    TNodeId clonedRootNodeId,
+    THashMap<TNodeId, TNodeId> clonedNodeIdToSourceNodeId) const
+{
+    const auto& cypressManager = Bootstrap_->GetCypressManager();
+    VisitSubtreeWithRelativePaths(
+        clonedRootNodeId,
+        [&] (TNodeId nodeId) {
+            std::vector<std::pair<std::string, TNodeId>> children;
+            auto* trunkNode = cypressManager->GetNode({nodeId, NullTransactionId});
+            if (trunkNode->GetNodeType() != ENodeType::Map || IsSequoiaNode(trunkNode->GetType())) {
+                return children;
+            }
+
+            TKeyToCypressNode childMapStorage;
+            const auto& childMap = GetMapNodeChildMap(
+                cypressManager,
+                trunkNode->As<TCypressMapNode>(),
+                Transaction_,
+                &childMapStorage);
+            children.reserve(childMap.size());
+            for (const auto& [key, child] : childMap) {
+                children.emplace_back(key, child->GetId());
+            }
+            return children;
+        },
+        [&] (TNodeId nodeId, TYPathBuf relativePath) {
+            auto it = clonedNodeIdToSourceNodeId.find(nodeId);
+            if (it == clonedNodeIdToSourceNodeId.end()) {
+                return;
+            }
+
+            if (IsAccessLoggedType(TypeFromId(it->second))) {
+                YT_LOG_ACCESS(
+                    context,
+                    it->second,
+                    sourcePath,
+                    Transaction_,
+                    {
+                        {"destination_id", ToString(nodeId)},
+                        {"destination_path", destinationPath},
+                    },
+                    mode == ENodeCloneMode::Move ? "Move" : "Copy",
+                    relativePath);
+            }
+
+            clonedNodeIdToSourceNodeId.erase(it);
+        });
+
+    for (const auto& [nodeId, sourceNodeId] : clonedNodeIdToSourceNodeId) {
+        YT_TLOG_ALERT("Failed to find a cloned node in the destination subtree")
+            .With("DestinationRootId", clonedRootNodeId)
+            .With("DestinationNodeId", nodeId)
+            .With("SourceNodeId", sourceNodeId);
+    }
 }
 
 DEFINE_YPATH_SERVICE_METHOD(TNontemplateCypressNodeProxyBase, LockCopyDestination)
@@ -2418,6 +2499,47 @@ DEFINE_YPATH_SERVICE_METHOD(TNontemplateCypressNodeProxyBase, LockCopySource)
     context->AnnotateResponse()
         .With("NodeCount", response->node_id_to_children_size());
 
+    if (IsRecursiveCopyAccessLogEnabled(Bootstrap_) && !GetSuppressAccessLogging(context->RequestHeader())) {
+        auto loggedRootPath = GetPath();
+        THashMap<TNodeId, int> nodeIdToChildrenIndices;
+        nodeIdToChildrenIndices.reserve(response->node_id_to_children_size());
+        for (int index = 0; index < response->node_id_to_children_size(); ++index) {
+            auto nodeId = FromProto<TNodeId>(response->node_id_to_children(index).node_id());
+            nodeIdToChildrenIndices.emplace(nodeId, index);
+        }
+
+        VisitSubtreeWithRelativePaths(
+            node->GetId(),
+            [&] (TNodeId nodeId) {
+                std::vector<std::pair<std::string, TNodeId>> children;
+                auto it = nodeIdToChildrenIndices.find(nodeId);
+                if (it == nodeIdToChildrenIndices.end()) {
+                    return children;
+                }
+
+                const auto& protoChildren = response->node_id_to_children(it->second).children();
+                children.reserve(protoChildren.size());
+                for (const auto& child : protoChildren) {
+                    children.emplace_back(child.key(), FromProto<TNodeId>(child.id()));
+                }
+                return children;
+            },
+            [&] (TNodeId nodeId, TYPathBuf relativePath) {
+                if (!IsAccessLoggedType(TypeFromId(nodeId))) {
+                    return;
+                }
+
+                YT_LOG_ACCESS(
+                    context,
+                    nodeId,
+                    loggedRootPath,
+                    Transaction_,
+                    /*additionalAttributes*/ {},
+                    /*methodOverride*/ std::nullopt,
+                    relativePath);
+            });
+    }
+
     context->Reply();
 }
 
@@ -2588,6 +2710,7 @@ DEFINE_YPATH_SERVICE_METHOD(TNontemplateCypressNodeProxyBase, AssembleTreeCopy)
     // This node is needed for access log evaluation down the line.
     auto* rootNode = cypressManager->GetNode({rootNodeId, Transaction_->GetId()});
 
+    bool treeAssembled = false;
     auto assembleTreeCopy = [&] (ICypressNodeFactory* /*factory*/, IAttributeDictionary* /*inheritedAttributes*/) {
         auto shard = TrunkNode_->GetShard();
         auto finishAttachingNode = [&] (TCypressNode* node) {
@@ -2640,6 +2763,7 @@ DEFINE_YPATH_SERVICE_METHOD(TNontemplateCypressNodeProxyBase, AssembleTreeCopy)
             }
         }
 
+        treeAssembled = true;
         return cypressManager->GetNodeOrThrow({rootNodeId, Transaction_->GetId()});
     };
 
@@ -2655,6 +2779,58 @@ DEFINE_YPATH_SERVICE_METHOD(TNontemplateCypressNodeProxyBase, AssembleTreeCopy)
         rootNode->GetId(),
         cypressManager->GetNodePath(rootNode->GetTrunkNode(), Transaction_),
         Transaction_);
+
+    if (treeAssembled && IsRecursiveCopyAccessLogEnabled(Bootstrap_) && !GetSuppressAccessLogging(context->RequestHeader())) {
+        auto rootPath = cypressManager->GetNodePath(rootNode->GetTrunkNode(), Transaction_);
+        THashMap<TNodeId, TCompactVector<int, 1>> nodeIdToChildrenIndices;
+        for (int index = 0; index < request->node_id_to_children_size(); ++index) {
+            auto nodeId = FromProto<TNodeId>(request->node_id_to_children(index).node_id());
+            nodeIdToChildrenIndices[nodeId].push_back(index);
+        }
+
+        VisitSubtreeWithRelativePaths(
+            rootNodeId,
+            [&] (TNodeId nodeId) {
+                std::vector<std::pair<std::string, TNodeId>> children;
+                auto it = nodeIdToChildrenIndices.find(nodeId);
+                if (it == nodeIdToChildrenIndices.end()) {
+                    return children;
+                }
+
+                auto* trunkNode = cypressManager->GetNode({nodeId, NullTransactionId});
+                // Sequoia nodes are logged in cypress proxy.
+                if (trunkNode->GetNodeType() != ENodeType::Map || IsSequoiaNode(trunkNode->GetType())) {
+                    return children;
+                }
+
+                for (auto index : it->second) {
+                    for (const auto& child : request->node_id_to_children(index).children()) {
+                        auto childId = FromProto<TNodeId>(child.id());
+                        auto* trunkChild = cypressManager->FindNode({childId, NullTransactionId});
+                        if (!IsObjectAlive(trunkChild)) {
+                            continue;
+                        }
+
+                        children.emplace_back(child.key(), childId);
+                    }
+                }
+                return children;
+            },
+            [&] (TNodeId nodeId, TYPathBuf relativePath) {
+                if (!IsAccessLoggedType(TypeFromId(nodeId))) {
+                    return;
+                }
+
+                YT_LOG_ACCESS(
+                    context,
+                    nodeId,
+                    rootPath,
+                    Transaction_,
+                    /*additionalAttributes*/ {},
+                    /*methodOverride*/ std::nullopt,
+                    relativePath);
+            });
+    }
 
     context->Reply();
 }
@@ -2816,6 +2992,11 @@ void TNontemplateCypressNodeProxyBase::CopyCore(
     }
 
     auto* clonedNode = clonedTreeBuilder(factory.get(), inheritedAttributes.Get());
+
+    // Validate before attaching the clone, since factory rollback does not
+    // undo changes to the destination parent.
+    factory->ValidateCloneIndices();
+
     auto* clonedTrunkNode = clonedNode->GetTrunkNode();
     if (!inplace) {
         auto clonedProxy = GetProxy(clonedTrunkNode);
@@ -2839,8 +3020,6 @@ void TNontemplateCypressNodeProxyBase::CopyCore(
         YT_TLOG_WARNING("Copy inplace target node is unreachable")
             .With("NodeId", clonedTrunkNode->GetVersionedId());
     }
-
-    factory->ValidateCloneIndices();
 
     factory->Commit();
 
@@ -3420,13 +3599,12 @@ void TCypressMapNodeProxy::Clear()
     auto keyToChildList = SortHashMapByKeys(keyToChildMap);
 
     // Take exclusive locks for the removed subtrees.
-    auto recursive = GetDynamicCypressManagerConfig()->EnableRecursiveNodeRemovalLocking;
     using TChild = std::pair<TKey, TCypressNode*>;
     std::vector<TChild> children;
     children.reserve(keyToChildList.size());
     for (const auto& [key, child] : keyToChildList) {
         LockThisImpl(TLockRequest::MakeSharedChild(key));
-        auto* childImpl = LockImpl(child, ELockMode::Exclusive, recursive);
+        auto* childImpl = LockImpl(child, ELockMode::Exclusive, true);
         children.emplace_back(key, childImpl);
     }
 
@@ -3659,13 +3837,14 @@ void TCypressMapNodeProxy::DoRemoveChild(
     TCypressNode* childImpl)
 {
     auto* trunkChildImpl = childImpl->GetTrunkNode();
+    // Unreachability hooks need the original path for plugin removal events.
+    DetachChild(childImpl);
     auto& children = impl->MutableChildren();
     if (Transaction_) {
         children.Set(key, nullptr);
     } else {
         children.Remove(key, trunkChildImpl);
     }
-    DetachChild(childImpl);
     --impl->ChildCountDelta();
 
     const auto& securityManager = Bootstrap_->GetSecurityManager();

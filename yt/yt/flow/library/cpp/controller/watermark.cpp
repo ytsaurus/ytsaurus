@@ -10,6 +10,20 @@ namespace NYT::NFlow::NController {
 
 ////////////////////////////////////////////////////////////////////////////////
 
+std::optional<TSystemTimestamp> FindGroupUnavailableTimestamp(
+    const TUnavailableGroupsBySourceMap& unavailableGroups,
+    const TStreamId& source,
+    const std::string& group)
+{
+    if (const auto* groups = unavailableGroups.FindPtr(source)) {
+        if (const auto* timestamp = groups->FindPtr(group)) {
+            return *timestamp;
+        }
+    }
+
+    return std::nullopt;
+}
+
 bool HasSourceWatermarkRules(const TWatermarkGeneratorSpecPtr& spec)
 {
     return spec->IdlePartitions || spec->UnavailablePartitionGroups || spec->LateDataPartitions;
@@ -112,6 +126,7 @@ void ApplyIdleRule(
 }
 
 void ApplyLateDataRule(
+    const std::vector<TSourceWatermarkPartition>& partitions,
     std::vector<TSystemTimestamp>* watermarks,
     const TWatermarkGeneratorSpecPtr& spec,
     TSourceWatermarkPolicyResult* result)
@@ -130,11 +145,12 @@ void ApplyLateDataRule(
     auto ordered = *watermarks;
     std::nth_element(ordered.begin(), ordered.begin() + index, ordered.end());
     const auto [threshold, lowerBound] = GetLateDataCutoff(ordered[index], *spec);
-    for (auto& watermark : *watermarks) {
+    for (int partitionIndex = 0; partitionIndex < count; ++partitionIndex) {
+        auto& watermark = (*watermarks)[partitionIndex];
         if (watermark < threshold) {
             ++result->LateData.Detected;
             ++result->LateData.Ignored;
-            watermark = std::max(watermark, lowerBound);
+            watermark = std::max(watermark, std::min(lowerBound, partitions[partitionIndex].LateDataLimit));
         }
     }
 }
@@ -178,7 +194,7 @@ std::vector<TSystemTimestamp> ComputePartitionEventWatermarks(
     TSourceWatermarkPolicyResult* result)
 {
     auto watermarks = ComputePartitionHealthWatermarks(sourceStreamId, partitions, spec, result);
-    ApplyLateDataRule(&watermarks, spec, result);
+    ApplyLateDataRule(partitions, &watermarks, spec, result);
     return watermarks;
 }
 

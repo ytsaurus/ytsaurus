@@ -3,5 +3,7 @@ items:
     href: multiplexer.md
   - name: Log Parser
     href: log_parser.md
+  - name: Трейсинг сообщений
+    href: message_tracing.md
   - name: Proto Parser
     href: proto_parser.md

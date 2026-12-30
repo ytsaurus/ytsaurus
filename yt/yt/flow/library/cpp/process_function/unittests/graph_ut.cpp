@@ -713,6 +713,30 @@ public:
     }
 };
 
+class TGraphManualPreloadFunction
+    : public IProcessFunction
+{
+public:
+    void Init(const IRuntimeInitContextPtr& context) override
+    {
+        context->InitClient(Counter_, "counter", {.AutoPreload = false});
+    }
+
+    void ProcessMessage(
+        const TInputMessageConstPtr& message,
+        const IOutputCollectorPtr& /*output*/,
+        const IRuntimeContextPtr& /*context*/) override
+    {
+        EXPECT_THROW_WITH_SUBSTRING(Counter_.GetState(message->Key), "State is not loaded");
+        NConcurrency::WaitFor(Counter_.PreloadKeyStates(THashSet<TKey>{message->Key}))
+            .ThrowOnError();
+        ++*Counter_.GetState(message->Key);
+    }
+
+private:
+    TMutableStateKeyClient<i64> Counter_;
+};
+
 class TGraphManualJoinFunction
     : public IBatchProcessFunction
 {
@@ -754,7 +778,7 @@ public:
 
 private:
     TJoinedStateKeyClient<TSimpleExternalState> Status_;
-    std::string StateName_;
+    TStateName StateName_;
 
     static TKey GetOfferKey(const TInputMessageConstPtr& message)
     {
@@ -804,9 +828,7 @@ public:
     void SetStatus(ui64 offerId, i64 status)
     {
         auto holder = GetMutableState(MakeKey(Format("offer_%v", offerId)));
-        TPayloadBuilder builder(holder->Get().Schema);
-        builder.Set(status, "status");
-        holder->Get().Payload = builder.Finish();
+        holder->Get().SetColumnValue("status", status);
     }
 
 private:
@@ -843,6 +865,7 @@ YT_FLOW_DEFINE_PROCESS_FUNCTION(TGraphAsyncProcessorFunction);
 YT_FLOW_DEFINE_PROCESS_FUNCTION(TGraphKeyProbeFunction);
 YT_FLOW_DEFINE_PROCESS_FUNCTION(TGraphSpecProbeFunction);
 YT_FLOW_DEFINE_PROCESS_FUNCTION(TGraphFilterFunction);
+YT_FLOW_DEFINE_PROCESS_FUNCTION(TGraphManualPreloadFunction);
 YT_FLOW_DEFINE_PROCESS_FUNCTION(TGraphManualJoinFunction);
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -891,6 +914,7 @@ std::string SubstituteFunctions(TStringBuf yson)
     SubstGlobal(result, "$key_probe", TypeName<TGraphKeyProbeFunction>());
     SubstGlobal(result, "$spec_probe", TypeName<TGraphSpecProbeFunction>());
     SubstGlobal(result, "$filter", TypeName<TGraphFilterFunction>());
+    SubstGlobal(result, "$manual_preload", TypeName<TGraphManualPreloadFunction>());
     SubstGlobal(result, "$manual_join", TypeName<TGraphManualJoinFunction>());
     return result;
 }
@@ -2290,6 +2314,24 @@ TEST(TProcessFunctionGraphTest, RejectsBatchOutputsWithParentsOfDifferentKeys)
 
 ////////////////////////////////////////////////////////////////////////////////
 
+TEST(TProcessFunctionGraphTestHarnessTest, ManualPreloadKeepsInputKeyUnloadedUntilRequested)
+{
+    TTestStateEnvironment environment;
+    TProcessFunctionGraphTestHarness harness(environment, SubstituteFunctions(R"({
+        input_stream_ids = [source];
+        process_function_graph = {
+            nodes = {
+                manual = {processing_function = "$manual_preload"; input_stream_ids = [source];};
+            };
+        };
+    })"));
+    harness.RegisterStream("source", MakeTestPayloadSchema());
+    auto message = MakeKeyMessage("source", 7);
+    harness.RunEpoch({message});
+
+    EXPECT_EQ(harness.ReadNodeState<i64>("manual", "counter", message->Key), 1);
+}
+
 TEST(TProcessFunctionGraphTestHarnessTest, RunsEpochsWithStateTimersAndDynamicParameters)
 {
     TTestStateEnvironment environment;
@@ -2969,7 +3011,7 @@ TComputationSpecPtr MakeManualJoinComputation(TStringBuf host)
         joiner->AutoPreload = false;
         joiner->JoinOn->KeySchemaOverride = MakeOfferKeySchema();
         joiner->Parameters = ConvertTo<IMapNodePtr>(NYson::TYsonStringBuf("{path=\"//statuses\";}"));
-        computation->ExternalStateJoiners[Format("/functions/%v/status", nodeId)] = joiner;
+        computation->ExternalStateJoiners[TStateName(Format("/functions/%v/status", nodeId))] = joiner;
     }
 
     return computation;

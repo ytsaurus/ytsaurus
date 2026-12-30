@@ -6,6 +6,7 @@ RECURSE(
     buffers
     client
     delta_codecs
+    flea_delta
     native_client
     serializer
     common
@@ -24,6 +25,7 @@ RECURSE(
     partitioning
     pipeline_tables
     process_function
+    status_profiler
     tables
     throughput_autoscaler
     vanilla

@@ -69,7 +69,8 @@ void TraverseSequoiaTree(
 {
     const auto& children = GetOrCrash(nodeIdToChildren, rootId);
     for (const auto& child : children) {
-        if (!visitor->ShouldVisit(child)) {
+        // If read access is denied, the child's ID is absent from nodeIdToChildren.
+        if (!nodeIdToChildren.contains(child.ChildId) || !visitor->ShouldVisit(child)) {
             continue;
         }
         visitor->OnNodeEntered(child);

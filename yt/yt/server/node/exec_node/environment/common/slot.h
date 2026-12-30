@@ -149,7 +149,7 @@ public:
 
     std::string GetSandboxPath(ESandboxKind sandboxKind, const IVolumePtr& rootVolume) const override;
 
-    TFuture<void> ValidateRootFS(const IVolumePtr& rootVolume) const override;
+    TFuture<void> ValidateJobRootFS(const IVolumePtr& rootVolume) const override;
 
     void ValidateEnabled() const override;
 
@@ -190,11 +190,11 @@ protected:
     void VerifyEnabled() const;
 
     // prepareAction is invoked synchronously and may capture caller arguments by reference.
-    TFuture<std::vector<TVolumeResultPtr>> DoPrepareNonRootVolumes(
+    TFuture<TVolumesPreparationResult> DoPrepareNonRootVolumes(
         const IVolumePtr& rootVolume,
         const std::vector<TBaseVolumeParamsPtr>& volumeParams,
         const std::vector<TVolumeMountPtr>& volumeMounts,
-        const TCallback<TFuture<std::vector<TVolumeResultPtr>>(const std::string&)>& prepareAction);
+        const TCallback<TFuture<TVolumesPreparationResult>(const std::string&)>& prepareAction);
 
     template <class TName, CCallableReturningFuture TCallback>
     auto RunPreparationAction(const TName& actionName, bool uncancelable, const TCallback& action) -> decltype(action());

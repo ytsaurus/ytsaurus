@@ -16,6 +16,8 @@
 
 #include <yt/yt/server/master/object_server/config.h>
 
+#include <yt/yt/server/master/plugin_server/config.h>
+
 #include <yt/yt/server/master/security_server/config.h>
 
 #include <yt/yt/server/master/sequoia_server/config.h>
@@ -63,6 +65,8 @@
 #include <yt/yt/core/logging/config.h>
 
 #include <yt/yt/core/misc/fs.h>
+
+#include <yt/yt/core/net/config.h>
 
 #include <yt/yt/core/ytree/fluent.h>
 
@@ -363,6 +367,11 @@ void TweakConfigForDryRun(TCellMasterProgramConfigPtr config, bool skipTvmServic
     config->DryRun->EnableDryRun = true;
     config->DryRun->EnableHostNameValidation = false;
 
+    auto addressResolverConfig = config->GetSingletonConfig<NNet::TAddressResolverConfig>();
+    if (!addressResolverConfig->LocalHostNameOverride) {
+        addressResolverConfig->LocalHostNameOverride = config->ExpectedLocalHostName;
+    }
+
     auto loggingConfig = config->GetSingletonConfig<NLogging::TLogManagerConfig>();
     loggingConfig->ShutdownGraceTimeout = TDuration::Seconds(10);
 
@@ -467,6 +476,9 @@ void TDynamicClusterConfig::Register(TRegistrar registrar)
         .Default(true);
     registrar.Parameter("allow_alter_key_column_to_any", &TThis::AllowAlterKeyColumnToAny)
         .Default(false);
+
+    registrar.Parameter("plugin_manager", &TThis::PluginManager)
+        .DefaultNew();
 
     registrar.Parameter("chunk_manager", &TThis::ChunkManager)
         .DefaultNew();

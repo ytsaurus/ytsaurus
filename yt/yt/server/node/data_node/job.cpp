@@ -1430,8 +1430,11 @@ private:
             auto readerTableSize = readerNameTable->GetSize();
             TNameTableToSchemaIdMapping idMapping(readerTableSize);
             const auto& names = readerNameTable->GetNames();
+            const auto& nameMapping = Schema_->GetNameMapping();
             for (auto index = 0; index < readerTableSize; ++index) {
-                idMapping[index] = NameTable_->GetIdOrRegisterName(names[index]);
+                // NB: Reader name table contains column names while #NameTable_ is keyed by stable names.
+                auto stableName = nameMapping.NameToStableName(names[index]);
+                idMapping[index] = NameTable_->GetIdOrRegisterName(stableName.Underlying());
             }
 
             std::vector<TUnversionedRow> permutedRows;
@@ -1913,7 +1916,7 @@ private:
             return TError("Testing error");
         }
 
-        auto nameTable = TNameTable::FromSchema(*Schema_);
+        auto nameTable = TNameTable::FromSchemaStable(*Schema_);
 
         auto inputChunksRowBuffer = New<TRowBuffer>(
             TDefaultRowBufferPoolTag(),

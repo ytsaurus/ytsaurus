@@ -2,6 +2,8 @@
 
 #include "private.h"
 
+#include <yt/yt/server/lib/misc/assert_sizeof.h>
+
 #include <yt/yt/ytlib/table_client/hunks.h>
 
 #include <yt/yt/client/table_client/unversioned_row.h>
@@ -525,66 +527,43 @@ using TOrderedDynamicRowSegment = std::vector<std::atomic<NTableClient::TUnversi
 
 ////////////////////////////////////////////////////////////////////////////////
 
-template <class TStore, class TStoreManager, class TRow>
-struct TDynamicRowRef
+struct TSortedDynamicRowRef
 {
-    TDynamicRowRef()
-        : Store(nullptr)
-        , StoreManager(nullptr)
-        , Row()
+    TSortedDynamicStore* Store;
+    TSortedStoreManager* StoreManager;
+    TSortedDynamicRow Row;
+    TLockMask LockMask;
+
+    TSortedDynamicRowRef()
+        : TSortedDynamicRowRef(/*store*/ nullptr, /*storeManager*/ nullptr, /*row*/ {})
     { }
 
-    TDynamicRowRef(const TDynamicRowRef& other) = default;
-    TDynamicRowRef& operator=(const TDynamicRowRef& other) = default;
-
-    TDynamicRowRef(
-        TStore* store,
-        TStoreManager* storeManager,
-        TRow row)
+    TSortedDynamicRowRef(
+        TSortedDynamicStore* store,
+        TSortedStoreManager* storeManager,
+        TSortedDynamicRow row)
         : Store(store)
         , StoreManager(storeManager)
         , Row(row)
     { }
-
 
     explicit operator bool() const
     {
         return Store != nullptr;
     }
 
-
-    bool operator==(const TDynamicRowRef& other) const
+    bool operator==(const TSortedDynamicRowRef& other) const
     {
+        // Row equality implies store equality.
+        YT_VERIFY(Row != other.Row || Store == other.Store);
+
         return
             Store == other.Store &&
             Row == other.Row;
     }
-
-
-    TStore* Store;
-    TStoreManager* StoreManager;
-    TRow Row;
 };
 
-struct TSortedDynamicRowRef
-    : public TDynamicRowRef<TSortedDynamicStore, TSortedStoreManager, TSortedDynamicRow>
-{
-    using TBase = TDynamicRowRef<TSortedDynamicStore, TSortedStoreManager, TSortedDynamicRow>;
-
-    TSortedDynamicRowRef() = default;
-    TSortedDynamicRowRef(const TSortedDynamicRowRef& other) = default;
-    TSortedDynamicRowRef(TSortedDynamicRowRef&& other) noexcept = default;
-    TSortedDynamicRowRef& operator=(const TSortedDynamicRowRef& other) = default;
-
-    TSortedDynamicRowRef(
-        TSortedDynamicStore* store,
-        TSortedStoreManager* storeManager,
-        TSortedDynamicRow row)
-        : TBase(store, storeManager, row)
-    { }
-
-    TLockMask LockMask;
-};
+YT_STATIC_ASSERT_SIZEOF_SANITY(TSortedDynamicRowRef, 48);
 
 ////////////////////////////////////////////////////////////////////////////////
 

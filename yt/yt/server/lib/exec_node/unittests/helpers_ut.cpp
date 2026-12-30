@@ -3,8 +3,13 @@
 #include <yt/yt/server/lib/exec_node/config.h>
 #include <yt/yt/server/lib/exec_node/helpers.h>
 
+#include <yt/yt/ytlib/chunk_client/data_source.h>
+
+#include <yt/yt/ytlib/controller_agent/proto/job.pb.h>
+
 #include <yt/yt/ytlib/scheduler/helpers.h>
 
+#include <yt/yt/client/chunk_client/chunk_replica.h>
 #include <yt/yt/client/chunk_client/public.h>
 
 #include <yt/yt/client/security_client/public.h>
@@ -12,6 +17,8 @@
 #include <yt/yt/client/table_client/public.h>
 
 #include <yt/yt/library/containers/public.h>
+
+#include <yt/yt/core/misc/protobuf_helpers.h>
 
 #include <yt/yt/core/net/public.h>
 
@@ -47,7 +54,7 @@ protected:
 
     static TError MakeJobProxyError(int exitCode)
     {
-        return TError(NExecNode::EErrorCode::JobProxyFailed, "Job proxy failed")
+        return TError(EErrorCode::JobProxyFailed, "Job proxy failed")
             .With(TError(EProcessErrorCode::NonZeroExitCode, "Process failed")
                 .With("exit_code", exitCode));
     }
@@ -65,25 +72,25 @@ TEST_F(TJobAbortReasonTest, DetailedErrorReasons)
         {NChunkClient::EErrorCode::ChunkBlockFetchFailed, EAbortReason::ChunkBlockFetchFailed},
         {NChunkClient::EErrorCode::ChunkMetaFetchFailed, EAbortReason::ChunkMetaFetchFailed},
         {NChunkClient::EErrorCode::AutoRepairFailed, EAbortReason::AutoRepairFailed},
-        {NExecNode::EErrorCode::ConfigCreationFailed, EAbortReason::ConfigCreationFailed},
-        {NExecNode::EErrorCode::SlotNotFound, EAbortReason::SlotNotFound},
-        {NExecNode::EErrorCode::JobEnvironmentDisabled, EAbortReason::JobEnvironmentDisabled},
-        {NExecNode::EErrorCode::ArtifactCopyingFailed, EAbortReason::ArtifactCopyingFailed},
-        {NExecNode::EErrorCode::ArtifactDownloadFailed, EAbortReason::ArtifactDownloadFailed},
-        {NExecNode::EErrorCode::NodeDirectoryPreparationFailed, EAbortReason::NodeDirectoryPreparationFailed},
-        {NExecNode::EErrorCode::SlotLocationDisabled, EAbortReason::SlotLocationDisabled},
-        {NExecNode::EErrorCode::NoLayerLocationAvailable, EAbortReason::NoLayerLocationAvailable},
-        {NExecNode::EErrorCode::NotEnoughDiskSpace, EAbortReason::NotEnoughDiskSpace},
+        {EErrorCode::ConfigCreationFailed, EAbortReason::ConfigCreationFailed},
+        {EErrorCode::SlotNotFound, EAbortReason::SlotNotFound},
+        {EErrorCode::JobEnvironmentDisabled, EAbortReason::JobEnvironmentDisabled},
+        {EErrorCode::ArtifactCopyingFailed, EAbortReason::ArtifactCopyingFailed},
+        {EErrorCode::ArtifactDownloadFailed, EAbortReason::ArtifactDownloadFailed},
+        {EErrorCode::NodeDirectoryPreparationFailed, EAbortReason::NodeDirectoryPreparationFailed},
+        {EErrorCode::SlotLocationDisabled, EAbortReason::SlotLocationDisabled},
+        {EErrorCode::NoLayerLocationAvailable, EAbortReason::NoLayerLocationAvailable},
+        {EErrorCode::NotEnoughDiskSpace, EAbortReason::NotEnoughDiskSpace},
         {NJobProxy::EErrorCode::MemoryCheckFailed, EAbortReason::MemoryCheckFailed},
         {NContainers::EErrorCode::FailedToStartContainer, EAbortReason::FailedToStartContainer},
         {EProcessErrorCode::CannotResolveBinary, EAbortReason::CannotResolveBinary},
         {NNet::EErrorCode::ResolveTimedOut, EAbortReason::ResolveTimedOut},
-        {NExecNode::EErrorCode::JobProxyPreparationTimeout, EAbortReason::JobProxyPreparationTimeout},
-        {NExecNode::EErrorCode::JobPreparationTimeout, EAbortReason::JobPreparationTimeout},
-        {NExecNode::EErrorCode::GpuCheckCommandFailed, EAbortReason::GpuCheckCommandFailed},
-        {NExecNode::EErrorCode::GpuLayerNotFetched, EAbortReason::GpuLayerNotFetched},
+        {EErrorCode::JobProxyPreparationTimeout, EAbortReason::JobProxyPreparationTimeout},
+        {EErrorCode::JobPreparationTimeout, EAbortReason::JobPreparationTimeout},
+        {EErrorCode::GpuCheckCommandFailed, EAbortReason::GpuCheckCommandFailed},
+        {EErrorCode::GpuLayerNotFetched, EAbortReason::GpuLayerNotFetched},
         {NJobProxy::EErrorCode::JobNotRunning, EAbortReason::JobNotRunning},
-        {NExecNode::EErrorCode::ArtifactFetchFailed, EAbortReason::ArtifactFetchFailed},
+        {EErrorCode::ArtifactFetchFailed, EAbortReason::ArtifactFetchFailed},
         {NJobProxy::EErrorCode::UserJobPortoApiError, EAbortReason::UserJobPortoApiError},
     };
 
@@ -100,7 +107,7 @@ TEST_F(TJobAbortReasonTest, DetailedErrorReasons)
 TEST_F(TJobAbortReasonTest, ErrorTreePrecedence)
 {
     auto readerError = TError(NChunkClient::EErrorCode::ReaderTimeout, "Reader timed out");
-    auto artifactError = TError(NExecNode::EErrorCode::ArtifactDownloadFailed, "Artifact download failed")
+    auto artifactError = TError(EErrorCode::ArtifactDownloadFailed, "Artifact download failed")
         .With(readerError);
     EXPECT_EQ(Deduce(artifactError), EAbortReason::ArtifactDownloadFailed);
 
@@ -109,7 +116,7 @@ TEST_F(TJobAbortReasonTest, ErrorTreePrecedence)
         .With(artifactError);
     EXPECT_EQ(Deduce(wrappedError), EAbortReason::ReaderTimeout);
 
-    auto volumeError = TError(NExecNode::EErrorCode::RootVolumePreparationFailed, "Volume preparation failed")
+    auto volumeError = TError(EErrorCode::RootVolumePreparationFailed, "Volume preparation failed")
         .With(artifactError);
     EXPECT_EQ(Deduce(volumeError), EAbortReason::RootVolumePreparationFailed);
 
@@ -120,7 +127,7 @@ TEST_F(TJobAbortReasonTest, ErrorTreePrecedence)
 
 TEST_F(TJobAbortReasonTest, FailedChunksAndExceptions)
 {
-    auto artifactError = TError(NExecNode::EErrorCode::ArtifactDownloadFailed, "Artifact download failed");
+    auto artifactError = TError(EErrorCode::ArtifactDownloadFailed, "Artifact download failed");
     EXPECT_EQ(Deduce(artifactError, /*hasFailedChunks*/ true), EAbortReason::FailedChunks);
 
     auto resolveError = TError(NNet::EErrorCode::ResolveTimedOut, "Resolve timed out");
@@ -262,6 +269,62 @@ TEST(TAbortReasonTest, SchedulingClassification)
 
         EXPECT_EQ(IsSchedulingReason(reason), schedulingReasons.contains(reason));
     }
+}
+
+////////////////////////////////////////////////////////////////////////////////
+
+TEST(TInputNodeDirectoryHelpersTest, CollectLocalInputNodeIds)
+{
+    using NChunkClient::TChunkReplicaWithMedium;
+    using NChunkClient::TDataSource;
+    using NChunkClient::TDataSourceDirectory;
+    using NNodeTrackerClient::OffshoreNodeId;
+    using NNodeTrackerClient::TNodeId;
+
+    auto addChunkSpec = [] (
+        auto* list,
+        int tableIndex,
+        std::initializer_list<TNodeId> nodeIds)
+    {
+        auto* chunkSpec = list->Add();
+        chunkSpec->set_table_index(tableIndex);
+
+        for (auto nodeId : nodeIds) {
+            chunkSpec->add_replicas(
+                ToProto(TChunkReplicaWithMedium(
+                    nodeId,
+                    NChunkClient::GenericChunkReplicaIndex,
+                    NChunkClient::DefaultStoreMediumIndex)));
+        }
+    };
+
+    auto dataSourceDirectory = New<TDataSourceDirectory>();
+    auto localSource = New<TDataSource>();
+    auto remoteSource = New<TDataSource>();
+    remoteSource->SetClusterName(TClusterName("remote"));
+    dataSourceDirectory->DataSources().push_back(localSource);
+    dataSourceDirectory->DataSources().push_back(remoteSource);
+
+    NControllerAgent::NProto::TJobSpecExt jobSpecExt;
+    auto* primaryInput = jobSpecExt.add_input_table_specs();
+    addChunkSpec(primaryInput->mutable_chunk_specs(), /*tableIndex*/ 0, {TNodeId(1), OffshoreNodeId});
+    addChunkSpec(primaryInput->mutable_hunk_chunk_specs(), /*tableIndex*/ 0, {TNodeId(2)});
+    addChunkSpec(primaryInput->mutable_chunk_specs(), /*tableIndex*/ 1, {TNodeId(10)});
+    addChunkSpec(primaryInput->mutable_hunk_chunk_specs(), /*tableIndex*/ 1, {TNodeId(11)});
+
+    auto* foreignInput = jobSpecExt.add_foreign_input_table_specs();
+    addChunkSpec(foreignInput->mutable_chunk_specs(), /*tableIndex*/ 0, {TNodeId(3)});
+    addChunkSpec(foreignInput->mutable_hunk_chunk_specs(), /*tableIndex*/ 0, {TNodeId(4)});
+
+    EXPECT_EQ(
+        CollectLocalInputNodeIds(jobSpecExt, dataSourceDirectory, /*includeHunkChunks*/ true),
+        (THashSet<TNodeId>{TNodeId(1), TNodeId(2), TNodeId(3), TNodeId(4)}));
+    EXPECT_EQ(
+        CollectLocalInputNodeIds(jobSpecExt, dataSourceDirectory, /*includeHunkChunks*/ false),
+        (THashSet<TNodeId>{TNodeId(1), TNodeId(3)}));
+    EXPECT_EQ(
+        CollectLocalInputNodeIds(jobSpecExt, /*dataSourceDirectory*/ nullptr, /*includeHunkChunks*/ true),
+        (THashSet<TNodeId>{TNodeId(1), TNodeId(2), TNodeId(3), TNodeId(4), TNodeId(10), TNodeId(11)}));
 }
 
 ////////////////////////////////////////////////////////////////////////////////

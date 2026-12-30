@@ -8,6 +8,7 @@
 #include "state_access.h"
 
 #include <yt/yt/flow/library/cpp/common/sink.h>
+#include <yt/yt/flow/library/cpp/status_profiler/public.h>
 
 #include <util/generic/function_ref.h>
 

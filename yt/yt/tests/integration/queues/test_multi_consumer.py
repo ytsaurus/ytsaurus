@@ -27,7 +27,7 @@ import builtins
 
 
 class TestMultiConsumerController(TestQueueAgentBase):
-    NUM_QUEUE_AGENTS_PRIMARY = 3
+    NUM_QUEUE_AGENTS_PRIMARY = 2
 
     ENABLE_MULTIDAEMON = True
 

@@ -12,9 +12,10 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Tools for creating `messages
-<https://www.mongodb.com/docs/manual/reference/mongodb-wire-protocol/>`_ to be sent to
-MongoDB.
+"""Tools for creating messages to be sent to MongoDB.
+
+The messages follow the `MongoDB wire protocol
+<https://www.mongodb.com/docs/manual/reference/mongodb-wire-protocol/>`_.
 
 .. note:: This module is for internal use and is generally not needed by
    application developers.
@@ -24,15 +25,12 @@ from __future__ import annotations
 
 import random
 import struct
-from collections.abc import Iterable, Mapping, MutableMapping
 from io import BytesIO as _BytesIO
 from typing import (
     TYPE_CHECKING,
     Any,
-    Callable,
     NoReturn,
-    Optional,
-    Union,
+    Self,
 )
 
 import bson
@@ -44,7 +42,6 @@ from bson.raw_bson import (
     _inflate_bson,
 )
 from pymongo.common import MONGOS_EXHAUST_WIRE_VERSION
-from pymongo.monitoring import _EventListeners
 
 try:
     from pymongo import _cmessage  # type: ignore[attr-defined]
@@ -60,7 +57,10 @@ from pymongo.errors import (
 from pymongo.read_preferences import ReadPreference, _ServerMode
 
 if TYPE_CHECKING:
+    from collections.abc import Callable, Iterable, Mapping, MutableMapping
+
     from pymongo.compression_support import SnappyContext, ZlibContext, ZstdContext
+    from pymongo.monitoring import _EventListeners
     from pymongo.read_concern import ReadConcern
     from pymongo.typings import (
         _Address,
@@ -127,14 +127,15 @@ def _maybe_add_read_preference(
     return spec
 
 
-def _convert_exception(exception: Exception) -> dict[str, Any]:
-    """Convert an Exception into a failure document for publishing."""
+def _convert_exception(exception: BaseException) -> dict[str, Any]:
+    """Convert an exception into a failure document for publishing."""
     return {"errmsg": str(exception), "errtype": exception.__class__.__name__}
 
 
 def _convert_client_bulk_exception(exception: Exception) -> dict[str, Any]:
-    """Convert an Exception into a failure document for publishing,
-    for use in client-level bulk write API.
+    """Convert an Exception into a failure document for publishing.
+
+    Used in the client-level bulk write API.
     """
     return {
         "errmsg": str(exception),
@@ -171,15 +172,15 @@ _MODIFIERS = {
 def _gen_find_command(
     coll: str,
     spec: Mapping[str, Any],
-    projection: Optional[Union[Mapping[str, Any], Iterable[str]]],
+    projection: Mapping[str, Any] | Iterable[str] | None,
     skip: int,
     limit: int,
-    batch_size: Optional[int],
-    options: Optional[int],
+    batch_size: int | None,
+    options: int | None,
     read_concern: ReadConcern,
-    collation: Optional[Mapping[str, Any]] = None,
-    session: Optional[_AgnosticClientSession] = None,
-    allow_disk_use: Optional[bool] = None,
+    collation: Mapping[str, Any] | None = None,
+    session: _AgnosticClientSession | None = None,
+    allow_disk_use: bool | None = None,
 ) -> dict[str, Any]:
     """Generate a find command document."""
     cmd: dict[str, Any] = {"find": coll}
@@ -224,11 +225,11 @@ def _gen_find_command(
 
 
 def _gen_get_more_command(
-    cursor_id: Optional[int],
+    cursor_id: int | None,
     coll: str,
-    batch_size: Optional[int],
-    max_await_time_ms: Optional[int],
-    comment: Optional[Any],
+    batch_size: int | None,
+    max_await_time_ms: int | None,
+    comment: Any | None,
 ) -> dict[str, Any]:
     """Generate a getMore command document."""
     cmd: dict[str, Any] = {"getMore": cursor_id, "collection": coll}
@@ -246,9 +247,9 @@ _COMPRESSION_HEADER_SIZE = 25
 
 
 def _compress(
-    operation: int, data: bytes, ctx: Union[SnappyContext, ZlibContext, ZstdContext]
+    operation: int, data: bytes, ctx: SnappyContext | ZlibContext | ZstdContext
 ) -> tuple[int, bytes]:
-    """Takes message data, compresses it, and adds an OP_COMPRESSED header."""
+    """Compress the message data and add an OP_COMPRESSED header."""
     compressed = ctx.compress(data)
     request_id = _randint()
 
@@ -268,7 +269,7 @@ _pack_header = struct.Struct("<iiii").pack
 
 
 def __pack_message(operation: int, data: bytes) -> tuple[int, bytes]:
-    """Takes message data and adds a message header based on the operation.
+    """Add a message header to the message data based on the operation.
 
     Returns the resultant message string.
     """
@@ -286,7 +287,7 @@ def _op_msg_no_header(
     flags: int,
     command: Mapping[str, Any],
     identifier: str,
-    docs: Optional[list[Mapping[str, Any]]],
+    docs: list[Mapping[str, Any]] | None,
     opts: CodecOptions[Any],
 ) -> tuple[bytes, int, int]:
     """Get a OP_MSG message.
@@ -318,11 +319,11 @@ def _op_msg_compressed(
     flags: int,
     command: Mapping[str, Any],
     identifier: str,
-    docs: Optional[list[Mapping[str, Any]]],
+    docs: list[Mapping[str, Any]] | None,
     opts: CodecOptions[Any],
-    ctx: Union[SnappyContext, ZlibContext, ZstdContext],
+    ctx: SnappyContext | ZlibContext | ZstdContext,
 ) -> tuple[int, bytes, int, int]:
-    """Internal OP_MSG message helper."""
+    """Build a compressed OP_MSG message (internal helper)."""
     msg, total_size, max_bson_size = _op_msg_no_header(flags, command, identifier, docs, opts)
     rid, msg = _compress(2013, msg, ctx)
     return rid, msg, total_size, max_bson_size
@@ -332,10 +333,10 @@ def _op_msg_uncompressed(
     flags: int,
     command: Mapping[str, Any],
     identifier: str,
-    docs: Optional[list[Mapping[str, Any]]],
+    docs: list[Mapping[str, Any]] | None,
     opts: CodecOptions[Any],
 ) -> tuple[int, bytes, int, int]:
-    """Internal compressed OP_MSG message helper."""
+    """Build an uncompressed OP_MSG message (internal helper)."""
     data, total_size, max_bson_size = _op_msg_no_header(flags, command, identifier, docs, opts)
     request_id, op_message = __pack_message(2013, data)
     return request_id, op_message, total_size, max_bson_size
@@ -349,9 +350,9 @@ def _op_msg(
     flags: int,
     command: MutableMapping[str, Any],
     dbname: str,
-    read_preference: Optional[_ServerMode],
+    read_preference: _ServerMode | None,
     opts: CodecOptions[Any],
-    ctx: Union[SnappyContext, ZlibContext, ZstdContext, None] = None,
+    ctx: SnappyContext | ZlibContext | ZstdContext | None = None,
 ) -> tuple[int, bytes, int, int]:
     """Get a OP_MSG message."""
     command["$db"] = dbname
@@ -388,7 +389,7 @@ _OP_MSG_MAP = {
 
 
 class _BulkWriteContextBase:
-    """Private base class for wrapping around AsyncConnection to use with write splitting functions."""
+    """Private base class for wrapping AsyncConnection to use with write splitting functions."""
 
     __slots__ = (
         "codec",
@@ -408,9 +409,9 @@ class _BulkWriteContextBase:
         database_name: str,
         cmd_name: str,
         conn: _AgnosticConnection,
-        operation_id: Optional[int],
+        operation_id: int | None,
         listeners: _EventListeners,
-        session: Optional[_AgnosticClientSession],
+        session: _AgnosticClientSession | None,
         op_type: int,
         codec: CodecOptions[Any],
     ):
@@ -450,7 +451,7 @@ class _BulkWriteContextBase:
 
 
 class _BulkWriteContext(_BulkWriteContextBase):
-    """A wrapper around AsyncConnection/Connection for use with the collection-level bulk write API."""
+    """A wrapper around AsyncConnection/Connection for the collection-level bulk write API."""
 
     __slots__ = ()
 
@@ -459,9 +460,9 @@ class _BulkWriteContext(_BulkWriteContextBase):
         database_name: str,
         cmd_name: str,
         conn: _AgnosticConnection,
-        operation_id: Optional[int],
+        operation_id: int | None,
         listeners: _EventListeners,
-        session: Optional[_AgnosticClientSession],
+        session: _AgnosticClientSession | None,
         op_type: int,
         codec: CodecOptions[Any],
     ):
@@ -478,7 +479,7 @@ class _BulkWriteContext(_BulkWriteContextBase):
 
     def batch_command(
         self, cmd: MutableMapping[str, Any], docs: list[Mapping[str, Any]]
-    ) -> tuple[int, Union[bytes, dict[str, Any]], list[Mapping[str, Any]]]:
+    ) -> tuple[int, bytes | dict[str, Any], list[Mapping[str, Any]]]:
         namespace = self.db_name + ".$cmd"
         request_id, msg, to_send = _do_batched_op_msg(
             namespace, self.op_type, cmd, docs, self.codec, self
@@ -513,7 +514,7 @@ class _EncryptedBulkWriteContext(_BulkWriteContext):
 
 
 def _raise_document_too_large(operation: str, doc_size: int, max_size: int) -> NoReturn:
-    """Internal helper for raising DocumentTooLarge."""
+    """Raise DocumentTooLarge."""
     if operation == "insert":
         raise DocumentTooLarge(
             f"BSON document too large ({doc_size} bytes)"
@@ -608,9 +609,7 @@ def _encode_batched_op_msg(
     opts: CodecOptions[Any],
     ctx: _BulkWriteContext,
 ) -> tuple[bytes, list[Mapping[str, Any]]]:
-    """Encode the next batched insert, update, or delete operation
-    as OP_MSG.
-    """
+    """Encode the next batched insert, update, or delete operation as OP_MSG."""
     buf = _BytesIO()
 
     to_send, _ = _batched_op_msg_impl(operation, command, docs, ack, opts, ctx, buf)
@@ -629,9 +628,7 @@ def _batched_op_msg_compressed(
     opts: CodecOptions[Any],
     ctx: _BulkWriteContext,
 ) -> tuple[int, bytes, list[Mapping[str, Any]]]:
-    """Create the next batched insert, update, or delete operation
-    with OP_MSG, compressed.
-    """
+    """Create the next batched insert, update, or delete operation with OP_MSG, compressed."""
     data, to_send = _encode_batched_op_msg(operation, command, docs, ack, opts, ctx)
 
     assert ctx.conn.compression_context is not None
@@ -679,9 +676,7 @@ def _do_batched_op_msg(
     opts: CodecOptions[Any],
     ctx: _BulkWriteContext,
 ) -> tuple[int, bytes, list[Mapping[str, Any]]]:
-    """Create the next batched insert, update, or delete operation
-    using OP_MSG.
-    """
+    """Create the next batched insert, update, or delete operation using OP_MSG."""
     command["$db"] = namespace.split(".", 1)[0]
     if "writeConcern" in command:
         ack = bool(command["writeConcern"].get("w", 1))
@@ -702,9 +697,9 @@ class _ClientBulkWriteContext(_BulkWriteContextBase):
         database_name: str,
         cmd_name: str,
         conn: _AgnosticConnection,
-        operation_id: Optional[int],
+        operation_id: int | None,
         listeners: _EventListeners,
-        session: Optional[_AgnosticClientSession],
+        session: _AgnosticClientSession | None,
         codec: CodecOptions[Any],
     ):
         super().__init__(
@@ -723,7 +718,7 @@ class _ClientBulkWriteContext(_BulkWriteContextBase):
         cmd: MutableMapping[str, Any],
         operations: list[tuple[str, Mapping[str, Any]]],
         namespaces: list[str],
-    ) -> tuple[int, Union[bytes, dict[str, Any]], list[Mapping[str, Any]], list[Mapping[str, Any]]]:
+    ) -> tuple[int, bytes | dict[str, Any], list[Mapping[str, Any]], list[Mapping[str, Any]]]:
         request_id, msg, to_send_ops, to_send_ns = _client_do_batched_op_msg(
             cmd, operations, namespaces, self.codec, self
         )
@@ -757,8 +752,7 @@ def _client_construct_op_msg(
     buf.write(b"\x00\x00\x00\x00")
     buf.write(b"ops\x00")
     # Write all the ops documents
-    for op_encoded in to_send_ops_encoded:
-        buf.write(op_encoded)
+    buf.writelines(to_send_ops_encoded)
     resume_location = buf.tell()
     # Write type 1 section size
     length = buf.tell()
@@ -773,8 +767,7 @@ def _client_construct_op_msg(
     buf.write(b"\x00\x00\x00\x00")
     buf.write(b"nsInfo\x00")
     # Write all the nsInfo documents
-    for ns_encoded in to_send_ns_encoded:
-        buf.write(ns_encoded)
+    buf.writelines(to_send_ns_encoded)
     # Write type 1 section size
     length = buf.tell()
     buf.seek(size_location)
@@ -834,7 +827,9 @@ def _client_batched_op_msg_impl(
     total_ops_length = 0
     total_ns_length = 0
 
-    for idx, ((real_op_type, op_doc), namespace) in enumerate(zip(operations, namespaces)):
+    for idx, ((real_op_type, op_doc), namespace) in enumerate(
+        zip(operations, namespaces, strict=True)
+    ):
         op_type = real_op_type
         # Check insert/replace document size if unacknowledged.
         if real_op_type == "insert":
@@ -906,9 +901,7 @@ def _client_encode_batched_op_msg(
     opts: CodecOptions[Any],
     ctx: _ClientBulkWriteContext,
 ) -> tuple[bytes, list[Mapping[str, Any]], list[Mapping[str, Any]]]:
-    """Encode the next batched client-level bulkWrite
-    operation as OP_MSG.
-    """
+    """Encode the next batched client-level bulkWrite operation as OP_MSG."""
     buf = _BytesIO()
 
     to_send_ops, to_send_ns, _ = _client_batched_op_msg_impl(
@@ -925,9 +918,7 @@ def _client_batched_op_msg_compressed(
     opts: CodecOptions[Any],
     ctx: _ClientBulkWriteContext,
 ) -> tuple[int, bytes, list[Mapping[str, Any]], list[Mapping[str, Any]]]:
-    """Create the next batched client-level bulkWrite operation
-    with OP_MSG, compressed.
-    """
+    """Create the next batched client-level bulkWrite operation with OP_MSG, compressed."""
     data, to_send_ops, to_send_ns = _client_encode_batched_op_msg(
         command, operations, namespaces, ack, opts, ctx
     )
@@ -974,9 +965,7 @@ def _client_do_batched_op_msg(
     opts: CodecOptions[Any],
     ctx: _ClientBulkWriteContext,
 ) -> tuple[int, bytes, list[Mapping[str, Any]], list[Mapping[str, Any]]]:
-    """Create the next batched client-level bulkWrite
-    operation using OP_MSG.
-    """
+    """Create the next batched client-level bulkWrite operation using OP_MSG."""
     command["$db"] = "admin"
     if "writeConcern" in command:
         ack = bool(command["writeConcern"].get("w", 1))
@@ -1101,12 +1090,13 @@ class _OpMsg:
 
     def raw_response(
         self,
-        cursor_id: Optional[int] = None,
-        user_fields: Optional[Mapping[str, Any]] = {},
+        cursor_id: int | None = None,
+        user_fields: Mapping[str, Any] | None = {},
     ) -> list[Mapping[str, Any]]:
-        """
-        cursor_id is ignored
-        user_fields is used to determine which fields must not be decoded
+        """Return the raw response.
+
+        cursor_id is ignored. user_fields is used to determine which fields
+        must not be decoded.
         """
         inflated_response = bson._decode_selective(
             RawBSONDocument(self.payload_document), user_fields, _RAW_ARRAY_BSON_OPTIONS
@@ -1115,9 +1105,9 @@ class _OpMsg:
 
     def unpack_response(
         self,
-        cursor_id: Optional[int] = None,
+        cursor_id: int | None = None,
         codec_options: CodecOptions[Any] = _UNICODE_REPLACE_CODEC_OPTIONS,
-        user_fields: Optional[Mapping[str, Any]] = None,
+        user_fields: Mapping[str, Any] | None = None,
         legacy_response: bool = False,
     ) -> list[dict[str, Any]]:
         """Unpack a OP_MSG command response.
@@ -1143,7 +1133,7 @@ class _OpMsg:
 
     @property
     def more_to_come(self) -> bool:
-        """Is the moreToCome bit set on this response?"""
+        """Whether the moreToCome bit is set on this response."""
         return bool(self.flags & self.MORE_TO_COME)
 
     @classmethod
@@ -1217,16 +1207,16 @@ class _Query:
         coll: str,
         ntoskip: int,
         spec: Mapping[str, Any],
-        fields: Optional[Mapping[str, Any]],
+        fields: Mapping[str, Any] | None,
         codec_options: CodecOptions[Any],
         read_preference: _ServerMode,
         limit: int,
         batch_size: int,
         read_concern: ReadConcern,
-        collation: Optional[Mapping[str, Any]],
-        session: Optional[_AgnosticClientSession],
+        collation: Mapping[str, Any] | None,
+        session: _AgnosticClientSession | None,
         client: _AgnosticMongoClient,
-        allow_disk_use: Optional[bool],
+        allow_disk_use: bool | None,
         exhaust: bool,
     ):
         self.flags = flags
@@ -1245,7 +1235,7 @@ class _Query:
         self.client = client
         self.allow_disk_use = allow_disk_use
         self.name = "find"
-        self._as_command: Optional[tuple[dict[str, Any], str]] = None
+        self._as_command: tuple[dict[str, Any], str] | None = None
         self.exhaust = exhaust
 
     def reset(self) -> None:
@@ -1258,7 +1248,7 @@ class _Query:
         if self.exhaust:
             _check_exhaust_supported(conn)
 
-        conn.validate_session(self.client, self.session)  # type: ignore[arg-type]
+        conn.validate_session(self.client, self.session)
         return True
 
     def update_command(self, cmd: dict[str, Any]) -> None:
@@ -1292,21 +1282,21 @@ class _Query:
             cmd = {"explain": cmd}
         conn.add_server_api(cmd)
         if self.session:
-            self.session._apply_to(cmd, False, self.read_preference, conn)  # type: ignore[arg-type]
+            self.session._apply_to(cmd, False, self.read_preference, conn)
             # Explain does not support readConcern.
             if not explain and not self.session.in_transaction:
-                self.session._update_read_concern(cmd, conn)  # type: ignore[arg-type]
-        conn.send_cluster_time(cmd, self.session, self.client)  # type: ignore[arg-type]
+                self.session._update_read_concern(cmd, conn)
+        conn.send_cluster_time(cmd, self.session, self.client)
         # Support CSOT
         if apply_timeout:
-            conn.apply_timeout(self.client, cmd=cmd)  # type: ignore[arg-type]
+            conn.apply_timeout(cmd=cmd)
         self._as_command = cmd, self.db
         return self._as_command
 
     def get_message(
         self, read_preference: _ServerMode, conn: _AgnosticConnection
     ) -> tuple[int, bytes, int]:
-        """Get a query message"""
+        """Get a query message."""
         # Use the read_preference decided by _socket_from_server.
         self.read_preference = read_preference
 
@@ -1351,9 +1341,9 @@ class _GetMore:
         cursor_id: int,
         codec_options: CodecOptions[Any],
         read_preference: _ServerMode,
-        session: Optional[_AgnosticClientSession],
+        session: _AgnosticClientSession | None,
         client: _AgnosticMongoClient,
-        max_await_time_ms: Optional[int],
+        max_await_time_ms: int | None,
         conn_mgr: Any,
         exhaust: bool,
         comment: Any,
@@ -1368,7 +1358,7 @@ class _GetMore:
         self.client = client
         self.max_await_time_ms = max_await_time_ms
         self.conn_mgr = conn_mgr
-        self._as_command: Optional[tuple[dict[str, Any], str]] = None
+        self._as_command: tuple[dict[str, Any], str] | None = None
         self.exhaust = exhaust
         self.comment = comment
 
@@ -1382,7 +1372,7 @@ class _GetMore:
         if self.exhaust:
             _check_exhaust_supported(conn)
 
-        conn.validate_session(self.client, self.session)  # type: ignore[arg-type]
+        conn.validate_session(self.client, self.session)
         return True
 
     def update_command(self, cmd: dict[str, Any]) -> None:
@@ -1404,12 +1394,12 @@ class _GetMore:
             self.comment,
         )
         if self.session:
-            self.session._apply_to(cmd, False, self.read_preference, conn)  # type: ignore[arg-type]
+            self.session._apply_to(cmd, False, self.read_preference, conn)
         conn.add_server_api(cmd)
-        conn.send_cluster_time(cmd, self.session, self.client)  # type: ignore[arg-type]
+        conn.send_cluster_time(cmd, self.session, self.client)
         # Support CSOT
         if apply_timeout:
-            conn.apply_timeout(self.client, cmd=None)  # type: ignore[arg-type]
+            conn.apply_timeout(cmd=None)
         self._as_command = cmd, self.db
         return self._as_command
 
@@ -1436,7 +1426,7 @@ class _CursorAddress(tuple[Any, ...]):
 
     __namespace: Any
 
-    def __new__(cls, address: _Address, namespace: str) -> _CursorAddress:
+    def __new__(cls, address: _Address, namespace: str) -> Self:
         self = tuple.__new__(cls, address)
         self.__namespace = namespace
         return self

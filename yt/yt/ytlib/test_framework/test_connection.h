@@ -177,6 +177,7 @@ public:
     MOCK_METHOD(const NChunkClient::IChunkReplicaCachePtr&, GetChunkReplicaCache, (), (override));
     MOCK_METHOD((std::pair<NApi::NNative::IClientPtr, NYPath::TYPath>), GetQueryTrackerStage, (TStringBuf), (override));
     MOCK_METHOD(NRpc::IChannelPtr, GetQueryTrackerChannelOrThrow, (TStringBuf), (override));
+    MOCK_METHOD(NRpc::IChannelPtr, GetFlowControllerChannel, (const std::string&, const std::optional<std::string>&), (override));
     MOCK_METHOD(NRpc::IChannelPtr, GetChaosChannelByCellId, (NObjectClient::TCellId, NHydra::EPeerKind), (override));
     MOCK_METHOD(NRpc::IChannelPtr, GetChaosChannelByCellTag, (NObjectClient::TCellTag, NHydra::EPeerKind), (override));
     MOCK_METHOD(NRpc::IChannelPtr, GetChaosChannelByObjectIdOrThrow, (NChaosClient::TChaosObjectId, NHydra::EPeerKind), (override));
@@ -284,6 +285,7 @@ private:
     const NHiveClient::ICellDirectoryPtr CellDirectory_;
     const NHiveClient::TDownedCellTrackerPtr DownedCellTracker_;
     const NChunkClient::TMediumDirectoryPtr MediumDirectory_;
+    const NSequoiaClient::ISequoiaConnectionPtr SequoiaConnection_;
 };
 
 DECLARE_REFCOUNTED_CLASS(TTestConnection)

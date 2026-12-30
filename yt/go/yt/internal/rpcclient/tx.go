@@ -9,9 +9,11 @@ import (
 	"go.ytsaurus.tech/library/go/core/log"
 	"go.ytsaurus.tech/library/go/core/xerrors"
 	"go.ytsaurus.tech/yt/go/bus"
+	"go.ytsaurus.tech/yt/go/ypath"
 	"go.ytsaurus.tech/yt/go/yson"
 	"go.ytsaurus.tech/yt/go/yt"
 	"go.ytsaurus.tech/yt/go/yt/internal"
+	"go.ytsaurus.tech/yt/go/yt/internal/smartreader"
 )
 
 func (c *client) BeginTx(
@@ -27,6 +29,15 @@ func (c *client) AttachTx(
 	opts *yt.AttachTxOptions,
 ) (tx yt.Tx, err error) {
 	return AttachTx(ctx, c.Encoder, c.log, c.stop, c.conf, txID, opts)
+}
+
+func (c *client) Concatenate(
+	ctx context.Context,
+	sources []ypath.YPath,
+	destination ypath.YPath,
+	opts *yt.ConcatenateOptions,
+) (err error) {
+	return internal.Concatenate(ctx, &c.Encoder, c.BeginTx, sources, destination, opts)
 }
 
 var _ yt.Tx = (*TxInterceptor)(nil)
@@ -49,17 +60,13 @@ func BeginTx(
 	config *yt.Config,
 	opts *yt.StartTxOptions,
 ) (yt.Tx, error) {
-	if opts == nil {
-		opts = &yt.StartTxOptions{}
-	}
-
-	updatedOptions := *opts
+	opts = internal.CopyStartTxOptions(opts)
 	if opts.Timeout == nil {
 		txTimeout := yson.Duration(config.GetTxTimeout())
-		updatedOptions.Timeout = &txTimeout
+		opts.Timeout = &txTimeout
 	}
 
-	txID, err := e.StartTx(ctx, &updatedOptions)
+	txID, err := e.StartTx(ctx, opts)
 	if err != nil {
 		return nil, err
 	}
@@ -69,7 +76,7 @@ func BeginTx(
 		pingOpts.TransactionID = yt.TxID{}
 	}
 
-	tx, err := newTx(ctx, e, log, stop, config, txID, time.Duration(*updatedOptions.Timeout), pingOpts)
+	tx, err := newTx(ctx, e, log, stop, config, txID, time.Duration(*opts.Timeout), pingOpts)
 	if err != nil {
 		return nil, err
 	}
@@ -133,6 +140,7 @@ func newTx(
 
 	tx.Encoder.Invoke = tx.Encoder.Invoke.Wrap(tx.Intercept)
 	tx.Encoder.InvokeInTx = tx.Encoder.InvokeInTx.Wrap(tx.Intercept)
+	tx.Encoder.InvokeStream = tx.Encoder.InvokeStream.Wrap(tx.Intercept)
 	tx.Encoder.InvokeReadRow = tx.Encoder.InvokeReadRow.Wrap(tx.ReadRow)
 	tx.Encoder.InvokeMultiLookup = tx.Encoder.InvokeMultiLookup.Wrap(tx.MultiLookup)
 
@@ -155,9 +163,7 @@ func (t *TxInterceptor) BeginTx(
 		return
 	}
 
-	if opts == nil {
-		opts = &yt.StartTxOptions{}
-	}
+	opts = internal.CopyStartTxOptions(opts)
 	if opts.TransactionOptions == nil {
 		opts.TransactionOptions = &yt.TransactionOptions{}
 	}
@@ -176,6 +182,26 @@ func (t *TxInterceptor) Commit() (err error) {
 	return t.pinger.TryAbort(func() error {
 		return t.Client.CommitTx(t.pinger.Ctx(), t.pinger.ID(), nil)
 	})
+}
+
+func (t *TxInterceptor) Concatenate(
+	ctx context.Context,
+	sources []ypath.YPath,
+	destination ypath.YPath,
+	opts *yt.ConcatenateOptions,
+) (err error) {
+	return internal.Concatenate(ctx, &t.Encoder, t.BeginTx, sources, destination, opts)
+}
+
+func (t *TxInterceptor) ReadTable(
+	ctx context.Context,
+	path ypath.YPath,
+	opts *yt.ReadTableOptions,
+) (yt.TableReader, error) {
+	if smartreader.Enabled(opts) {
+		return smartreader.NewReader(ctx, t, false, t.log, path, opts)
+	}
+	return t.Encoder.ReadTable(ctx, path, opts)
 }
 
 func (t *TxInterceptor) setTxID(call *Call) error {

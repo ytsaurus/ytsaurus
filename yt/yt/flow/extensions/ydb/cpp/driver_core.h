@@ -5,6 +5,7 @@
 #include "client_factory.h"
 
 #include <yt/yt/flow/library/cpp/common/resource.h>
+#include <yt/yt/flow/library/cpp/status_profiler/public.h>
 
 #include <ydb-cpp-sdk/client/driver/driver.h>
 #include <ydb-cpp-sdk/client/federated_topic/federated_topic.h>

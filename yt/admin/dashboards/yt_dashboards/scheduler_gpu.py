@@ -22,8 +22,11 @@ from .common.sensors import (
 
 from yt_dashboard_generator.backends.grafana import GrafanaTextboxDashboardParameter
 from yt_dashboard_generator.backends.monitoring import MonitoringLabelDashboardParameter
+from yt_dashboard_generator.backends.monitoring.sensors import MonitoringExpr
 from yt_dashboard_generator.dashboard import Dashboard, Rowset
 from yt_dashboard_generator.sensor import MultiSensor, Title
+from yt_dashboard_generator.specific_tags.tags import TemplateTag
+from yt_dashboard_generator.taggable import NotEquals
 
 ##################################################################
 
@@ -59,20 +62,43 @@ def _build_process_resources(d):
 
 
 def _gpu(sensor):
-    return Scheduler(sensor).value("tree", "{{tree}}")
+    return Scheduler(sensor).value("tree", TemplateTag("tree"))
 
 
 def _fs_pool(sensor):
     return (SchedulerPools(sensor)
-        .value("tree", "{{tree}}")
+        .value("tree", TemplateTag("tree"))
         .value("pool", "<Root>"))
 
 
 def _gpu_module(sensor):
     return (Scheduler(sensor)
-        .value("tree", "{{tree}}")
+        .value("tree", TemplateTag("tree"))
         .all("module")
         .legend_format("{{module}}"))
+
+
+def _build_gpu_utilization(d):
+    d.add(Rowset()
+        .stack(False)
+        .min(0)
+        .row()
+            .cell("GPU capacity, assignments and demand",
+                MultiSensor(
+                    MonitoringExpr(_fs_pool("yt.scheduler.pools.resource_limits.gpu"))
+                        .series_max().legend_format("GPU limit"),
+                    MonitoringExpr(_gpu("yt.scheduler.gpu_policy.assigned_gpu_count"))
+                        .series_max().legend_format("Assigned GPU"),
+                    MonitoringExpr(_fs_pool("yt.scheduler.pools.resource_demand.gpu"))
+                        .series_max().legend_format("GPU demand"),
+                ), yaxis_label="GPU", display_legend=True)
+            .cell("Unutilized GPU by reason",
+                _gpu("yt.scheduler.unutilized_node_resources.gpu.rate")
+                    .aggr("withinHeartbeat")
+                    .value("reason", NotEquals("utilized"))
+                    .legend_format("{{reason}}"),
+                yaxis_label="GPU", display_legend=True)
+    )
 
 
 def _build_gpu_scheduling_statistics(d):
@@ -100,7 +126,7 @@ def _build_gpu_scheduling_statistics(d):
                     Scheduler("yt.scheduler.gpu_policy.extra_planning_time.avg").legend_format("extra"),
                 )
                 .stack(True)
-                .value("tree", "{{tree}}"))
+                .value("tree", TemplateTag("tree")))
         .row()
             .cell("Total nodes per module", _gpu_module("yt.scheduler.gpu_policy.module.total_nodes_count"))
             .cell("Unreserved nodes per module", _gpu_module("yt.scheduler.gpu_policy.module.unreserved_nodes_count"))
@@ -110,51 +136,45 @@ def _build_gpu_scheduling_statistics(d):
     )
 
 
-def _build_fs_vs_gpu_comparison(d):
+def _build_assigned_resources(d):
     def gpu_node_resource(resource):
-        return (GpuSchedulerMonitor(f"gpu_scheduler.nodes.assigned_resource_usage.{resource}")
-            .value("pool_tree", "{{tree}}")
-            .query_transformation("series_sum({query})"))
+        return MonitoringExpr(
+            GpuSchedulerMonitor(f"gpu_scheduler.nodes.assigned_resource_usage.{resource}")
+                .value("pool_tree", TemplateTag("tree"))
+        ).series_sum()
 
     d.add(Rowset()
         .stack(False)
         .min(0)
         .row()
-            .cell("AssignedVsUsage",
+            .cell("Assignments vs running jobs",
                 MultiSensor(
                     _gpu("yt.scheduler.gpu_policy.assignments_count").legend_format("gpu_policy.assignments_count"),
                     _fs_pool("yt.scheduler.pools.resource_usage.user_slots").legend_format("pools.resource_usage.user_slots"),
                 ))
-            .cell("Operations",
+            .cell("Enabled vs total operations",
                 MultiSensor(
                     _gpu("yt.scheduler.gpu_policy.enabled_operations_count").legend_format("gpu_policy.enabled_operations_count"),
                     _fs_pool("yt.scheduler.pools.total_operation_count").legend_format("pools.total_operation_count"),
                 ))
         .row()
-            .cell("PlannedVsPreempted",
-                MultiSensor(
-                    _gpu("yt.scheduler.gpu_policy.planned_assignments_count.rate").legend_format("planned"),
-                    _gpu("yt.scheduler.gpu_policy.preempted_assignments_count.rate").legend_format("preempted"),
-                ))
-            .cell("PlanningTime", _gpu("yt.scheduler.gpu_policy.total_planning_time.avg"))
-        .row()
-            .cell("AssignedCpu",
+            .cell("CPU assigned vs used",
                 MultiSensor(
                     gpu_node_resource("cpu").legend_format("gpu_scheduler.nodes.cpu"),
                     _fs_pool("yt.scheduler.pools.resource_usage.cpu").legend_format("pools.resource_usage.cpu"),
                 ))
-            .cell("AssignedGpu",
+            .cell("GPU assigned vs used",
                 MultiSensor(
                     gpu_node_resource("gpu").legend_format("gpu_scheduler.nodes.gpu"),
                     _fs_pool("yt.scheduler.pools.resource_usage.gpu").legend_format("pools.resource_usage.gpu"),
                 ))
         .row()
-            .cell("AssignedMemory",
+            .cell("Memory assigned vs used",
                 MultiSensor(
                     gpu_node_resource("user_memory").legend_format("gpu_scheduler.nodes.user_memory"),
                     _fs_pool("yt.scheduler.pools.resource_usage.user_memory").legend_format("pools.resource_usage.user_memory"),
                 ))
-            .cell("AssignedNetwork",
+            .cell("Network assigned vs used",
                 MultiSensor(
                     gpu_node_resource("network").legend_format("gpu_scheduler.nodes.network"),
                     _fs_pool("yt.scheduler.pools.resource_usage.network").legend_format("pools.resource_usage.network"),
@@ -197,11 +217,14 @@ def build_scheduler_gpu(has_porto, backend):
     d.add(Rowset().row(height=2).cell("", Title("Process Resources", size="TITLE_SIZE_L")))
     _build_process_resources(d)
 
+    d.add(Rowset().row(height=2).cell("", Title("GPU Utilization", size="TITLE_SIZE_L")))
+    _build_gpu_utilization(d)
+
+    d.add(Rowset().row(height=2).cell("", Title("Assigned Resources and Usage", size="TITLE_SIZE_L")))
+    _build_assigned_resources(d)
+
     d.add(Rowset().row(height=2).cell("", Title("GPU Scheduling Statistics", size="TITLE_SIZE_L")))
     _build_gpu_scheduling_statistics(d)
-
-    d.add(Rowset().row(height=2).cell("", Title("FS vs GPU Dry-Run Comparison", size="TITLE_SIZE_L")))
-    _build_fs_vs_gpu_comparison(d)
 
     d.set_monitoring_serializer_options(dict(default_row_height=8))
 

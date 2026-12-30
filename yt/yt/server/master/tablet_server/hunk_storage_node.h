@@ -41,6 +41,7 @@ protected:
         const std::vector<i64>& cumulativeDataWeights) const override;
 
     PHOENIX_DECLARE_POLYMORPHIC_TYPE(THunkStorageNode, 0x3e8b52d9);
+    PHOENIX_DECLARE_YSON_DUMPABLE_POLYMORPHIC_MIXIN(THunkStorageNode);
 };
 
 DEFINE_MASTER_OBJECT_TYPE(THunkStorageNode)

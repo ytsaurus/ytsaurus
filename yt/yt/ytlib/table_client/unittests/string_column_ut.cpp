@@ -129,7 +129,8 @@ protected:
             ColumnIndex,
             TColumnSchema(),
             blockWriter,
-            std::move(memoryTracker));
+            std::move(memoryTracker),
+            /*maxValueCount*/ 128 * 1024);
     }
 };
 

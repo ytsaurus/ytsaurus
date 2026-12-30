@@ -5,6 +5,7 @@
 #include <yt/yt/core/ytree/ephemeral_node_factory.h>
 
 #include <yt/yt/core/phoenix/type_def.h>
+#include <yt/yt/core/phoenix/yson_def.h>
 
 namespace NYT::NCypressServer {
 
@@ -39,6 +40,7 @@ void TDocumentNode::RegisterMetadata(auto&& registrar)
 }
 
 PHOENIX_DEFINE_TYPE(TDocumentNode);
+PHOENIX_DEFINE_YSON_DUMPABLE_TYPE_MIXIN(TDocumentNode);
 
 ////////////////////////////////////////////////////////////////////////////////
 

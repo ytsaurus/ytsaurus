@@ -12,24 +12,23 @@
 # implied.  See the License for the specific language governing
 # permissions and limitations under the License.
 
-"""A CPython compatible SSLContext implementation wrapping PyOpenSSL's
-context.
+"""A CPython compatible SSLContext implementation wrapping PyOpenSSL's context.
 
-Due to limitations of the CPython asyncio.Protocol implementation for SSL, the async API does not support PyOpenSSL.
+Due to limitations of the CPython asyncio.Protocol implementation for SSL, the async API does not
+support PyOpenSSL.
 """
 
 from __future__ import annotations
 
-import socket as _socket
 import ssl as _stdlibssl
 import sys as _sys
 import time as _time
 from errno import EINTR as _EINTR
 from ipaddress import ip_address as _ip_address
-from typing import TYPE_CHECKING, Any, Callable, Optional, TypeVar, Union
+from typing import TYPE_CHECKING, Any, TypeVar
 
-import cryptography.x509 as x509
 import service_identity
+from cryptography import x509
 from OpenSSL import SSL as _SSL
 from OpenSSL import crypto as _crypto
 
@@ -42,6 +41,8 @@ from pymongo.socket_checker import _errno_from_exception
 from pymongo.write_concern import validate_boolean
 
 if TYPE_CHECKING:
+    import socket as _socket
+    from collections.abc import Callable
     from ssl import VerifyMode
 
 
@@ -113,7 +114,7 @@ class _sslConn(_SSL.Connection):
     def __init__(
         self,
         ctx: _SSL.Context,
-        sock: Optional[_socket.socket],
+        sock: _socket.socket | None,
         suppress_ragged_eofs: bool,
     ):
         self.socket_checker = _SocketChecker()
@@ -130,11 +131,11 @@ class _sslConn(_SSL.Connection):
             except BLOCKING_IO_ERRORS as exc:
                 # Do not retry if the connection is in non-blocking mode.
                 if timeout == 0:
-                    raise exc
+                    raise
                 # Check for closed socket.
                 if self.fileno() == -1:
                     if timeout and _time.monotonic() - start > timeout:
-                        raise _socket.timeout("timed out") from None
+                        raise TimeoutError("timed out") from None
                     raise SSLError("Underlying socket has been closed") from None
                 if isinstance(exc, _SSL.WantReadError):
                     want_read = True
@@ -147,7 +148,7 @@ class _sslConn(_SSL.Connection):
                     want_write = True
                 self.socket_checker.select(self, want_read, want_write, timeout)
                 if timeout and _time.monotonic() - start > timeout:
-                    raise _socket.timeout("timed out") from None
+                    raise TimeoutError("timed out") from None
                 continue
 
     def do_handshake(self, *args: Any, **kwargs: Any) -> None:
@@ -196,15 +197,13 @@ class _CallbackData:
     """Data class which is passed to the OCSP callback."""
 
     def __init__(self) -> None:
-        self.trusted_ca_certs: Optional[list[x509.Certificate]] = None
-        self.check_ocsp_endpoint: Optional[bool] = None
+        self.trusted_ca_certs: list[x509.Certificate] | None = None
+        self.check_ocsp_endpoint: bool | None = None
         self.ocsp_response_cache = _OCSPCache()
 
 
 class SSLContext:
-    """A CPython compatible SSLContext implementation wrapping PyOpenSSL's
-    context.
-    """
+    """A CPython compatible SSLContext implementation wrapping PyOpenSSL's context."""
 
     __slots__ = ("_callback_data", "_check_hostname", "_ctx", "_options", "_protocol")
 
@@ -226,14 +225,16 @@ class SSLContext:
     @property
     def protocol(self) -> int:
         """The protocol version chosen when constructing the context.
+
         This attribute is read-only.
         """
         return self._protocol
 
     def __get_verify_mode(self) -> VerifyMode:
-        """Whether to try to verify other peers' certificates and how to
-        behave if verification fails. This attribute must be one of
-        ssl.CERT_NONE, ssl.CERT_OPTIONAL or ssl.CERT_REQUIRED.
+        """Whether to verify other peers' certificates and how to behave if verification fails.
+
+        This attribute must be one of ssl.CERT_NONE, ssl.CERT_OPTIONAL or
+        ssl.CERT_REQUIRED.
         """
         return _REVERSE_VERIFY_MAP[self._ctx.get_verify_mode()]
 
@@ -252,7 +253,7 @@ class SSLContext:
 
     check_hostname = property(__get_check_hostname, __set_check_hostname)
 
-    def __get_check_ocsp_endpoint(self) -> Optional[bool]:
+    def __get_check_ocsp_endpoint(self) -> bool | None:
         return self._callback_data.check_ocsp_endpoint
 
     def __set_check_ocsp_endpoint(self, value: bool) -> None:
@@ -275,12 +276,13 @@ class SSLContext:
 
     def load_cert_chain(
         self,
-        certfile: Union[str, bytes],
-        keyfile: Union[str, bytes, None] = None,
-        password: Optional[str] = None,
+        certfile: str | bytes,
+        keyfile: str | bytes | None = None,
+        password: str | None = None,
     ) -> None:
-        """Load a private key and the corresponding certificate. The certfile
-        string must be the path to a single file in PEM format containing the
+        """Load a private key and the corresponding certificate.
+
+        The certfile string must be the path to a single file in PEM format containing the
         certificate as well as any number of CA certificates needed to
         establish the certificate's authenticity. The keyfile string, if
         present, must point to a file containing the private key. Otherwise
@@ -291,7 +293,7 @@ class SSLContext:
         # Password callback MUST be set first or it will be ignored.
         if password:
 
-            def _pwcb(_max_length: int, _prompt_twice: bool, _user_data: Optional[bytes]) -> bytes:
+            def _pwcb(_max_length: int, _prompt_twice: bool, _user_data: bytes | None) -> bytes:
                 # XXX:We could check the password length against what OpenSSL
                 # tells us is the max, but we can't raise an exception, so...
                 # warn?
@@ -303,12 +305,11 @@ class SSLContext:
         self._ctx.use_privatekey_file(keyfile or certfile)
         self._ctx.check_privatekey()
 
-    def load_verify_locations(
-        self, cafile: Optional[str] = None, capath: Optional[str] = None
-    ) -> None:
-        """Load a set of "certification authority"(CA) certificates used to
-        validate other peers' certificates when `~verify_mode` is other than
-        ssl.CERT_NONE.
+    def load_verify_locations(self, cafile: str | None = None, capath: str | None = None) -> None:
+        """Load a set of "certification authority"(CA) certificates.
+
+        They are used to validate other peers' certificates when
+        `~verify_mode` is other than ssl.CERT_NONE.
         """
         self._ctx.load_verify_locations(cafile, capath)
 
@@ -338,7 +339,7 @@ class SSLContext:
                     )
 
     def load_default_certs(self) -> None:
-        """A PyOpenSSL version of load_default_certs from CPython."""
+        """Provide a PyOpenSSL version of load_default_certs from CPython."""
         # PyOpenSSL is incapable of loading CA certs from Windows, and mostly
         # incapable on macOS.
         # https://www.pyopenssl.org/en/stable/api/ssl.html#OpenSSL.SSL.Context.set_default_verify_paths
@@ -354,9 +355,7 @@ class SSLContext:
         self._ctx.set_default_verify_paths()
 
     def set_default_verify_paths(self) -> None:
-        """Specify that the platform provided CA certificates are to be used
-        for verification purposes.
-        """
+        """Specify that the platform's CA certificates are used for verification purposes."""
         # Note: See PyOpenSSL's docs for limitations, which are similar
         # but not that same as CPython's.
         self._ctx.set_default_verify_paths()
@@ -367,12 +366,10 @@ class SSLContext:
         server_side: bool = False,
         do_handshake_on_connect: bool = True,
         suppress_ragged_eofs: bool = True,
-        server_hostname: Optional[str] = None,
-        session: Optional[_SSL.Session] = None,
+        server_hostname: str | None = None,
+        session: _SSL.Session | None = None,
     ) -> _sslConn:
-        """Wrap an existing Python socket connection and return a TLS socket
-        object.
-        """
+        """Wrap an existing Python socket connection and return a TLS socket object."""
         ssl_conn = _sslConn(self._ctx, sock, suppress_ragged_eofs)
         if session:
             ssl_conn.set_session(session)

@@ -372,8 +372,11 @@ class Component:
         lines += ["**Releases:**\n"]
 
         releases = self._get_releases()
-        if not releases and self.fallback_releases:
-            releases = self.fallback_releases
+        published_tags = {release["tag_name"] for release in releases}
+        releases = releases + [
+            release for release in self.fallback_releases
+            if release["tag_name"] not in published_tags
+        ]
 
         for release in releases:
             labels = ["Release date", "Release page"] + [artifact.label for artifact in self.artifacts]

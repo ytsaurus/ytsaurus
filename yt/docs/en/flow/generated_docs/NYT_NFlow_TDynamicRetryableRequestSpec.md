@@ -11,6 +11,9 @@ Source: [yt/yt/flow/library/cpp/common/spec.h]({{source-root}}/yt/yt/flow/librar
 || `timeout` | **Type**: [TDuration](./all_yson_structs#TDuration)
 **Default value**: `5m`
  ||
+|| `retry_unknown_errors` | **Type**: `bool`
+**Default value**: `true`
+Retry errors that are not explicitly classified. Disabling this parameter preserves retries for known transient errors. Cancellation, classified lease loss, and errors marked by a Flow component with `flow_non_retriable=true` stop retries regardless of this setting. Components set this attribute automatically; no retry-spec entries are needed for their terminal errors. ||
 || `backoff` | **Type**: `NYT::TExponentialBackoffOptions`
 **Default value**:
 

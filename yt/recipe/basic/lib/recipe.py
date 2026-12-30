@@ -19,13 +19,26 @@ def start(yt_cluster_factory, args, work_dir=None):
     parser = argparse.ArgumentParser()
     parser.add_argument("--cluster-names", type=_split, required=True, help="list of YT cluster names")
 
-    parser.add_argument("--cluster-config-patches", action=cli_helpers.ParseStructuredArgument, default=None,
-                        help="config patch for YT cluster in yson format {id={name=value;...};}")
-    parser.add_argument("--config-patch", action=cli_helpers.ParseStructuredArguments,
-                        help="the patches in yson format {name=value;...} which will be applied to all of clusters", dest="config_patches", required=False)
+    parser.add_argument(
+        "--cluster-config-patches",
+        action=cli_helpers.ParseStructuredArgument,
+        default=None,
+        help="config patch for YT cluster in yson format {id={name=value;...};}",
+    )
+    parser.add_argument(
+        "--config-patch",
+        action=cli_helpers.ParseStructuredArguments,
+        help="the patches in yson format {name=value;...} which will be applied to all of clusters",
+        dest="config_patches",
+        required=False,
+    )
 
-    parser.add_argument("--cleanup-working-directory", action="store_true", default=False,
-                        help="clean working directory before recipe start")
+    parser.add_argument(
+        "--cleanup-working-directory",
+        action="store_true",
+        default=False,
+        help="clean working directory before recipe start",
+    )
     parser.add_argument("--package-dir", help="where to take YT binaries from", default="yt/packages/latest")
 
     parsed_args, _ = parser.parse_known_args(args)
@@ -45,6 +58,10 @@ def start(yt_cluster_factory, args, work_dir=None):
 
     cluster_list = [instances[x] for x in parsed_args.cluster_names]
     dump_yt_clusters(cluster_list)
+
+    if start_group_components := getattr(cluster_list[0], "start_group_components", None):
+        for key, value in start_group_components(cluster_list).items():
+            recipe.set_env(key, value)
 
     # Set YT specific variables.
     for cluster in cluster_list:
@@ -68,8 +85,12 @@ def start(yt_cluster_factory, args, work_dir=None):
 def stop(args):
     """recipe entry point (stop services)."""
     parser = argparse.ArgumentParser()
-    parser.add_argument("--remove-runtime-data", action="store_true", default=False,
-                        help="remove chunk stores and changelogs of stopped clusters")
+    parser.add_argument(
+        "--remove-runtime-data",
+        action="store_true",
+        default=False,
+        help="remove chunk stores and changelogs of stopped clusters",
+    )
     parsed_args, _ = parser.parse_known_args(args)
 
     instances = get_yt_instances()

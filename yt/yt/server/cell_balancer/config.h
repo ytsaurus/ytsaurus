@@ -138,6 +138,7 @@ struct TBundleControllerDynamicConfig
 
     std::optional<TDuration> RemoveInstanceCypressNodeAfter;
     std::optional<TDuration> OfflineInstanceGracePeriod;
+    std::optional<TDuration> DecommissionedNodeDrainTimeout;
 
     // When set, an instance that has been offline longer than threshold
     // is scheduled for deallocation. Ignored in the without-allocations mode.

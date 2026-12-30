@@ -1,5 +1,7 @@
 #pragma once
 
+#include <yt/yt/ytlib/sequoia_client/public.h>
+
 #include <library/cpp/yt/logging/logger.h>
 
 #include <library/cpp/yt/misc/enum.h>
@@ -27,7 +29,22 @@ DEFINE_ENUM(EOutputTableType,
     (PathToNodeId)
     (PathForks)
     (PathToNodeChanges)
+    (AclsDelta)
+    (NodeIdToPathDelta)
+    (PathToNodeIdDelta)
 );
+
+struct TQueueDeltaTable
+{
+    NSequoiaClient::ESequoiaTable Table;
+    EOutputTableType Output;
+};
+
+inline constexpr TQueueDeltaTable QueueDeltaTables[] = {
+    {NSequoiaClient::ESequoiaTable::Acls, EOutputTableType::AclsDelta},
+    {NSequoiaClient::ESequoiaTable::NodeIdToPath, EOutputTableType::NodeIdToPathDelta},
+    {NSequoiaClient::ESequoiaTable::PathToNodeId, EOutputTableType::PathToNodeIdDelta},
+};
 
 ////////////////////////////////////////////////////////////////////////////////
 

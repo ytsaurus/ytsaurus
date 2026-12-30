@@ -17,9 +17,9 @@ NCompanion::TCompanionExecutionConfigPtr LoadCompanionExecutionConfigFromEnv()
     auto mode = GetEnv("YT_FLOW_MODE");
     THROW_ERROR_EXCEPTION_IF(mode.empty(),
         "YT_FLOW_MODE environment variable is not set; "
-        "the companion binary must be spawned by a Flow worker");
-    THROW_ERROR_EXCEPTION_UNLESS(mode == "Worker",
-        "Companion process started in non-worker mode %Qv",
+        "the companion binary must be spawned by a Flow worker or controller");
+    THROW_ERROR_EXCEPTION_UNLESS(mode == "Worker" || mode == "Controller",
+        "Invalid YT_FLOW_MODE %Qv; expected Worker or Controller",
         mode);
 
     auto rawConfig = GetEnv("YT_FLOW_COMPANION_CONFIG");

@@ -10,10 +10,12 @@ SRCS(
 GENERATE_ENUM_SERIALIZATION(grpc_request_base.h)
 
 PEERDIR(
+    contrib/libs/googleapis-common-protos
     contrib/ydb/library/protobuf_printer
     contrib/libs/grpc
     library/cpp/monlib/dynamic_counters/percentile
     library/cpp/time_provider
+    contrib/ydb/public/api/protos
 )
 
 END()

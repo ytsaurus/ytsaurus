@@ -1,6 +1,8 @@
 #include "storage_yt_materialized_view.h"
 
+#include "broker_topic.h"
 #include "config.h"
+#include "host.h"
 #include "query_context.h"
 #include "storage_distributor.h"
 #include "table.h"
@@ -12,20 +14,28 @@
 
 #include <yt/yt/client/cypress_client/public.h>
 
+#include <yt/yt/client/object_client/helpers.h>
+
+#include <yt/yt/client/transaction_client/public.h>
+
 #include <yt/yt/core/concurrency/scheduler.h>
 
 #include <yt/yt/core/ypath/public.h>
 
 #include <yt/yt/core/ytree/convert.h>
 
+#include <Common/checkStackSize.h>
+
+#include <Core/Settings.h>
+
 #include <Databases/DatabaseOnDisk.h>
 
 #include <Interpreters/ActionsDAG.h>
 #include <Interpreters/Context.h>
 #include <Interpreters/DatabaseCatalog.h>
-#include <Interpreters/InterpreterCreateQuery.h>
 #include <Interpreters/evaluateConstantExpression.h>
 #include <Interpreters/getHeaderForProcessingStage.h>
+#include <Interpreters/InterpreterCreateQuery.h>
 
 #include <Parsers/ASTExpressionList.h>
 #include <Parsers/ASTFunction.h>
@@ -34,12 +44,14 @@
 #include <Parsers/ASTRefreshStrategy.h>
 #include <Parsers/ASTSelectQuery.h>
 #include <Parsers/ASTSelectWithUnionQuery.h>
+#include <Parsers/ASTSetQuery.h>
 #include <Parsers/ASTTablesInSelectQuery.h>
 
 #include <Processors/QueryPlan/ExpressionStep.h>
 #include <Processors/QueryPlan/QueryPlan.h>
 
 #include <Storages/MaterializedView/RefreshSchedule.h>
+
 #include <Storages/SelectQueryDescription.h>
 #include <Storages/SelectQueryInfo.h>
 #include <Storages/StorageFactory.h>
@@ -48,8 +60,30 @@
 
 #include <util/random/random.h>
 
+#include <algorithm>
 #include <optional>
+#include <string_view>
 #include <utility>
+
+namespace DB::Setting {
+
+////////////////////////////////////////////////////////////////////////////////
+
+extern const SettingsOverflowMode distinct_overflow_mode;
+extern const SettingsOverflowModeGroupBy group_by_overflow_mode;
+extern const SettingsOverflowMode join_overflow_mode;
+extern const SettingsOverflowMode read_overflow_mode;
+extern const SettingsOverflowMode read_overflow_mode_leaf;
+extern const SettingsOverflowMode result_overflow_mode;
+extern const SettingsOverflowMode set_overflow_mode;
+extern const SettingsOverflowMode sort_overflow_mode;
+extern const SettingsOverflowMode timeout_overflow_mode;
+extern const SettingsOverflowMode timeout_overflow_mode_leaf;
+extern const SettingsOverflowMode transfer_overflow_mode;
+
+////////////////////////////////////////////////////////////////////////////////
+
+} // namespace DB::Setting
 
 namespace NYT::NClickHouseServer {
 
@@ -76,11 +110,8 @@ void RemoveNonCommonColumns(const DB::Block& sourceHeader, DB::Block& targetHead
     targetHeader.erase(targetOnlyPositions);
 }
 
-const DB::ASTSelectQuery& GetSingleSelectQuery(const DB::ASTCreateQuery& create)
+DB::ASTSelectQuery& GetSingleSelectQuery(DB::ASTSelectWithUnionQuery* selectWithUnion)
 {
-    const auto* selectWithUnion = create.select
-        ? create.select->as<const DB::ASTSelectWithUnionQuery>()
-        : nullptr;
     if (!selectWithUnion ||
         !selectWithUnion->list_of_selects ||
         selectWithUnion->list_of_selects->children.size() != 1)
@@ -88,7 +119,7 @@ const DB::ASTSelectQuery& GetSingleSelectQuery(const DB::ASTCreateQuery& create)
         THROW_ERROR_EXCEPTION("Materialized view SELECT must contain a single query");
     }
 
-    const auto* select = selectWithUnion->list_of_selects->children[0]->as<const DB::ASTSelectQuery>();
+    auto* select = selectWithUnion->list_of_selects->children[0]->as<DB::ASTSelectQuery>();
     if (!select) {
         THROW_ERROR_EXCEPTION("Materialized view SELECT must contain a simple SELECT query");
     }
@@ -96,9 +127,13 @@ const DB::ASTSelectQuery& GetSingleSelectQuery(const DB::ASTCreateQuery& create)
     return *select;
 }
 
+const DB::ASTSelectQuery& GetSingleSelectQuery(const DB::ASTCreateQuery& create)
+{
+    return GetSingleSelectQuery(create.select);
+}
+
 struct TMaterializedViewSource
 {
-    EMaterializedViewSourceType Type;
     std::optional<DB::StorageID> TableId;
     TYPath TableRangePath;
 };
@@ -113,7 +148,7 @@ TMaterializedViewSource GetMaterializedViewSource(
         const auto* function = tableExpression->table_function->as<const DB::ASTFunction>();
         if (!function || function->name != "concatYtTablesRange") {
             THROW_ERROR_EXCEPTION(
-                "Materialized view SELECT must read from a single YT table or concatYtTablesRange");
+                "Materialized view SELECT must read from a single YT table, broker topic table or concatYtTablesRange");
         }
 
         const auto& arguments = function->arguments->as<const DB::ASTExpressionList&>().children;
@@ -130,7 +165,6 @@ TMaterializedViewSource GetMaterializedViewSource(
         }
 
         return {
-            .Type = EMaterializedViewSourceType::TableRange,
             .TableRangePath = TRichYPath::Parse(literal->value.safeGet<std::string>()).GetPath(),
         };
     }
@@ -140,7 +174,7 @@ TMaterializedViewSource GetMaterializedViewSource(
         : nullptr;
     if (!identifier) {
         THROW_ERROR_EXCEPTION(
-            "Materialized view SELECT must read from a single YT table or concatYtTablesRange");
+            "Materialized view SELECT must read from a single YT table, broker topic table or concatYtTablesRange");
     }
 
     auto tableId = identifier->getTableId();
@@ -148,7 +182,6 @@ TMaterializedViewSource GetMaterializedViewSource(
         tableId.database_name = context->getCurrentDatabase();
     }
     return {
-        .Type = EMaterializedViewSourceType::StaticTable,
         .TableId = std::move(tableId),
     };
 }
@@ -176,6 +209,33 @@ TObjectId GetTableRangeObjectId(TQueryContext* queryContext, const TYPath& path)
     static_cast<TMasterReadOptions&>(getOptions) = *queryContext->SessionSettings->CypressReadOptions;
     return ConvertTo<TObjectId>(WaitFor(queryContext->Client()->GetNode(path + "/@id", getOptions))
         .ValueOrThrow());
+}
+
+void NormalizeRefreshOverflowSettings(DB::IAST* node)
+{
+    checkStackSize();
+    if (auto* select = node->as<DB::ASTSelectQuery>(); select && select->settings()) {
+        const auto& overrides = GetMaterializedViewOverflowSettings();
+        auto& settings = select->settings()->as<DB::ASTSetQuery&>();
+        auto isOverflowMode = [&] (std::string_view name) {
+            return overrides.tryGet(DB::Settings::resolveName(name)) != nullptr;
+        };
+        std::erase_if(settings.changes, [&] (const DB::SettingChange& change) {
+            return isOverflowMode(change.name);
+        });
+        std::erase_if(settings.default_settings, isOverflowMode);
+
+        // A profile in the SELECT can override the request settings.
+        if (settings.changes.tryGet("profile")) {
+            settings.changes.insert(settings.changes.end(), overrides.begin(), overrides.end());
+        } else if (settings.changes.empty() && settings.default_settings.empty() && settings.query_parameters.empty()) {
+            select->setExpression(DB::ASTSelectQuery::Expression::SETTINGS, nullptr);
+        }
+    }
+
+    for (const auto& child : node->children) {
+        NormalizeRefreshOverflowSettings(child.get());
+    }
 }
 
 } // namespace
@@ -214,6 +274,26 @@ TInstant ComputeNextRefreshTime(const DB::RefreshSchedule& schedule, std::chrono
     auto next = schedule.addRandomSpread(schedule.advance(timeslot), randomness);
     return TInstant::MicroSeconds(
         std::chrono::duration_cast<std::chrono::microseconds>(next.time_since_epoch()).count());
+}
+
+const DB::SettingsChanges& GetMaterializedViewOverflowSettings()
+{
+    static const auto Changes = [] {
+        DB::Settings settings;
+        settings[DB::Setting::distinct_overflow_mode] = DB::OverflowMode::THROW;
+        settings[DB::Setting::group_by_overflow_mode] = DB::OverflowMode::THROW;
+        settings[DB::Setting::join_overflow_mode] = DB::OverflowMode::THROW;
+        settings[DB::Setting::read_overflow_mode] = DB::OverflowMode::THROW;
+        settings[DB::Setting::read_overflow_mode_leaf] = DB::OverflowMode::THROW;
+        settings[DB::Setting::result_overflow_mode] = DB::OverflowMode::THROW;
+        settings[DB::Setting::set_overflow_mode] = DB::OverflowMode::THROW;
+        settings[DB::Setting::sort_overflow_mode] = DB::OverflowMode::THROW;
+        settings[DB::Setting::timeout_overflow_mode] = DB::OverflowMode::THROW;
+        settings[DB::Setting::timeout_overflow_mode_leaf] = DB::OverflowMode::THROW;
+        settings[DB::Setting::transfer_overflow_mode] = DB::OverflowMode::THROW;
+        return settings.changes();
+    }();
+    return Changes;
 }
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -399,6 +479,7 @@ TMaterializedViewConfiguration BuildMaterializedViewConfiguration(
 
     auto cloned = query->clone();
     auto& clonedCreate = cloned->as<DB::ASTCreateQuery&>();
+    NormalizeRefreshOverflowSettings(clonedCreate.select);
 
     // Background view updates are executed on behalf of the creator, so the persisted
     // statement must pin a concrete definer; an omitted or CURRENT_USER clause falls
@@ -439,12 +520,12 @@ TMaterializedViewConfiguration BuildMaterializedViewConfiguration(
         materializedView->ResolveTargetDistributor(context),
         "target");
     auto targetPath = targetTable->GetPath();
-    if (targetTable->Dynamic) {
-        THROW_ERROR_EXCEPTION("Materialized view target table must be static")
-            .With("target_path", targetPath);
-    }
-
     if (clonedCreate.refresh_strategy) {
+        THROW_ERROR_EXCEPTION_IF(targetTable->Dynamic,
+            "Materialized view target table %v must be static",
+            targetPath)
+            .With("target_path", targetPath);
+
         std::optional<TInstant> nextRefreshTime;
         std::optional<TInstant> lastCompletedTimeslot;
         if (clonedCreate.is_create_empty) {
@@ -465,31 +546,62 @@ TMaterializedViewConfiguration BuildMaterializedViewConfiguration(
     }
 
     auto source = GetMaterializedViewSource(clonedCreate, context);
-    TTablePtr sourceTable;
-    TYPath sourcePath;
-    if (source.Type == EMaterializedViewSourceType::StaticTable) {
-        auto sourceStorage = DB::DatabaseCatalog::instance().getTable(*source.TableId, context);
-        sourceTable = getSingleTable(
-            std::dynamic_pointer_cast<IStorageDistributor>(sourceStorage),
-            "source");
-        sourcePath = sourceTable->GetPath();
-    } else {
-        sourcePath = source.TableRangePath;
+    if (targetTable->Dynamic) {
+        auto atomicity = ConvertTo<NTransactionClient::EAtomicity>(WaitFor(queryContext->Client()->GetNode(
+            FromObjectId(targetTable->ObjectId) + "/@atomicity"))
+            .ValueOrThrow());
+        THROW_ERROR_EXCEPTION_IF(atomicity != NTransactionClient::EAtomicity::Full,
+            "Materialized view target table %v requires full atomicity",
+            targetPath);
     }
 
-    if (source.Type == EMaterializedViewSourceType::TableRange) {
-        auto sourceObjectId = GetTableRangeObjectId(queryContext, sourcePath);
+    if (!source.TableId) {
         return {
             .CreateStatement = DB::getObjectDefinitionFromCreateQuery(cloned),
             .Creator = user,
-            .SourceType = source.Type,
-            .SourcePath = sourcePath,
+            .SourceType = EMaterializedViewSourceType::TableRange,
+            .SourcePath = source.TableRangePath,
             .TargetPath = targetPath,
-            .SourceObjectId = sourceObjectId,
+            .SourceObjectId = GetTableRangeObjectId(queryContext, source.TableRangePath),
+            .TargetDynamic = targetTable->Dynamic,
             .Populate = populate,
         };
     }
 
+    auto sourceStorage = DB::DatabaseCatalog::instance().getTable(*source.TableId, context);
+    if (auto brokerTable = TryGetPersistedBrokerTableSource(sourceStorage)) {
+        auto& select = GetSingleSelectQuery(clonedCreate.select);
+        auto* tableExpression = GetSingleTableExpressionOrThrow(&select);
+        auto& identifier = tableExpression->database_and_table_name->as<DB::ASTTableIdentifier&>();
+        identifier.resetTable(source.TableId->database_name, source.TableId->table_name);
+
+        auto* host = queryContext->Host;
+        auto snapshot = WaitFor(host->GetBrokerMetadataFetcher()->FetchSnapshot(sourceStorage))
+            .ValueOrThrow();
+        THROW_ERROR_EXCEPTION_IF(!snapshot.TopicId && !host->GetConfig()->MaterializedViews->AllowBrokerTopicsWithoutId,
+            "Broker does not expose a topic ID for table %Qv",
+            sourceStorage->getStorageID().getFullTableName());
+
+        return {
+            .CreateStatement = DB::getObjectDefinitionFromCreateQuery(cloned),
+            .Creator = user,
+            .SourceType = EMaterializedViewSourceType::BrokerTopic,
+            .TargetPath = targetPath,
+            .SourceObjectId = brokerTable->ObjectId,
+            .TargetDynamic = targetTable->Dynamic,
+            .Populate = populate,
+            .BrokerSnapshot = std::move(snapshot),
+            .BrokerSourceIdentity = std::move(brokerTable->SourceIdentity),
+        };
+    }
+
+    auto sourceTable = getSingleTable(
+        std::dynamic_pointer_cast<IStorageDistributor>(sourceStorage),
+        "source");
+    auto sourcePath = sourceTable->GetPath();
+    THROW_ERROR_EXCEPTION_IF(sourceTable->ObjectId == targetTable->ObjectId,
+        "Materialized view target table %v cannot also be its source",
+        targetPath);
     if (sourceTable->Dynamic) {
         if (sourceTable->Schema->IsSorted()) {
             THROW_ERROR_EXCEPTION("Materialized view dynamic source must be an ordered table")
@@ -510,6 +622,7 @@ TMaterializedViewConfiguration BuildMaterializedViewConfiguration(
         .SourcePath = sourcePath,
         .TargetPath = targetPath,
         .SourceObjectId = sourceTable->ObjectId,
+        .TargetDynamic = targetTable->Dynamic,
         .Populate = populate,
     };
 }

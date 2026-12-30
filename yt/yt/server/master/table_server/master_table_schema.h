@@ -92,6 +92,7 @@ private:
     void UnexportRef(NObjectClient::TCellTag cellTag, int decreaseBy = 1);
 
     PHOENIX_DECLARE_TYPE(TMasterTableSchema, 0xea796466);
+    PHOENIX_DECLARE_YSON_DUMPABLE_POLYMORPHIC_MIXIN(TMasterTableSchema);
 };
 
 DEFINE_MASTER_OBJECT_TYPE(TMasterTableSchema)

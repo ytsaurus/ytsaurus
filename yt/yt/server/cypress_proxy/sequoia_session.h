@@ -190,7 +190,8 @@ public:
         NCypressClient::TNodeId destinationSubtreeRootParentId,
         const NYTree::IAttributeDictionary* destinationInheritedAttributes,
         const std::vector<NSequoiaClient::TResolvedPrerequisiteRevision>& prerequisiteRevisions,
-        const TCopyOptions& options);
+        const TCopyOptions& options,
+        std::vector<NCypressClient::TNodeId>* clonedNodeIds = nullptr);
 
     //! Removes only the content of map-node.
     //! Detaches all removed nodes from their parents.

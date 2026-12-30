@@ -11,6 +11,7 @@ SRCS(
     checksum.cpp
     companion_state_adapter.cpp
     controller/channel_provider.cpp
+    controller/worker_tracker_service_proxy.cpp
     controller_lifecycle.cpp
     computation_controller.cpp
     computation.cpp
@@ -31,17 +32,21 @@ SRCS(
     input_context.cpp
     internal_urls.cpp
     job_directory.cpp
+    job_status.cpp
     key.cpp
     key_column_names.cpp
     lag.cpp
     message_batch.cpp
     message_batcher.cpp
+    message_meta_columns.cpp
     message_migration.cpp
     message.cpp
+    message_trace_context.cpp
     output_collector.cpp
     payload_converter.cpp
     payload_validation.cpp
     payload.cpp
+    pipeline_ui_link.cpp
     process_function.cpp
     process_function_graph.cpp
     public.cpp
@@ -59,6 +64,7 @@ SRCS(
     source_controller.cpp
     source.cpp
     spec.cpp
+    spec_validation.cpp
     state_cache.cpp
     state.cpp
     state_provider.cpp
@@ -91,6 +97,7 @@ PEERDIR(
     yt/yt/flow/library/cpp/common/worker/proto
     yt/yt/flow/library/cpp/misc
     yt/yt/core
+    yt/yt/core/http
     yt/yt/library/signature/common
     yt/yt/library/signature/validation
     yt/yt_proto/yt/flow/controller/proto
@@ -100,6 +107,7 @@ PEERDIR(
     yt/yt/library/formats
     yt/yt/library/heavy_schema_validation
     yt/yt/flow/library/cpp/file_storage
+    yt/yt/flow/library/cpp/status_profiler
     yt/yt/library/query/base
     yt/yt/library/query/engine_api
     yt/yt/library/tvm/service
@@ -110,6 +118,7 @@ PEERDIR(
     library/cpp/containers/absl
     library/cpp/containers/insert_only_concurrent_cache
     library/cpp/string_utils/levenshtein_diff
+    library/cpp/string_utils/quote
 )
 
 IF (OPENSOURCE)

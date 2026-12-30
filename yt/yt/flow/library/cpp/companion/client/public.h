@@ -53,9 +53,12 @@ DECLARE_REFCOUNTED_STRUCT(TCompanionPutJobResponse);
 DECLARE_REFCOUNTED_STRUCT(TCompanionProcessRequest);
 DECLARE_REFCOUNTED_STRUCT(TCompanionResponse);
 DECLARE_REFCOUNTED_STRUCT(TCompanionResourceExecuteResponse);
+DECLARE_REFCOUNTED_STRUCT(TCompanionOrderedSourceExecuteRequest);
+DECLARE_REFCOUNTED_STRUCT(TCompanionOrderedSourceExecuteResponse);
 
 DECLARE_REFCOUNTED_STRUCT(ICompanionClient);
 struct TCompanionJobList;
+struct TCompanionThrottlerAttempt;
 DECLARE_REFCOUNTED_CLASS(TCompanionClient);
 class TCompanionProxy;
 

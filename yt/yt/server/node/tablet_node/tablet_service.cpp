@@ -534,6 +534,11 @@ private:
             .With("MountRevision", mountRevision)
             .With("HunkCount", payloads.size());
 
+        if (payloads.empty()) {
+            THROW_ERROR_EXCEPTION(NRpc::EErrorCode::ProtocolError,
+                "At least one hunk payload is required");
+        }
+
         const auto& tabletManager = Slot_->GetHunkTabletManager();
         auto* tablet = tabletManager->GetTabletOrThrow(tabletId);
         tablet->ValidateMounted(mountRevision);

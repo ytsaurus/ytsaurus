@@ -25,6 +25,7 @@ target_compile_options(contrib-libs-sasl PRIVATE
 )
 
 target_include_directories(contrib-libs-sasl PRIVATE
+  ${PROJECT_SOURCE_DIR}/contrib/libs/openldap/libraries/liblmdb
   ${PROJECT_SOURCE_DIR}/contrib/libs/sasl
   ${PROJECT_SOURCE_DIR}/contrib/libs/sasl/common
   ${PROJECT_SOURCE_DIR}/contrib/libs/sasl/include
@@ -34,6 +35,7 @@ target_include_directories(contrib-libs-sasl PRIVATE
 )
 
 target_link_libraries(contrib-libs-sasl PUBLIC
+  openldap-libraries-liblmdb
   contrib-libs-openssl
 )
 
@@ -58,7 +60,8 @@ target_sources(contrib-libs-sasl PRIVATE
   ${PROJECT_SOURCE_DIR}/contrib/libs/sasl/plugins/plain.c
   ${PROJECT_SOURCE_DIR}/contrib/libs/sasl/plugins/sasldb.c
   ${PROJECT_SOURCE_DIR}/contrib/libs/sasl/plugins/scram.c
-  ${PROJECT_SOURCE_DIR}/contrib/libs/sasl/sasldb/db_none.c
+  ${PROJECT_SOURCE_DIR}/contrib/libs/sasl/sasldb/allockey.c
+  ${PROJECT_SOURCE_DIR}/contrib/libs/sasl/sasldb/db_lmdb.c
 )
 
 
@@ -224,7 +227,15 @@ set_property(
 
 set_property(
   SOURCE
-  ${PROJECT_SOURCE_DIR}/contrib/libs/sasl/sasldb/db_none.c
+  ${PROJECT_SOURCE_DIR}/contrib/libs/sasl/sasldb/allockey.c
+  APPEND
+  PROPERTY
+  COMPILE_OPTIONS
+)
+
+set_property(
+  SOURCE
+  ${PROJECT_SOURCE_DIR}/contrib/libs/sasl/sasldb/db_lmdb.c
   APPEND
   PROPERTY
   COMPILE_OPTIONS

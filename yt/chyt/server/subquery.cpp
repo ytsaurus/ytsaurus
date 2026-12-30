@@ -13,8 +13,6 @@
 #include "table.h"
 #include "virtual_column.h"
 
-#include <cmath>
-
 #include <yt/yt/server/lib/chunk_pools/helpers.h>
 #include <yt/yt/server/lib/chunk_pools/unordered_chunk_pool.h>
 #include <yt/yt/server/lib/chunk_pools/sorted_chunk_pool.h>
@@ -84,7 +82,10 @@
 #include <DataTypes/DataTypeNullable.h>
 
 #include <Storages/MergeTree/KeyCondition.h>
+
 #include <Storages/VirtualColumnsDescription.h>
+
+#include <cmath>
 
 namespace NYT::NClickHouseServer {
 
@@ -287,6 +288,13 @@ private:
     //! Fetch input tables. Result goes to ResultStripeList_.
     void DoFetch()
     {
+        if (QueryContext_->SessionSettings->DynamicTable->EnableDynamicStoreRead) {
+            for (const auto& table : InputTables_) {
+                table->CheckDynamicStoreRead()
+                    .ThrowOnError();
+            }
+        }
+
         DoFetchTablesAndStatistics();
 
         i64 totalFilteredRowCount = 0;
@@ -333,14 +341,11 @@ private:
             .With("StripeListStatistics", stripeListStatistics)
             .With("TotalFilteredRowCount", totalFilteredRowCount);
 
-        if (totalFilteredRowCount > 0) {
-            IndexStats_.push_back(CreateKeyConditionIndexStat(
-                stripeListStatistics.RowCount,
-                stripeListStatistics.DataWeight,
-                totalFilteredRowCount,
-                totalFilteredDataWeight
-            ));
-        }
+        IndexStats_.push_back(CreateKeyConditionIndexStat(
+            stripeListStatistics.RowCount,
+            stripeListStatistics.DataWeight,
+            totalFilteredRowCount,
+            totalFilteredDataWeight));
     }
 
     //! Create set index for present virtual columns.
@@ -713,6 +718,8 @@ private:
             return;
         }
 
+        auto ranges = table->Path.GetNewRanges(table->Comparator, table->Schema->GetKeyColumnTypes());
+
         // TODO(achulkov2): Support ordered tables in tablet chunk spec fetcher?
         if (table->IsSortedDynamic() && QueryContext_->SessionSettings->DynamicTable->FetchFromTablets &&
             QueryContext_->SessionSettings->Execution->TableReadLockMode == ETableReadLockMode::None &&
@@ -722,7 +729,7 @@ private:
                 FromObjectId(table->ObjectId),
                 table->ChunkCount,
                 tableIndex,
-                table->Path.GetNewRanges(table->Comparator));
+                ranges);
         } else {
             MasterChunkSpecFetcher_->Add(
                 table->ObjectId,
@@ -730,7 +737,7 @@ private:
                 // XXX(achulkov2, babenko): YT-11825
                 table->IsOrderedDynamic() ? -1 : table->ChunkCount,
                 tableIndex,
-                table->Path.GetNewRanges(table->Comparator));
+                ranges);
         }
     }
 
@@ -942,6 +949,15 @@ private:
             .With("UpperBound", upperBound)
             .With("MinKey", toFormattable(chKeys.MinKey.data(), usedKeyColumnCount))
             .With("MaxKey", toFormattable(chKeys.MaxKey.data(), usedKeyColumnCount));
+
+        if (keyCondition->getKeyOrder().compareTuples(
+                chKeys.MinKey.data(),
+                chKeys.MaxKey.data(),
+                usedKeyColumnCount) > 0)
+        {
+            // Bound conversion is approximate, so keep ranges with crossed bounds.
+            return BoolMask(true, true);
+        }
 
         YT_TLOG_TRACE("Checking if predicate can be true in range")
             .With("Scale", scale)

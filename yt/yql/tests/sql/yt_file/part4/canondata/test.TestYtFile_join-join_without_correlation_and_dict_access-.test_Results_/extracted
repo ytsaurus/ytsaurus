@@ -21,7 +21,7 @@
                 <tmp_path>/program.sql:<main>:4:15: Warning: At function: RemoveSystemMembers, At function: PersistableRepr, At function: SqlProject
                 	$data_dict = (select
 	              ^
-                    <tmp_path>/program.sql:<main>:9:6: Warning: At function: AssumeColumnOrderPartial, At function: Aggregate, At function: FlatMap, At lambda, At function: AsList, At function: AddMember
+                    <tmp_path>/program.sql:<main>:9:6: Warning: At function: AssumeColumnOrderPartial, At function: Aggregate, At function: FlatMap, At lambda, At function: AsList, At function: AddMember, At function: PersistableRepr
                     	from Input
 	     ^
                         <tmp_path>/program.sql:<main>:10:30: Warning: At function: %

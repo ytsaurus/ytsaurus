@@ -24,7 +24,7 @@ void TNodeDirectoryBuilder::Add(const TNode* node)
 
     auto* item = ProtoDirectory_->add_items();
     item->set_node_id(ToProto(node->GetId()));
-    ToProto(item->mutable_node_descriptor(), node->GetDescriptor(AddressType_));
+    node->FillDescriptor(item->mutable_node_descriptor(), AddressType_);
 }
 
 void TNodeDirectoryBuilder::Add(TNodePtrWithReplicaAndMediumIndex node)

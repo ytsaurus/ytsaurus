@@ -35,6 +35,7 @@ public:
     TExprNode::TPtr MakeExtend(
         std::initializer_list<TExprNode::TPtr> sources,
         TExprNode::TPtr world);
+    TExprNode::TPtr MakeHoppingAggregate();
     TExprNode::TPtr MakeRoot(TExprNode::TListType children);
 
     void AnnotateTypes(TExprNode::TPtr& root);

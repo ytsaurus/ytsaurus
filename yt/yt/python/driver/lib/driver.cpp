@@ -60,8 +60,8 @@ std::atomic<bool> ForkOccurredFlag;
 
 void RegisterForkDetection()
 {
-    static std::once_flag onceFlag;
-    std::call_once(onceFlag, [] {
+    static std::once_flag OnceFlag;
+    std::call_once(OnceFlag, [] {
         RegisterAtForkHandlers(
             /*prepare*/ nullptr,
             /*parent*/ nullptr,
@@ -73,16 +73,16 @@ void RegisterForkDetection()
 
 ////////////////////////////////////////////////////////////////////////////////
 
-bool ForkOccurredAfterDriverCreation()
+bool HasForkOccurredAfterDriverCreation()
 {
     return ForkOccurredFlag.load();
 }
 
 void ValidateNoForkOccurred()
 {
-    if (ForkOccurredAfterDriverCreation()) {
+    if (HasForkOccurredAfterDriverCreation()) {
         throw Py::RuntimeError(
-            "YT driver cannot be used in this process since it was forked from a process that had already created a driver."
+            "YT driver cannot be used in this process since it was forked from a process that had already created a driver. "
             "If you need multiprocessing, use the \"spawn\" start method (or plain fork+exec) and create a new driver in the child process.");
     }
 }
@@ -129,7 +129,7 @@ void TDriverBase::DoTerminate()
     if (Initialized_ && !Terminated_) {
         Terminated_ = true;
         // In a forked child driver threads are gone and calling into the driver may hang.
-        if (!ForkOccurredAfterDriverCreation()) {
+        if (!HasForkOccurredAfterDriverCreation()) {
             UnderlyingDriver_->Terminate();
         }
         ActiveDrivers.erase(Id_);
@@ -391,7 +391,7 @@ void TDriverModuleBase::Initialize(
         BIND([] {
             YT_TLOG_DEBUG("Module shutdown started");
             // In a forked child driver threads are gone and terminating inherited drivers may hang.
-            if (!ForkOccurredAfterDriverCreation()) {
+            if (!HasForkOccurredAfterDriverCreation()) {
                 for (const auto& [driverId, weakDriver] : ActiveDrivers) {
                     auto driver = weakDriver.Lock();
                     if (!driver) {

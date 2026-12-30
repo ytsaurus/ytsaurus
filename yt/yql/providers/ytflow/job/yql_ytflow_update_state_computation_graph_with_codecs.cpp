@@ -85,6 +85,11 @@ public:
 
         ValueFetcher->SetInput(messageHolders);
 
+        // The fetcher changes the contents of the same stream object. Invalidate
+        // stream-dependent computations, such as Collect, before evaluating the new input.
+        auto* streamNode = YtflowInputNodes.at(TString(YtflowInputStreamCallableName));
+        streamNode->InvalidateValue(ComputationGraph->GetContext());
+
         TString state = maybeState
             ? std::move(*maybeState)
             : TString("[];");

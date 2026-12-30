@@ -100,6 +100,9 @@ void TJob::PopulateInputNodeDirectory() const
         ->MergeFrom(Host_->GetJobSpecHelper()->GetJobSpecExt().input_node_directory());
 }
 
+void TJob::PrepareExecution(const IJobProxyEnvironmentPtr& /*environment*/)
+{ }
+
 void TJob::PopulateChunkReplicaCacheWithHunkChunks() const
 {
     const auto& jobSpecExt = Host_->GetJobSpecHelper()->GetJobSpecExt();

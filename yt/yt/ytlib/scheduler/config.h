@@ -488,6 +488,8 @@ struct TStrategyOperationSpec
 
     std::optional<ESchedulingSegment> SchedulingSegment;
     std::optional<THashSet<std::string>> SchedulingModules;
+    //! Restricts new full-host gang bindings in the GPU policy to modules with matching tags.
+    TBooleanFormula SchedulingModuleTagFilter;
 
     bool EnableLimitingAncestorCheck;
 
@@ -1119,8 +1121,6 @@ struct TOperationSpecBase
     //! Maximum number of saved coredumps info per job type.
     int MaxCoreInfoCount;
 
-    std::optional<i64> JobProxyMemoryOvercommitLimit;
-
     TDuration JobProxyRefCountedTrackerLogPeriod;
 
     //! An arbitrary user-provided string that is, however, logged by the scheduler.
@@ -1175,6 +1175,9 @@ struct TOperationSpecBase
 
     TLogDigestConfigPtr JobProxyMemoryDigest;
     std::optional<double> JobProxyResourceOverdraftMemoryMultiplier;
+
+    //! Allow memory reservations below tmpfs capacity.
+    bool EnableAdaptiveTmpfsMemoryReserve;
 
     //! If set to true, any aborted/failed job will result in operation fail.
     bool FailOnJobRestart;

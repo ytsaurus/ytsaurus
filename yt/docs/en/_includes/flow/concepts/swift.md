@@ -40,9 +40,20 @@ Breaking determinism when updating a pipeline without a [drain](../../../flow/co
 
 {% endnote %}
 
-There can be exceptions to this rule, driven by the pipeline’s business logic specifics. But the developer of the business logic must clearly understand why they’re implementing them and what mechanisms ensure the pipeline’s overall result stays correct.
+By default, Flow appends a sequence number to each derived message’s `message_id`. If replay produces a different message at the same position, the IDs collide. This can cause data loss or duplicates and can violate internal Flow invariants if the key changes. In C++, Java, Python, and Go, you can choose a [payload hash or user-defined suffix](../../../flow/cpp/process-functions.md#message-id-suffixes). Each ID must always identify the same logical message.
 
-By default, Flow appends the derived message’s sequence number to its message ID. If two replays of a Swift computation emit different messages at the same position, those messages get the same message ID. This can cause data loss or duplicates; if the messages have different keys, it can also violate Flow’s internal invariants. In C++, Java, Python, and Go, output options can remove emission order from message identity by selecting a payload hash or user-defined suffix (see the [C++ API description](../../../flow/cpp/process-functions.md#message-id-suffixes)). This prevents that particular ID collision only when the semantic suffix is stable; it doesn’t make a nondeterministic computation deterministic.
+{% note warning %}
+
+Before choosing a suffix, determine which guarantees each downstream computation needs. If keys, order, or the set of outputs can change on replay, assign each logical output a stable user-defined suffix. Keep it unique within the parent and stream. To guarantee processing of at least one alternative, explicitly set [`input_deduplication`](../../../flow/concepts/guarantees.md#input-dedup) to `input_messages` on the downstream transform.
+
+{% endnote %}
+
+These guarantees apply to transforms with `processing_mode = exactly_once`, internal delivery without message loss, and no [relaxed batching](../../../flow/concepts/guarantees.md#swift-allow-batching-with-relaxed-guarantees). With deterministic replay, every deduplication mode preserves exactly-once processing. If the set of outputs varies, the guarantees depend on which messages appear on every attempt.
+
+- **Every attempt emits A and some also emit B.** In all modes, the computation processes A and may skip B. A must retain its parent, source, stream, key, ID, and system timestamp. Flow must distribute messages in strictly increasing ID order within each source and stream.
+- **Each attempt emits either A or B.** In `input_messages` and `frontier_shadow` modes, the computation checks messages individually and processes at least one, possibly both. Streams that use `frontier` can lose both alternatives. In `frontier_fallback`, saved frontiers retain this risk, while new messages get individual markers.
+
+For example, a Swift source emits either A or B for the same input, with distinct suffixes for each alternative. On the first attempt, it emits A followed by C on the same stream. A crash occurs before partition X processes A, but partition Y has already committed C. On replay, the source emits B in place of A and routes B to Y. B and C have the same system timestamp, and B has a smaller `message_id`. The frontier in Y has reached C, so Y discards B as a duplicate. The computation processes neither A nor B.
 
 ## Swift computation classes {#classes}
 

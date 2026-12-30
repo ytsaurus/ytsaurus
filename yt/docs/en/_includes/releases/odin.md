@@ -8,6 +8,44 @@ Is released as a docker image. Installation details are available in the [Odin i
 
 **Releases:**
 
+{% cut "**0.0.11**" %}
+
+**Release date:** 2026-12-04
+
+
+**Release page:** [0.0.11](https://github.com/ytsaurus/ytsaurus/releases/tag/docker/odin/0.0.11)
+
+
+**Docker image:** [0.0.11](https://github.com/orgs/ytsaurus/packages/container/odin-chart/1698914477?tag=0.0.11)
+
+
+#### Features
+- Add the `gpu_sre_alerts` check, enabled by default. It reports the `nodes_with_insufficient_resource_limits` and `manage_scheduling_segments` scheduler alerts. The `scheduler_alerts` check no longer reports `manage_scheduling_segments` [86e18c6c8bdc1097b52136e4656f486b62f5560e]
+- Separate the `nodes_without_pool_tree` scheduler alert into a new `scheduler_alerts_nodes_without_pool_tree` check, enabled by default [f7c81422d1709fcf40eed2017bef512e233e378c]
+- The `proxy` and `oauth_health` checks send requests to HTTP proxies over HTTPS if the cluster address in `config.odin.clusters[].proxy` starts with `https://` [cea0945f559f85f04f94157849c2ab2af4660469, 98717b1d8e6d1d5ea557bede290e174776cac6a6]
+- Add the `monitoring_scheme` option to the `quorum_health` and `clock_quorum_health` checks, `http` by default. Set it to `https` if the monitoring port uses TLS [fe008c955af6d044f13c40675cb7b298065a3d86]
+- The `controller_agent_uptime` check can be muted with the `mute_until` attribute of `//sys/admin/odin/controller_agent_uptime`. Until that time, the check becomes partially available instead of unavailable when a controller agent reconnects [08f6a7cadf85b03f07bcb2424882efbf68ee216c]
+- The `dynamic_table_replication` check becomes unavailable if `preferred_sync_replica_clusters` in the replicator hint of the cluster stays non-empty for 24 hours [778cb0986a94bacecee2ae00673893a0f997c397]
+
+#### Fixes
+- The `query_tracker_alerts` check skips banned Query Tracker instances [e6387c2d7dcd22503028e60118e2e039ddd6a9ea]
+- If a queue agent instance does not return its alerts in time, the `queue_agent_alerts` check becomes partially available instead of failing. The timeout is set in milliseconds by the new `get_alerts_timeout` option, 15000 by default [7a881b3723b3e5b676284e3f22bc04211ea1f198]
+- The `queue_agent_alerts` check skips instances with the `maintenance` attribute. It reports queue agents as unavailable only if all instances have failed, are banned, or are in maintenance. Previously, more than half was enough [e5545dec7a881474225194178704c4442f6e3a09, f229005072dbaa37a3e2089a2331c800b5849161, bdface9bdfa5119a5ed79faa709549cbdb0092f1]
+- Increase the connection timeout in the `quorum_health` and `clock_quorum_health` checks from 5 to 15 seconds [5aebcaa4baeb3a51bef037be7abb232f7cea87d2]
+- The `dynamic_table_replication` check keeps creating its replicated tables on the metacluster while replication is manually disabled [661672e54fc50f37fba25af6c002ec52ac7a3a9c]
+
+#### Security
+- Update Flask to 3.1.3 and Werkzeug to 3.1.9 [b130d9e4a6185b762016320d4ec88931a8cbf70a]
+- Update `pprof` and build it with Go 1.27 [db33bd05db5c557b9415b4b2c122cd18f4c9a528]
+- Remove `pip` from the Odin virtual environment [08484906c03fd01477112fe3a8abeb820ae95746]
+
+#### Breaking Changes
+- The `scheduler_alerts_nodes_with_insufficient_resource_limits` check is replaced with `gpu_sre_alerts`. If `values.yaml` overrides the old check, move its settings to `gpu_sre_alerts`. In dashboards and alerts, replace the `yt_odin_scheduler_alerts_nodes_with_insufficient_resource_limits` metric with `yt_odin_gpu_sre_alerts` [86e18c6c8bdc1097b52136e4656f486b62f5560e]
+- The `choas_metaclusters` option of the `dynamic_table_replication` check is renamed to `chaos_metaclusters`. If this check is enabled, rename the option in `values.yaml` [eafb5d0b71b5acf4639bc99a734bd694d65315a3]
+
+{% endcut %}
+
+
 {% cut "**0.0.10**" %}
 
 **Release date:** 2026-06-01

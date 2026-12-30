@@ -20,7 +20,7 @@
 #include <yt/yt/flow/library/cpp/misc/load_throughput_throttler.h>
 #include <yt/yt/flow/library/cpp/misc/retryable_client.h>
 #include <yt/yt/flow/library/cpp/misc/retryable_transaction.h>
-#include <yt/yt/flow/library/cpp/misc/status_profiler.h>
+#include <yt/yt/flow/library/cpp/status_profiler/status_profiler.h>
 
 #include <yt/yt/flow/library/cpp/serializer/state.h>
 
@@ -156,7 +156,7 @@ struct TBufferWarmupTransactionProbe
     {
         return {
             FromUnversionedValue<TPartitionId>(GetCell(nameTable, row, "partition_id")),
-            FromUnversionedValue<std::string>(GetCell(nameTable, row, "name")),
+            FromUnversionedValue<TStateName>(GetCell(nameTable, row, "name")),
         };
     }
 
@@ -207,7 +207,7 @@ struct TBufferWarmupTransactionProbe
         auto captured = CaptureStateUpdate(nameTable, update);
         TUnversionedOwningRowBuilder builder;
         builder.AddValue(MakeUnversionedStringValue(ToString(key.PartitionId), 0));
-        builder.AddValue(MakeUnversionedStringValue(key.Name, 1));
+        builder.AddValue(MakeUnversionedStringValue(key.Name.Underlying(), 1));
         for (const auto& cell : captured) {
             builder.AddValue(cell);
         }
@@ -1058,7 +1058,7 @@ std::shared_ptr<TBufferWarmupTransactionProbe> MakeSeededWarmupTransactions()
             "__buffer_warmup_extra",
             "/__buffer_warmup/child"})
     {
-        result->Seed({result->PartitionId, name}, ConvertToYsonString(std::string(name)));
+        result->Seed({result->PartitionId, TStateName(name)}, ConvertToYsonString(std::string(name)));
     }
     result->Seed(
         {result->OtherPartitionId, LegacyBufferWarmupStateName},
@@ -1209,7 +1209,7 @@ TEST(TBufferWarmupCleanupTest, RetriesFailedAndUncertainCommit)
         auto expected = transactions->Rows;
         expected.erase(legacy);
         transactions->NextCleanupError = TError(NYT::EErrorCode::Timeout, "Injected lost commit reply");
-        ASSERT_TRUE(IsFlowRetriableError(transactions->NextCleanupError));
+        ASSERT_EQ(IsFlowRetriableError(transactions->NextCleanupError), true);
         transactions->CommitBeforeError = commitBeforeError;
         auto buffer = New<TRecordingBufferWarmupState>();
         buffer->Enabled = false;

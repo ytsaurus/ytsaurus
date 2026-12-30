@@ -3,6 +3,7 @@
 #include "public.h"
 
 #include <yt/yt/flow/library/cpp/misc/reconfigurable.h>
+#include <yt/yt/flow/library/cpp/status_profiler/public.h>
 
 #include <yt/yt/core/actions/cancelable_context.h>
 

@@ -10,6 +10,8 @@
 
 #include <yt/yt/server/lib/api_service/config.h>
 
+#include <yt/yt/ytlib/api/internal_proxy/public.h>
+
 #include <yt/yt/ytlib/api/native/public.h>
 
 #include <yt/yt/ytlib/distributed_throttler/config.h>
@@ -168,6 +170,9 @@ struct TCypressProxyDynamicConfig
 
     NRpcProxy::TApiServiceDynamicConfigPtr ApiService;
 
+    //! Configures queue exports served by the internal API service.
+    NApi::NInternalProxy::TQueueExportConfigPtr QueueExport;
+
     int ThreadPoolSize;
 
     int DefaultGetResponseSizeLimit;
@@ -179,6 +184,7 @@ struct TCypressProxyDynamicConfig
     THashMap<ETreeScope, int> VectorizedSubbatchSizeOverrides;
 
     bool EnableAccessLog;
+    bool EnableRecursiveCopyAccessLog;
 
     NProfiling::TSolomonExporterDynamicConfigPtr SolomonExporter;
 

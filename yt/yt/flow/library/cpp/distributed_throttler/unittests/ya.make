@@ -14,6 +14,7 @@ SRCS(
 
 PEERDIR(
     yt/yt/flow/library/cpp/distributed_throttler
+    yt/yt/flow/library/cpp/status_profiler
     yt/yt/core/test_framework
 )
 

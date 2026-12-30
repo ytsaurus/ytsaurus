@@ -18,6 +18,7 @@
 #include <yt/yt/core/concurrency/throughput_throttler.h>
 
 #include <yt/yt/core/phoenix/type_def.h>
+#include <yt/yt/core/phoenix/yson_def.h>
 
 #include <yt/yt/core/ypath/tokenizer.h>
 
@@ -59,12 +60,15 @@ void TAccountStatistics::RegisterMetadata(auto&& registrar)
     PHOENIX_REGISTER_FIELD(2, CommittedResourceUsage);
 }
 
-PHOENIX_DEFINE_TYPE(TAccountStatistics);
-
 bool TAccountStatistics::IsPersistentlyEmpty() const
 {
     return ResourceUsage.IsPersistentlyEmpty() && CommittedResourceUsage.IsPersistentlyEmpty();
 }
+
+PHOENIX_DEFINE_TYPE(TAccountStatistics);
+PHOENIX_DEFINE_YSON_DUMPABLE_TYPE_MIXIN(TAccountStatistics);
+
+////////////////////////////////////////////////////////////////////////////////
 
 void ToProto(NProto::TAccountStatistics* protoStatistics, const TAccountStatistics& statistics)
 {
@@ -230,6 +234,8 @@ void TChunkMergerCriteria::RegisterMetadata(auto&& registrar)
 
 PHOENIX_DEFINE_TYPE(TChunkMergerCriteria);
 
+////////////////////////////////////////////////////////////////////////////////
+
 void Serialize(const TChunkMergerCriteria& criteria, NYson::IYsonConsumer* consumer)
 {
 #define XX(type, camelCaseName, snakeCaseName, reign) \
@@ -301,6 +307,9 @@ void TAccountBackupConfig::RegisterMetadata(auto&& registrar)
 }
 
 PHOENIX_DEFINE_TYPE(TAccountBackupConfig);
+PHOENIX_DEFINE_YSON_DUMPABLE_TYPE_MIXIN(TAccountBackupConfig);
+
+////////////////////////////////////////////////////////////////////////////////
 
 void SerializeAccountBackupConfig(
     const TAccountBackupConfig& config,
@@ -447,8 +456,6 @@ void TAccount::RegisterMetadata(auto&& registrar)
         this_->MergeJobThrottler_->SetLimit(this_->MergeJobRateLimit_);
     });
 }
-
-PHOENIX_DEFINE_TYPE(TAccount);
 
 TMasterCellGroupId TAccount::GetUniversumGroupId() const
 {
@@ -847,6 +854,9 @@ void TAccount::DecrementChunkMergerNodeTraversals()
 {
     ChunkMergerNodeTraversals_.Increment(-1);
 }
+
+PHOENIX_DEFINE_TYPE(TAccount);
+PHOENIX_DEFINE_YSON_DUMPABLE_TYPE_MIXIN(TAccount);
 
 ////////////////////////////////////////////////////////////////////////////////
 

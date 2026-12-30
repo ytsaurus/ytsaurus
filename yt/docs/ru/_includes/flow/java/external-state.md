@@ -1,6 +1,6 @@
 # External State в {{product-name}} Flow (Java)
 
-External State — механизм работы с внешним состоянием (стейтом), хранящимся во внешней динамической таблице {{product-name}}. Пользователь самостоятельно создаёт таблицу для хранения стейта{% if audience == "internal" %} (например, с помощью [YtSync]({{yt-sync-docs}}/)){% endif %} на том же кластере, где развёрнут пайплайн.
+External State — механизм работы с внешним состоянием (стейтом), хранящимся во внешней динамической таблице {{product-name}}. Пользователь самостоятельно создаёт таблицу для хранения стейта{% if audience == "internal" %} (например, с помощью [YtSync](../../../pando/index.md)){% endif %} на том же кластере, где развёрнут пайплайн.
 
 Общие сведения о stateful-обработке описаны в разделе [Stateful processing](../../../flow/concepts/stateful.md).
 
@@ -274,7 +274,7 @@ private static final ExternalStateDescriptor JOIN_STATE =
 | `show_time` | `uint64` | | |
 | `click_time` | `uint64` | | |
 
-{% if audience == "internal" %}Для создания таблицы рекомендуется использовать [YtSync]({{yt-sync-docs}}/).{% endif %}
+{% if audience == "internal" %}Для создания таблицы рекомендуется использовать [YtSync](../../../pando/index.md).{% endif %}
 
 ## Полный пример
 

@@ -15,10 +15,13 @@
 #include "stream_inflight_limits.h"
 
 #include <yt/yt/flow/library/cpp/misc/public.h>
+#include <yt/yt/flow/library/cpp/status_profiler/public.h>
 
 #include <yt/yt/client/api/public.h>
 #include <yt/yt/client/cache/cache.h>
 #include <yt/yt/client/ypath/rich.h>
+
+#include <yt/yt/core/actions/public.h>
 
 #include <yt/yt/core/ytree/yson_struct.h>
 
@@ -49,6 +52,8 @@ DEFINE_REFCOUNTED_TYPE(ITimerPageCatalogue);
 struct TComputationContextBase
 {
     TComputationSpecPtr ComputationSpec;
+    //! Input streams deduplicated by frontiers, see #TExtendedComputationSpec.
+    THashSet<TStreamId> FrontierDeduplicationInputStreamIds;
     bool FailureHandlerEnabled = false;
     EProgressMode ProgressMode = EProgressMode::Traverse;
     TFlowCoreTarget FlowCoreTarget;
@@ -94,6 +99,8 @@ struct TComputationContext
     : public TRefCounted
     , public TComputationContextBase
 {
+    //! Cancels background work when the worker job stops. Null outside a worker job.
+    TCancelableContextPtr JobCancelableContext;
 };
 
 DEFINE_REFCOUNTED_TYPE(TComputationContext);
@@ -105,6 +112,7 @@ struct TDynamicComputationContextBase
     i64 SpecGeneration = 0;
     TDynamicComputationSpecPtr DynamicComputationSpec;
     TDynamicPartitionSpecPtr DynamicPartitionSpec;
+    TDynamicFailureHandlerSpecPtr FailureHandler = New<TDynamicFailureHandlerSpec>();
     THashMap<TThrottlerId, TDynamicThrottlerSpecPtr> Throttlers;
 };
 

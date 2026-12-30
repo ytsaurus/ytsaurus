@@ -2689,13 +2689,14 @@ public:
             error = TError(
                 NSecurityClient::EErrorCode::SafeModeEnabled,
                 "Access denied for user %Qv: cluster is in safe mode; "
-                "check for announces at https://infra.yandex-team.ru before reporting any issues",
+                "check for announces at https://idp.yandex-team.ru/infralenta before reporting any issues",
                 user->GetName());
             return ThrowAuthorizationError(
                 std::move(error),
                 target,
                 permission,
-                user->GetName());
+                user->GetName(),
+                GetDynamicConfig()->FixObjectTypeInAuthorizationError);
         }
 
         return NSecurityServer::LogAndThrowAuthorizationError(
@@ -2707,7 +2708,8 @@ public:
             targetObjectName,
             targetObjectPath,
             resultObjectName,
-            resultSubjectName);
+            resultSubjectName,
+            GetDynamicConfig()->FixObjectTypeInAuthorizationError);
     }
 
     void ValidateResourceUsageIncrease(
@@ -3268,26 +3270,27 @@ private:
     };
 
     const std::vector<TBuiltinUserDescriptor> BuiltinUserDescriptors_{
-        {0xffffffffffffffff, RootUserName,                   true,  &SuperusersGroup_, &RootUser_      },
-        {0xfffffffffffffffe, GuestUserName,                  false, &EveryoneGroup_,   &GuestUser_     },
-        {0xfffffffffffffffd, JobUserName,                    true,  &SuperusersGroup_                  },
-        {0xfffffffffffffffc, SchedulerUserName,              true,  &SuperusersGroup_                  },
-        {0xfffffffffffffffb, ReplicatorUserName,             true,  &SuperusersGroup_, &ReplicatorUser_},
-        {0xfffffffffffffffa, OwnerUserName,                  true,  &UsersGroup_,      &OwnerUser_     },
-        {0xffffffffffffffef, FileCacheUserName,              true,  &SuperusersGroup_                  },
-        {0xffffffffffffffee, OperationsCleanerUserName,      true,  &SuperusersGroup_                  },
-        {0xffffffffffffffed, OperationsClientUserName,       true,  &SuperusersGroup_                  },
-        {0xffffffffffffffec, TabletCellChangeloggerUserName, true,  &SuperusersGroup_                  },
-        {0xffffffffffffffeb, TabletCellSnapshotterUserName,  true,  &SuperusersGroup_                  },
-        {0xffffffffffffffea, TableMountInformerUserName,     true,  &SuperusersGroup_                  },
-        {0xffffffffffffffe9, AlienCellSynchronizerUserName,  false, &SuperusersGroup_                  },
-        {0xffffffffffffffe8, QueueAgentUserName,             false, &SuperusersGroup_                  },
-        {0xffffffffffffffe7, TabletBalancerUserName,         false, &SuperusersGroup_                  },
-        {0xffffffffffffffe6, PermissionCacheUserName,        true,  &SuperusersGroup_                  },
-        {0xffffffffffffffe5, ReplicatedTableTrackerUserName, false, &SuperusersGroup_                  },
-        {0xffffffffffffffe4, ChunkReplicaCacheUserName,      false, &SuperusersGroup_                  },
-        {0xffffffffffffffe3, SignatureKeysmithUserName,      false, &SuperusersGroup_                  },
-        {0xffffffffffffffe2, BundleControllerUserName,       false, &SuperusersGroup_                  },
+        {0xffffffffffffffff, RootUserName,                        true,  &SuperusersGroup_, &RootUser_      },
+        {0xfffffffffffffffe, GuestUserName,                       false, &EveryoneGroup_,   &GuestUser_     },
+        {0xfffffffffffffffd, JobUserName,                         true,  &SuperusersGroup_                  },
+        {0xfffffffffffffffc, SchedulerUserName,                   true,  &SuperusersGroup_                  },
+        {0xfffffffffffffffb, ReplicatorUserName,                  true,  &SuperusersGroup_, &ReplicatorUser_},
+        {0xfffffffffffffffa, OwnerUserName,                       true,  &UsersGroup_,      &OwnerUser_     },
+        {0xffffffffffffffef, FileCacheUserName,                   true,  &SuperusersGroup_                  },
+        {0xffffffffffffffee, OperationsCleanerUserName,           true,  &SuperusersGroup_                  },
+        {0xffffffffffffffed, OperationsClientUserName,            true,  &SuperusersGroup_                  },
+        {0xffffffffffffffec, TabletCellChangeloggerUserName,      true,  &SuperusersGroup_                  },
+        {0xffffffffffffffeb, TabletCellSnapshotterUserName,       true,  &SuperusersGroup_                  },
+        {0xffffffffffffffea, TableMountInformerUserName,          true,  &SuperusersGroup_                  },
+        {0xffffffffffffffe9, AlienCellSynchronizerUserName,       false, &SuperusersGroup_                  },
+        {0xffffffffffffffe8, QueueAgentUserName,                  false, &SuperusersGroup_                  },
+        {0xffffffffffffffe7, TabletBalancerUserName,              false, &SuperusersGroup_                  },
+        {0xffffffffffffffe6, PermissionCacheUserName,             true,  &SuperusersGroup_                  },
+        {0xffffffffffffffe5, ReplicatedTableTrackerUserName,      false, &SuperusersGroup_                  },
+        {0xffffffffffffffe4, ChunkReplicaCacheUserName,           false, &SuperusersGroup_                  },
+        {0xffffffffffffffe3, SignatureKeysmithUserName,           false, &SuperusersGroup_                  },
+        {0xffffffffffffffe2, BundleControllerUserName,            false, &SuperusersGroup_                  },
+        {0xffffffffffffffe1, ChaosReplicatedTableTrackerUserName, false, &SuperusersGroup_                  },
     };
 
     NHydra::TEntityMap<TGroup> GroupMap_;

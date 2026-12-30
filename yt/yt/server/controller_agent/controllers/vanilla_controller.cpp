@@ -1,5 +1,6 @@
 #include "vanilla_controller.h"
 
+#include "helpers.h"
 #include "job_info.h"
 #include "operation_controller_detail.h"
 #include "table.h"
@@ -1779,7 +1780,7 @@ void TGangOperationController::InitUserJobSpec(
     };
 
     fillEnvironment([&jobSpec] (TStringBuf key, TStringBuf value) {
-        jobSpec->add_environment(Format("%v=%v", key, value));
+        AddSharedJobEnvironmentVariable(jobSpec, key, value);
     });
 
     if (jobSpec->has_gpu_check_binary_path())

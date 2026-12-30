@@ -66,9 +66,11 @@ target_link_libraries(yt-chyt-server PUBLIC
   library-profiling-perf
   yt-library-server_program
   yt-library-signals
+  yt-library-tz_types
   cpp-yt-mlock
   contrib-clickhouse-src
   contrib-libs-cppkafka
+  contrib-libs-protobuf
   clickhouse-base-base
 )
 
@@ -108,6 +110,7 @@ target_sources(yt-chyt-server PRIVATE
   ${PROJECT_SOURCE_DIR}/yt/chyt/server/logger.cpp
   ${PROJECT_SOURCE_DIR}/yt/chyt/server/logging_transform.cpp
   ${PROJECT_SOURCE_DIR}/yt/chyt/server/materialized_view_coordinator.cpp
+  ${PROJECT_SOURCE_DIR}/yt/chyt/server/materialized_view_refresh_handler.cpp
   ${PROJECT_SOURCE_DIR}/yt/chyt/server/memory_watchdog.cpp
   ${PROJECT_SOURCE_DIR}/yt/chyt/server/object_lock.cpp
   ${PROJECT_SOURCE_DIR}/yt/chyt/server/poco_config.cpp
@@ -115,6 +118,7 @@ target_sources(yt-chyt-server PRIVATE
   ${PROJECT_SOURCE_DIR}/yt/chyt/server/private.cpp
   ${PROJECT_SOURCE_DIR}/yt/chyt/server/query_analyzer.cpp
   ${PROJECT_SOURCE_DIR}/yt/chyt/server/query_context.cpp
+  ${PROJECT_SOURCE_DIR}/yt/chyt/server/query_execution.cpp
   ${PROJECT_SOURCE_DIR}/yt/chyt/server/query_progress.cpp
   ${PROJECT_SOURCE_DIR}/yt/chyt/server/query_registry.cpp
   ${PROJECT_SOURCE_DIR}/yt/chyt/server/query_service.cpp
@@ -211,9 +215,11 @@ target_link_libraries(yt-chyt-server.global PUBLIC
   library-profiling-perf
   yt-library-server_program
   yt-library-signals
+  yt-library-tz_types
   cpp-yt-mlock
   contrib-clickhouse-src
   contrib-libs-cppkafka
+  contrib-libs-protobuf
   clickhouse-base-base
 )
 

@@ -223,18 +223,11 @@ class TestReplicatedDynamicTablesBase(DynamicTablesBase):
         except WaitFailed:
             return True
 
-    def _create_hunk_storage(self, name, **attributes):
-        if "store_rotation_period" not in attributes:
-            attributes.update({"store_rotation_period": 10000})
-        if "store_removal_grace_period" not in attributes:
-            attributes.update({"store_removal_grace_period": 10000})
-        if "scan_backoff_period" not in attributes:
-            attributes.update({"scan_backoff_period": 1000})
-        return create("hunk_storage", name, attributes=attributes)
-
     def _get_hunk_table_schema(self, schema, max_inline_hunk_size):
         new_schema = deepcopy(schema)
-        new_schema[1]["max_inline_hunk_size"] = max_inline_hunk_size
+        for column in new_schema:
+            if column["name"] == "value1":
+                column["max_inline_hunk_size"] = max_inline_hunk_size
         return new_schema
 
     def _get_active_store_id(self, hunk_storage, tablet_index=0):
@@ -242,10 +235,6 @@ class TestReplicatedDynamicTablesBase(DynamicTablesBase):
         tablet_id = tablets[tablet_index]["tablet_id"]
         wait(lambda: exists("//sys/tablets/{}/orchid/active_store_id".format(tablet_id)))
         return get("//sys/tablets/{}/orchid/active_store_id".format(tablet_id))
-
-    def _get_store_chunk_ids(self, path):
-        chunk_ids = get(path + "/@chunk_ids")
-        return [chunk_id for chunk_id in chunk_ids if get("#{}/@chunk_type".format(chunk_id)) == "table"]
 
 ##################################################################
 
@@ -916,23 +905,23 @@ class TestReplicatedDynamicTables(TestReplicatedDynamicTablesBase):
         self._create_replicated_table(
             "//tmp/t",
             schema,
+            mount=False,
             preserve_tablet_index=preserve_tablet_index,
             min_replication_log_ttl=30000
         )
 
         if use_hunks:
-            if self.is_multicell():
-                external_cell_tag = get("//tmp/t/@external_cell_tag")
-                hunk_storage_id = self._create_hunk_storage("//tmp/h", external_cell_tag=external_cell_tag)
-            else:
-                hunk_storage_id = self._create_hunk_storage("//tmp/h")
-            sync_unmount_table("//tmp/t")
-            set("//tmp/t/@hunk_storage_id", hunk_storage_id)
-            sync_mount_table("//tmp/t")
-            sync_mount_table("//tmp/h")
+            self._attach_hunk_storage("//tmp/t", "//tmp/h")
+        sync_mount_table("//tmp/t")
 
         replica_id = create_table_replica("//tmp/t", self.REPLICA_CLUSTER_NAME, "//tmp/r")
-        self._create_replica_table("//tmp/r", replica_id, self.SIMPLE_SCHEMA_ORDERED)
+        create_table_replica("//tmp/t", self.REPLICA_CLUSTER_NAME, "//tmp/disabled")
+        replica_schema = self._get_hunk_table_schema(
+            self.SIMPLE_SCHEMA_ORDERED, 8) if use_hunks else self.SIMPLE_SCHEMA_ORDERED
+        self._create_replica_table("//tmp/r", replica_id, replica_schema, mount=False)
+        if use_hunks:
+            self._attach_hunk_storage("//tmp/r", "//tmp/h", driver=self.replica_driver)
+        sync_mount_table("//tmp/r", driver=self.replica_driver)
 
         sync_enable_table_replica(replica_id)
 
@@ -954,10 +943,16 @@ class TestReplicatedDynamicTables(TestReplicatedDynamicTablesBase):
             ]
         )
 
+        sync_disable_table_replica(replica_id)
         self._insert_rows_with_hunk_storage(
             "//tmp/t",
             [{"key": 1, "value1": "new_test"}],
             require_sync_replica=False)
+
+        sync_unmount_table("//tmp/t")
+        assert get("//tmp/t/@tablets/0/flushed_row_count") == 2
+        sync_mount_table("//tmp/t")
+        sync_enable_table_replica(replica_id)
 
         wait(
             lambda: select_rows("* from [//tmp/r]", driver=self.replica_driver)[-1]
@@ -991,18 +986,18 @@ class TestReplicatedDynamicTables(TestReplicatedDynamicTablesBase):
                 "tablet_node": {"hunk_lock_manager": {"hunk_store_extra_lifetime": 123, "unlock_check_period": 127}}
             }})
 
-            sync_unmount_table("//tmp/t")
-            sync_mount_table("//tmp/t")
+        source_hunk_ids = self._flush_and_check_hunk_chunk_refs("//tmp/t", ["test", "new_test"] if use_hunks else [])
+        rows = select_rows("* from [//tmp/r]", driver=self.replica_driver)
+        replica_hunk_ids = self._flush_and_check_hunk_chunk_refs(
+            "//tmp/r", ["new_test"] if use_hunks else [], driver=self.replica_driver)
+        assert source_hunk_ids.isdisjoint(replica_hunk_ids)
+        assert select_rows("* from [//tmp/r]", driver=self.replica_driver) == rows
 
-            store_chunk_ids = self._get_store_chunk_ids("//tmp/t")
-
-            hunk_chunk_refs = [get("#{}/@hunk_chunk_refs".format(store_chunk_id)) for store_chunk_id in store_chunk_ids]
-            hunk_count = sum(sum(hunk_chunk_ref["hunk_count"] for hunk_chunk_ref in store_hunk_chunk_refs)
-                             for store_hunk_chunk_refs in hunk_chunk_refs)
-            assert hunk_count == 2
-
+        if use_hunks:
             sync_unmount_table("//tmp/t")
             sync_unmount_table("//tmp/h")
+            sync_unmount_table("//tmp/r", driver=self.replica_driver)
+            sync_unmount_table("//tmp/h", driver=self.replica_driver)
 
     @authors("akozhikhov")
     @pytest.mark.parametrize("preserve_timestamps", [False, True])
@@ -1020,16 +1015,9 @@ class TestReplicatedDynamicTables(TestReplicatedDynamicTablesBase):
             "//tmp/t", self.REPLICA_CLUSTER_NAME, "//tmp/r",
             attributes={"mode": "async", "preserve_timestamps": preserve_timestamps})
 
-        replica_schema = deepcopy(schema)
-        for column in replica_schema:
-            if column["name"] == "value1":
-                column["max_inline_hunk_size"] = 8
+        replica_schema = self._get_hunk_table_schema(schema, 8)
         self._create_replica_table("//tmp/r", replica_id, replica_schema, mount=False, tablet_count=2)
-        hunk_storage_id = create("hunk_storage", "//tmp/h", attributes={
-            "external_cell_tag": get("//tmp/r/@external_cell_tag", driver=self.replica_driver),
-        }, driver=self.replica_driver)
-        set("//tmp/r/@hunk_storage_id", hunk_storage_id, driver=self.replica_driver)
-        sync_mount_table("//tmp/h", driver=self.replica_driver)
+        self._attach_hunk_storage("//tmp/r", "//tmp/h", driver=self.replica_driver)
         sync_mount_table("//tmp/r", driver=self.replica_driver)
 
         if with_timestamp:
@@ -1063,55 +1051,60 @@ class TestReplicatedDynamicTables(TestReplicatedDynamicTablesBase):
                 assert all(actual["$timestamp"] != original["$timestamp"]
                            for actual, original in zip(timestamps, source_timestamps))
 
-        sync_unmount_table("//tmp/r", driver=self.replica_driver)
-        refs = [ref
-                for chunk_id in get("//tmp/r/@chunk_ids", driver=self.replica_driver)
-                if get(f"#{chunk_id}/@chunk_type", driver=self.replica_driver) == "table"
-                for ref in get(f"#{chunk_id}/@hunk_chunk_refs", driver=self.replica_driver)]
-        assert sum(ref["hunk_count"] for ref in refs) == 2
-        assert sum(ref["total_hunk_length"] for ref in refs) == len(values[2]) + len(values[3])
-        assert all(get("#{}/@chunk_type".format(ref["chunk_id"]), driver=self.replica_driver) == "journal" for ref in refs)
-
-        sync_mount_table("//tmp/r", driver=self.replica_driver)
+        self._flush_and_check_hunk_chunk_refs("//tmp/r", values[2:4], driver=self.replica_driver)
         assert select_rows(query, driver=self.replica_driver) == rows
         if with_timestamp:
             assert select_rows("[$timestamp] from [//tmp/r] order by key limit 100", driver=self.replica_driver) == timestamps
 
     @authors("akozhikhov")
     @pytest.mark.parametrize("preserve_timestamps", [False, True])
-    def test_sorted_replication_ignores_hunk_storage(self, preserve_timestamps):
+    def test_sorted_replication_log_hunk_storage(self, preserve_timestamps):
         self._create_cells()
+
         schema = self._get_hunk_table_schema(self.SIMPLE_SCHEMA_SORTED, 8)
         self._create_replicated_table("//tmp/t", schema=schema, mount=False)
-        replica_id = create_table_replica(
-            "//tmp/t", self.REPLICA_CLUSTER_NAME, "//tmp/r",
-            attributes={"mode": "async", "preserve_timestamps": preserve_timestamps})
-        self._create_replica_table("//tmp/r", replica_id, schema, mount=False)
+        self._attach_hunk_storage("//tmp/t", "//tmp/h")
+        sync_mount_table("//tmp/t")
 
-        for path, driver in [("//tmp/t", self.primary_driver), ("//tmp/r", self.replica_driver)]:
-            attributes = {}
-            if get(f"{path}/@external", driver=driver):
-                attributes["external_cell_tag"] = get(f"{path}/@external_cell_tag", driver=driver)
-            hunk_storage_id = create("hunk_storage", "//tmp/h", attributes=attributes, driver=driver)
-            set(f"{path}/@hunk_storage_id", hunk_storage_id, driver=driver)
-            # Neither the logically sorted log nor its sorted replica should access this storage.
-            sync_mount_table(path, driver=driver)
-        sync_enable_table_replica(replica_id)
+        replica_ids = {}
+        for mode in ["sync", "async"]:
+            path = f"//tmp/r_{mode}"
+            replica_ids[mode] = create_table_replica(
+                "//tmp/t", self.REPLICA_CLUSTER_NAME, path,
+                attributes={"mode": mode, "preserve_timestamps": preserve_timestamps})
+            replica_schema = schema if mode == "async" else self.SIMPLE_SCHEMA_SORTED
+            self._create_replica_table(path, replica_ids[mode], replica_schema, mount=False)
+            if mode == "async":
+                self._attach_hunk_storage(path, "//tmp/h", driver=self.replica_driver, mount=False)
+            sync_mount_table(path, driver=self.replica_driver)
+        sync_enable_table_replica(replica_ids["sync"])
 
-        rows = [{"key": i, "value1": "large payload" * 20, "value2": i} for i in range(3)]
-        insert_rows("//tmp/t", rows, require_sync_replica=False)
-        wait(lambda: lookup_rows("//tmp/r", [{"key": i} for i in range(3)], driver=self.replica_driver) == rows)
-        delete_rows("//tmp/t", [{"key": 1}], require_sync_replica=False)
-        expected = [rows[0], rows[2]]
-        query = "* from [//tmp/r] order by key limit 100"
-        wait(lambda: select_rows(query, driver=self.replica_driver) == expected)
+        def read_replica(mode):
+            return select_rows(f"* from [//tmp/r_{mode}] order by key limit 100", driver=self.replica_driver)
 
-        sync_unmount_table("//tmp/r", driver=self.replica_driver)
-        sync_mount_table("//tmp/r", driver=self.replica_driver)
-        assert select_rows(query, driver=self.replica_driver) == expected
-        for driver in [self.primary_driver, self.replica_driver]:
-            assert get("//tmp/h/@tablet_state", driver=driver) == "unmounted"
-            assert get("//tmp/h/@chunk_ids", driver=driver) == []
+        values = ["", "short", "boundary", "large payload" * 20, yson.YsonEntity()]
+        rows = [{"key": i, "value1": value, "value2": i} for i, value in enumerate(values)]
+        self._insert_rows_with_hunk_storage("//tmp/t", rows)
+
+        assert read_replica("sync") == rows
+        self._flush_and_check_hunk_chunk_refs("//tmp/t", values[2:4])
+        assert read_replica("async") == []
+        sync_enable_table_replica(replica_ids["async"])
+        wait(lambda: read_replica("async") == rows)
+
+        insert_rows("//tmp/t", [{"key": 3, "value1": "tiny"}], update=True)
+        rows[3]["value1"] = "tiny"
+        delete_rows("//tmp/t", [{"key": 2}])
+        expected = [row for row in rows if row["key"] != 2]
+        assert read_replica("sync") == expected
+        wait(lambda: read_replica("async") == expected)
+        self._flush_and_check_hunk_chunk_refs("//tmp/r_sync", [], driver=self.replica_driver)
+        sync_unmount_table("//tmp/r_async", driver=self.replica_driver)
+        sync_mount_table("//tmp/r_async", driver=self.replica_driver)
+        for mode in ["sync", "async"]:
+            assert read_replica(mode) == expected
+        assert get("//tmp/h/@tablet_state", driver=self.replica_driver) == "unmounted"
+        assert get("//tmp/h/@chunk_ids", driver=self.replica_driver) == []
 
     @authors("aozeritsky")
     @pytest.mark.parametrize("mode", ["async", "sync"])
@@ -1488,33 +1481,13 @@ class TestReplicatedDynamicTables(TestReplicatedDynamicTablesBase):
     @pytest.mark.parametrize("commit_ordering", ["weak", "strong"])
     @pytest.mark.parametrize("use_hunks", [False, True])
     def test_sync_replication_ordered(self, commit_ordering, use_hunks):
-        for cluster in self.get_cluster_names():
-            set(
-                "//sys/@config/tablet_manager/table_config_experiments/fix_strong_commit_ordering_read",
-                {
-                    "fraction": 1.0,
-                    "auto_apply": True,
-                    "patch": {
-                        "mount_config_template_patch": {
-                            "retry_read_on_ordered_store_rotation": True,
-                        },
-                    },
-                },
-                driver=get_driver(cluster=cluster))
-
         self._create_cells()
-        self._create_replicated_table("//tmp/t", self.SIMPLE_SCHEMA_ORDERED)
+        schema = self._get_hunk_table_schema(self.SIMPLE_SCHEMA_ORDERED, 1) if use_hunks else self.SIMPLE_SCHEMA_ORDERED
+        self._create_replicated_table("//tmp/t", schema, mount=False)
 
         if use_hunks:
-            if self.is_multicell():
-                external_cell_tag = get("//tmp/t/@external_cell_tag")
-                hunk_storage_id = self._create_hunk_storage("//tmp/h", external_cell_tag=external_cell_tag)
-            else:
-                hunk_storage_id = self._create_hunk_storage("//tmp/h")
-            sync_unmount_table("//tmp/t")
-            set("//tmp/t/@hunk_storage_id", hunk_storage_id)
-            sync_mount_table("//tmp/t")
-            sync_mount_table("//tmp/h")
+            self._attach_hunk_storage("//tmp/t", "//tmp/h")
+        sync_mount_table("//tmp/t")
 
         replica_id1 = create_table_replica(
             "//tmp/t",
@@ -1528,18 +1501,27 @@ class TestReplicatedDynamicTables(TestReplicatedDynamicTablesBase):
             "//tmp/r2",
             attributes={"mode": "async"},
         )
+        create_table_replica("//tmp/t", self.REPLICA_CLUSTER_NAME, "//tmp/disabled")
+        replica_schema = self._get_hunk_table_schema(
+            self.SIMPLE_SCHEMA_ORDERED, 8) if use_hunks else self.SIMPLE_SCHEMA_ORDERED
         self._create_replica_table(
             "//tmp/r1",
             replica_id1,
-            self.SIMPLE_SCHEMA_ORDERED,
+            replica_schema,
+            mount=False,
             commit_ordering=commit_ordering,
         )
         self._create_replica_table(
             "//tmp/r2",
             replica_id2,
-            self.SIMPLE_SCHEMA_ORDERED,
+            replica_schema,
+            mount=False,
             commit_ordering=commit_ordering,
         )
+        for path in ["//tmp/r1", "//tmp/r2"]:
+            if use_hunks:
+                self._attach_hunk_storage(path, path + "_hunks", driver=self.replica_driver)
+            sync_mount_table(path, driver=self.replica_driver)
         sync_enable_table_replica(replica_id1)
         sync_enable_table_replica(replica_id2)
 
@@ -1638,6 +1620,18 @@ class TestReplicatedDynamicTables(TestReplicatedDynamicTablesBase):
         sync_alter_table_replica_mode(replica_id1, "sync")
 
         _do()
+
+        source_hunk_ids = self._flush_and_check_hunk_chunk_refs(
+            "//tmp/t", ["test", "new_test"] * 2 if use_hunks else [])
+        for path in ["//tmp/r1", "//tmp/r2"]:
+            rows = select_rows(f"* from [{path}]", driver=self.replica_driver)
+            replica_hunk_ids = self._flush_and_check_hunk_chunk_refs(
+                path, ["new_test"] * 2 if use_hunks else [], driver=self.replica_driver)
+            assert source_hunk_ids.isdisjoint(replica_hunk_ids)
+            assert select_rows(f"* from [{path}]", driver=self.replica_driver) == rows
+            if use_hunks:
+                sync_unmount_table(path, driver=self.replica_driver)
+                sync_unmount_table(path + "_hunks", driver=self.replica_driver)
 
         if use_hunks:
             sync_unmount_table("//tmp/t")
@@ -3296,6 +3290,90 @@ class TestReplicatedDynamicTables(TestReplicatedDynamicTablesBase):
         set("//sys/@config/tablet_manager/replicated_table_tracker/replicator_hint/banned_replica_clusters", [])
         wait(lambda: get("#{0}/@mode".format(replica_id1)) == "sync")
         wait(lambda: get("#{0}/@mode".format(replica_id2)) == "sync")
+
+    def _get_replicated_table_tracker_orchid_path(self):
+        leader = None
+
+        def find_leader():
+            nonlocal leader
+            for leader_lock in get("//sys/replicated_table_tracker/leader_lock/@locks"):
+                if leader_lock["state"] == "acquired":
+                    leader = get(f"#{leader_lock['transaction_id']}/@host")
+                    return True
+            return False
+
+        wait(find_leader)
+        return f"//sys/replicated_table_tracker/instances/{leader}/orchid/replicated_table_tracker"
+
+    @authors("akozhikhov")
+    def test_replicated_table_tracker_orchid(self):
+        self._create_cells()
+        table_id = self._create_replicated_table(
+            "//tmp/t", replicated_table_options={"enable_replicated_table_tracker": True})
+        orchid_path = self._get_replicated_table_tracker_orchid_path()
+        table_path = f"{orchid_path}/tables/{table_id}"
+
+        wait(lambda: exists(table_path))
+        wait(lambda: any(
+            YtError.from_dict(alert).contains_text("the table has no tracked replicas")
+            for alert in get(f"{table_path}/alerts")))
+
+        replica_id = create_table_replica("//tmp/t", self.REPLICA_CLUSTER_NAME, "//tmp/r")
+        self._create_replica_table("//tmp/r", replica_id)
+        sync_enable_table_replica(replica_id)
+
+        replica_path = f"{table_path}/tracked_replicas/{replica_id}"
+        wait(lambda: exists(replica_path))
+        wait(lambda: get(f"{replica_path}/state") == "good_sync")
+        wait(lambda: get(f"{table_path}/alerts") == [])
+
+        tracker = get(f"{orchid_path}/tracker")
+        assert tracker["leading"]
+        assert tracker["tracking_enabled"]
+        assert tracker["iteration_count"] > 0
+        assert tracker["alerts"] == []
+
+        replica = get(replica_path)
+        assert replica["table_id"] == table_id
+        assert replica["cluster_name"] == self.REPLICA_CLUSTER_NAME
+        assert replica["table_path"] == "//tmp/r"
+        assert replica["last_mode_change"]["initiator"] == "tracker"
+        assert replica["last_mode_change"]["target_mode"] == "sync"
+        assert replica["current_error"]["code"] == 0
+        assert replica["alerts"] == []
+
+    @authors("akozhikhov")
+    def test_replicated_table_tracker_replica_alerts(self):
+        self._create_cells()
+        table_id = self._create_replicated_table(
+            "//tmp/t", replicated_table_options={"enable_replicated_table_tracker": True})
+        replica_id = create_table_replica("//tmp/t", self.REPLICA_CLUSTER_NAME, "//tmp/r")
+        self._create_replica_table("//tmp/r", replica_id)
+        sync_enable_table_replica(replica_id)
+
+        table_path = f"{self._get_replicated_table_tracker_orchid_path()}/tables/{table_id}"
+        replica_path = f"{table_path}/tracked_replicas/{replica_id}"
+        wait(lambda: exists(replica_path))
+        wait(lambda: get(f"{replica_path}/state") == "good_sync")
+        wait(lambda: get(f"{table_path}/alerts") == [])
+
+        banned_clusters_path = (
+            "//sys/@config/tablet_manager/replicated_table_tracker/replicator_hint/banned_replica_clusters")
+        set(banned_clusters_path, [self.REPLICA_CLUSTER_NAME])
+
+        for path in (replica_path, table_path):
+            wait(lambda: any(
+                alert["attributes"].get("replica_id") == replica_id
+                and YtError.from_dict(alert).contains_text("Replica cluster is banned")
+                for alert in get(f"{path}/alerts")))
+        current_error = YtError.from_dict(get(f"{replica_path}/current_error"))
+        assert current_error.contains_text("Replica cluster is banned")
+
+        set(banned_clusters_path, [])
+        wait(lambda: get(f"{replica_path}/state") == "good_sync")
+        wait(lambda: get(f"{table_path}/alerts") == [])
+        assert get(f"{replica_path}/current_error/code") == 0
+        assert get(f"{replica_path}/alerts") == []
 
     @authors("akozhikhov")
     def test_replicated_table_tracker_enabled_attribute(self):

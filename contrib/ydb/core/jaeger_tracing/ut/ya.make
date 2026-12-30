@@ -1,0 +1,11 @@
+UNITTEST_FOR(contrib/ydb/core/jaeger_tracing)
+
+SIZE(MEDIUM)
+REQUIREMENTS(cpu:2)
+
+SRCS(
+    sampler_ut.cpp
+    throttler_ut.cpp
+)
+
+END()

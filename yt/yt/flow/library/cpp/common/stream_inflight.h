@@ -4,6 +4,8 @@
 
 #include <yt/yt/core/ytree/yson_struct.h>
 
+#include <library/cpp/yt/compact_containers/compact_flat_map.h>
+
 namespace NYT::NFlow {
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -33,9 +35,12 @@ struct TFutureStreamInflight
 struct TInflightPoint
     : public NYTree::TYsonStruct
 {
+    // Streams are ordered by id. The encoder groups consecutive streams with equal bounds.
+    using TBoundsMap = TCompactFlatMap<TStreamId, TStreamInflightBounds, 2>;
+
     i64 Epoch{};
     NTransactionClient::TTimestamp CommitTimestamp;
-    THashMap<TStreamId, TStreamInflightBounds> Bounds;
+    TBoundsMap Bounds;
     std::optional<TSystemTimestamp> IdleTimestamp;
     std::optional<TSystemTimestamp> UnavailableTimestamp;
 
@@ -44,6 +49,14 @@ struct TInflightPoint
 };
 
 DEFINE_REFCOUNTED_TYPE(TInflightPoint);
+
+struct TInflightSample
+{
+    TInflightPointPtr Point;
+    i64 Index = 0;
+};
+
+void AppendInflightSample(std::vector<TInflightSample>* history, TInflightPointPtr point, bool thin);
 
 void MergeInflightBounds(TStreamInflightBounds* bounds, const TStreamInflightBounds& other);
 

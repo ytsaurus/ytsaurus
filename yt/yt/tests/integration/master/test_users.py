@@ -199,6 +199,7 @@ class TestUsers(YTEnvSetup):
                 "queue_agent",
                 "tablet_balancer",
                 'yt-replicated-table-tracker',
+                'chaos-replicated-table-tracker',
                 'yt-chunk-replica-cache',
                 'yt-permission-cache',
                 'yt-signature-keysmith',
@@ -220,6 +221,7 @@ class TestUsers(YTEnvSetup):
         assert_items_equal(get("//sys/users/queue_agent/@member_of"), ["superusers"])
         assert_items_equal(get("//sys/users/tablet_balancer/@member_of"), ["superusers"])
         assert_items_equal(get("//sys/users/yt-replicated-table-tracker/@member_of"), ["superusers"])
+        assert_items_equal(get("//sys/users/chaos-replicated-table-tracker/@member_of"), ["superusers"])
         assert_items_equal(get("//sys/users/yt-chunk-replica-cache/@member_of"), ["superusers"])
         assert_items_equal(get("//sys/users/yt-permission-cache/@member_of"), ["superusers"])
 
@@ -1145,15 +1147,14 @@ class TestUsersMulticell(TestUsers):
             driver_config,
             retry_request_queue_size_limit_exceeded=True)
 
-        threads = []
+        futures = []
         for _ in range(5):
             for path in ("//tmp/t", "//tmp/p/t"):
-                threads.append(
-                    self.spawn_additional_thread(
-                        target=lambda: get(f"{path}/@chunk_merger_mode", authenticated_user="u", driver=driver)))
+                futures.append(
+                    self.submit_additional_task(lambda path=path: get(f"{path}/@chunk_merger_mode", authenticated_user="u", driver=driver)))
 
-        for t in threads:
-            t.join()
+        for future in futures:
+            future.result()
 
         finish_time = datetime.datetime.now(datetime.timezone.utc)
         assert finish_time - start_time >= datetime.timedelta(seconds=5)

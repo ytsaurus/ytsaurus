@@ -6,6 +6,7 @@
 #include <yt/yt/core/ytree/fluent.h>
 
 #include <yt/yt/core/phoenix/type_def.h>
+#include <yt/yt/core/phoenix/yson_def.h>
 
 namespace NYT::NChunkServer {
 
@@ -22,8 +23,6 @@ void TCumulativeStatisticsEntry::RegisterMetadata(auto&& registrar)
     PHOENIX_REGISTER_FIELD(2, ChunkCount);
     PHOENIX_REGISTER_FIELD(3, DataSize);
 }
-
-PHOENIX_DEFINE_TYPE(TCumulativeStatisticsEntry);
 
 TCumulativeStatisticsEntry::TCumulativeStatisticsEntry()
 { }
@@ -70,6 +69,10 @@ TCumulativeStatisticsEntry& TCumulativeStatisticsEntry::operator-=(const TCumula
     return *this;
 }
 
+PHOENIX_DEFINE_TYPE(TCumulativeStatisticsEntry);
+
+////////////////////////////////////////////////////////////////////////////////
+
 void FormatValue(TStringBuilderBase* builder, const TCumulativeStatisticsEntry& entry, TStringBuf /*spec*/)
 {
     FormatValue(builder, ConvertToYsonString(entry, EYsonFormat::Text), TStringBuf{"v"});
@@ -109,8 +112,6 @@ void TCumulativeStatistics::RegisterMetadata(auto&& registrar)
 {
     PHOENIX_REGISTER_FIELD(1, Statistics_);
 }
-
-PHOENIX_DEFINE_TYPE(TCumulativeStatistics);
 
 void TCumulativeStatistics::PushBack(const TCumulativeStatisticsEntry& entry)
 {
@@ -432,6 +433,10 @@ const TCumulativeStatistics::TTrimmableCumulativeStatistics& TCumulativeStatisti
     YT_VERIFY(IsTrimmable());
     return std::get<TrimmableAlternativeIndex>(Statistics_);
 }
+
+PHOENIX_DEFINE_TYPE(TCumulativeStatistics);
+
+////////////////////////////////////////////////////////////////////////////////
 
 void Serialize(const TCumulativeStatistics& statistics, IYsonConsumer* consumer)
 {

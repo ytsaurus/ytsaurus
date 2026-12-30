@@ -738,7 +738,8 @@ private:
 
             ToProto(updateTabletStoresReq.add_stores_to_remove()->mutable_store_id(), store->GetId());
             updateTabletStoresReq.set_update_reason(ToProto(ETabletStoresUpdateReason::Flush));
-            updateTabletStoresReq.set_throttle_at_master(GlobalStoresUpdateThrottler_->IsEnabled());
+            updateTabletStoresReq.set_throttle_at_master(
+                GlobalStoresUpdateThrottler_->IsEnabled(ETabletStoresUpdateReason::Flush));
 
             // If dynamic stores for an ordered tablet are requested both with flush and
             // via AllocateDynamicStore, reordering is possible and dynamic stores will

@@ -108,7 +108,7 @@ struct IJob
 
     virtual TJobId GetJobId() = 0;
     virtual TComputationId GetComputationId() = 0;
-    virtual TFuture<TJobStatusPtr> GetStatus() = 0;
+    virtual TFuture<TWorkerJobStatusPtr> GetStatus(TProtobufArenaPtr arena = nullptr) = 0;
     virtual IInputBufferPtr GetInputBuffer() = 0;
     virtual TJobRuntimeCountersPtr GetRuntimeCounters() = 0;
 

@@ -1,5 +1,7 @@
 #include "task_runner_actor.h"
 
+#include <yt/yql/providers/dq/task_runner/tasks_runner_pipe.h>
+
 #include <contrib/ydb/library/actors/core/hfunc.h>
 
 #include <contrib/ydb/library/yql/dq/actors/dq.h>
@@ -134,7 +136,6 @@ public:
         , TaskId(taskId)
         , Factory(factory)
         , Invoker(invoker)
-        , Local(Invoker->IsLocal())
         , Settings(MakeIntrusive<TDqConfiguration>())
         , StageId(0)
         , RuntimeData(runtimeData)
@@ -288,12 +289,22 @@ private:
 
     void PassAway() override {
         if (TaskRunner) {
+            NTaskRunnerProxy::InterruptPipeRun(TaskRunner.Get());
             Invoker->Invoke([taskRunner=std::move(TaskRunner)] () {
                 taskRunner->Kill();
             });
             TaskRunner.Reset();
         }
         TActor<TTaskRunnerActor>::PassAway();
+    }
+
+    template <class TCallback>
+    void InvokeUnlessCancelled(TCallback callback) {
+        Invoker->Invoke([taskRunner=TaskRunner, callback=std::move(callback)] () mutable {
+            if (!NTaskRunnerProxy::IsPipeRunCancelled(taskRunner.Get())) {
+                callback(taskRunner);
+            }
+        });
     }
 
     void OnContinueRun(TEvContinueRun::TPtr& ev) {
@@ -317,8 +328,7 @@ private:
         auto finish = ev->Get()->Finish;
         auto channelId = ev->Get()->ChannelId;
         auto cookie = ev->Cookie;
-        auto data = ev->Get()->Data;
-        Invoker->Invoke([selfId, cookie, finish, channelId, taskRunner=TaskRunner, data, actorSystem, replyTo, settings=Settings, stageId=StageId] () mutable {
+        InvokeUnlessCancelled([selfId, cookie, finish, channelId, data=std::move(ev->Get()->Data), actorSystem, replyTo, settings=Settings, stageId=StageId] (const auto& taskRunner) mutable {
             try {
                 // todo:(whcrc) finish output channel?
                 ui64 freeSpace = 0;
@@ -369,7 +379,7 @@ private:
         TDqDataSerializer dataSerializer(TaskRunner->GetTypeEnv(), TaskRunner->GetHolderFactory(), DataTransportVersion, ValuePackerVersion, RuntimeSettings->DatumValidation.Get());
         TDqSerializedBatch serialized = dataSerializer.Serialize(batch, source->GetInputType());
 
-        Invoker->Invoke([serialized=std::move(serialized), taskRunner=TaskRunner, actorSystem, selfId, cookie, parentId=ParentId, space, finish, index, settings=Settings, stageId=StageId]() mutable {
+        InvokeUnlessCancelled([serialized=std::move(serialized), actorSystem, selfId, cookie, parentId=ParentId, space, finish, index, settings=Settings, stageId=StageId] (const auto& taskRunner) mutable {
             try {
                 // auto guard = taskRunner->BindAllocator(); // only for local mode
                 auto* source = taskRunner->GetSource(index);
@@ -405,7 +415,7 @@ private:
         auto wasFinished = ev->Get()->WasFinished;
         auto toPop = ev->Get()->Size;
 
-        Invoker->Invoke([cookie, selfId, channelId=ev->Get()->ChannelId, actorSystem, replyTo, wasFinished, toPop, taskRunner=TaskRunner, settings=Settings, stageId=StageId]() {
+        InvokeUnlessCancelled([cookie, selfId, channelId=ev->Get()->ChannelId, actorSystem, replyTo, wasFinished, toPop, settings=Settings, stageId=StageId] (const auto& taskRunner) {
             try {
                 // auto guard = taskRunner->BindAllocator(); // only for local mode
                 auto channel = taskRunner->GetOutputChannel(channelId);
@@ -471,7 +481,7 @@ private:
         auto selfId = SelfId();
         auto* actorSystem = TActivationContext::ActorSystem();
 
-        Invoker->Invoke([taskRunner=TaskRunner, selfId, actorSystem, ev=std::move(ev), settings=Settings, stageId=StageId] {
+        InvokeUnlessCancelled([selfId, actorSystem, ev=std::move(ev), settings=Settings, stageId=StageId] (const auto& taskRunner) {
             auto cookie = ev->Cookie;
             auto replyTo = ev->Sender;
 
@@ -559,6 +569,8 @@ private:
             return;
         }
 
+        // PREPARE is the first acknowledgement that Porto finished setting up the slot.
+        // Keep it ahead of Kill even if the actor has already been cancelled.
         Invoker->Invoke([taskRunner=TaskRunner, replyTo, selfId, cookie, actorSystem, settings=Settings, stageId=StageId, startTime, clusterName = ClusterName](){
             try {
                 //auto guard = taskRunner->BindAllocator(); // only for local mode
@@ -593,6 +605,9 @@ private:
                         /*flags=*/0,
                         cookie));
             } catch (...) {
+                if (NTaskRunnerProxy::IsPipeRunCancelled(taskRunner.Get())) {
+                    return;
+                }
                 auto status = taskRunner->GetStatus();
                 actorSystem->Send(
                     new IEventHandle(replyTo, selfId, MakeError({status.ExitCode, status.Stderr}, settings, stageId).Release(), 0, cookie));
@@ -611,7 +626,7 @@ private:
 
         auto sourcesMap = Sources;
 
-        Invoker->Invoke([selfId, cookie, actorSystem, replyTo, taskRunner=TaskRunner, inputMap, sourcesMap, memLimit=ev->Get()->MemLimit, settings=Settings, stageId=StageId, runtimeData=RuntimeData]() mutable {
+        InvokeUnlessCancelled([selfId, cookie, actorSystem, replyTo, inputMap=std::move(inputMap), sourcesMap=std::move(sourcesMap), memLimit=ev->Get()->MemLimit, settings=Settings, stageId=StageId, runtimeData=RuntimeData] (const auto& taskRunner) {
             try {
                 // auto guard = taskRunner->BindAllocator(); // only for local mode
                 // guard.GetMutex()->SetLimit(memLimit);
@@ -650,6 +665,10 @@ private:
                     runtimeData->AddRusageDelta(delta);
                 }
             } catch (...) {
+                // GetStatus would send STOP and wait for a busy child before Kill.
+                if (NTaskRunnerProxy::IsPipeRunCancelled(taskRunner.Get())) {
+                    return;
+                }
                 auto status = taskRunner->GetStatus();
                 actorSystem->Send(
                     new IEventHandle(
@@ -670,7 +689,6 @@ private:
     NTaskRunnerProxy::IProxyFactory::TPtr Factory;
     NTaskRunnerProxy::ITaskRunner::TPtr TaskRunner;
     ITaskRunnerInvoker::TPtr Invoker;
-    bool Local;
     TVector<ui32> Inputs;
     TVector<ui32> Sources;
     TIntrusivePtr<TDqConfiguration> Settings;

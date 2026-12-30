@@ -1,5 +1,7 @@
 #include "yql_yt_client.h"
 
+#include <yt/cpp/mapreduce/interface/config.h>
+
 namespace NYql::NFmr {
 
 void NormalizeRichPath(NYT::TRichYPath& richPath) {

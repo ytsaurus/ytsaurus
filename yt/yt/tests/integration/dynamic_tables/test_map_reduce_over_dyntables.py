@@ -203,11 +203,7 @@ class TestMapOnDynamicTables(YTEnvSetup):
 
         assert_items_equal(read_table("//tmp/t_out"), rows)
 
-    @authors("savrus", "apollo1321")
-    @parametrize_external
-    @pytest.mark.parametrize("optimize_for", ["lookup", "scan"])
-    @pytest.mark.parametrize("sort_order", [None, "ascending"])
-    def test_map_on_dynamic_table_with_job_counts(self, external, sort_order, optimize_for):
+    def _create_multi_chunk_map_input(self, external, sort_order, optimize_for):
         sync_create_cells(1)
         self._create_simple_dynamic_table(
             "//tmp/t",
@@ -230,9 +226,21 @@ class TestMapOnDynamicTables(YTEnvSetup):
         sync_unmount_table("//tmp/t")
 
         assert len(get("//tmp/t/@chunk_ids")) == 4
+        return expected_rows
+
+    @authors("savrus", "apollo1321")
+    @parametrize_external
+    @pytest.mark.parametrize("optimize_for", ["lookup", "scan"])
+    @pytest.mark.parametrize("sort_order", [None, "ascending"])
+    def test_map_on_dynamic_table_with_job_counts(self, external, sort_order, optimize_for):
+        expected_rows = self._create_multi_chunk_map_input(
+            external=external,
+            sort_order=sort_order,
+            optimize_for=optimize_for,
+        )
 
         operations = []
-        for job_count in [1, 5, len(expected_rows), len(expected_rows) + 1]:
+        for job_count in [1, 5]:
             output = f"//tmp/t_out_{job_count}"
             create("table", output)
             op = map(
@@ -250,6 +258,27 @@ class TestMapOnDynamicTables(YTEnvSetup):
         for op, output in operations:
             op.track()
             assert_items_equal(read_table(output), expected_rows)
+
+    @authors("savrus", "apollo1321")
+    @parametrize_external
+    @pytest.mark.parametrize("optimize_for", ["lookup", "scan"])
+    @pytest.mark.parametrize("sort_order", [None, "ascending"])
+    @pytest.mark.parametrize("extra_job_count", [0, 1])
+    def test_map_on_dynamic_table_with_many_jobs(self, external, sort_order, optimize_for, extra_job_count):
+        expected_rows = self._create_multi_chunk_map_input(
+            external=external,
+            sort_order=sort_order,
+            optimize_for=optimize_for,
+        )
+        create("table", "//tmp/t_out")
+        map(
+            in_="//tmp/t",
+            out="//tmp/t_out",
+            ordered=False,
+            command="cat",
+            spec={"job_count": len(expected_rows) + extra_job_count},
+        )
+        assert_items_equal(read_table("//tmp/t_out"), expected_rows)
 
     @authors("savrus")
     @parametrize_external

@@ -1,6 +1,6 @@
 #include "joiner.h"
 
-#include <yt/yt/flow/library/cpp/misc/status_profiler.h>
+#include <yt/yt/flow/library/cpp/status_profiler/status_profiler.h>
 
 #include <yt/yt/client/table_client/unversioned_row.h>
 #include <yt/yt/core/ytree/yson_struct.h>

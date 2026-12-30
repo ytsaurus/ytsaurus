@@ -55,6 +55,7 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNotSame;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -823,6 +824,18 @@ public class CompanionRequestProcessorTest {
         }
 
         private ByteString initArg() {
+            return initArg(0, List.of());
+        }
+
+        private ByteString initArg(long generation, List<String> dependencies) {
+            var refs = YTree.builder().beginList();
+            for (String id : dependencies) {
+                refs.beginMap()
+                        .key("resource_id").value(id)
+                        .key("incarnation_id").value(INCARNATION.toString())
+                        .key("configuration_generation").value(0)
+                        .endMap();
+            }
             return YsonUtils.protoFromYTree(YTree.builder().beginMap()
                     .key("spec").beginMap()
                     .key("resource_class_name").value("WorkerProxy")
@@ -835,8 +848,8 @@ public class CompanionRequestProcessorTest {
                     .endMap()
                     .key("incarnation_id").value(INCARNATION.toString())
                     .key("incarnation_generation").value(1)
-                    .key("configuration_generation").value(0)
-                    .key("dependencies").beginList().endList()
+                    .key("configuration_generation").value(generation)
+                    .key("dependencies").value(refs.endList().build())
                     .endMap().build());
         }
 
@@ -951,7 +964,8 @@ public class CompanionRequestProcessorTest {
                         var resource = (TestResource) ctx.getResource(RESOURCE_ALIAS);
                         // Retire the resource while this very batch is running.
                         processorRef.get().getResourceStore().execute(
-                                RESOURCE_ID, EResourceCommand.RC_UNLOAD_VALUE, unloadArg());
+                                RESOURCE_ID, EResourceCommand.RC_UNLOAD_VALUE,
+                                ResourceInitArgBuilder.buildUnload(INCARNATION, 1));
                         seenResource.set(resource);
                         unloadedDuringBatch.set(resource.unloaded);
                     })
@@ -976,6 +990,36 @@ public class CompanionRequestProcessorTest {
             // The lease held the instance for the whole batch; the hook ran once it was released.
             assertFalse(unloadedDuringBatch.get());
             assertTrue(resource.unloaded);
+        }
+
+        @Test
+        void batchWaitsForSameGenerationRecoveryOfTheFullChain() throws Exception {
+            var processor = setUpProcessor();
+            var store = processor.getResourceStore();
+            var request = fixture.createRequestBuilder()
+                    .setComputationId(RESOURCE_COMPUTATION_ID)
+                    .setMessageCount(1)
+                    .addCompanionResource(RESOURCE_ID, INCARNATION, 0, RESOURCE_ALIAS)
+                    .addCompanionResource("middle", INCARNATION, 0, null)
+                    .addCompanionResource("leaf", INCARNATION, 0, null)
+                    .createProcessBatch();
+            var middle = initArg(0, List.of("leaf"));
+            var root = initArg(0, List.of("middle"));
+            int init = EResourceCommand.RC_INIT_VALUE;
+            assertEquals(EResourceExecuteStatus.RES_OK, store.execute("leaf", init, initArg()).status());
+            assertEquals(EResourceExecuteStatus.RES_OK, store.execute("middle", init, middle).status());
+            assertEquals(EResourceExecuteStatus.RES_OK, store.execute(RESOURCE_ID, init, root).status());
+            assertEquals(EResourceExecuteStatus.RES_ERROR, store.execute("leaf", init, initArg(1, List.of())).status());
+
+            assertEquals(EResourceExecuteStatus.RES_OK, store.execute("leaf", init, initArg()).status());
+            assertEquals(EResponseStatus.RS_RESOURCE_NOT_INITIALIZED, processor.processBatch(request).getStatus());
+            assertEquals(EResourceExecuteStatus.RES_OK, store.execute("middle", init, middle).status());
+            assertEquals(EResponseStatus.RS_RESOURCE_NOT_INITIALIZED, processor.processBatch(request).getStatus());
+            assertNull(seenResource.get());
+            assertEquals(EResourceExecuteStatus.RES_OK, store.execute(RESOURCE_ID, init, root).status());
+            assertEquals(EResponseStatus.RS_OK, processor.processBatch(request).getStatus());
+            assertNotNull(seenResource.get());
+            assertTrue(store.shutdown());
         }
 
         @Test
@@ -1024,17 +1068,16 @@ public class CompanionRequestProcessorTest {
             assertTrue(store.shutdown());
         }
 
-        private ByteString unloadArg() {
-            return YsonUtils.protoFromYTree(YTree.builder().beginMap()
-                    .key("incarnation_id").value(INCARNATION.toString())
-                    .endMap().build());
-        }
-
         static class TestResource implements FlowResource {
             volatile boolean unloaded;
 
             @Override
             public void load(ResourceContext context) {
+            }
+
+            @Override
+            public void reconfigure(ResourceContext context) {
+                throw new IllegalStateException("reconfigure failed");
             }
 
             @Override

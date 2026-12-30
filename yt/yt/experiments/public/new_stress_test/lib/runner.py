@@ -14,7 +14,6 @@ from .spec import variate_modes, Spec
 import yt.wrapper as yt
 from yt.wrapper.http_helpers import get_token
 import random
-import sys
 import traceback
 import pprint
 import warnings
@@ -167,13 +166,8 @@ def run_test(spec, args):
         for mode_index, (resulting_spec, description) in enumerate(modes):
             resulting_spec = dict(resulting_spec, seed=seed)
             set_seed(seed)
-            print("Variated options:")
-            for k, v in description:
-                print("   ", k, v)
-            print()
-            print("Resulting spec:")
-            pprint.pprint(resulting_spec)
-            print()
+            logger.info("Variated options: %s", description)
+            logger.info("Resulting spec: %s", resulting_spec)
             try:
                 path = base_path
                 suffixes = []
@@ -186,9 +180,11 @@ def run_test(spec, args):
                     logger.info("Creating subdirectory {}".format(path))
                     yt.create("map_node", path, force=args.force)
                 run_with_spec(path, Spec(resulting_spec), args)
-            except Exception as ex:
-                sys.stdout.write(traceback.format_exc())
-                logger.error("Test %s failed\n" % (base_path))
+            except Exception:
+                logger.error("Test %s failed: %r", path, traceback.format_exc())
+            finally:
+                logger.run_id = None
+                logger.iteration = None
 
 def main():
     warnings.filterwarnings(action="ignore", message="unclosed", category=ResourceWarning)

@@ -6,11 +6,27 @@ This page describes **unit testing** of Python-[pipeline](../../../flow/concepts
 
 {% endnote %}
 
+## Test Word Count with ComputationHarness {#word-count-harness}
+
+`ComputationHarness` runs the real [Word Count handler](../../../flow/python/examples/wordcount.md) in a unit test without starting a cluster. Use the example and the harness as dependencies in the unit test's `ya.make`.
+
+{% code '/yt/yt/flow/examples/python/word_count/unittests/ya.make' lang='text' %}
+
+The test declares the input schema, message key and internal state, then passes one message to the handler and checks the corresponding counter. The decorator returns the original handler, so the test specifies `mode="row"` on the harness. Set `source=True` there as well when testing a source handler.
+
+{% code '/yt/yt/flow/examples/python/word_count/unittests/test_word_count_mapper.py' lang='python' lines='[BEGIN count_test]-[END count_test]' %}
+
+Run the test from the checkout root.
+
+```bash
+ya make -t yt/yt/flow/examples/python/word_count/unittests
+```
+
 ## General testing architecture {#architecture}
 
 In production, the C++ [worker](../../../flow/concepts/glossary.md#worker) sends gRPC requests to the [companion](../../../flow/concepts/companion.md), passing [messages](../../../flow/concepts/glossary.md#message), timers, [states](../../../flow/concepts/glossary.md#state), and [watermarks](../../../flow/concepts/watermarks.md). The companion calls `Computation.do_process()`, which delegates processing to `ProcessFunction`.
 
-In unit tests, pipeline components are tested by directly calling `do_process()` on the `Computation` object with a prepared `RequestContext`.
+To exercise computation internals with a prepared `RequestContext`, call `do_process()` on a `Computation` object.
 
 All tests use the standard pytest.
 

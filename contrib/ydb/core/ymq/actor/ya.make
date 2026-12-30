@@ -1,0 +1,117 @@
+LIBRARY()
+
+SRCS(
+    actor.cpp
+    auth_factory.cpp
+    auth_mocks.cpp
+    auth_multi_factory.cpp
+    change_visibility.cpp
+    count_queues.cpp
+    cleanup_queue_data.cpp
+    create_queue.cpp
+    create_topic_tx.cpp
+    create_user.cpp
+    delete_message.cpp
+    delete_queue.cpp
+    delete_user.cpp
+    error.cpp
+    executor.cpp
+    garbage_collector.cpp
+    get_queue_attributes.cpp
+    get_queue_url.cpp
+    index_events_processor.cpp
+    log.cpp
+    list_dead_letter_source_queues.cpp
+    list_permissions.cpp
+    list_queue_tags.cpp
+    list_queues.cpp
+    list_users.cpp
+    local_rate_limiter_allocator.cpp
+    metering.cpp
+    modify_permissions.cpp
+    monitoring.cpp
+    purge_queue.cpp
+    queue_quoter.cpp
+    receive_message.cpp
+    schema.cpp
+    sha256.cpp
+    send_message.cpp
+    service.cpp
+    set_queue_attributes.cpp
+    tag_queue.cpp
+    topic_pqrb_metrics.cpp
+    proxy_service.cpp
+    queues_list_reader.cpp
+    queue_schema.cpp
+    untag_queue.cpp
+    user_settings_names.cpp
+    user_settings_reader.cpp
+)
+
+PEERDIR(
+    contrib/libs/openssl
+    contrib/libs/protobuf
+    library/cpp/containers/intrusive_rb_tree
+    library/cpp/digest/md5
+    library/cpp/logger
+    library/cpp/lwtrace/mon
+    library/cpp/monlib/dynamic_counters
+    library/cpp/monlib/service/pages
+    library/cpp/scheme
+    contrib/ydb/core/base
+    contrib/ydb/core/kesus/tablet
+    contrib/ydb/core/kqp/common/events
+    contrib/ydb/core/kqp/common/simple
+    contrib/ydb/core/mind/address_classification
+    contrib/ydb/core/mon
+    contrib/ydb/core/node_whiteboard
+    contrib/ydb/core/persqueue/events
+    contrib/ydb/core/persqueue/public/describer
+    contrib/ydb/core/persqueue/public/mlp
+    contrib/ydb/core/protos
+    contrib/ydb/core/quoter/public
+    contrib/ydb/core/tx/scheme_cache
+    contrib/ydb/core/tx/schemeshard
+    contrib/ydb/core/tx/tx_proxy
+    contrib/ydb/core/util
+    contrib/ydb/core/ymq/actor/cfg
+    contrib/ydb/core/ymq/actor/cloud_events
+    contrib/ydb/core/ymq/attributes
+    contrib/ydb/core/ymq/base
+    contrib/ydb/core/ymq/error
+    contrib/ydb/core/ymq/proto
+    contrib/ydb/core/ymq/queues/common
+    contrib/ydb/core/ymq/queues/fifo
+    contrib/ydb/core/ymq/queues/std
+    contrib/ydb/library/aclib
+    contrib/ydb/library/actors/core
+    contrib/ydb/library/http_proxy/authorization
+    contrib/ydb/library/http_proxy/error
+    contrib/ydb/library/security
+    contrib/ydb/library/ycloud/impl
+    contrib/ydb/public/lib/deprecated/client
+    contrib/ydb/public/sdk/cpp/src/client/params
+    contrib/ydb/public/sdk/cpp/src/client/proto
+    contrib/ydb/public/sdk/cpp/src/client/result
+    contrib/ydb/public/sdk/cpp/src/client/types/core_facility
+    contrib/ydb/public/sdk/cpp/src/client/types/credentials
+    contrib/ydb/public/sdk/cpp/src/library/grpc/client
+)
+
+GENERATE_ENUM_SERIALIZATION(events.h)
+
+GENERATE_ENUM_SERIALIZATION(metering.h)
+
+GENERATE_ENUM_SERIALIZATION(queue_schema.h)
+
+END()
+
+RECURSE(
+    cfg
+    cloud_events
+)
+
+RECURSE_FOR_TESTS(
+    ut
+    yc_search_ut
+)

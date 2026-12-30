@@ -5,9 +5,36 @@
 
 #include <library/cpp/yt/system/spin_lock.h>
 
+#include <string_view>
+#include <unordered_set>
+
 namespace NYT::NNbd {
 
 ////////////////////////////////////////////////////////////////////////////////
+
+static const std::unordered_set<std::string_view> MemOnlyDeviceMetrics = {
+    "/device/count",
+    "/device/created",
+    "/device/removed",
+    "/device/registered",
+    "/device/unregistered",
+    "/device/read_count",
+    "/device/read_bytes",
+    "/device/read_block_bytes_from_cache",
+    "/device/read_block_bytes_from_disk",
+    "/device/read_block_meta_bytes_from_disk",
+};
+
+////////////////////////////////////////////////////////////////////////////////
+
+static NProfiling::TProfiler GetDeviceProfiler(const NProfiling::TTagSet& tagSet, std::string_view name)
+{
+    if (MemOnlyDeviceMetrics.contains(name)) {
+        return NbdProfiler().WithMemOnly().WithTags(tagSet);
+    }
+
+    return NbdProfiler().WithTags(tagSet);
+}
 
 NProfiling::TCounter TNbdProfilerCounters::GetCounter(const NProfiling::TTagSet& tagSet, const std::string& name)
 {
@@ -16,7 +43,7 @@ NProfiling::TCounter TNbdProfilerCounters::GetCounter(const NProfiling::TTagSet&
     auto guard = Guard(Lock_);
     auto [it, inserted] = Counters_.emplace(key, NProfiling::TCounter());
     if (inserted) {
-        it->second = NbdProfiler().WithTags(tagSet).Counter(name);
+        it->second = GetDeviceProfiler(tagSet, name).Counter(name);
     }
 
     return it->second;
@@ -29,7 +56,7 @@ NProfiling::TGauge TNbdProfilerCounters::GetGauge(const NProfiling::TTagSet& tag
     auto guard = Guard(Lock_);
     auto [it, inserted] = Gauges_.emplace(key, NProfiling::TGauge());
     if (inserted) {
-        it->second = NbdProfiler().WithTags(tagSet).Gauge(name);
+        it->second = GetDeviceProfiler(tagSet, name).Gauge(name);
     }
 
     return it->second;

@@ -436,6 +436,23 @@
                 }
             }
         },
+        "main.AccessTransitions": {
+            "type": "object",
+            "properties": {
+                "disallowed": {
+                    "type": "array",
+                    "items": {
+                        "type": "string"
+                    }
+                },
+                "reallowed": {
+                    "type": "array",
+                    "items": {
+                        "type": "string"
+                    }
+                }
+            }
+        },
         "main.ActionSelector": {
             "type": "object",
             "additionalProperties": {
@@ -517,6 +534,18 @@
         "main.ExportAccessLogResponse": {
             "type": "object",
             "properties": {
+                "access_transitions": {
+                    "description": "Set only in the response that starts an export authorized by the ACL tree from Bulk ACL Checker.",
+                    "allOf": [
+                        {
+                            "$ref": "#/definitions/main.AccessTransitions"
+                        }
+                    ]
+                },
+                "acl_snapshot_id": {
+                    "description": "Set when the export is authorized by the ACL tree from Bulk ACL Checker.",
+                    "type": "string"
+                },
                 "begin": {
                     "type": "integer"
                 },
@@ -534,12 +563,28 @@
                 },
                 "path": {
                     "type": "string"
+                },
+                "strict": {
+                    "description": "Set when the export is authorized by the ACL tree from Bulk ACL Checker.",
+                    "type": "boolean"
                 }
             }
         },
         "main.ExportAccessLogStatusResponse": {
             "type": "object",
             "properties": {
+                "access_transitions": {
+                    "description": "Set only in the response that starts an export authorized by the ACL tree from Bulk ACL Checker.",
+                    "allOf": [
+                        {
+                            "$ref": "#/definitions/main.AccessTransitions"
+                        }
+                    ]
+                },
+                "acl_snapshot_id": {
+                    "description": "Set when the export is authorized by the ACL tree from Bulk ACL Checker.",
+                    "type": "string"
+                },
                 "begin": {
                     "type": "integer"
                 },
@@ -569,6 +614,10 @@
                 },
                 "state": {
                     "type": "string"
+                },
+                "strict": {
+                    "description": "Set when the export is authorized by the ACL tree from Bulk ACL Checker.",
+                    "type": "boolean"
                 }
             }
         },

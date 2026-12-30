@@ -120,6 +120,15 @@ TDockerImageHint GetDockerImageHint(
     const NApi::NNative::IClientPtr& client,
     const TDockerImageSpec& dockerImage);
 
+void AddSharedJobEnvironmentVariable(
+    NControllerAgent::NProto::TUserJobSpec* jobSpec,
+    TStringBuf name,
+    TStringBuf value);
+
+void RestoreSidecarTemplateEnvironments(
+    NControllerAgent::NProto::TUserJobSpec* jobSpec,
+    const NScheduler::TUserJobSpec& config);
+
 void GenerateDockerAuthFromToken(
     const NYTree::IMapNodePtr& secureVault,
     const std::string& authenticatedUser,

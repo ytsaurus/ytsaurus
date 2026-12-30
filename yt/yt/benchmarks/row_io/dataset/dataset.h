@@ -30,9 +30,9 @@ void ValidateOutput(
 
 i64 GetEncodedSize(const NChunkClient::TMemoryWriterPtr& sink);
 
-TDataset GenerateRandomDataset(int columnCount, int rowCount);
+TDataset GenerateRandomDataset(int columnCount, int rowCount, bool sortKeys = false);
 
-TDataset ReadLocalDataset(const std::string& path);
+TDataset ReadLocalDataset(const std::string& path, bool sortKeys = false);
 
 ////////////////////////////////////////////////////////////////////////////////
 

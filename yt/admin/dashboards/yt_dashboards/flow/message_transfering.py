@@ -193,7 +193,17 @@ def build_ready_lags():
                     .alias("{{stream_id}}")
                     .unit("UNIT_BYTES_SI"),
                 description="Size of unprocessed messages excluding timers that have not triggered yet. " + caveat)
-            .cell("", EmptyCell())
+            .cell(
+                "Offered messages per second",
+                MonitoringExpr(FlowController("yt.flow.controller.streams.offered_count_per_sec"))
+                .alias("{{stream_id}}")
+                .unit("UNIT_COUNTS_PER_SECOND"),
+                description=(
+                    "Estimated rate of messages becoming ready for processing. "
+                    "For key visitors this is the estimated number of matching keys divided by the configured period. "
+                    "Aggregates sum the available estimates and can be partial during warm-up."
+                ),
+            )
     )
 
 

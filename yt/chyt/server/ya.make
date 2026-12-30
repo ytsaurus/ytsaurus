@@ -28,9 +28,11 @@ PEERDIR(
     yt/yt/library/profiling/perf
     yt/yt/library/server_program
     yt/yt/library/signals
+    yt/yt/library/tz_types
     library/cpp/yt/mlock
     contrib/clickhouse/src
     contrib/libs/cppkafka
+    contrib/libs/protobuf
     contrib/clickhouse/base/base
 )
 
@@ -86,6 +88,7 @@ SRCS(
     logger.cpp
     logging_transform.cpp
     materialized_view_coordinator.cpp
+    materialized_view_refresh_handler.cpp
     memory_watchdog.cpp
     object_lock.cpp
     poco_config.cpp
@@ -93,6 +96,7 @@ SRCS(
     private.cpp
     query_analyzer.cpp
     query_context.cpp
+    query_execution.cpp
     query_progress.cpp
     query_registry.cpp
     query_service.cpp

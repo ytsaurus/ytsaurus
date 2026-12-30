@@ -32,6 +32,11 @@ TEST(TTimestampFilterTest, BuildsUpperBoundFromTimestampSpec)
     spec->Format = ETimestampFormat::MilliSeconds;
     EXPECT_EQ(BuildTimestampFilter(spec, TSystemTimestamp(2)).value().UpperBound, 2999u);
     EXPECT_FALSE(BuildTimestampFilter(spec, TSystemTimestamp(std::numeric_limits<ui64>::max() / 1000)).value().UpperBound);
+    spec->Format = ETimestampFormat::Microseconds;
+    auto micros = BuildTimestampFilter(spec, TSystemTimestamp(2)).value();
+    EXPECT_TRUE(MatchesTimestampFilter(MakeUnversionedUint64Value(2'999'999), micros));
+    EXPECT_FALSE(MatchesTimestampFilter(MakeUnversionedUint64Value(3'000'000), micros));
+    EXPECT_FALSE(BuildTimestampFilter(spec, TSystemTimestamp(std::numeric_limits<ui64>::max() / 1'000'000)).value().UpperBound);
 }
 
 TEST(TTimestampFilterTest, InclusiveIntegerComparison)

@@ -175,7 +175,18 @@ class ModelMetaclass(ABCMeta):
             return isinstance(v, untouched_types) or v.__class__.__name__ == 'cython_function_or_method'
 
         if (namespace.get('__module__'), namespace.get('__qualname__')) != ('pydantic.main', 'BaseModel'):
-            annotations = resolve_annotations(namespace.get('__annotations__', {}), namespace.get('__module__', None))
+            raw_annotations = namespace.get('__annotations__')
+            if raw_annotations is None:
+                # Python 3.14 (PEP 649) does not store __annotations__ in the
+                # class namespace; they are computed lazily by __annotate_func__.
+                annotate_func = namespace.get('__annotate_func__')
+                if annotate_func is not None:
+                    import annotationlib
+
+                    raw_annotations = annotate_func(annotationlib.Format.VALUE)
+                else:
+                    raw_annotations = {}
+            annotations = resolve_annotations(raw_annotations, namespace.get('__module__', None))
             # annotation only fields need to come first in fields
             for ann_name, ann_type in annotations.items():
                 if is_classvar(ann_type):

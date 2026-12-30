@@ -2,6 +2,8 @@
 
 #include "public.h"
 
+#include <yt/yt/flow/library/cpp/status_profiler/public.h>
+
 #include <yt/yt/core/rpc/public.h>
 
 #include <yt/yt/core/ytree/public.h>
@@ -65,6 +67,7 @@ IControllerConnectorPtr CreateControllerConnector(
     IInvokerPtr controlInvoker,
     NRpc::IChannelFactoryPtr channelFactory,
     IMessageDistributorPtr messageDistributor,
+    IMessageServicePtr messageService,
     IJobDirectoryPtr jobDirectory,
     TStreamSpecStoragePtr streamSpecStorage,
     bool ignoreSingletonsDynamicConfig,

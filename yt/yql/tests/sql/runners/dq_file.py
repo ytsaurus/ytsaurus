@@ -4,7 +4,7 @@ import re
 import yatest.common
 
 from yql_utils import get_supported_providers, is_xfail, is_skip_forceblocks, \
-    do_custom_query_check, is_with_final_result_issues, yql_binary_path, get_param, pytest_get_current_part, get_udfs
+    do_custom_query_check, yql_binary_path, get_param, pytest_get_current_part, get_udfs
 
 from test_utils import collect_argvalues_for_run, get_config
 from test_file_common import run_file, run_file_no_cache
@@ -68,13 +68,9 @@ def run_test(suite, case, cfg, tmpdir, what, yql_http_file_server):
         if not xfail and ('ytfile can not' in sql_query or 'yt' not in get_supported_providers(config)):
             pytest.skip('yqlrun is not supported')
 
-    extra_args = ["--emulate-yt"]
-    if is_with_final_result_issues(config):
-        extra_args += ["--with-final-issues"]
-
     (res, tables_res) = run_file(
         'dq', suite, case, cfg, config, yql_http_file_server, DQRUN_PATH,
-        extra_args=extra_args, data_path=DATA_PATH,
+        extra_args=["--emulate-yt"], data_path=DATA_PATH,
         cfg_postprocess=cfg_postprocess, langver=langver, patch_cfg_file=patch_cfg_file_path, udfs=get_udfs(config),
     )
 

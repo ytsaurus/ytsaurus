@@ -10,6 +10,7 @@
 #include <yt/yt/flow/library/cpp/common/init_context.h>
 #include <yt/yt/flow/library/cpp/common/state_client.h>
 
+#include <yt/yt/flow/library/cpp/status_profiler/public.h>
 #include <yt/yt/flow/library/cpp/throughput_autoscaler/processing_meter.h>
 #include <yt/yt/flow/library/cpp/throughput_autoscaler/throughput_autoscaler.h>
 
@@ -59,6 +60,7 @@ struct TSourceProgress
     THashSet<TKey> ReadAlignmentExcludedKeys;
     THashMap<TKey, TAvailabilityGroupOrigin> Groups;
     THashMap<TStreamId, TFutureStreamInflight> FuturePartitions;
+    TUnavailableGroupsBySourceMap UnavailableGroups;
 };
 
 struct TProgressSnapshot
@@ -117,9 +119,9 @@ public:
     static constexpr int DefaultSinkChannelMultiplier = 3;
     static constexpr int DefaultResourceBalancingPartitionsPerWorker = 20;
     static constexpr double DefaultDesiredAveragePartitionCpuLoad = 0.1;
-    static constexpr double DefaultDesiredAveragePartitionMemoryUsed = 300'000'000;
-    static constexpr double DefaultDesiredAveragePartitionMessagesPerSecond = 10'000;
-    static constexpr double DefaultDesiredAveragePartitionBytesPerSecond = 2'000'000;
+    static constexpr double DefaultDesiredAveragePartitionMemoryUsed = 0;
+    static constexpr double DefaultDesiredAveragePartitionMessagesPerSecond = 0;
+    static constexpr double DefaultDesiredAveragePartitionBytesPerSecond = 0;
     static constexpr double DefaultDesiredAveragePartitionTimerCount = 50'000;
     static constexpr double DefaultAllowedPartitionCountDeviation = 1.1;
     static constexpr TDuration DefaultPartitionCountDoubleDelay = TDuration::Minutes(20);
@@ -258,7 +260,7 @@ private:
         TDynamicPartitioningSpecPtr PartitioningSpec;
         THashSet<TStreamId> TimerStreamIds;
         bool FirstKeyIsUint = false;
-        bool EnableNonUintKey = false;
+        bool NeedsPivots = false;
     };
 
     struct TInputAutoPartitioningContext
@@ -333,7 +335,7 @@ private:
         const TFlowViewPtr& flowView);
 
     TRangePartitioningParameters BuildRangePartitioningParameters(
-        TDynamicPartitioningSpecPtr partitioningSpec,
+        const TPartitioningDescription::TRange& rangeDescription,
         const TComputationId& computationId,
         const TFlowViewPtr& flowView) const;
 

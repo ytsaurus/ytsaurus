@@ -8,6 +8,8 @@
 
 #include <yt/yt/library/re2/re2.h>
 
+#include <Common/ErrorCodes.h>
+
 namespace NYT::NClickHouseServer {
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -51,11 +53,15 @@ void TLowCardinalitySettings::Register(TRegistrar registrar)
 
 ////////////////////////////////////////////////////////////////////////////////
 
-TConversionSettingsPtr TConversionSettings::Create(TCompositeSettingsPtr compositeSettings, TLowCardinalitySettingsPtr lowCardinalitySettings)
+TConversionSettingsPtr TConversionSettings::Create(
+    TCompositeSettingsPtr compositeSettings,
+    TLowCardinalitySettingsPtr lowCardinalitySettings,
+    bool tzTypesAsTuples)
 {
     auto settings = New<TConversionSettings>();
     settings->Composite = std::move(compositeSettings);
     settings->LowCardinality = std::move(lowCardinalitySettings);
+    settings->TzTypesAsTuples = tzTypesAsTuples;
     return settings;
 }
 
@@ -66,6 +72,9 @@ void TConversionSettings::Register(TRegistrar registrar)
 
     registrar.Parameter("low_cardinality", &TThis::LowCardinality)
         .DefaultNew();
+
+    registrar.Parameter("tz_types_as_tuples", &TThis::TzTypesAsTuples)
+        .Default(false);
 }
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -594,6 +603,8 @@ void TMaterializedViewsConfig::Register(TRegistrar registrar)
         .Default(TDuration::Seconds(30));
     registrar.Parameter("transaction_timeout", &TThis::TransactionTimeout)
         .Default(TDuration::Minutes(30));
+    registrar.Parameter("allow_broker_topics_without_id", &TThis::AllowBrokerTopicsWithoutId)
+        .Default(false);
 }
 
 void TDictionaryAccessControlConfig::Register(TRegistrar registrar)
@@ -673,10 +684,33 @@ void TExecutionProfilingConfig::Register(TRegistrar registrar)
 
 ////////////////////////////////////////////////////////////////////////////////
 
+namespace {
+
+void ValidateExportedErrorCodes(const THashSet<int>& errorCodes)
+{
+    for (int code : errorCodes) {
+        if (DB::ErrorCodes::getName(code).empty()) {
+            THROW_ERROR_EXCEPTION("Unknown ClickHouse error code %v", code);
+        }
+    }
+}
+
+} // namespace
+
+////////////////////////////////////////////////////////////////////////////////
+
 void TYtDynamicConfig::Register(TRegistrar registrar)
 {
     registrar.Parameter("query_settings", &TThis::QuerySettings)
         .DefaultNew();
+
+    registrar.Parameter("exported_error_codes", &TThis::ExportedErrorCodes)
+        .Default()
+        .CheckThat([] (const std::optional<THashSet<int>>& errorCodes) {
+            if (errorCodes) {
+                ValidateExportedErrorCodes(*errorCodes);
+            }
+        });
 }
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -823,6 +857,10 @@ void TYtConfig::Register(TRegistrar registrar)
 
     registrar.Parameter("enable_schema_id_fetching", &TThis::EnableSchemaIdFetching)
         .Default(false);
+
+    registrar.Parameter("exported_error_codes", &TThis::ExportedErrorCodes)
+        .Default({DB::ErrorCodes::LOGICAL_ERROR})
+        .CheckThat(&ValidateExportedErrorCodes);
 
     registrar.Parameter("execution_profiling", &TThis::ExecutionProfiling)
         .DefaultNew();

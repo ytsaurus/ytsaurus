@@ -47,8 +47,8 @@ def make_retries_config():
     })
 
 
-def configure_proxy_timeouts(config):
-    update_inplace(config, {
+def configure_client(yt_client: yt.YtClient) -> None:
+    update_inplace(yt_client.config, {
         "proxy": {
             "request_timeout": 2 * MINUTE,
             "heavy_request_timeout": 2 * MINUTE,
@@ -56,13 +56,15 @@ def configure_proxy_timeouts(config):
         },
         "batch_requests_retries": make_retries_config(),
     })
+    # Searches copy these parameters into their batch clients, including opaque-node reads.
+    yt.config.set_command_param("suppress_expiration_timeout_renewal", True, yt_client)
 
 
 @contextmanager
 def set_command_params(yt_client, params):
     previous_params = yt.config.get_option("COMMAND_PARAMS", yt_client)
     try:
-        yt.config.set_option("COMMAND_PARAMS", params, yt_client)
+        yt.config.set_option("COMMAND_PARAMS", dict(previous_params, **params), yt_client)
         yield
     finally:
         yt.config.set_option("COMMAND_PARAMS", previous_params, yt_client)
@@ -373,7 +375,6 @@ def collect_objects_to_remove(
         if args.remove_empty and empty:
             reasons.append(RemovalReason.EMPTY_OBJECT)
 
-        # NB: bottleneck (ypath_dirname).
         obj_dir = yt.ypath_dirname(yt.YPath(obj_name, simplify=False))
         dir_node_count = dir_childrens_count.get(obj_dir, 0)
         if dir_node_count > args.max_dir_node_count:
@@ -409,6 +410,9 @@ def main():
     parser.add_argument("--max-node-count-per-owner", type=int, default=None)
     parser.add_argument("--account-usage-ratio-save-per-owner", type=float, default=None)
     parser.add_argument("--account-usage-ratio-save-total", type=float, default=0.5)
+    parser.add_argument("--account-node-usage-ratio-save-total", type=float,
+                        help="Fraction of the account node limit to keep. Defaults to --account-usage-ratio-save-total. "
+                             "An explicit --max-node-count takes precedence.")
     # NB: default node count limit for `map_node` is 50000
     parser.add_argument("--max-dir-node-count", type=int, default=40000)
     parser.add_argument("--remove-batch-size", type=int)
@@ -442,9 +446,8 @@ def main():
 
     token = None if args.token_env_variable is None else os.environ.get(args.token_env_variable)
 
-    config = yt.default_config.get_config_from_env()
-    configure_proxy_timeouts(config)
-    yt_client = yt.YtClient(config=config, token=token)
+    yt_client = yt.YtClient(config=yt.default_config.get_config_from_env(), token=token)
+    configure_client(yt_client)
 
     if args.account is not None:
         account_disk_space = yt_client.get(f"//sys/accounts/{args.account}/@resource_limits/disk_space")
@@ -456,7 +459,8 @@ def main():
         if args.max_disk_space is None:
             args.max_disk_space = int(account_disk_space * args.account_usage_ratio_save_total)
         if args.max_node_count is None:
-            args.max_node_count = int(account_node_count * args.account_usage_ratio_save_total)
+            node_ratio = get_value(args.account_node_usage_ratio_save_total, args.account_usage_ratio_save_total)
+            args.max_node_count = int(account_node_count * node_ratio)
         if args.max_chunk_count is None:
             args.max_chunk_count = int(account_chunk_count * args.account_usage_ratio_save_total)
 
@@ -658,8 +662,7 @@ def main():
     else:
         logger.info("Start removing empty dirs")
 
-    # Directory nodes affect only empty-directory cleanup, not table selection.
-    # Add them once, before any directory removal passes.
+    # Count directories only when deciding which empty directories to remove.
     total_resources.node_count += len(dirs)
     logger.debug(f"Nodes occupied by dirs: {len(dirs):_}")
 

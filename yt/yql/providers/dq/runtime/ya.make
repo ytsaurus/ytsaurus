@@ -25,6 +25,7 @@ PEERDIR(
 
 SRCS(
     file_cache.cpp
+    pipe_factory_options.cpp
     porto.cpp
     task_command_executor.cpp
     task_runner_invoker_factory.cpp

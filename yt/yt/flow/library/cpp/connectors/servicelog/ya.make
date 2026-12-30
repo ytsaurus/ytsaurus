@@ -16,6 +16,7 @@ PEERDIR(
     yt/yt/flow/library/cpp/connectors/common
     yt/yt/flow/library/cpp/misc
     yt/yt/flow/library/cpp/resources
+    yt/yt/flow/library/cpp/status_profiler
     yt/yt/core
     yt/yt/client
 )

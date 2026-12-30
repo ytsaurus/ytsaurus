@@ -154,6 +154,14 @@ public:
             auto& stream = Streams_[streamId];
             stream.Spec = spec;
             stream.TriggerCondition = std::move(GetOrCrash(triggerConditions, streamId));
+
+            // The in-memory backend also creates a paged store while exporting existing timers.
+            if (Context_->Backend == ETimerStoreBackend::Paged) {
+                auto profiler = Context_->Profiler.WithPrefix("/timer_streams").WithTag("stream_id", streamId.Underlying());
+                stream.RegisteredCountCounter = profiler.Counter("/registered_count");
+                stream.OfferedCountCounter = profiler.Counter("/offered_count");
+                stream.UnregisteredCountCounter = profiler.Counter("/unregistered_count");
+            }
         }
 
         Reconfigure(std::move(dynamicContext));
@@ -293,6 +301,11 @@ public:
             auto& stream = GetStreamOrThrow(timer.StreamId, "register");
             auto inputTimer = New<TInputTimer>(std::move(timer), Context_->KeySchema);
             stream.RegisteredCounter.Inc();
+
+            if (Initialized_) {
+                stream.RegisteredCountCounter.Increment();
+            }
+
             if (!stream.Spec->DeduplicateEqualTimestamps) {
                 candidates.push_back(std::move(inputTimer));
                 continue;
@@ -307,7 +320,7 @@ public:
                 if (DeduplicationReplaces(*timer, found->Timer)) {
                     EvictStoredTimer(*found);
                 } else {
-                    LogDeduplicated(*timer);
+                    OnTimerDeduplicated(*timer);
                     continue;
                 }
             }
@@ -331,6 +344,8 @@ public:
             EraseTimer(location->Family, location->Page, *timer);
             stream.Offered.erase(timer->MessageId);
             stream.ProcessedCounter.Inc();
+            ++stream.PendingUnregisteredCount;
+
             YT_TLOG_DEBUG("MessageLifeCycle.TimerStore: timer was unregistered")
                 .With("MessageId", timer->MessageId)
                 .With("StreamId", timer->StreamId);
@@ -353,6 +368,12 @@ public:
             SplitOversizedPages(&splitBudget, SaturateCount(2.0L * PageSize_), /*residentOnly*/ true);
             for (auto& [streamId, stream] : Streams_) {
                 PruneEmptyPages(&stream);
+            }
+        }
+
+        for (auto& [streamId, stream] : Streams_) {
+            for (auto& [familyId, family] : stream.Families) {
+                TrimFirstPage(&family, stream.Spec->DeduplicateEqualTimestamps);
             }
         }
 
@@ -422,6 +443,9 @@ public:
     void Commit() override
     {
         for (auto& [streamId, stream] : Streams_) {
+            stream.UnregisteredCountCounter.Increment(stream.PendingUnregisteredCount);
+            stream.PendingUnregisteredCount = 0;
+
             for (auto& [familyId, family] : stream.Families) {
                 for (auto& [begin, page] : family.Pages) {
                     page.Created = false;
@@ -582,6 +606,11 @@ private:
         TSimpleEmaCounter OfferedCounter;
         TSimpleEmaCounter ProcessedCounter;
 
+        NProfiling::TCounter RegisteredCountCounter;
+        NProfiling::TCounter OfferedCountCounter;
+        NProfiling::TCounter UnregisteredCountCounter;
+        i64 PendingUnregisteredCount = 0;
+
         // Validated on lookup and rebuilt on a miss.
         std::map<TSystemTimestamp, TTimerFamilyId> CanonicalIndex;
     };
@@ -653,6 +682,7 @@ private:
     const NLogging::TLogger Logger;
     const TMetrics Metrics_;
 
+    bool Initialized_ = false;
     bool Draining_ = false;
     i64 ResidentLimit_ = 2000;
     double TimerWriteMultiplier_ = 2.0;
@@ -698,15 +728,17 @@ private:
         if (inserted) {
             candidates->push_back(std::move(timer));
         } else if (beats(*timer, *(*candidates)[it->second])) {
-            LogDeduplicated(*(*candidates)[it->second]);
+            OnTimerDeduplicated(*(*candidates)[it->second]);
             (*candidates)[it->second] = std::move(timer);
         } else {
-            LogDeduplicated(*timer);
+            OnTimerDeduplicated(*timer);
         }
     }
 
-    void LogDeduplicated(const TTimer& timer)
+    void OnTimerDeduplicated(const TTimer& timer)
     {
+        ++GetOrCrash(Streams_, timer.StreamId).PendingUnregisteredCount;
+
         YT_TLOG_DEBUG("MessageLifeCycle.TimerStore: timer was deduplicated")
             .With("MessageId", timer.MessageId)
             .With("StreamId", timer.StreamId);
@@ -754,6 +786,9 @@ private:
         if (Context_->Backend == ETimerStoreBackend::Paged && Context_->TimersTable) {
             ImportTimersIntoPages(Context_, MakeStrong(this));
         }
+
+        Initialized_ = true;
+
         YT_TLOG_DEBUG("Timer store init completed");
     }
 
@@ -837,10 +872,10 @@ private:
             if (inserted) {
                 timers.push_back(std::move(timer));
             } else if (DeduplicationPrefers(timer, timers[it->second])) {
-                LogDeduplicated(timers[it->second]);
+                OnTimerDeduplicated(timers[it->second]);
                 timers[it->second] = std::move(timer);
             } else {
-                LogDeduplicated(timer);
+                OnTimerDeduplicated(timer);
             }
         }
         page->Meta.Flags.DedupSlots = target;
@@ -1516,7 +1551,7 @@ private:
                 if (DeduplicationReplaces(timer, found->Timer)) {
                     EvictStoredTimer(*found);
                 } else {
-                    LogDeduplicated(timer);
+                    OnTimerDeduplicated(timer);
                     continue;
                 }
             }
@@ -1664,13 +1699,18 @@ private:
         }
         for (auto& candidate : firing) {
             auto inputTimer = New<TInputTimer>(std::move(candidate.Timer), Context_->KeySchema);
+            if (!stream->Triggered.Insert(inputTimer)) {
+                continue;
+            }
+
             stream->Offered.insert(inputTimer->MessageId);
             stream->ReadyByteSize += inputTimer->ByteSize;
             stream->OfferedCounter.Inc();
+            stream->OfferedCountCounter.Increment();
+
             YT_TLOG_DEBUG("MessageLifeCycle.TimerStore: timer was triggered")
                 .With("MessageId", inputTimer->MessageId)
                 .With("StreamId", streamId);
-            InsertOrCrash(stream->Triggered, std::move(inputTimer));
         }
     }
 
@@ -1700,7 +1740,7 @@ private:
                 kept.push_back(std::move(candidate));
                 continue;
             }
-            LogDeduplicated(candidate.Timer);
+            OnTimerDeduplicated(candidate.Timer);
             EraseTimer(candidate.Family, candidate.Page, candidate.Timer);
         }
         *firing = std::move(kept);
@@ -1834,7 +1874,7 @@ private:
             Deduplicated_.insert(timer.MessageId);
         }
         EraseTimer(&family, page, timer);
-        LogDeduplicated(timer);
+        OnTimerDeduplicated(timer);
     }
 
     //! The page of the family whose interval holds the timestamp, if any.
@@ -1880,8 +1920,8 @@ private:
         }
         auto& page = *location.Page;
 
-        // A duplicate in a page that is not resident rewrites its row; the count of the page is
-        // reconciled when the page is loaded.
+        // Rewriting a cold row overcounts it. Only never-shared pages are reconciled on load;
+        // an overcount can retain empty shared pages in the catalogue.
         if (page.Resident) {
             i64 bytes = location.Family->Data.GetByteSize();
             if (!location.Family->Data.Insert(timer)) {
@@ -2253,6 +2293,40 @@ private:
         return true;
     }
 
+    void TrimFirstPage(TFamilyState* family, bool dedupSlots)
+    {
+        auto it = family->Pages.begin();
+        auto& page = it->second;
+        if (!page.IsOwned() || page.Meta.Flags.OnceShared ||
+            page.PendingFlags.DedupSlots || page.Meta.Flags.DedupSlots != dedupSlots)
+        {
+            return;
+        }
+
+        YT_VERIFY(page.Resident);
+
+        if (!page.Resident->Count) {
+            return;
+        }
+
+        auto begin = family->Data.GetEntries(page.Meta.Begin, page.Meta.End).begin()->GetTimestamp();
+        if (begin == page.Meta.Begin) {
+            return;
+        }
+
+        // An inherited family must expose its actual lower bound to the preload planner.
+        if (!page.Created) {
+            Pending_.DeletedPages.push_back(page.Meta);
+        }
+
+        auto node = family->Pages.extract(it);
+        node.key() = begin;
+        node.mapped().Meta.Begin = begin;
+        node.mapped().Created = true;
+
+        YT_VERIFY(family->Pages.insert(std::move(node)).inserted);
+    }
+
     void PruneEmptyPages(TStreamState* stream)
     {
         for (auto familyIt = stream->Families.begin(); familyIt != stream->Families.end();) {
@@ -2269,6 +2343,13 @@ private:
                     }
                     continue;
                 }
+
+                if (it == family.Pages.begin() && !page.Resident &&
+                    !page.PendingFlags.DedupSlots && page.Meta.Flags.DedupSlots == stream->Spec->DeduplicateEqualTimestamps)
+                {
+                    LoadPage(&family, &page);
+                }
+
                 if (page.Meta.Count) {
                     ++it;
                     continue;
@@ -2301,13 +2382,13 @@ private:
                         it = first;
                         continue;
                     }
-                    // Trim mixed-class empty edges; keep interior coverage and pending conversions.
+                    // Keep interior coverage and pending conversions; a resident empty head can be dropped.
                     if (previous != family.Pages.end() && next != family.Pages.end()) {
                         ++it;
                         continue;
                     }
                     auto neighbor = previous == family.Pages.end() ? next : previous;
-                    if (neighbor->second.Class == page.Class) {
+                    if (neighbor->second.Class == page.Class && (previous != family.Pages.end() || !page.Resident)) {
                         ++it;
                         continue;
                     }

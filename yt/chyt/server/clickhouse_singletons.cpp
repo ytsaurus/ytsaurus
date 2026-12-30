@@ -4,12 +4,18 @@
 #include "storage_yt_materialized_view.h"
 
 #include <AggregateFunctions/registerAggregateFunctions.h>
+
 #include <Dictionaries/registerDictionaries.h>
+
 #include <Formats/registerFormats.h>
+
 #include <Functions/registerFunctions.h>
-#include <Interpreters/SystemLog.h>
+
 #include <Interpreters/registerInterpreters.h>
+#include <Interpreters/SystemLog.h>
+
 #include <Storages/StorageFactory.h>
+
 #include <TableFunctions/registerTableFunctions.h>
 
 namespace DB

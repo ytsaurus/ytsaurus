@@ -39,6 +39,7 @@
 #include <yt/yt/core/concurrency/thread_affinity.h>
 
 #include <yt/yt/core/misc/checksum.h>
+#include <yt/yt/core/misc/serialize.h>
 
 #include <yt/yt/core/yson/consumer.h>
 
@@ -1577,16 +1578,20 @@ IVersionedChunkWriterPtr CreateHunkEncodingVersionedWriter(
 TSharedRef GetAndValidateHunkPayload(TSharedRef fragment, const IChunkFragmentReader::TChunkFragmentRequest& request)
 {
     YT_VERIFY(fragment.Size() >= sizeof(THunkPayloadHeader));
-    auto* header = reinterpret_cast<const THunkPayloadHeader*>(fragment.Begin());
+
+    THunkPayloadHeader header;
+    const char* ptr = fragment.Begin();
+    ReadPod(ptr, header);
+
     auto payload = fragment.Slice(sizeof(THunkPayloadHeader), fragment.Size());
     auto actualChecksum = GetChecksum(payload);
-    if (actualChecksum != header->Checksum) {
+    if (actualChecksum != header.Checksum) {
         THROW_ERROR_EXCEPTION("Hunk fragment checksum mismatch")
             .With("chunk_id", request.ChunkId)
             .With("block_index", request.BlockIndex)
             .With("block_offset", request.BlockOffset)
             .With("length", request.Length)
-            .With("expected_checksum", header->Checksum)
+            .With("expected_checksum", header.Checksum)
             .With("actual_checksum", actualChecksum)
             .With("recalculated_checksum", GetChecksum(payload));
     }
@@ -2016,7 +2021,7 @@ protected:
                 DictionaryCompressionFactory_,
                 Options_,
                 PerformanceCounters_,
-                MakeSharedRange(std::move(values), DecodableRows_))
+                MakeSharedRange(std::move(values), RowBuffer_, EncodedRows_))
             .AsUnique().Apply(
                 BIND(&TBatchHunkReader::OnHunksRead, MakeStrong(this)));
 
@@ -2557,9 +2562,9 @@ private:
         auto* ptr = BeginWriteToBuffer(dataSize);
 
         // Write header.
-        auto* header = reinterpret_cast<THunkPayloadHeader*>(ptr);
-        header->Checksum = GetChecksum(payload);
-        ptr += sizeof(THunkPayloadHeader);
+        WritePod(ptr, THunkPayloadHeader{
+            .Checksum = GetChecksum(payload),
+        });
 
         // Write payload.
         ::memcpy(ptr, payload.Begin(), payload.Size());
@@ -2754,6 +2759,8 @@ void DecodeInlineHunkInUnversionedValue(TUnversionedValue* value)
 
 ////////////////////////////////////////////////////////////////////////////////
 
+namespace {
+
 bool ValidateHunkValue(
     const TUnversionedValue& value,
     const TTableSchemaPtr& schema)
@@ -2777,12 +2784,13 @@ bool ValidateHunkValue(
     return true;
 }
 
-std::vector<TRef> ExtractHunks(
-    TUnversionedRow row,
-    TTableSchemaPtr schema)
+template <class TValue>
+std::vector<TRef> DoExtractHunks(
+    TRange<TValue> values,
+    const TTableSchemaPtr& schema)
 {
     std::vector<TRef> payloads;
-    for (const auto& value : row.Elements()) {
+    for (const auto& value : values) {
         if (!ValidateHunkValue(value, schema)) {
             continue;
         }
@@ -2794,14 +2802,15 @@ std::vector<TRef> ExtractHunks(
     return payloads;
 }
 
-void ReplaceHunks(
-    TMutableUnversionedRow row,
+template <class TValue>
+void DoReplaceHunks(
+    TMutableRange<TValue> values,
     const TTableSchemaPtr& schema,
     const std::vector<THunkDescriptor>& descriptors,
     TChunkedMemoryPool* pool)
 {
     int descriptorIndex = 0;
-    for (auto& value : row.Elements()) {
+    for (auto& value : values) {
         if (!ValidateHunkValue(value, schema)) {
             continue;
         }
@@ -2825,6 +2834,42 @@ void ReplaceHunks(
 
         ++descriptorIndex;
     }
+
+    YT_VERIFY(descriptorIndex == std::ssize(descriptors));
+}
+
+} // namespace
+
+std::vector<TRef> ExtractHunks(
+    TUnversionedRow row,
+    const TTableSchemaPtr& schema)
+{
+    return DoExtractHunks(row.Elements(), schema);
+}
+
+std::vector<TRef> ExtractHunks(
+    TVersionedRow row,
+    const TTableSchemaPtr& schema)
+{
+    return DoExtractHunks(row.Values(), schema);
+}
+
+void ReplaceHunks(
+    TMutableUnversionedRow row,
+    const TTableSchemaPtr& schema,
+    const std::vector<THunkDescriptor>& descriptors,
+    TChunkedMemoryPool* pool)
+{
+    DoReplaceHunks(row.Elements(), schema, descriptors, pool);
+}
+
+void ReplaceHunks(
+    TMutableVersionedRow row,
+    const TTableSchemaPtr& schema,
+    const std::vector<THunkDescriptor>& descriptors,
+    TChunkedMemoryPool* pool)
+{
+    DoReplaceHunks(row.Values(), schema, descriptors, pool);
 }
 
 ////////////////////////////////////////////////////////////////////////////////

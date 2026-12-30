@@ -10,7 +10,7 @@ import org.springframework.boot.context.properties.ConfigurationProperties;
 /**
  * Spring properties for the Flow companion server.
  * <p>
- * The authoritative runtime config is supplied by the C++ worker through
+ * The authoritative runtime config is supplied by the C++ host node through
  * {@code YT_FLOW_COMPANION_CONFIG}. {@code flow.server.port}, when set, is a
  * <b>dev-only</b> override of the port field; other fields stay untouched.
  *
@@ -58,9 +58,9 @@ public class FlowProperties {
     private @Nullable String runMode;
 
     /**
-     * Overrides {@code YT_FLOW_MODE} for this application: {@code Worker} configures the companion
-     * beans, {@code runner} the launch. Normally unset — the worker exports {@code YT_FLOW_MODE} to
-     * the companion it spawns, and its absence means the runner. Intended for tests, which cannot
+     * Overrides {@code YT_FLOW_MODE} for this application: {@code Worker} and {@code Controller} configure the
+     * companion beans, {@code runner} the launch. Normally unset — the host node exports
+     * {@code YT_FLOW_MODE} to its companion, and its absence means the runner. Intended for tests, which cannot
      * set an environment variable in their own JVM.
      *
      * @return the configured run mode override, or {@code null} when the environment decides.

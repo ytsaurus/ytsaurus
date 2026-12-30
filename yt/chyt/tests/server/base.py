@@ -653,6 +653,7 @@ class Clique(object):
             full_response=False,
             timeout=None,
             headers=None,
+            query_id=None,
     ):
         host = instance.attributes["host"]
         port = instance.attributes["http_port"]
@@ -661,8 +662,9 @@ class Clique(object):
             host = "[::1]"
             proxies = {"no_proxy": "::1"}
 
-        query_id = parts_to_uuid(random.randint(0, 2 ** 64 - 1), (Clique.clique_index << 32) | Clique.query_index)
-        Clique.query_index += 1
+        if query_id is None:
+            query_id = parts_to_uuid(random.randint(0, 2 ** 64 - 1), (Clique.clique_index << 32) | Clique.query_index)
+            Clique.query_index += 1
 
         if headers is None:
             headers = {}

@@ -57,7 +57,8 @@ message TReqAdaptiveHeartbeat
 
 message TRspAdaptiveHeartbeat
 {
-    required double rate = 1;
+    // A missing rate grants unlimited throughput for the duration of the lease.
+    optional double rate = 1;
     map<string, double> class_weights = 2;
     required uint64 lease_timeout = 3;
     map<string, double> client_weights = 4;

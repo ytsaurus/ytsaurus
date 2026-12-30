@@ -42,6 +42,7 @@ target_link_libraries(cpp-common-proto PUBLIC
 
 target_proto_messages(cpp-common-proto PRIVATE
   ${PROJECT_SOURCE_DIR}/yt/yt/flow/library/cpp/common/proto/admin_service.proto
+  ${PROJECT_SOURCE_DIR}/yt/yt/flow/library/cpp/common/proto/job_status.proto
   ${PROJECT_SOURCE_DIR}/yt/yt/flow/library/cpp/common/proto/message.proto
   ${PROJECT_SOURCE_DIR}/yt/yt/flow/library/cpp/common/proto/timer.proto
   ${PROJECT_SOURCE_DIR}/yt/yt/flow/library/cpp/common/proto/visit.proto
@@ -49,6 +50,7 @@ target_proto_messages(cpp-common-proto PRIVATE
 
 target_sources(cpp-common-proto PRIVATE
   ${PROJECT_BINARY_DIR}/yt/yt/flow/library/cpp/common/proto/admin_service.pb.h
+  ${PROJECT_BINARY_DIR}/yt/yt/flow/library/cpp/common/proto/job_status.pb.h
   ${PROJECT_BINARY_DIR}/yt/yt/flow/library/cpp/common/proto/message.pb.h
   ${PROJECT_BINARY_DIR}/yt/yt/flow/library/cpp/common/proto/timer.pb.h
   ${PROJECT_BINARY_DIR}/yt/yt/flow/library/cpp/common/proto/visit.pb.h

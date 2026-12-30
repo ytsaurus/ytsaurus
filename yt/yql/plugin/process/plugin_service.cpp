@@ -248,6 +248,7 @@ private:
         SetYqlResponseFieldIfValuePresent(yqlResponse, queryResult.YsonError, &TYqlResponse::mutable_error);
         SetYqlResponseFieldIfValuePresent(yqlResponse, queryResult.YsonResult, &TYqlResponse::mutable_result);
         SetYqlResponseFieldIfValuePresent(yqlResponse, queryResult.Ast, &TYqlResponse::mutable_ast);
+        SetYqlResponseFieldIfValuePresent(yqlResponse, queryResult.YsonIssues, &TYqlResponse::mutable_issues);
 
         return yqlResponse;
     }

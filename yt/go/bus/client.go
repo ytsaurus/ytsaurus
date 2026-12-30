@@ -30,6 +30,15 @@ const (
 	// effectiveTimeout is a request timeout used when user has
 	// neither set context deadline nor specified request timeout.
 	effectiveTimeout = time.Hour * 24
+
+	// streamingWindowSize is how many bytes of a response stream the server may send ahead of the client feedback.
+	streamingWindowSize = 16 * 1024 * 1024
+
+	// defaultTotalStreamingTimeout limits a streaming request whose context has no deadline.
+	defaultTotalStreamingTimeout = time.Minute * 15
+
+	// heavyReadStallTimeout is how long either side of a response stream waits for the other one.
+	heavyReadStallTimeout = defaultTotalStreamingTimeout
 )
 
 // featureIDFormatter is a function that converts feature id to string.
@@ -46,13 +55,17 @@ type clientReq struct {
 	reqHeader *rpc.TRequestHeader
 	rspHeader *rpc.TResponseHeader
 
+	// The caller reuses request and reply once Send returns, so only Send may access them.
 	request, reply proto.Message
+	reqMsg, rspMsg [][]byte
 
 	reqAttachments [][]byte
 	rspAttachments [][]byte
+	stream         *ResponseStream
 
 	acknowledgementTimeout *time.Duration
 	acked                  atomic.Bool
+	finished               atomic.Bool
 
 	done chan error
 }
@@ -61,6 +74,9 @@ type msgType uint32
 
 const (
 	maxInFlightRequests = 1000
+
+	// streamingQueueSize is how many acknowledgements and how many stream feedbacks may wait for the sender.
+	streamingQueueSize = 128
 
 	msgRequest        msgType = 0x69637072
 	msgCancel         msgType = 0x63637072
@@ -121,6 +137,8 @@ type ClientConn struct {
 	reqs map[guid.GUID]*clientReq
 
 	sendQueue, cancelQueue chan *clientReq
+	ackQueue               chan guid.GUID
+	feedbackQueue          chan *rpc.TStreamingFeedbackHeader
 
 	// mu guards the following maps.
 	mu sync.Mutex
@@ -152,6 +170,9 @@ func NewClient(ctx context.Context, address string, opts ...ClientOption) *Clien
 		sendQueue:   make(chan *clientReq, maxInFlightRequests),
 		cancelQueue: make(chan *clientReq, maxInFlightRequests),
 		stop:        make(chan struct{}),
+
+		ackQueue:      make(chan guid.GUID, streamingQueueSize),
+		feedbackQueue: make(chan *rpc.TStreamingFeedbackHeader, streamingQueueSize),
 
 		featureIDFormatter: defaultFeatureIDFormatter,
 
@@ -219,6 +240,11 @@ func (c *ClientConn) runSender() {
 		select {
 		case req := <-c.cancelQueue:
 			c.l.Lock()
+			// The id may already belong to a retry of the request.
+			if c.reqs[req.id] != req {
+				c.l.Unlock()
+				continue
+			}
 			delete(c.reqs, req.id)
 			c.l.Unlock()
 
@@ -261,9 +287,7 @@ func (c *ClientConn) runSender() {
 			}
 
 		case req := <-c.sendQueue:
-			msg, err := c.buildMsg(req, msgRequest)
-			if err != nil {
-				req.done <- err
+			if req.finished.Load() {
 				continue
 			}
 
@@ -285,7 +309,34 @@ func (c *ClientConn) runSender() {
 				log.String("id", packetID.String()),
 				log.String("request_id", misc.NewGUIDFromProto(req.reqHeader.RequestId).String()))
 
-			if err := c.bus.Send(packetID, msg, opts); err != nil {
+			if err := c.bus.Send(packetID, req.reqMsg, opts); err != nil {
+				c.fail(err)
+				return
+			}
+
+			if req.stream != nil {
+				// The server starts the response stream only after the request stream ends.
+				err := c.sendStreamMsg(msgStreamPayload, &rpc.TStreamingPayloadHeader{
+					RequestId:      req.reqHeader.RequestId,
+					Service:        req.reqHeader.Service,
+					Method:         req.reqHeader.Method,
+					RealmId:        req.reqHeader.RealmId,
+					SequenceNumber: ptr.Int32(0),
+				}, nil)
+				if err != nil {
+					c.fail(err)
+					return
+				}
+			}
+
+		case packetID := <-c.ackQueue:
+			if err := c.bus.sendAck(packetID); err != nil {
+				c.fail(err)
+				return
+			}
+
+		case feedback := <-c.feedbackQueue:
+			if err := c.sendStreamMsg(msgStreamFeedback, feedback); err != nil {
 				c.fail(err)
 				return
 			}
@@ -294,6 +345,20 @@ func (c *ClientConn) runSender() {
 			return
 		}
 	}
+}
+
+func (c *ClientConn) sendStreamMsg(typ msgType, header proto.Message, attachments ...[]byte) error {
+	protoHeader, err := proto.Marshal(header)
+	if err != nil {
+		return err
+	}
+
+	msg := make([][]byte, 1, 1+len(attachments))
+	msg[0] = make([]byte, 4, 4+len(protoHeader))
+	binary.LittleEndian.PutUint32(msg[0], uint32(typ))
+	msg[0] = append(msg[0], protoHeader...)
+
+	return c.bus.Send(guid.New(), append(msg, attachments...), &busSendOptions{})
 }
 
 func (c *ClientConn) dial(ctx context.Context) {
@@ -388,7 +453,13 @@ func (c *ClientConn) handleMsg(msg [][]byte) error {
 		return fmt.Errorf("bus: message type is missing")
 	}
 
-	if typ := msgType(binary.LittleEndian.Uint32(msg[0][:4])); typ != msgResponse {
+	switch typ := msgType(binary.LittleEndian.Uint32(msg[0][:4])); typ {
+	case msgResponse:
+	case msgStreamPayload:
+		return c.handleStreamPayload(msg)
+	case msgStreamFeedback:
+		return nil
+	default:
 		c.log.Warnf("ignoring message of unexpected type: got %x, want %x", typ, msgResponse)
 		return nil
 	}
@@ -410,19 +481,19 @@ func (c *ClientConn) handleMsg(msg [][]byte) error {
 	c.l.Unlock()
 
 	if !ok {
-		c.log.Warn("request not found; ignoring", log.String("request_id", reqID.String()))
+		c.log.Debug("request not found; ignoring", log.String("request_id", reqID.String()))
 		return nil
 	}
 
 	req.rspHeader = &rsp
-	if replyErr := misc.NewErrorFromProto(req.rspHeader.Error); replyErr != nil {
-		req.done <- replyErr
-		return nil
-	}
+	req.rspMsg = msg
+	req.done <- misc.NewErrorFromProto(req.rspHeader.Error)
+	return nil
+}
 
-	if len(msg) < 2 {
-		req.done <- fmt.Errorf("bus: reply body is missing")
-		return nil
+func (c *ClientConn) parseReply(req *clientReq) error {
+	if len(req.rspMsg) < 2 {
+		return fmt.Errorf("bus: reply body is missing")
 	}
 
 	codecID := compression.CodecIDNone
@@ -431,27 +502,49 @@ func (c *ClientConn) handleMsg(msg [][]byte) error {
 	}
 
 	codec := compression.NewCodec(codecID)
-	reply, err := codec.Decompress(msg[1])
+	reply, err := codec.Decompress(req.rspMsg[1])
 	if err != nil {
-		req.done <- err
-		return nil
+		return err
 	}
 
 	if err := proto.Unmarshal(reply, req.reply); err != nil {
-		req.done <- err
-		return nil
+		return err
 	}
 
-	for _, a := range msg[2:] {
+	for _, a := range req.rspMsg[2:] {
 		decompressed, err := codec.Decompress(a)
 		if err != nil {
-			req.done <- err
-			return nil
+			return err
 		}
 		req.rspAttachments = append(req.rspAttachments, decompressed)
 	}
 
-	req.done <- nil
+	return nil
+}
+
+func (c *ClientConn) handleStreamPayload(msg [][]byte) error {
+	var header rpc.TStreamingPayloadHeader
+	if err := proto.Unmarshal(msg[0][4:], &header); err != nil {
+		return err
+	}
+
+	reqID := misc.NewGUIDFromProto(header.RequestId)
+
+	c.l.Lock()
+	req, ok := c.reqs[reqID]
+	c.l.Unlock()
+
+	if !ok || req.stream == nil {
+		c.log.Debug("stream not found; ignoring payload", log.String("request_id", reqID.String()))
+		return nil
+	}
+
+	if header.GetCodec() != req.reqHeader.GetResponseCodec() {
+		return fmt.Errorf("bus: stream payload codec %d differs from response codec %d",
+			header.GetCodec(), req.reqHeader.GetResponseCodec())
+	}
+
+	req.stream.push(header.GetSequenceNumber(), msg[1:])
 	return nil
 }
 
@@ -474,6 +567,14 @@ func (c *ClientConn) runReceiver() {
 			c.handleAck(msg.fixHeader.packetID)
 
 		default:
+			if msg.fixHeader.flags&packetFlagsRequestAcknowledgement != 0 {
+				select {
+				case c.ackQueue <- msg.fixHeader.packetID:
+				case <-c.stop:
+					return
+				}
+			}
+
 			if err := c.handleMsg(msg.parts); err != nil {
 				c.fail(err)
 				return
@@ -514,11 +615,20 @@ func (c *ClientConn) Send(
 		opt.before(req)
 	}
 
+	if req.stream != nil {
+		req.stream.conn, req.stream.reqHeader = c, req.reqHeader
+	}
+
 	userDeadline, hasUserDeadline := ctx.Deadline()
 	if hasUserDeadline && req.reqHeader.Timeout == nil {
 		if timeout := time.Until(userDeadline); timeout > 0 {
 			req.reqHeader.Timeout = ptr.Int64(durationToMicroseconds(timeout))
 		}
+	}
+
+	var err error
+	if req.reqMsg, err = c.buildMsg(req, msgRequest); err != nil {
+		return err
 	}
 
 	select {
@@ -556,6 +666,9 @@ loop:
 		return c.err
 
 	case err := <-req.done:
+		if err == nil {
+			err = c.parseReply(req)
+		}
 		if err != nil {
 			c.enrichClientRequestErrorWithFeatureName(err)
 			return err
@@ -568,8 +681,8 @@ loop:
 
 		c.finishReq(req)
 
-		err := yterrors.Err(yterrors.CodeTimeout, "Request acknowledgement timed out")
-		c.log.Error("Request acknowledgement timeout", log.Error(err))
+		err := c.newRequestError(req, yterrors.CodeTimeout, "Request acknowledgement timed out")
+		c.log.Debug("Request acknowledgement timeout", log.String("request_id", req.id.String()), log.Error(err))
 		return err
 
 	case <-reqCtx.Done():
@@ -580,12 +693,12 @@ loop:
 			if ctx.Err() == nil {
 				msg = "Request timed out"
 			}
-			err := yterrors.Err(yterrors.CodeTimeout, msg)
-			c.log.Error("Request timeout", log.Error(err))
+			err := c.newRequestError(req, yterrors.CodeTimeout, msg)
+			c.log.Debug("Request timeout", log.String("request_id", req.id.String()), log.Error(err))
 			return err
 		} else if errors.Is(reqCtx.Err(), context.Canceled) {
-			err := yterrors.Err(yterrors.CodeCanceled, "Request canceled")
-			c.log.Error("Context canceled", log.Error(err))
+			err := c.newRequestError(req, yterrors.CodeCanceled, "Request canceled")
+			c.log.Debug("Context canceled", log.String("request_id", req.id.String()), log.Error(err))
 			return err
 		}
 
@@ -600,6 +713,8 @@ loop:
 }
 
 func (c *ClientConn) finishReq(req *clientReq) {
+	req.finished.Store(true)
+
 	select {
 	case c.cancelQueue <- req:
 	default:
@@ -609,6 +724,14 @@ func (c *ClientConn) finishReq(req *clientReq) {
 
 		c.deleteUnackedReq(req.id)
 	}
+}
+
+func (c *ClientConn) newRequestError(req *clientReq, code yterrors.ErrorCode, msg string) error {
+	args := []any{code, msg, yterrors.Attr("address", c.address)}
+	if req.reqHeader.Timeout != nil {
+		args = append(args, yterrors.Attr("timeout", microsecondsToDuration(*req.reqHeader.Timeout).Milliseconds()))
+	}
+	return yterrors.Err(args...)
 }
 
 func (c *ClientConn) enrichClientRequestErrorWithFeatureName(err error) {

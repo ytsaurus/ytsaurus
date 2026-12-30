@@ -509,7 +509,7 @@ private:
             }
         }
 
-        int randomNumber = RandomNumber<ui32>(StoreWeights_.back());
+        i64 randomNumber = RandomNumber<ui64>(StoreWeights_.back());
         auto storeIndex = std::distance(
             StoreWeights_.begin(),
             std::upper_bound(StoreWeights_.begin(), StoreWeights_.end(), randomNumber));

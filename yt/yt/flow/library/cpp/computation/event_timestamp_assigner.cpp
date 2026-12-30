@@ -2,6 +2,7 @@
 
 #include <yt/yt/flow/library/cpp/common/message.h>
 #include <yt/yt/flow/library/cpp/common/spec.h>
+#include <yt/yt/flow/library/cpp/common/timestamp_filter.h>
 
 namespace NYT::NFlow {
 
@@ -26,7 +27,9 @@ public:
                 message.EventTimestamp = GetColumnValue<TSystemTimestamp>(message, *Spec_->Column);
                 break;
             case ETimestampFormat::MilliSeconds:
-                message.EventTimestamp = TSystemTimestamp(GetColumnValue<ui64>(message, *Spec_->Column) / 1000);
+            case ETimestampFormat::Microseconds:
+                message.EventTimestamp = TSystemTimestamp(
+                    GetColumnValue<ui64>(message, *Spec_->Column) / GetTimestampUnitsPerSecond(Spec_->Format));
                 break;
             case ETimestampFormat::Iso8601:
                 message.EventTimestamp = TSystemTimestamp(TInstant::ParseIso8601(GetColumnValue<std::string>(message, *Spec_->Column)).Seconds());

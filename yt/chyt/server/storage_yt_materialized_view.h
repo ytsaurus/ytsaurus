@@ -1,11 +1,15 @@
 #pragma once
 
+#include "broker_topic.h"
 #include "private.h"
 
 #include <yt/yt/core/ypath/public.h>
 
+#include <Common/SettingsChanges.h>
+
 #include <Parsers/ASTCreateQuery.h>
 #include <Parsers/ASTSelectQuery.h>
+
 #include <Storages/IStorage.h>
 
 #include <chrono>
@@ -18,6 +22,8 @@ const DB::ASTTableExpression* GetSingleTableExpressionOrThrow(const DB::ASTSelec
 DB::ASTTableExpression* GetSingleTableExpressionOrThrow(DB::ASTSelectQuery* select);
 
 TInstant ComputeNextRefreshTime(const DB::RefreshSchedule& schedule, std::chrono::sys_seconds timeslot);
+
+const DB::SettingsChanges& GetMaterializedViewOverflowSettings();
 
 ////////////////////////////////////////////////////////////////////////////////
 
@@ -36,9 +42,13 @@ struct TMaterializedViewConfiguration
     NYPath::TYPath SourcePath;
     NYPath::TYPath TargetPath;
     NObjectClient::TObjectId SourceObjectId;
+    bool TargetDynamic = false;
     bool Populate = false;
     std::optional<TInstant> NextRefreshTime;
     std::optional<TInstant> LastCompletedTimeslot;
+
+    TBrokerTopicSnapshot BrokerSnapshot;
+    std::string BrokerSourceIdentity;
 };
 
 TMaterializedViewConfiguration BuildMaterializedViewConfiguration(

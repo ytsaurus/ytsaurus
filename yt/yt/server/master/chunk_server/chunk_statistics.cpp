@@ -200,16 +200,7 @@ TChunkStatistics TChunkStatisticsCalculator::ComputeErasureChunkStatistics(
         auto* mediumBase = Callbacks_->FindMediumByIndex(mediumIndex);
         YT_VERIFY(IsObjectAlive(mediumBase));
 
-        // TODO(gritukan): Check replica presence here when
-        // chunk will store offshore replicas.
-        // For now, we just ignore such media.
-        if (mediumBase->IsOffshore()) {
-            continue;
-        }
-
-        auto* medium = mediumBase->AsDomestic();
-
-        auto mediumTransient = medium->GetTransient();
+        auto mediumTransient = mediumBase->IsDomestic() && mediumBase->AsDomestic()->GetTransient();
 
         auto replicationPolicy = entry.Policy();
 
@@ -244,7 +235,7 @@ TChunkStatistics TChunkStatisticsCalculator::ComputeErasureChunkStatistics(
         YT_TLOG_EVENT(Logger(), Callbacks_->GetChunkLogLevel(chunk), "Computed erasure chunk statistics for medium")
             .With("ChunkId", chunk->GetId())
             .With("MediumIndex", mediumIndex)
-            .With("MediumName", medium->GetName())
+            .With("MediumName", mediumBase->GetName())
             .With("DataPartsOnly", dataPartsOnly)
             .With("Status", mediumStatistics.Status)
             .With("ReplicationFactor", mediumReplicationFactor)
@@ -599,7 +590,8 @@ TChunkStatistics TChunkStatisticsCalculator::ComputeRegularChunkStatistics(
     for (auto replica : replicas) {
         auto* locationReplica = replica.As<EStoredReplicaType::ChunkLocation>();
         if (!locationReplica) {
-            // TODO(cherepashka): support offshore media.
+            ++replicaCount[replica.GetEffectiveMediumIndex()];
+            ++totalReplicaCount;
             continue;
         }
         auto* chunkLocation = locationReplica->AsChunkLocationPtr();
@@ -609,7 +601,7 @@ TChunkStatistics TChunkStatisticsCalculator::ComputeRegularChunkStatistics(
         if (chunk->IsJournal() && replica.GetReplicaState() != EChunkReplicaState::Sealed) {
             totallySealed = false;
         } else {
-            hasSealedReplica[mediumIndex] = true;
+            hasSealedReplica.insert(mediumIndex);
             hasSealedReplicas = true;
         }
 
@@ -674,7 +666,7 @@ TChunkStatistics TChunkStatisticsCalculator::ComputeRegularChunkStatistics(
 
     auto precarious = true;
     auto allMediaTransient = true;
-    TCompactVector<int, MaxMediumCount> mediaOnWhichLost;
+    TMediumSet mediaOnWhichLost;
     auto hasMediumOnWhichPresent = false;
     auto hasMediumOnWhichUnderreplicated = false;
     auto hasMediumOnWhichSealedMissing = false;
@@ -684,13 +676,6 @@ TChunkStatistics TChunkStatisticsCalculator::ComputeRegularChunkStatistics(
         auto mediumIndex = entry.GetMediumIndex();
         auto* medium = Callbacks_->FindMediumByIndex(mediumIndex);
         YT_VERIFY(IsObjectAlive(medium));
-
-        // TODO(gritukan): Check replica presence here when
-        // chunk will store offshore replicas.
-        // For now, we just ignore such media.
-        if (medium->IsOffshore()) {
-            continue;
-        }
 
         auto& mediumStatistics = results.PerMediumStatistics[mediumIndex];
         auto mediumTransient = medium->IsDomestic() && medium->AsDomestic()->GetTransient();
@@ -724,7 +709,7 @@ TChunkStatistics TChunkStatisticsCalculator::ComputeRegularChunkStatistics(
             mediumDecommissionedReplicaCount,
             mediumTemporarilyUnavailableReplicaCount,
             decommissionedReplicas[mediumIndex],
-            hasSealedReplica[mediumIndex],
+            hasSealedReplica.contains(mediumIndex),
             totallySealed,
             unsafelyPlacedReplicas[mediumIndex],
             inconsistentlyPlacedReplica[mediumIndex],
@@ -741,7 +726,7 @@ TChunkStatistics TChunkStatisticsCalculator::ComputeRegularChunkStatistics(
         }
 
         if (Any(mediumStatistics.Status & EChunkStatus::Lost)) {
-            mediaOnWhichLost.push_back(mediumIndex);
+            mediaOnWhichLost.insert(mediumIndex);
         } else {
             hasMediumOnWhichPresent = true;
             precarious = precarious && mediumTransient;
@@ -866,7 +851,7 @@ void TChunkStatisticsCalculator::ComputeRegularChunkStatisticsCrossMedia(
     bool hasSealedReplicas,
     bool precarious,
     bool allMediaTransient,
-    const TCompactVector<int, MaxMediumCount>& mediaOnWhichLost,
+    const TMediumSet& mediaOnWhichLost,
     bool hasMediumOnWhichPresent,
     bool hasMediumOnWhichUnderreplicated,
     bool hasMediumOnWhichSealedMissing)

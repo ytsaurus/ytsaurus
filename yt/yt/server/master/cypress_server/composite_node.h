@@ -155,6 +155,9 @@ private:
         PHOENIX_DECLARE_TEMPLATE_TYPE(TAttributes, 0xa4e77af5);
     };
 
+    template <bool Transient>
+    friend void Serialize(const TAttributes<Transient>& attributes, NYson::IYsonConsumer* consumer);
+
 public:
     using TTransientAttributes = TAttributes</*Transient*/ true>;
     using TPersistentAttributes = TAttributes</*Transient*/ false>;
@@ -189,7 +192,7 @@ private: \
     friend class TCompositeCypressNodeTypeHandlerBase;
 
 public:
-    // TODO(kvk1920): Consider accessing Attributes_ via type handler.
+    // TODO(kvk1920): Consider accessing InheritableAttributes_ via type handler.
     const TPersistentAttributes* FindAttributes() const;
 
 private:
@@ -197,9 +200,10 @@ private:
     void CloneAttributesFrom(const TCompositeCypressNode* sourceNode);
     void MergeAttributesFrom(const TCompositeCypressNode* branchedNode);
 
-    std::unique_ptr<TPersistentAttributes> Attributes_;
+    std::unique_ptr<TPersistentAttributes> InheritableAttributes_;
 
     PHOENIX_DECLARE_POLYMORPHIC_TYPE(TCompositeCypressNode, 0x7e378a28);
+    PHOENIX_DECLARE_YSON_DUMPABLE_POLYMORPHIC_MIXIN(TCompositeCypressNode);
 };
 
 DEFINE_MASTER_OBJECT_TYPE(TCompositeCypressNode)

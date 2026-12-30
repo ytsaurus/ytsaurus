@@ -40,6 +40,7 @@ target_link_libraries(yt-flow-library-cpp-tables-tests-test_failed_message_actio
   yt-client-cache
   library-cpp-common
   library-cpp-pipeline_tables
+  library-cpp-status_profiler
   library-cpp-tables
   tables-tests-lib
   library-query-base

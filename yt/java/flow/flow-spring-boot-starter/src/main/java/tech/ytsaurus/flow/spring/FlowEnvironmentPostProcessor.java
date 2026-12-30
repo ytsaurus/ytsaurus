@@ -2,7 +2,6 @@ package tech.ytsaurus.flow.spring;
 
 import java.util.LinkedHashMap;
 import java.util.Map;
-import java.util.Optional;
 
 import org.springframework.boot.EnvironmentPostProcessor;
 import org.springframework.boot.SpringApplication;
@@ -14,7 +13,7 @@ import tech.ytsaurus.flow.config.FlowRunMode;
 /**
  * Supplies the Spring defaults each Flow run mode needs.
  * <p>
- * Companion mode ({@code YT_FLOW_MODE=Worker}) keeps the JVM alive, since the gRPC server runs on
+ * Companion mode keeps the JVM alive, since the gRPC server runs on
  * daemon threads. Runner mode ({@code YT_FLOW_MODE} unset) submits the spec and exits, so it needs
  * no server and no eager beans: keep-alive off, web-application-type none, lazy initialization on.
  * <p>
@@ -51,10 +50,7 @@ public class FlowEnvironmentPostProcessor implements EnvironmentPostProcessor {
         Map<String, Object> defaults = new LinkedHashMap<>();
         // The environment variable only: a property set by the application may not be visible yet
         // here, and would then contradict the mode the beans are selected with.
-        // Controller mode has no role here, so fail startup rather than idle under keep-alive.
-        Optional<FlowRunMode> runMode = FlowRunMode.fromEnvironment(envReader);
-        runMode.ifPresent(FlowRunModeResolver::rejectController);
-        if (runMode.isEmpty()) {
+        if (FlowRunMode.fromEnvironment(envReader).isEmpty()) {
             putIfAbsent(environment, defaults, KEEP_ALIVE_PROPERTY, "false");
             putIfAbsent(environment, defaults, WEB_APPLICATION_TYPE_PROPERTY, "none");
             putIfAbsent(environment, defaults, LAZY_INITIALIZATION_PROPERTY, "true");

@@ -3,6 +3,8 @@
 #include "deferred_publication.h"
 #include "writer.h"
 
+#include <yt/yt/flow/library/cpp/status_profiler/status_profiler.h>
+
 #include <yt/yt/core/concurrency/system_invokers.h>
 
 #include <yt/yt/library/arcadia_future_interop/interop.h>

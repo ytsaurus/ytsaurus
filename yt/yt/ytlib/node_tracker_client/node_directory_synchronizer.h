@@ -29,6 +29,8 @@ INodeDirectorySynchronizerPtr CreateNodeDirectorySynchronizer(
     const NApi::NNative::IConnectionPtr& directoryConnection,
     TNodeDirectoryPtr nodeDirectory);
 
+bool HasActiveNodeDirectorySynchronizer(const NApi::NNative::IConnectionPtr& connection);
+
 ////////////////////////////////////////////////////////////////////////////////
 
 } // namespace NYT::NNodeTrackerClient

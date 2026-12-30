@@ -11,6 +11,13 @@ from enum import IntEnum
 from io import BytesIO
 from typing import Any, Optional
 
+_WIRE_DOUBLE = struct.Struct("<d")
+
+
+def normalize_double(value: Any) -> float:
+    """Convert a value to binary64 using the wire writer's accepted input types."""
+    return _WIRE_DOUBLE.unpack(_WIRE_DOUBLE.pack(value))[0]
+
 
 class ColumnValueType(IntEnum):
     MIN = 0x00
@@ -130,14 +137,14 @@ class WireProtocolReader:
     def _read_raw_bytes(self, length: int) -> bytes:
         if self._pos + length > len(self._data):
             raise ValueError(f"Unexpected end of data: need {length} bytes at pos {self._pos}")
-        result = self._data[self._pos:self._pos + length]
+        result = self._data[self._pos : self._pos + length]
         self._pos += length
         return result
 
     def _read_double(self) -> float:
         # The C++ counterpart (NTableClient WriteRowValue/ReadRowValue) stores doubles
         # as fixed 8-byte little-endian values, not varints.
-        return struct.unpack("<d", self._read_raw_bytes(8))[0]
+        return _WIRE_DOUBLE.unpack(self._read_raw_bytes(_WIRE_DOUBLE.size))[0]
 
     def _read_bool(self) -> bool:
         value = self._read_uint64()
@@ -222,7 +229,7 @@ class WireProtocolWriter:
         self._buf.write(data)
 
     def _write_double(self, value: float):
-        self._buf.write(struct.pack("<d", value))
+        self._buf.write(_WIRE_DOUBLE.pack(value))
 
     def write_unversioned_row(self, row: UnversionedRow) -> bytes:
         """Serialize an UnversionedRow to wire protocol bytes."""

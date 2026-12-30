@@ -19,6 +19,7 @@ service CompanionService {
     rpc RemoveJob(TReqRemoveJob) returns (TRspRemoveJob);
     rpc ListJobs(TReqListJobs) returns (TRspListJobs);
     rpc ResourceExecute(TReqResourceExecute) returns (TRspResourceExecute);
+    rpc OrderedSourceExecute(TReqOrderedSourceExecute) returns (TRspOrderedSourceExecute);
     rpc GetJfr(TReqGetJfr) returns (TRspGetJfr);
 }
 
@@ -70,6 +71,17 @@ message TStateItem
     optional TAttachmentSlice state_attachment = 4;
 }
 
+// One binding per external state, shared by all keys in a request.
+message TStateTimestamp
+{
+    required string column = 1;
+    required uint32 units_per_second = 2;
+    // The column and its protobuf field need not have the same name.
+    optional uint32 proto_field_number = 3;
+    // Timestamp setters must reject writes when this flag is set.
+    optional bool read_only = 4;
+}
+
 message TState
 {
     // Name of the state.
@@ -83,6 +95,7 @@ message TState
     optional int32 format = 4 [default = 0];
     // Fully qualified proto message name of the payloads; set when format = 1.
     optional string proto_type = 5;
+    optional TStateTimestamp timestamp = 6;
 }
 
 message TStream
@@ -120,6 +133,13 @@ message TWatermark
     required uint64 watermark = 2;
     // Always set by the worker.
     optional uint64 system_watermark = 3;
+}
+
+message TAlignmentGroupWatermark
+{
+    required string group_name = 1;
+    required uint64 event_watermark = 2;
+    required uint64 system_watermark = 3;
 }
 
 message TNewTimer
@@ -173,6 +193,80 @@ message TReqProcessBatch
     // Globally unique, strictly increasing number of the current epoch. Absent for
     // computations that publish none (Swift).
     optional uint64 epoch_unique_seq_no = 14;
+    // Alignment groups of the current epoch, computed by the controller.
+    repeated TAlignmentGroupWatermark alignment_group_watermarks = 15;
+    // A callback-capable worker explicitly confirmed that no throttlers are configured.
+    optional bool no_throttlers = 16;
+}
+
+////////////////////////////////////////////////////////////////////////////////
+
+// Commands travel in response attachments of ProcessBatchWithCallbacks.
+// Call ids increase strictly within one physical batch attempt.
+message TCallbackCommand
+{
+    required uint64 call_id = 1;
+    oneof command {
+        TCallbackCall call = 2;
+        TCallbackCancel cancel = 3;
+    }
+}
+
+message TCallbackCall
+{
+    oneof operation {
+        TReqExecuteThrottler throttler = 1;
+    }
+}
+
+message TCallbackCancel
+{ }
+
+// Results travel in request attachments and may arrive out of order.
+message TCallbackResult
+{
+    required uint64 call_id = 1;
+    oneof result {
+        TRspExecuteThrottler throttler = 2;
+        NYT.NProto.TError error = 3;
+    }
+}
+
+// Never retry a balance change after an ambiguous RPC result.
+enum EThrottlerOperation
+{
+    TO_LOOKUP = 0;
+    TO_THROTTLE = 1;
+    TO_TRY_ACQUIRE = 2;
+    TO_TRY_ACQUIRE_AVAILABLE = 3;
+    TO_ACQUIRE = 4;
+    TO_RELEASE = 5;
+    TO_IS_OVERDRAFT = 6;
+    TO_GET_AVAILABLE = 7;
+    TO_GET_QUEUE_TOTAL_AMOUNT = 8;
+    TO_GET_ESTIMATED_OVERDRAFT_DURATION = 9;
+}
+
+message TReqExecuteThrottler
+{
+    required string throttler_id = 1;
+    required EThrottlerOperation operation = 2;
+    // Required for Throttle, TryAcquire, TryAcquireAvailable, Acquire and Release.
+    // The per-call range is [0, UINT32_MAX]. Zero is forwarded unchanged.
+    // For positive amounts the worker checks the full request against GetAvailable().
+    // Release must leave balance + amount <= INT64_MAX / 2. The other four operations
+    // require balance - amount >= -(INT64_MAX / 2). Only the indicated bound applies.
+    optional int64 amount = 3;
+}
+
+message TRspExecuteThrottler
+{
+    // Lookup (false only for an unknown name), TryAcquire or IsOverdraft.
+    optional bool bool_result = 1;
+    // TryAcquireAvailable, GetAvailable (possibly negative) or GetQueueTotalAmount.
+    optional int64 amount = 2;
+    // GetEstimatedOverdraftDuration, with UINT64_MAX for an infinite duration.
+    optional uint64 duration_us = 3;
 }
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -295,6 +389,104 @@ message TRspResourceExecute
     optional NYT.NProto.TError error = 3;
     // Per-command result. YSON.
     optional bytes result = 4;
+}
+
+////////////////////////////////////////////////////////////////////////////////
+
+// Operations on registered ordered sources run independently of companion computation jobs.
+message TReqOrderedSourceExecute
+{
+    enum ELimit
+    {
+        MAX_ROWS = 10000;
+        // Bound the serialized message while assembling a read response. Allow 16 MiB for
+        // the schema and encoding overhead above YT's 128 MiB MaxClientVersionedRowDataWeight.
+        MAX_BYTES = 150994944;
+    }
+
+    message TListPartitions { }
+    message TDescribePartition
+    {
+        required int32 partition_index = 1;
+        optional bool finite = 2;
+        optional string read_start_token = 3; // Echo the first successful finite description's token.
+    }
+    message TRead
+    {
+        required int32 partition_index = 1;
+        required int64 from_offset = 2;
+        optional int64 until_offset_exclusive = 3;
+        required int32 max_rows = 4;
+        required int64 max_bytes = 5;
+    }
+    message TAdvanceConsumer
+    {
+        required int32 partition_index = 1;
+        required int64 target_offset = 2; // Exclusive, persisted by Flow.
+    }
+
+    required NYT.NProto.TGuid request_id = 1;
+    required string connector_class = 2;
+    required bytes parameters = 3; // YSON map.
+    repeated string source_identity = 4;
+    oneof operation {
+        TListPartitions list_partitions = 5;
+        TDescribePartition describe_partition = 6;
+        TRead read = 7;
+        TAdvanceConsumer advance_consumer = 8;
+    }
+}
+
+message TConnectorSourceRecord
+{
+    required int64 offset = 1;
+    required uint64 write_timestamp = 2; // Unix seconds.
+    required uint64 event_timestamp = 3; // Unix seconds.
+    optional uint64 write_time_milliseconds = 4;
+    optional uint64 event_watermark = 5;
+    optional bool heartbeat = 6;
+    optional bytes payload = 7; // Compact Flow payload. Absent for pure heartbeats.
+}
+
+// The worker applies the same idle and availability rules as for in-process ordered sources.
+// It timestamps unavailability when it observes source errors that have persisted past the threshold.
+message TRspOrderedSourceExecute
+{
+    message TListPartitions
+    {
+        repeated int32 partition_indexes = 1;
+    }
+    // When a fresh end_offset confirms that a streaming partition has no backlog, the worker
+    // uses the local start time of this DescribePartition call for idle detection.
+    // A heartbeat or an empty Read alone cannot confirm that the partition is caught up.
+    message TDescribePartition
+    {
+        required int64 consumer_offset = 1;
+        required int64 available_from = 2;
+        optional int64 end_offset = 3; // For a finite read, absent until its bound can be confirmed.
+        optional string read_start_token = 4;
+    }
+    message TRead
+    {
+        optional bytes schema = 1; // YSON table schema shared by all payloads.
+        repeated TConnectorSourceRecord records = 2;
+    }
+    message TAdvanceConsumer
+    {
+        required int64 confirmed_offset = 1;
+    }
+
+    required NYT.NProto.TGuid request_id = 1;
+    oneof result {
+        NYT.NProto.TError error = 2;
+        TListPartitions list_partitions = 3;
+        TDescribePartition describe_partition = 4;
+        TRead read = 5;
+        TAdvanceConsumer advance_consumer = 6;
+    }
+    // The selected connector guarantees identical records and metadata at available offsets
+    // across restarts and batch boundaries. An absent field gives no such guarantee.
+    optional bool replay_stable = 7;
 }
 
 ////////////////////////////////////////////////////////////////////////////////

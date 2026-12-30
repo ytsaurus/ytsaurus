@@ -15,7 +15,7 @@ bool TryParseObjectId(
     TObjectId* objectId,
     TYPath* pathSuffix)
 {
-    TTokenizer tokenizer(path);
+    TTokenizerWithoutDecoding tokenizer(path);
     if (tokenizer.Advance() != NYPath::ETokenType::Literal) {
         return false;
     }

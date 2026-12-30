@@ -9,6 +9,7 @@ SRCDIR(
 SRCS(
     buffer_state_manager.cpp
     config.cpp
+    connection_grants.cpp
     controller_connector.cpp
     file_storage.cpp
     input_buffer.cpp
@@ -21,6 +22,7 @@ SRCS(
     message_distributor.cpp
     message_distributor_detail.cpp
     message_service.cpp
+    parallel_push.cpp
     traced_invoker.cpp
 )
 

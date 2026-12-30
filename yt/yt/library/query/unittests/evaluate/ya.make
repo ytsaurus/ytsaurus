@@ -10,6 +10,7 @@ SRCS(
 PEERDIR(
     yt/yt/build
     yt/yt/core/test_framework
+    yt/yt/library/query/base
     yt/yt/library/query/distributed
     yt/yt/library/query/engine
     yt/yt/library/query/engine_api

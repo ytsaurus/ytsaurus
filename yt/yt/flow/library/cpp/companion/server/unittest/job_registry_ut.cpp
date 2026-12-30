@@ -13,11 +13,17 @@ namespace {
 
 ////////////////////////////////////////////////////////////////////////////////
 
-TJobPtr MakeJob(const TJobId& jobId)
+TJobPtr MakeJob(
+    const TJobId& jobId,
+    const std::string& dynamicSpec = "{}",
+    const std::optional<NCompanion::TCompanionResourceInstanceReference>& resource = std::nullopt)
 {
     NProto::NCompanion::TJobInfo jobInfo;
     jobInfo.set_spec(R"({computation_class_name = "Shim"})");
-    jobInfo.set_dynamic_spec("{}");
+    jobInfo.set_dynamic_spec(dynamicSpec);
+    if (resource) {
+        ToProto(jobInfo.add_companion_resources(), *resource);
+    }
     return New<TJob>(jobId, TComputationId("c"), jobInfo);
 }
 
@@ -43,6 +49,103 @@ TEST(TJobRegistryTest, PutAndAcquire)
     ASSERT_TRUE(replaced);
     EXPECT_EQ(replaced->Job, replacement);
     EXPECT_EQ(replaced->Invoker, execution->Invoker);
+    registry->ReleaseJob(jobId);
+}
+
+TEST(TJobRegistryTest, ReconfigurationKeepsAcquiredSpec)
+{
+    auto registry = New<TJobRegistry>(GetSyncInvoker());
+    auto jobId = TJobId(TGuid::Create());
+    auto job = MakeJob(jobId);
+    registry->PutJob(job);
+
+    auto before = registry->AcquireJob(jobId);
+    ASSERT_TRUE(before);
+
+    registry->PutJob(MakeJob(jobId, "{draining=%true}"), /*allowReconfigure*/ true);
+    auto after = registry->AcquireJob(jobId);
+    ASSERT_TRUE(after);
+
+    EXPECT_EQ(before->Job, job);
+    EXPECT_EQ(after->Job, job);
+    EXPECT_EQ(before->Invoker, after->Invoker);
+    EXPECT_FALSE(before->DynamicSpec->Draining);
+    EXPECT_TRUE(after->DynamicSpec->Draining);
+    registry->ReleaseJob(jobId);
+    registry->ReleaseJob(jobId);
+}
+
+TEST(TJobRegistryTest, ReconfigurationComparesStaticSpecExactly)
+{
+    auto registry = New<TJobRegistry>(GetSyncInvoker());
+    auto jobId = TJobId(TGuid::Create());
+    constexpr auto SpecWithLimit = R"({computation_class_name="Shim"; processing_function_parameters={limit=%v}})";
+    auto putJob = [&] (TStringBuf limit, const std::string& dynamicSpec) {
+        NProto::NCompanion::TJobInfo jobInfo;
+        jobInfo.set_spec(Format(SpecWithLimit, limit));
+        jobInfo.set_dynamic_spec(dynamicSpec);
+        auto job = New<TJob>(jobId, TComputationId("c"), jobInfo);
+        registry->PutJob(job, /*allowReconfigure*/ true);
+        return job;
+    };
+
+    auto infiniteLimit = putJob("%inf", "{}");
+    putJob("%inf", "{draining=%true}");
+    auto reconfigured = registry->AcquireJob(jobId);
+    ASSERT_TRUE(reconfigured);
+    EXPECT_EQ(reconfigured->Job, infiniteLimit);
+    EXPECT_TRUE(reconfigured->DynamicSpec->Draining);
+    registry->ReleaseJob(jobId);
+
+    putJob("1.0", "{}");
+    auto differentLimit = putJob("1.0000001", "{}");
+    auto replaced = registry->AcquireJob(jobId);
+    ASSERT_TRUE(replaced);
+    EXPECT_EQ(replaced->Job, differentLimit);
+    registry->ReleaseJob(jobId);
+}
+
+TEST(TJobRegistryTest, ChangedStreamSchemaReplacesJob)
+{
+    auto registry = New<TJobRegistry>(GetSyncInvoker());
+    auto jobId = TJobId(TGuid::Create());
+    NProto::NCompanion::TJobInfo jobInfo;
+    jobInfo.set_spec(R"({computation_class_name = "Shim"})");
+    jobInfo.set_dynamic_spec("{}");
+    auto* stream = jobInfo.add_streams();
+    stream->set_stream_id("input");
+    stream->set_stream_spec_id(1);
+    stream->set_schema(R"([{name = "value"; type = "uint64"}])");
+    auto job = New<TJob>(jobId, TComputationId("c"), jobInfo);
+    registry->PutJob(job);
+
+    stream->set_schema(R"([{name = "value"; type = "string"}])");
+    auto replacement = New<TJob>(jobId, TComputationId("c"), jobInfo);
+    registry->PutJob(replacement, /*allowReconfigure*/ true);
+    auto execution = registry->AcquireJob(jobId);
+    ASSERT_TRUE(execution);
+    EXPECT_EQ(execution->Job, replacement);
+    registry->ReleaseJob(jobId);
+}
+
+TEST(TJobRegistryTest, ChangedResourceReferenceReplacesJob)
+{
+    auto registry = New<TJobRegistry>(GetSyncInvoker());
+    auto jobId = TJobId(TGuid::Create());
+    NCompanion::TCompanionResourceInstanceReference resource;
+    resource.ResourceId = TResourceId("resource");
+    resource.IncarnationId = TResourceInstanceId(TGuid::Create());
+    resource.ConfigurationGeneration = 1;
+    resource.Alias = resource.ResourceId;
+    auto job = MakeJob(jobId, "{}", resource);
+    registry->PutJob(job);
+
+    ++resource.ConfigurationGeneration;
+    auto replacement = MakeJob(jobId, "{}", resource);
+    registry->PutJob(replacement, /*allowReconfigure*/ true);
+    auto execution = registry->AcquireJob(jobId);
+    ASSERT_TRUE(execution);
+    EXPECT_EQ(execution->Job, replacement);
     registry->ReleaseJob(jobId);
 }
 

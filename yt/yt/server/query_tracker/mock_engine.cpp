@@ -131,7 +131,7 @@ public:
                 Settings_->Duration);
         } else if (Query_ == "fail_after") {
             DelayedCookie_ = TDelayedExecutor::Submit(
-                BIND(&TMockQueryHandler::OnQueryFailed, MakeWeak(this), TError("Query failed after delay")).Via(GetCurrentInvoker()),
+                BIND(&TMockQueryHandler::OnQueryFailed, MakeWeak(this), TError("Query failed after delay"), std::nullopt).Via(GetCurrentInvoker()),
                 Settings_->Duration);
         } else {
             THROW_ERROR_EXCEPTION("Do not know what to do with mock query %Qv", Query_);

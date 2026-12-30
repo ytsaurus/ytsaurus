@@ -2125,6 +2125,33 @@ TEST_F(TZeroBucketWeightTest, AcceptsZeroWeights)
 
 ////////////////////////////////////////////////////////////////////////////////
 
+TEST_F(TDataNodeTest, TotalMemoryLimitOnlyThrottlesWritesThatExtendBlockWindow)
+{
+    const auto& locations = GetDataNodeBootstrap()->GetChunkStore()->Locations();
+    ASSERT_EQ(locations.size(), 1u);
+    const auto& location = locations.front();
+    const TWorkloadDescriptor workload(EWorkloadCategory::SystemReplication);
+
+    // Only the sum of pending reads and writes exceeds the location limit.
+    auto readGuard = location->AcquireLocationMemory(
+        /*memoryGuard*/ {},
+        EIODirection::Read,
+        workload,
+        location->GetTotalMemoryLimit() - 1_KB);
+    auto writeGuard = location->AcquireLocationMemory(
+        /*memoryGuard*/ {},
+        EIODirection::Write,
+        workload,
+        2_KB);
+
+    auto extension = location->CheckWriteThrottling(workload, /*blocksWindowShifted*/ true, /*withProbing*/ false);
+    EXPECT_EQ(extension.Reason, ELocationWriteThrottlingReason::TotalMemoryLimitExceeded);
+
+    auto gap = location->CheckWriteThrottling(workload, /*blocksWindowShifted*/ false, /*withProbing*/ false);
+    EXPECT_TRUE(gap.Error.IsOK());
+    EXPECT_FALSE(gap.IsEnabled());
+}
+
 TEST_F(TDataNodeTest, ColdChunkMetaReadRespectsPendingDiskReadLimit)
 {
     constexpr auto MemoryCategory = EMemoryCategory::PendingDiskRead;
@@ -3671,8 +3698,9 @@ INSTANTIATE_TEST_SUITE_P(
 TEST_P(TWriteTest, DuplicateWrite)
 {
     auto testCase = GetParam();
-    TRandomGenerator generator(42);
-    std::mt19937 shuffleGenerator(42);
+    constexpr int RandomSeed = 42;
+    TRandomGenerator generator(RandomSeed);
+    std::mt19937 shuffleGenerator(RandomSeed);
 
     TSessionId sessionId(MakeRandomId(EObjectType::Chunk, TCellTag(0xf003)), GenericMediumIndex);
     int blockCount = testCase.BlockCount;
@@ -3854,7 +3882,6 @@ TEST_F(TDataNodeTest, ReturnsAllyReplicaNodeDescriptorsWhenRequested)
         EXPECT_EQ(descriptor->GetDefaultAddress(), allyAddress);
     };
 
-    // ProbeBlockSet.
     {
         auto rspWithout = WaitFor(ProbeBlockSet(sessionId.ChunkId, {0}, /*fetchNodeDescriptors*/ false))
             .ValueOrThrow();
@@ -3868,7 +3895,6 @@ TEST_F(TDataNodeTest, ReturnsAllyReplicaNodeDescriptorsWhenRequested)
         expectAllyDescriptor(rspWith->node_directory());
     }
 
-    // GetBlockSet.
     {
         auto rspWithout = WaitFor(GetBlockSet(
             sessionId.ChunkId,
@@ -3902,7 +3928,6 @@ TEST_F(TDataNodeTest, ReturnsAllyReplicaNodeDescriptorsWhenRequested)
         expectAllyDescriptor(rspWith->node_directory());
     }
 
-    // ProbeChunkSet.
     {
         auto rspWithout = WaitFor(ProbeChunkSet({sessionId.ChunkId}, /*fetchNodeDescriptors*/ false))
             .ValueOrThrow();
@@ -3918,7 +3943,6 @@ TEST_F(TDataNodeTest, ReturnsAllyReplicaNodeDescriptorsWhenRequested)
         expectAllyDescriptor(rspWith->node_directory());
     }
 
-    // GetChunkFragmentSet.
     {
         auto rspWithout = WaitFor(GetChunkFragmentSet({sessionId.ChunkId}, /*fetchNodeDescriptors*/ false))
             .ValueOrThrow();

@@ -3,6 +3,7 @@ LIBRARY()
 INCLUDE(${ARCADIA_ROOT}/yt/yt/flow/flow.make.inc)
 
 SRCS(
+    batch_callbacks.cpp
     batch_codec.cpp
     companion_client_detail.cpp
     companion_model.cpp
@@ -21,7 +22,7 @@ PEERDIR(
     yt/yt/core/rpc/grpc
 
     yt/yt/flow/library/cpp/common
-    yt/yt/flow/library/cpp/misc
+    yt/yt/flow/library/cpp/status_profiler
 )
 
 END()

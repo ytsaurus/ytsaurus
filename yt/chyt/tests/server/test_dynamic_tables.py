@@ -1,5 +1,6 @@
 from base import (ClickHouseTestBase, ClickHouseTestBaseWithSharedClique, Clique,
                   enable_sequoia, with_tablet_cell)
+from helpers import get_disabled_cache_config
 
 from yt_commands import (create_dynamic_table, set, get, read_table, write_table, authors,
                          sync_mount_table, insert_rows, create, sync_unmount_table, raises_yt_error,
@@ -93,6 +94,32 @@ class TestClickHouseDynamicTables(DynamicTablesTestBase, ClickHouseTestBaseWithS
             assert clique.make_query(f"select value from `{self.tmp_path}/dt` prewhere key == 5 order by key", settings=settings) == [
                 {"value": "foo5"}
             ]
+
+    @authors("buyval01")
+    def test_key_condition_with_empty_integer_slice(self, clique):
+        table = f"{self.tmp_path}/dt"
+        self._create_simple_dynamic_table(
+            table,
+            enable_compaction_and_partitioning=False,
+            enable_dynamic_store_read=False,
+        )
+        sync_mount_table(table)
+
+        # The first chunk overlaps both singleton chunks, creating a slice for (1, 2).
+        for keys in ([0, 3], [1], [2]):
+            insert_rows(table, [{"key": key, "value": str(key)} for key in keys])
+            sync_flush_table(table)
+
+        assert clique.make_query(
+            f"select key from `{table}` where key >= 1 order by key",
+            settings={
+                "chyt.dynamic_table.enable_dynamic_store_read": 0,
+                "chyt.execution.enable_min_max_filtering": 0,
+                "chyt.execution.enable_read_range_inferring": 0,
+                "chyt.make_upper_bound_inclusive": 1,
+                "optimize_move_to_prewhere": 0,
+            },
+        ) == [{"key": 1}, {"key": 2}, {"key": 3}]
 
     @authors("ivanzhukov", "achulkov2")
     def test_simple_ordered_table(self, clique):
@@ -486,20 +513,27 @@ class TestClickHouseDynamicTablesDedicated(DynamicTablesTestBase, ClickHouseTest
             dynamic_store_auto_flush_period=yson.YsonEntity(),
         )
         sync_mount_table(f"{self.tmp_path}/dyn_off")
-        insert_rows(f"{self.tmp_path}/dyn_off", rows)
 
         settings = {"chyt.dynamic_table.enable_dynamic_store_read": 0}
 
-        with Clique(2) as clique:
+        with Clique(2, config_patch=get_disabled_cache_config()) as clique:
             assert clique.make_query(f"select * from `{self.tmp_path}/t` order by key") == rows
             assert clique.make_query(f"select * from `{self.tmp_path}/t` order by key", settings=settings) == rows
 
             assert clique.make_query(f"select * from `{self.tmp_path}/dyn_on` order by key") == rows
             assert clique.make_query(f"select * from `{self.tmp_path}/dyn_on` order by key", settings=settings) == []
 
-            with pytest.raises(YtError):
-                clique.make_query(f"select * from `{self.tmp_path}/dyn_off` order by key")
-            assert clique.make_query(f"select * from `{self.tmp_path}/dyn_off` order by key", settings=settings) == []
+            clique.make_query(
+                f"insert into `{self.tmp_path}/dyn_off` select * from `{self.tmp_path}/dyn_on`",
+                settings={"chyt.conversion.low_cardinality.mode": "from_statistics"},
+            )
+            query = f"select * from `{self.tmp_path}/dyn_off` order by key"
+            with raises_yt_error("Dynamic store read for table"):
+                clique.make_query(query)
+            assert clique.make_query(query, settings=settings) == []
+
+            sync_flush_table(f"{self.tmp_path}/dyn_off")
+            assert clique.make_query(query, settings=settings) == rows
 
 
 class TestClickHouseDynamicTablesFetchFromTablets(TestClickHouseDynamicTables):

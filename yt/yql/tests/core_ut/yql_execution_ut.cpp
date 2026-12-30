@@ -16,10 +16,13 @@
 #include <yt/yql/providers/yt/provider/yql_yt_provider.h>
 #include <yt/yql/providers/yt/gateway/file/yql_yt_file.h>
 #include <yt/yql/providers/yt/gateway/file/yql_yt_file_services.h>
+#include <yt/yql/providers/yt/lib/ut_common/yql_ut_common.h>
 #include <yql/essentials/minikql/invoke_builtins/mkql_builtins.h>
 
 #include <library/cpp/testing/unittest/registar.h>
+#include <library/cpp/yson/node/node_io.h>
 
+#include <util/generic/algorithm.h>
 #include <util/system/user.h>
 #include <util/system/tempfile.h>
 #include <util/system/defaults.h>
@@ -220,6 +223,56 @@ namespace NYql {
         ;
 
     Y_UNIT_TEST_SUITE(ExecutionYqlExpr) {
+        Y_UNIT_TEST(OutputSchemaAfterReadOnSameCluster) {
+            TTestTablesMapping tables;
+            auto registry = NKikimr::NMiniKQL::CreateFunctionRegistry(NKikimr::NMiniKQL::CreateBuiltinRegistry());
+            auto gateway = CreateYtFileGateway(NFile::TYtFileServices::Make(registry.Get(), tables));
+            TProgramFactory factory(true, registry.Get(), 0,
+                {GetYtNativeDataProviderInitializer(gateway, MakeSimpleCBOOptimizerFactory(), {})}, "ut");
+            auto program = factory.Create("-stdin-", R"(
+                USE plato;
+                SELECT * FROM Input;
+                INSERT INTO Output WITH TRUNCATE SELECT 1 AS x;
+            )");
+            NSQLTranslation::TTranslationSettings settings;
+            settings.ClusterMapping["plato"] = TString(YtProviderName);
+            UNIT_ASSERT_C(program->ParseSql(settings), program->Issues().ToString());
+            UNIT_ASSERT_C(program->Compile(GetUsername()), program->Issues().ToString());
+            UNIT_ASSERT_C(program->Optimize(GetUsername()) == TProgram::TStatus::Ok, program->Issues().ToString());
+
+            const auto plan = NYT::NodeFromYsonString(program->GetQueryPlan().GetRef());
+            const auto& operations = plan["Detailed"]["Operations"].AsList();
+            const auto& read = operations.at(0);
+            UNIT_ASSERT_VALUES_EQUAL(read["Name"].AsString(), "YtReadTable!");
+            const auto* publish = FindIfPtr(operations, [](const auto& op) {
+                return op["Name"].AsString() == "YtPublish!";
+            });
+            UNIT_ASSERT(publish);
+
+            const auto& providers = plan["Detailed"]["Providers"].AsList();
+            const auto resolvePin = [&](const NYT::TNode& ref) -> const NYT::TNode& {
+                UNIT_ASSERT_VALUES_EQUAL(ref.Size(), 2);
+                const auto* provider = FindIfPtr(providers, [&](const auto& candidate) {
+                    return candidate["Id"] == ref[0];
+                });
+                UNIT_ASSERT_C(provider, NYT::NodeToYsonString(ref));
+                const auto* pin = FindIfPtr((*provider)["Pins"].AsList(), [&](const auto& candidate) {
+                    return candidate["Id"] == ref[1];
+                });
+                UNIT_ASSERT_C(pin, NYT::NodeToYsonString(ref));
+                return *pin;
+            };
+
+            const auto& input = read["Inputs"].At(0);
+            const auto& output = (*publish)["Outputs"].At(0);
+            UNIT_ASSERT_VALUES_EQUAL(resolvePin(input)["Table"].AsString(), "Input");
+            const auto& table = resolvePin(output);
+            UNIT_ASSERT_VALUES_EQUAL(table["Table"].AsString(), "Output");
+            UNIT_ASSERT(input[0] != output[0]);
+            const auto expectedType = NYT::NodeFromYsonString("[StructType;[[x;[DataType;Int32]]]]");
+            UNIT_ASSERT_C(table["Type"] == expectedType, NYT::NodeToYsonString(table));
+        }
+
         Y_UNIT_TEST(WriteToResultUsingIsolatedGraph) {
             auto s = "(\n"
                 "(let res_sink (DataSink 'result))\n"

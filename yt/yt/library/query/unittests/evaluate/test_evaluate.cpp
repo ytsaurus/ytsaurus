@@ -101,7 +101,7 @@ TQueryStatistics DoExecuteQuery(
     TConstQueryPtr query,
     IUnversionedRowsetWriterPtr writer,
     const TQueryOptions& options,
-    const TJoinProfilerRegistry& joinProfilerRegistry)
+    const TJoinProfilerRegistryPtr& joinProfilerRegistry)
 {
     std::vector<TOwningRow> owningSourceRows;
     for (const auto& row : source) {
@@ -622,12 +622,6 @@ std::pair<TQueryPtr, TQueryStatistics> TQueryEvaluateTest::DoEvaluate(
     options.MaxJoinBatchSize = evaluateOptions.MaxJoinBatchSize;
     options.MaxJitStackFrameSize = evaluateOptions.MaxJitStackFrameSize;
 
-    auto aggregatedStatistics = TQueryStatistics();
-
-    auto consumeSubqueryStatistics = [&] (TQueryStatistics joinSubqueryStatistics) {
-        aggregatedStatistics.AddInnerStatistics(std::move(joinSubqueryStatistics));
-    };
-
     auto executePlan = [&] (TPlanFragment fragment, IUnversionedRowsetWriterPtr writer) {
         // TODO(sabdenovch): Switch to name- or id-based source rows navigation.
         // Ideally, do not separate schemas from sources.
@@ -680,12 +674,11 @@ std::pair<TQueryPtr, TQueryStatistics> TQueryEvaluateTest::DoEvaluate(
                 fragment.Query,
                 writer,
                 options,
-                /*joinProfilerRegistry*/ TJoinProfilerRegistry({}, {}, nullptr, {}));
+                CreateNullJoinProfilerRegistry());
     };
 
-    TJoinProfilerRegistry joinProfilerRegistry(
+    auto joinProfilerRegistry = New<TJoinProfilerRegistry>(
         executePlan,
-        consumeSubqueryStatistics,
         GetDefaultMemoryChunkProvider(),
         Logger());
     for (int joinIndex = 0; joinIndex < std::ssize(primaryQuery->JoinClauses); ++joinIndex) {
@@ -713,10 +706,9 @@ std::pair<TQueryPtr, TQueryStatistics> TQueryEvaluateTest::DoEvaluate(
             }
         };
 
-        joinProfilerRegistry.InsertJoinProfilerOrThrow(joinIndex, CreateJoinSubqueryProfiler(
+        joinProfilerRegistry->InsertJoinProfilerOrThrow(joinIndex, CreateJoinSubqueryProfiler(
             joinClause,
             std::move(executePlan),
-            std::move(consumeSubqueryStatistics),
             std::move(getPrefetchJoinDataSource),
             GetDefaultMemoryChunkProvider(),
             /*useOrderByInJoinSubqueries*/ true,
@@ -741,7 +733,9 @@ std::pair<TQueryPtr, TQueryStatistics> TQueryEvaluateTest::DoEvaluate(
             options,
             joinProfilerRegistry);
 
-        resultStatistics.AddInnerStatistics(std::move(aggregatedStatistics));
+        for (auto& joinSubqueryStatistics : WaitForStatistics(joinProfilerRegistry->GetStatistics())) {
+            resultStatistics.AddInnerStatistics(std::move(joinSubqueryStatistics));
+        }
 
         if (IsTimeDumpEnabled()) {
             DumpTime(resultStatistics, evaluateOptions.ExecutionBackend);
@@ -832,7 +826,7 @@ TEvaluateCoordinatedGroupByResult TQueryEvaluateTest::EvaluateCoordinatedGroupBy
             bottomQuery,
             readerMock,
             pipe->GetWriter(),
-            /*joinProfilerRegistry*/ TJoinProfilerRegistry({}, {}, nullptr, {}),
+            CreateNullJoinProfilerRegistry(),
             FunctionProfilers_,
             AggregateProfilers_,
             NWebAssembly::GetBuiltinSdk(),
@@ -856,7 +850,7 @@ TEvaluateCoordinatedGroupByResult TQueryEvaluateTest::EvaluateCoordinatedGroupBy
         frontQuery,
         frontReader,
         writer,
-        /*joinProfilerRegistry*/ TJoinProfilerRegistry({}, {}, nullptr, {}),
+        CreateNullJoinProfilerRegistry(),
         FunctionProfilers_,
         AggregateProfilers_,
         NWebAssembly::GetBuiltinSdk(),
@@ -927,7 +921,7 @@ std::pair<ISchemafulPipePtr, TQueryStatistics> TQueryEvaluateTest::RunOnNodeThre
         query,
         readerMock,
         pipe->GetWriter(),
-        /*joinProfilerRegistry*/ TJoinProfilerRegistry({}, {}, nullptr, {}),
+        CreateNullJoinProfilerRegistry(),
         FunctionProfilers_,
         AggregateProfilers_,
         NWebAssembly::GetBuiltinSdk(),
@@ -975,7 +969,7 @@ ISchemafulPipePtr TQueryEvaluateTest::RunOnNode(
         query,
         reader,
         pipe->GetWriter(),
-        /*joinProfilerRegistry*/ TJoinProfilerRegistry({}, {}, nullptr, {}),
+        CreateNullJoinProfilerRegistry(),
         FunctionProfilers_,
         AggregateProfilers_,
         NWebAssembly::GetBuiltinSdk(),
@@ -1057,7 +1051,7 @@ TRunOnCoordinatorResult TQueryEvaluateTest::RunOnCoordinator(
         frontQuery,
         reader,
         writer,
-        /*joinProfilerRegistry*/ TJoinProfilerRegistry({}, {}, nullptr, {}),
+        CreateNullJoinProfilerRegistry(),
         FunctionProfilers_,
         AggregateProfilers_,
         NWebAssembly::GetBuiltinSdk(),

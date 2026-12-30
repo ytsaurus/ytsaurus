@@ -15,9 +15,8 @@ from __future__ import annotations
 
 import struct
 import warnings
-from collections.abc import Sequence
 from enum import Enum
-from typing import TYPE_CHECKING, Any, Optional, Union, overload
+from typing import TYPE_CHECKING, Any, Self, overload
 from uuid import UUID
 
 """Tools for representing BSON binary data.
@@ -64,6 +63,7 @@ by :mod:`bson` using this subtype when using
 
 if TYPE_CHECKING:
     from array import array as _array
+    from collections.abc import Sequence
     from mmap import mmap as _mmap
 
     import numpy as np
@@ -83,7 +83,9 @@ class UuidRepresentation:
     :class:`~bson.binary.Binary` instance will be returned instead of a
     :class:`uuid.UUID` instance.
 
-    See `unspecified representation details <https://www.mongodb.com/docs/languages/python/pymongo-driver/current/data-formats/uuid/#unspecified>`_ for details.
+    See `unspecified representation details
+    <https://www.mongodb.com/docs/languages/python/pymongo-driver/current/data-formats/uuid/#unspecified>`_
+    for details.
 
     .. versionadded:: 3.11
     """
@@ -95,7 +97,9 @@ class UuidRepresentation:
     and decoded from BSON binary, using RFC-4122 byte order with
     binary subtype :data:`UUID_SUBTYPE`.
 
-    See `standard representation details <https://www.mongodb.com/docs/languages/python/pymongo-driver/current/data-formats/uuid/#standard>`_ for details.
+    See `standard representation details
+    <https://www.mongodb.com/docs/languages/python/pymongo-driver/current/data-formats/uuid/#standard>`_
+    for details.
 
     .. versionadded:: 3.11
     """
@@ -107,7 +111,9 @@ class UuidRepresentation:
     and decoded from BSON binary, using RFC-4122 byte order with
     binary subtype :data:`OLD_UUID_SUBTYPE`.
 
-    See `python legacy representation details <https://www.mongodb.com/docs/languages/python/pymongo-driver/current/data-formats/uuid/#python_legacy>`_ for details.
+    See `python legacy representation details
+    <https://www.mongodb.com/docs/languages/python/pymongo-driver/current/data-formats/uuid/#python_legacy>`_
+    for details.
 
     .. versionadded:: 3.11
     """
@@ -119,7 +125,9 @@ class UuidRepresentation:
     and decoded from BSON binary subtype :data:`OLD_UUID_SUBTYPE`,
     using the Java driver's legacy byte order.
 
-    See `Java Legacy UUID <https://www.mongodb.com/docs/languages/python/pymongo-driver/current/data-formats/uuid/#java_legacy>`_ for details.
+    See `Java Legacy UUID
+    <https://www.mongodb.com/docs/languages/python/pymongo-driver/current/data-formats/uuid/#java_legacy>`_
+    for details.
 
     .. versionadded:: 3.11
     """
@@ -131,7 +139,9 @@ class UuidRepresentation:
     and decoded from BSON binary subtype :data:`OLD_UUID_SUBTYPE`,
     using the C# driver's legacy byte order.
 
-    See `C# Legacy UUID <https://www.mongodb.com/docs/languages/python/pymongo-driver/current/data-formats/uuid/#csharp_legacy>`_ for details.
+    See `C# Legacy UUID
+    <https://www.mongodb.com/docs/languages/python/pymongo-driver/current/data-formats/uuid/#csharp_legacy>`_
+    for details.
 
     .. versionadded:: 3.11
     """
@@ -233,6 +243,7 @@ class BinaryVectorDtype(Enum):
 
 class BinaryVector:
     """Vector of numbers along with metadata for binary interoperability.
+
     .. versionadded:: 4.10
     """
 
@@ -240,11 +251,12 @@ class BinaryVector:
 
     def __init__(
         self,
-        data: Union[Sequence[float | int], npt.NDArray[np.number]],
+        data: Sequence[float | int] | npt.NDArray[np.number],
         dtype: BinaryVectorDtype,
         padding: int = 0,
     ):
-        """
+        """Create a new BinaryVector.
+
         :param data: Sequence of numbers representing the mathematical vector.
         :param dtype:  The data type stored in binary
         :param padding: The number of bits in the final byte that are to be ignored
@@ -260,7 +272,7 @@ class BinaryVector:
     def __repr__(self) -> str:
         return f"BinaryVector(dtype={self.dtype}, padding={self.padding}, data={self.data})"
 
-    def __eq__(self, other: Any) -> bool:
+    def __eq__(self, other: object) -> bool:
         if not isinstance(other, BinaryVector):
             return False
         return (
@@ -310,10 +322,10 @@ class Binary(bytes):
     __subtype: int
 
     def __new__(
-        cls: type[Binary],
-        data: Union[memoryview, bytes, bytearray, _mmap, _array[Any]],
+        cls,
+        data: memoryview | bytes | bytearray | _mmap | _array[Any],
         subtype: int = BINARY_SUBTYPE,
-    ) -> Binary:
+    ) -> Self:
         if not isinstance(subtype, int):
             raise TypeError(f"subtype must be an instance of int, not {type(subtype)}")
         if subtype >= 256 or subtype < 0:
@@ -341,7 +353,9 @@ class Binary(bytes):
         :param uuid_representation: A member of
             :class:`~bson.binary.UuidRepresentation`. Default:
             :const:`~bson.binary.UuidRepresentation.STANDARD`.
-            See `UUID representations <https://www.mongodb.com/docs/languages/python/pymongo-driver/current/data-formats/uuid/#universally-unique-ids--uuids->`_ for details.
+            See `UUID representations
+            <https://www.mongodb.com/docs/languages/python/pymongo-driver/current/data-formats/uuid/#universally-unique-ids--uuids->`_
+            for details.
 
         .. versionadded:: 3.11
         """
@@ -385,12 +399,14 @@ class Binary(bytes):
         with the provided ``uuid_representation``.
 
         Raises :exc:`ValueError` if this :class:`~bson.binary.Binary` instance
-        does not contain a UUID.
+        does not contain a UUID, or its payload is not exactly 16 bytes.
 
         :param uuid_representation: A member of
             :class:`~bson.binary.UuidRepresentation`. Default:
             :const:`~bson.binary.UuidRepresentation.STANDARD`.
-            See `UUID representations <https://www.mongodb.com/docs/languages/python/pymongo-driver/current/data-formats/uuid/#universally-unique-ids--uuids->`_ for details.
+            See `UUID representations
+            <https://www.mongodb.com/docs/languages/python/pymongo-driver/current/data-formats/uuid/#universally-unique-ids--uuids->`_
+            for details.
 
         .. versionadded:: 3.11
         """
@@ -404,7 +420,11 @@ class Binary(bytes):
 
         if uuid_representation == UuidRepresentation.UNSPECIFIED:
             raise ValueError("uuid_representation cannot be UNSPECIFIED")
-        elif uuid_representation == UuidRepresentation.PYTHON_LEGACY:
+
+        if len(self) != 16:
+            raise ValueError(f"cannot decode a uuid from a {len(self)}-byte payload, expected 16")
+
+        if uuid_representation == UuidRepresentation.PYTHON_LEGACY:
             if self.subtype == OLD_UUID_SUBTYPE:
                 return UUID(bytes=self)
         elif uuid_representation == UuidRepresentation.JAVA_LEGACY:
@@ -413,13 +433,13 @@ class Binary(bytes):
         elif uuid_representation == UuidRepresentation.CSHARP_LEGACY:
             if self.subtype == OLD_UUID_SUBTYPE:
                 return UUID(bytes_le=self)
-        else:
+        elif self.subtype == UUID_SUBTYPE:
             # uuid_representation == UuidRepresentation.STANDARD
-            if self.subtype == UUID_SUBTYPE:
-                return UUID(bytes=self)
+            return UUID(bytes=self)
 
         raise ValueError(
-            f"cannot decode subtype {self.subtype} to {UUID_REPRESENTATION_NAMES[uuid_representation]}"
+            f"cannot decode subtype {self.subtype} to "
+            f"{UUID_REPRESENTATION_NAMES[uuid_representation]}"
         )
 
     @classmethod
@@ -430,7 +450,7 @@ class Binary(bytes):
     @overload
     def from_vector(
         cls: type[Binary],
-        vector: Union[list[int], list[float]],
+        vector: list[int] | list[float],
         dtype: BinaryVectorDtype,
         padding: int = 0,
     ) -> Binary: ...
@@ -447,9 +467,9 @@ class Binary(bytes):
     @classmethod
     def from_vector(
         cls: type[Binary],
-        vector: Union[BinaryVector, list[int], list[float], npt.NDArray[np.number]],
-        dtype: Optional[BinaryVectorDtype] = None,
-        padding: Optional[int] = None,
+        vector: BinaryVector | list[int] | list[float] | npt.NDArray[np.number],
+        dtype: BinaryVectorDtype | None = None,
+        padding: int | None = None,
     ) -> Binary:
         """Create a BSON :class:`~bson.binary.Binary` of Vector subtype.
 
@@ -464,7 +484,8 @@ class Binary(bytes):
         :return: Binary packed data identified by dtype and padding.
 
         .. versionchanged:: 4.14
-           When padding is non-zero, ignored bits should be zero. Raise exception on encoding, warn on decoding.
+           When padding is non-zero, ignored bits should be zero. Raise exception on encoding, warn
+           on decoding.
 
         .. versionadded:: 4.10
         """
@@ -481,7 +502,8 @@ class Binary(bytes):
         padding = 0 if padding is None else padding
         if not isinstance(dtype, BinaryVectorDtype):
             raise TypeError(
-                "dtype must be a bson.BinaryVectorDtype of BinaryVectorDType.INT8, PACKED_BIT, FLOAT32"
+                "dtype must be a bson.BinaryVectorDtype of "
+                "BinaryVectorDType.INT8, PACKED_BIT, FLOAT32"
             )
         metadata = struct.pack("<sB", dtype.value, padding)
 
@@ -508,11 +530,13 @@ class Binary(bytes):
                 import numpy as np
             except ImportError as exc:
                 raise ImportError(
-                    "Failed to create binary from vector. Check type. If numpy array, numpy must be installed."
+                    "Failed to create binary from vector. Check type. "
+                    "If numpy array, numpy must be installed."
                 ) from exc
             if not isinstance(vector, np.ndarray):
                 raise TypeError(
-                    "Could not create Binary. Vector must be a BinaryVector, list[int], list[float] or numpy ndarray."
+                    "Could not create Binary. Vector must be a "
+                    "BinaryVector, list[int], list[float] or numpy ndarray."
                 )
             if vector.ndim != 1:
                 raise ValueError(
@@ -537,19 +561,20 @@ class Binary(bytes):
 
         if padding and len(vector) and not (data[-1] & ((1 << padding) - 1)) == 0:
             raise ValueError(
-                "Vector has a padding P, but bits in the final byte lower than P are non-zero. They must be zero."
+                "Vector has a padding P, but bits in the final byte "
+                "lower than P are non-zero. They must be zero."
             )
         return cls(metadata + data, subtype=VECTOR_SUBTYPE)
 
     def as_vector(self, return_numpy: bool = False) -> BinaryVector:
-        """From the Binary, create a list or 1-d numpy array of numbers, along with dtype and padding.
+        """From the Binary, create a list or 1-d numpy array of numbers, with dtype and padding.
 
-        :param return_numpy: If True, BinaryVector.data will be a one-dimensional numpy array. By default, it is a list.
+        :param return_numpy: If True, BinaryVector.data will be a one-dimensional numpy array. By
+            default, it is a list.
         :return: BinaryVector
 
         .. versionadded:: 4.10
         """
-
         if self.subtype != VECTOR_SUBTYPE:
             raise ValueError(f"Cannot decode subtype {self.subtype} as a vector")
 
@@ -560,7 +585,8 @@ class Binary(bytes):
 
         if padding and dtype != BinaryVectorDtype.PACKED_BIT:
             raise ValueError(
-                f"Corrupt data. Padding ({padding}) must be 0 for all but PACKED_BIT dtypes. ({dtype=})"
+                f"Corrupt data. Padding ({padding}) must be 0 for all but "
+                f"PACKED_BIT dtypes. ({dtype=})"
             )
 
         if not return_numpy:
@@ -592,7 +618,8 @@ class Binary(bytes):
                 unpacked_uint8s = list(struct.unpack_from(format_string, self, offset))
                 if padding and n_bytes and unpacked_uint8s[-1] & (1 << padding) - 1 != 0:
                     warnings.warn(
-                        "Vector has a padding P, but bits in the final byte lower than P are non-zero. For pymongo>=5.0, they must be zero.",
+                        "Vector has a padding P, but bits in the final byte lower than P are "
+                        "non-zero. For pymongo>=5.0, they must be zero.",
                         DeprecationWarning,
                         stacklevel=2,
                     )
@@ -624,7 +651,8 @@ class Binary(bytes):
                 data = np.frombuffer(self[offset:], dtype="uint8")
                 if padding and np.unpackbits(data[-1])[-padding:].sum() > 0:
                     warnings.warn(
-                        "Vector has a padding P, but bits in the final byte lower than P are non-zero. For pymongo>=5.0, they must be zero.",
+                        "Vector has a padding P, but bits in the final byte lower than P are "
+                        "non-zero. For pymongo>=5.0, they must be zero.",
                         DeprecationWarning,
                         stacklevel=2,
                     )
@@ -644,7 +672,7 @@ class Binary(bytes):
             data = data.encode("latin-1")
         return data, self.__subtype
 
-    def __eq__(self, other: Any) -> bool:
+    def __eq__(self, other: object) -> bool:
         if isinstance(other, Binary):
             return (self.__subtype, bytes(self)) == (other.subtype, bytes(other))
         # We don't return NotImplemented here because if we did then
@@ -655,7 +683,7 @@ class Binary(bytes):
     def __hash__(self) -> int:
         return super().__hash__() ^ hash(self.__subtype)
 
-    def __ne__(self, other: Any) -> bool:
+    def __ne__(self, other: object) -> bool:
         return not self == other
 
     def __repr__(self) -> str:

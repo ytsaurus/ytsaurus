@@ -32,6 +32,7 @@ public:
 
 private:
     PHOENIX_DECLARE_POLYMORPHIC_TYPE(TFileNode, 0xab266359);
+    PHOENIX_DECLARE_YSON_DUMPABLE_POLYMORPHIC_MIXIN(TFileNode);
 };
 
 ////////////////////////////////////////////////////////////////////////////////

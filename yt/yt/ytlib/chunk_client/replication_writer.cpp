@@ -582,6 +582,10 @@ private:
 
     std::vector<std::string> BannedNodeAddresses_;
 
+    mutable YT_DECLARE_SPIN_LOCK(TSpinLock, FailedNodeAddressesLock_);
+    //! Retry checkers can run on RPC threads while the writer is still populating Nodes_.
+    THashSet<std::string> FailedNodeAddresses_;
+
     bool CloseDemanded_ = false;
 
     YT_DECLARE_SPIN_LOCK(TSpinLock, CandidateNodesLock_);
@@ -628,7 +632,6 @@ private:
             auto targets = InitialTargets_;
             int uploadReplicationFactor = UploadReplicationFactor_;
 
-            bool isOffshoreSession = false;
             if (targets.empty()) {
                 const auto& connection = Client_->GetNativeConnection();
                 auto mediumDescriptor = connection->GetMediumDirectory()->FindByIndex(SessionId_.MediumIndex);
@@ -645,15 +648,13 @@ private:
                         GenericChunkReplicaIndex,
                         SessionId_.MediumIndex)};
                     uploadReplicationFactor = 1;
-                    isOffshoreSession = true;
                 }
             }
 
-            bool useSendBlocks = !isOffshoreSession && ShouldUseSendBlocks();
-            StartSessions(targets, !useSendBlocks);
+            StartSessions(targets, /*disableSendBlocks*/ !ShouldUseSendBlocks());
 
             while (std::ssize(Nodes_) < uploadReplicationFactor) {
-                StartSessions(AllocateTargets(), !useSendBlocks);
+                StartSessions(AllocateTargets(), /*disableSendBlocks*/ !ShouldUseSendBlocks());
             }
 
             std::sort(
@@ -812,6 +813,14 @@ private:
     }
 
 
+    bool IsNodeFailed(const std::string& address) const
+    {
+        YT_ASSERT_THREAD_AFFINITY_ANY();
+
+        auto guard = Guard(FailedNodeAddressesLock_);
+        return FailedNodeAddresses_.contains(address);
+    }
+
     void OnNodeFailed(const TNodePtr& node, const TError& error)
     {
         YT_ASSERT_THREAD_AFFINITY(WriterThread);
@@ -833,7 +842,13 @@ private:
         }
 
         YT_UNUSED_FUTURE(node->StopPing());
-        node->SetError(wrappedError);
+
+        {
+            auto guard = Guard(FailedNodeAddressesLock_);
+            node->SetError(wrappedError);
+            FailedNodeAddresses_.insert(node->GetDefaultAddress());
+        }
+
         --AliveNodeCount_;
 
         if (!StateError_.IsSet() && AliveNodeCount_ < MinUploadReplicationFactor_) {
@@ -1049,16 +1064,9 @@ private:
                         return false;
                     }
 
-                    // TODO(don-dron): Come up with a more accurate solution.
+                    // For SendBlocks the throttling error may come from the destination node.
                     auto address = innerError->Attributes().Find<std::string>("address");
-                    auto needRetry = !address || std::count_if(
-                        this_->Nodes_.begin(),
-                        this_->Nodes_.end(),
-                        [&] (const auto& node) {
-                            return node->GetDefaultAddress() == address && !node->IsAlive();
-                        }) == 0;
-
-                    return needRetry;
+                    return !address || !this_->IsNodeFailed(*address);
                 }));
             // NB: A transport timeout may arrive after the node has executed the request,
             // so timeouts are only retried for RPCs that the node handles idempotently.
@@ -1085,7 +1093,7 @@ private:
         ToProto(req->mutable_session_id(), SessionId_);
         req->set_sync_on_close(Config_->SyncOnClose);
         req->set_use_direct_io(isOffshore ? false : Config_->UseDirectIO);
-        req->set_disable_send_blocks(disableSendBlocks);
+        req->set_disable_send_blocks(isOffshore ? true : disableSendBlocks);
         req->set_use_probe_put_blocks(isOffshore ? false : Config_->UseProbePutBlocks);
         req->set_preallocate_disk_space(isOffshore ? false : Config_->PreallocateDiskSpace);
         ToProto(req->mutable_placement_id(), Options_->PlacementId);

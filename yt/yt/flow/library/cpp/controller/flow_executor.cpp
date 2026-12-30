@@ -31,7 +31,7 @@
 #include <util/random/random.h>
 #include <util/system/type_name.h>
 #include <yt/yt/flow/library/cpp/misc/load_throughput_throttler.h>
-#include <yt/yt/flow/library/cpp/misc/status_profiler.h>
+#include <yt/yt/flow/library/cpp/status_profiler/status_profiler.h>
 
 #include <yt/yt/flow/library/cpp/tables/context.h>
 #include <yt/yt/flow/library/cpp/tables/failed_message_actions.h>
@@ -1070,8 +1070,9 @@ TSetPipelineSpecsResult TLiveFlowExecutorRuntime::SetPipelineSpecs(const TSetPip
                 expectedDynamicSpecVersion,
                 originalDynamicSpecVersion);
 
+            const TSpecValidationContext validationContext(YTConnector_->GetPipelinePath().GetCluster());
             if (argument.Spec) {
-                ValidatePipelineSpec(spec->GetValue(), YTConnector_->GetPipelinePath().GetCluster());
+                ValidatePipelineSpec(spec->GetValue(), validationContext);
             }
             if (argument.DynamicSpec) {
                 dynamicSpec = UpdateDynamicSpecBase(dynamicSpec, *argument.DynamicSpec, Controller_->GetVersionProvider());
@@ -1098,7 +1099,7 @@ TSetPipelineSpecsResult TLiveFlowExecutorRuntime::SetPipelineSpecs(const TSetPip
                 std::vector<TError> errors;
                 if (argument.Spec) {
                     auto specNode = argument.Spec.value()->AsMap();
-                    auto specErrors = NFlow::TRegistry::Get()->ValidatePipelineSpecParseability(specNode);
+                    auto specErrors = NFlow::TRegistry::Get()->ValidatePipelineSpecParseability(specNode, /*parsedParameters*/ nullptr, validationContext);
                     if (!specErrors.empty()) {
                         errors.push_back(TError("Strict validation failed for Spec").With(specErrors));
                     }
@@ -1718,7 +1719,7 @@ TYsonString TLiveFlowExecutorRuntime::ReadStates(const TYsonString& serializedAr
         THashSet<NTables::IPartitionStates::TTableKey>(partitionStateKeys.begin(), partitionStateKeys.end())))
         .ValueOrThrow();
 
-    std::map<std::pair<TComputationId, TKey>, THashMap<std::string, TYsonString>> keyGrouped;
+    std::map<std::pair<TComputationId, TKey>, THashMap<TStateName, TYsonString>> keyGrouped;
     for (const auto& tableKey : keyStateKeys) {
         if (auto value = FlattenState(GetOrDefault(keyValues, tableKey, {}))) {
             keyGrouped[{tableKey.ComputationId, tableKey.Key}].emplace(tableKey.Name, std::move(value));
@@ -1726,7 +1727,7 @@ TYsonString TLiveFlowExecutorRuntime::ReadStates(const TYsonString& serializedAr
     }
     // partition_states has no computation_id column; recover it from the layout so the
     // output is uniformly typed with key_states / external_key_states.
-    std::map<TPartitionId, std::pair<std::optional<TComputationId>, THashMap<std::string, TYsonString>>> partitionGrouped;
+    std::map<TPartitionId, std::pair<std::optional<TComputationId>, THashMap<TStateName, TYsonString>>> partitionGrouped;
     const auto& layout = flowView->State->ExecutionSpec->Layout;
     for (const auto& tableKey : partitionStateKeys) {
         if (auto value = FlattenState(GetOrDefault(partitionValues, tableKey, {}))) {
@@ -1779,7 +1780,8 @@ TYsonString TLiveFlowExecutorRuntime::ReadStates(const TYsonString& serializedAr
                     RootStatusProfiler_,
                     ControllerProfiler().WithPrefix("/flow_executor"),
                     converterCache,
-                    Logger);
+                    Logger,
+                    Controller_);
                 auto externalFilters = BuildExternalStateFilters(
                     argument,
                     bundle,
@@ -1841,6 +1843,10 @@ TYsonString TLiveFlowExecutorRuntime::ActOnFailedMessage(const TYsonString& seri
                 YTConnector_->GetPipelinePath().GetPath(),
                 argument);
             if (repair) {
+                const auto isSource = computationSpec->SourceStreams.contains(*resolvedArgument.StreamId);
+
+                THROW_ERROR_EXCEPTION_IF(isSource, "Repair of source messages is not supported yet");
+
                 // clang-format off
                 THROW_ERROR_EXCEPTION_UNLESS(computationSpec->InputStreamIds.contains(*resolvedArgument.StreamId), "Stream %Qv is not an input of computation %Qv",
                     *resolvedArgument.StreamId,
@@ -1852,9 +1858,7 @@ TYsonString TLiveFlowExecutorRuntime::ActOnFailedMessage(const TYsonString& seri
                 YTConnector_->GetPipelinePath().GetPath(),
                 resolvedArgument,
                 repair,
-                streamSpecs,
-                ColumnEvaluatorCache_,
-                Logger);
+                streamSpecs);
             WaitFor(transaction->Commit())
                 .ThrowOnError();
 
@@ -1949,7 +1953,8 @@ TYsonString TLiveFlowExecutorRuntime::DeleteStates(const TYsonString& serialized
                     RootStatusProfiler_,
                     ControllerProfiler().WithPrefix("/flow_executor"),
                     converterCache,
-                    Logger);
+                    Logger,
+                    Controller_);
                 auto externalFilters = BuildExternalStateFilters(
                     argument,
                     bundle,

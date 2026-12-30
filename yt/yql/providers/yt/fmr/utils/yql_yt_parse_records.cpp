@@ -1,5 +1,7 @@
 #include "yql_yt_parse_records.h"
 
+#include <yt/cpp/mapreduce/interface/raw_io_interface/io.h>
+
 #include <library/cpp/yson/detail.h>
 #include <util/system/thread.h>
 

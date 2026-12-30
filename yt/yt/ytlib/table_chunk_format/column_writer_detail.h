@@ -2,17 +2,37 @@
 
 #include "column_writer.h"
 #include "private.h"
-#include "helpers.h"
-
-#include <yt/yt/client/table_client/public.h>
 
 #include <yt/yt/ytlib/columnar_chunk_format/prepared_meta.h>
 
 #include <yt/yt/core/misc/bitmap.h>
+#include <yt/yt/core/misc/memory_usage_tracker.h>
 
 #include <library/cpp/yt/memory/ref.h>
 
 namespace NYT::NTableChunkFormat {
+
+////////////////////////////////////////////////////////////////////////////////
+
+//! Returns a lazy STL view, not an owning buffer or a materialized TRange.
+//! The underlying rows and values must outlive the view.
+template <class TRow>
+auto GetColumnValues(TRange<TRow> rows, int columnIndex);
+
+//! Returns a lazy STL view borrowing |column| and its buffers; they must outlive the view.
+inline auto GetColumnValues(
+    const NTableClient::IUnversionedColumnarRowBatch::TColumn& column,
+    i64 startIndex,
+    i64 valueCount);
+
+template <class TConsumer>
+void AppendDenseColumnarValues(
+    const NTableClient::IUnversionedColumnarRowBatch::TColumn& column,
+    i64 startIndex,
+    i64 valueCount,
+    TFunctionRef<void(NTableClient::TUnversionedValue)> onValue,
+    TConsumer consume,
+    TBitmapOutput* nullBitmap);
 
 ////////////////////////////////////////////////////////////////////////////////
 
@@ -23,6 +43,12 @@ public:
     TColumnWriterBase(
         TDataBlockWriter* blockWriter,
         IMemoryUsageTrackerPtr memoryUsageTracker);
+
+    void WriteColumnarValues(
+        const NTableClient::IUnversionedColumnarRowBatch::TColumn& column,
+        i64 startIndex,
+        i64 valueCount,
+        TFunctionRef<void(NTableClient::TUnversionedValue)> onValue) override;
 
     TSharedRef FinishBlock(int blockIndex) override;
 
@@ -93,3 +119,7 @@ protected:
 ////////////////////////////////////////////////////////////////////////////////
 
 } // namespace NYT::NTableChunkFormat
+
+#define COLUMN_WRITER_DETAIL_INL_H_
+#include "column_writer_detail-inl.h"
+#undef COLUMN_WRITER_DETAIL_INL_H_

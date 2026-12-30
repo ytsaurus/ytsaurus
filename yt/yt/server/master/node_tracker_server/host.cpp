@@ -6,6 +6,7 @@
 #include <yt/yt/server/master/cell_master/serialize.h>
 
 #include <yt/yt/core/phoenix/type_def.h>
+#include <yt/yt/core/phoenix/yson_def.h>
 
 namespace NYT::NNodeTrackerServer {
 
@@ -13,6 +14,11 @@ using namespace NCellMaster;
 using namespace NYTree;
 
 ////////////////////////////////////////////////////////////////////////////////
+
+std::string_view THost::GetNameView() const
+{
+    return Name_;
+}
 
 std::string THost::GetLowercaseObjectName() const
 {
@@ -38,8 +44,6 @@ void THost::RegisterMetadata(auto&& registrar)
     PHOENIX_REGISTER_FIELD(3, Nodes_);
 }
 
-PHOENIX_DEFINE_TYPE(THost);
-
 void THost::AddNode(TNode* node)
 {
     Nodes_.push_back(node);
@@ -63,6 +67,9 @@ TCompactVector<TNode*, 1> THost::GetNodesWithFlavor(ENodeFlavor flavor) const
 
     return result;
 }
+
+PHOENIX_DEFINE_TYPE(THost);
+PHOENIX_DEFINE_YSON_DUMPABLE_TYPE_MIXIN(THost);
 
 ////////////////////////////////////////////////////////////////////////////////
 

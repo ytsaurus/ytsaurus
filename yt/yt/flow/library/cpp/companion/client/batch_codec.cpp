@@ -4,6 +4,8 @@
 
 #include <yt/yt/core/rpc/public.h>
 
+#include <utility>
+
 namespace NYT::NFlow::NCompanion {
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -38,6 +40,108 @@ void AddBatchAttachment(
     slice->set_length(static_cast<ui32>(payload.Size()));
     attachments->push_back(payload ? std::move(payload) : TSharedRef::MakeEmpty());
 }
+
+////////////////////////////////////////////////////////////////////////////////
+
+namespace {
+
+////////////////////////////////////////////////////////////////////////////////
+
+// Bus already coalesces fragments up to this size on write.
+constexpr size_t MaxPackedPayloadSize = 1_KB;
+constexpr size_t MaxBlockSize = 256_KB;
+
+////////////////////////////////////////////////////////////////////////////////
+
+} // namespace
+
+////////////////////////////////////////////////////////////////////////////////
+
+TBatchAttachmentBuilder::TBatchAttachmentBuilder(std::vector<TSharedRef>* attachments)
+    : Attachments_(attachments)
+{ }
+
+bool TBatchAttachmentBuilder::IsEnabled() const
+{
+    return Attachments_ != nullptr;
+}
+
+bool TBatchAttachmentBuilder::TryAddSmall(NProto::NCompanion::TAttachmentSlice* slice, TRef payload)
+{
+    YT_ASSERT(IsEnabled());
+
+    if (payload.Size() > MaxPackedPayloadSize) {
+        return false;
+    }
+
+    if (Block_.Size() + payload.Size() > MaxBlockSize) {
+        Finish();
+    }
+
+    if (!BlockIndex_) {
+        // Reserve the index so large payloads can pass through without splitting this block.
+        AddBatchAttachment(Attachments_, slice, TSharedRef::MakeEmpty());
+        BlockIndex_ = slice->attachment_index();
+    }
+
+    slice->set_attachment_index(*BlockIndex_);
+    slice->set_offset(Block_.Size());
+    slice->set_length(payload.Size());
+
+    if (!payload.Empty()) {
+        Block_.Append(payload);
+    }
+
+    return true;
+}
+
+void TBatchAttachmentBuilder::Add(NProto::NCompanion::TAttachmentSlice* slice, const TSharedRef& payload)
+{
+    if (!TryAddSmall(slice, payload)) {
+        AddBatchAttachment(Attachments_, slice, payload);
+    }
+}
+
+void TBatchAttachmentBuilder::Add(NProto::NCompanion::TAttachmentSlice* slice, const std::string& payload)
+{
+    if (!TryAddSmall(slice, TRef::FromString(payload))) {
+        AddBatchAttachment(Attachments_, slice, TSharedRef::FromString(payload));
+    }
+}
+
+void TBatchAttachmentBuilder::AddEncoded(NProto::NCompanion::TAttachmentSlice* slice, TProtobufString payload)
+{
+    if (!TryAddSmall(slice, TRef::FromString(payload))) {
+        AddBatchAttachment(Attachments_, slice, TSharedRef::FromString(std::move(payload)));
+    }
+}
+
+void TBatchAttachmentBuilder::EncodeMessage(
+    NProto::TMessage* protoMessage,
+    const TMessage& message,
+    const TStreamSpecsPtr& streamSpecs,
+    NProto::NCompanion::TAttachmentSlice* slice)
+{
+    ToProto(protoMessage, message, streamSpecs);
+
+    if (slice) {
+        // Keep the required field present without retaining its buffer after packing.
+        AddEncoded(slice, std::exchange(*protoMessage->mutable_payload(), {}));
+    }
+}
+
+void TBatchAttachmentBuilder::Finish()
+{
+    if (BlockIndex_) {
+        if (!Block_.IsEmpty()) {
+            (*Attachments_)[*BlockIndex_] = TSharedRef::FromBlob(std::move(Block_));
+        }
+
+        BlockIndex_.reset();
+    }
+}
+
+////////////////////////////////////////////////////////////////////////////////
 
 TSharedRef GetBatchAttachment(
     TRange<TSharedRef> attachments,

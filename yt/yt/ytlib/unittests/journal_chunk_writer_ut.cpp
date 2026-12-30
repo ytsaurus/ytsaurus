@@ -1,6 +1,8 @@
 #include <yt/yt/ytlib/test_framework/test_connection.h>
 
+#include <yt/yt/ytlib/journal_client/helpers.h>
 #include <yt/yt/ytlib/journal_client/journal_chunk_writer.h>
+#include <yt/yt/ytlib/journal_client/journal_hunk_record.h>
 
 #include <yt/yt/ytlib/api/native/config.h>
 
@@ -18,10 +20,14 @@
 
 #include <yt/yt/client/object_client/helpers.h>
 
+#include <yt/yt/library/erasure/impl/codec.h>
+
 #include <yt/yt/core/test_framework/framework.h>
 #include <yt/yt/core/test_framework/test_proxy_service.h>
 
 #include <yt/yt/core/concurrency/action_queue.h>
+
+#include <yt/yt/core/misc/checksum.h>
 
 #include <yt/yt/core/rpc/service_detail.h>
 
@@ -261,14 +267,16 @@ protected:
 
     void Initialize(
         const TJournalChunkWriterConfigPtr& config,
-        const THashSet<int>& manualNodes)
+        const THashSet<int>& manualNodes,
+        NErasure::ECodec codec = NErasure::ECodec::None)
     {
         ActionQueue_ = New<TActionQueue>("JournalWriter");
         Invoker_ = ActionQueue_->GetInvoker();
         NodeDirectory_ = New<TNodeDirectory>();
         MemoryTracker_ = CreateNodeMemoryTracker(32_MB, New<TNodeMemoryTrackerConfig>(), {});
 
-        ChunkId_ = MakeRandomId(EObjectType::JournalChunk, TCellTag(0xf003));
+        bool erasure = codec != NErasure::ECodec::None;
+        ChunkId_ = MakeRandomId(erasure ? EObjectType::ErasureJournalChunk : EObjectType::JournalChunk, TCellTag(0xf003));
 
         THashMap<std::string, IServicePtr> addressToService;
         TChunkReplicaWithMediumList replicas;
@@ -281,7 +289,7 @@ protected:
             addressToService[address] = NodeServices_.back();
             replicas.push_back(TChunkReplicaWithMedium(
                 TNodeId(index),
-                GenericChunkReplicaIndex,
+                erasure ? index : GenericChunkReplicaIndex,
                 AllMediaIndex));
         }
 
@@ -319,9 +327,10 @@ protected:
             NApi::NNative::TClientOptions::FromUser("test_user"));
 
         auto options = New<TJournalChunkWriterOptions>();
-        options->ReplicationFactor = ReplicaCount;
+        options->ErasureCodec = codec;
+        options->ReplicationFactor = erasure ? 1 : ReplicaCount;
         options->ReadQuorum = 2;
-        options->WriteQuorum = 2;
+        options->WriteQuorum = erasure ? ReplicaCount : 2;
         options->ReplicaLagLimit = 1'000'000;
         options->EnableMultiplexing = false;
 
@@ -391,6 +400,68 @@ protected:
 
 ////////////////////////////////////////////////////////////////////////////////
 
+TEST_F(TJournalChunkWriterTest, RejectsInvalidRecordParts)
+{
+    Initialize(CreateWriterConfig(), /*manualNodes*/ {});
+    WaitFor(Writer_->Open())
+        .ThrowOnError();
+
+    auto result = WaitFor(Writer_->WriteErasureCoded({MakeRecord(0)}));
+    EXPECT_THROW_WITH_SUBSTRING(result.ThrowOnError(), "require an unencoded record");
+
+    WaitFor(Writer_->Close())
+        .ThrowOnError();
+}
+
+TEST_F(TJournalChunkWriterTest, WritesErasureParts)
+{
+    auto codec = NErasure::ECodec::Xor_2_1;
+    Initialize(CreateWriterConfig(), /*manualNodes*/ {}, codec);
+    WaitFor(Writer_->Open())
+        .ThrowOnError();
+
+    auto unencoded = WaitFor(Writer_->WriteReplicated(MakeRecord(0)));
+    EXPECT_THROW_WITH_SUBSTRING(unencoded.ThrowOnError(), "require encoded record parts");
+    auto incomplete = WaitFor(Writer_->WriteErasureCoded({MakeRecord(0)}));
+    EXPECT_THROW_WITH_SUBSTRING(
+        incomplete.ThrowOnError(),
+        "Wrong number of record parts for codec \"xor_2_1\": expected 3, got 1");
+
+    std::vector<TSharedRef> payloads{MakeRecord(17), MakeRecord(42)};
+    auto record = EncodeJournalHunkRecord(payloads, codec);
+    auto plain = EncodeJournalHunkRecord(payloads, NErasure::ECodec::None);
+    std::string expected;
+    for (const auto& payload : payloads) {
+        auto checksum = GetChecksum(payload);
+        expected.append(reinterpret_cast<const char*>(&checksum), sizeof(checksum));
+        expected.append(payload.Begin(), payload.Size());
+    }
+    ASSERT_EQ(std::ssize(plain.Parts), 1);
+    EXPECT_EQ(plain.Parts.front().ToStringBuf(), TStringBuf(expected));
+    EXPECT_EQ(plain.Size, std::ssize(expected));
+    EXPECT_EQ(record.Size, std::ssize(expected));
+
+    for (int index = 0; index < 2; ++index) {
+        auto recordIndex = WaitFor(WriteJournalHunkRecord(Writer_, record))
+            .ValueOrThrow();
+        EXPECT_EQ(recordIndex, index);
+    }
+    auto lastRecordIndex = WaitFor(WriteJournalHunkRecord(Writer_, std::move(record)))
+        .ValueOrThrow();
+    EXPECT_EQ(lastRecordIndex, 2);
+    WaitFor(Writer_->Close())
+        .ThrowOnError();
+
+    auto parts = EncodeErasureJournalRows(NErasure::GetCodecOrThrow(codec), {TSharedRef::FromString(expected)});
+    for (int index = 0; index < ReplicaCount; ++index) {
+        auto records = NodeServices_[index]->GetRecords();
+        ASSERT_EQ(std::ssize(records), 3);
+        for (const auto& stored : records) {
+            EXPECT_EQ(stored.ToStringBuf(), parts[index].front().ToStringBuf());
+        }
+    }
+}
+
 //! Replica 0 never replies, yet the writer must keep MaxInFlightFlushCount
 //! unreplied flushes in flight to it.
 TEST_F(TJournalChunkWriterTest, PipelinedWrite)
@@ -410,7 +481,7 @@ TEST_F(TJournalChunkWriterTest, PipelinedWrite)
     std::vector<TFuture<void>> recordFutures;
     recordFutures.reserve(RecordCount);
     for (i64 index = 0; index < RecordCount; ++index) {
-        recordFutures.push_back(Writer_->WriteRecord(MakeRecord(index)).AsVoid());
+        recordFutures.push_back(Writer_->WriteReplicated(MakeRecord(index)).AsVoid());
     }
 
     WaitUntil(
@@ -464,7 +535,7 @@ TEST_F(TJournalChunkWriterTest, OutOfOrderFlushRejectionRecovery)
 
     // First batch: A=[0,9].
     for (i64 index = 0; index < 10; ++index) {
-        recordFutures.push_back(Writer_->WriteRecord(MakeRecord(index)).AsVoid());
+        recordFutures.push_back(Writer_->WriteReplicated(MakeRecord(index)).AsVoid());
     }
     WaitUntil(
         [&] { return manualNode->GetHeldRequestCount() == 1; },
@@ -474,7 +545,7 @@ TEST_F(TJournalChunkWriterTest, OutOfOrderFlushRejectionRecovery)
 
     // Second batch: B=[10,19].
     for (i64 index = 10; index < 20; ++index) {
-        recordFutures.push_back(Writer_->WriteRecord(MakeRecord(index)).AsVoid());
+        recordFutures.push_back(Writer_->WriteReplicated(MakeRecord(index)).AsVoid());
     }
     WaitUntil(
         [&] { return manualNode->GetHeldRequestCount() == 2; },

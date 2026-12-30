@@ -24,6 +24,7 @@ SRCS(
     message_ut.cpp
     payload_ut.cpp
     persisted_state_ut.cpp
+    pipeline_ui_link_ut.cpp
     registry_ut.cpp
     resource_instance_manager_ut.cpp
     resource_manager_ut.cpp
@@ -31,6 +32,7 @@ SRCS(
     schema_ut.cpp
     select_literals_ut.cpp
     spec_ut.cpp
+    spec_validation_ut.cpp
     state_ut.cpp
     state_cache_ut.cpp
     stream_buffer_duration_ut.cpp
@@ -51,9 +53,12 @@ PEERDIR(
     yt/yt/flow/library/cpp/common
     yt/yt/client/unittests/mock
     yt/yt/flow/library/cpp/common/unittests/mock
+    yt/yt/flow/library/cpp/misc/testing
+    yt/yt/flow/library/cpp/status_profiler
     yt/yt/library/profiling/solomon
     yt/yt/library/query/base
     yt/yt/library/query/engine
+    library/cpp/cgiparam
 )
 
 SIZE(MEDIUM)
@@ -64,4 +69,5 @@ RECURSE(
     binary_checksum_override
     mock
     output_collector
+    spec_validation_no_engine
 )

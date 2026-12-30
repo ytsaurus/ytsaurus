@@ -5,6 +5,7 @@
 #include <yt/yt/server/master/cell_master/serialize.h>
 
 #include <yt/yt/core/phoenix/type_def.h>
+#include <yt/yt/core/phoenix/yson_def.h>
 
 namespace NYT::NSecurityServer {
 
@@ -39,8 +40,6 @@ void TSubject::RegisterMetadata(auto&& registrar)
     PHOENIX_REGISTER_FIELD(5, Acd_);
     PHOENIX_REGISTER_FIELD(6, Aliases_);
 }
-
-PHOENIX_DEFINE_TYPE(TSubject);
 
 bool TSubject::IsUser() const
 {
@@ -84,6 +83,9 @@ void TSubject::UnlinkObject(TObject* object)
         LinkedObjects_.erase(it);
     }
 }
+
+PHOENIX_DEFINE_TYPE(TSubject);
+PHOENIX_DEFINE_YSON_DUMPABLE_TYPE_MIXIN(TSubject);
 
 ////////////////////////////////////////////////////////////////////////////////
 

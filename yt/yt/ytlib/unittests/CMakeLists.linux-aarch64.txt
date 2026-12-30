@@ -38,6 +38,7 @@ target_link_libraries(unittester-ytlib PUBLIC
   build-cow-off
   cpp-testing-gtest
   cpp-testing-gtest_main
+  yt-library-arrow_metadata
   library-query-engine
   query-unittests-helpers
   library-query-row_comparer

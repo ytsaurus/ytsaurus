@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Tools for using Python's :mod:`json` module with BSON documents.
+r"""Tools for using Python's :mod:`json` module with BSON documents.
 
 This module provides two helper methods `dumps` and `loads` that wrap the
 native :mod:`json` methods and provide explicit BSON conversion to and from
@@ -29,10 +29,13 @@ Example usage (deserialization):
 .. doctest::
 
    >>> from bson.json_util import loads
-   >>> loads(
-   ...     '[{"foo": [1, 2]}, {"bar": {"hello": "world"}}, {"code": {"$scope": {}, "$code": "function x() { return 1; }"}}, {"bin": {"$type": "80", "$binary": "AQIDBA=="}}]'
+   >>> loads(  # doctest: +NORMALIZE_WHITESPACE
+   ...     '[{"foo": [1, 2]}, {"bar": {"hello": "world"}}, '
+   ...     '{"code": {"$scope": {}, "$code": "function x() { return 1; }"}}, '
+   ...     '{"bin": {"$type": "80", "$binary": "AQIDBA=="}}]'
    ... )
-   [{'foo': [1, 2]}, {'bar': {'hello': 'world'}}, {'code': Code('function x() { return 1; }', {})}, {'bin': Binary(b'...', 128)}]
+   [{'foo': [1, 2]}, {'bar': {'hello': 'world'}},
+    {'code': Code('function x() { return 1; }', {})}, {'bin': Binary(b'...', 128)}]
 
 Example usage with :const:`RELAXED_JSON_OPTIONS` (the default):
 
@@ -40,7 +43,7 @@ Example usage with :const:`RELAXED_JSON_OPTIONS` (the default):
 
    >>> from bson import Binary, Code
    >>> from bson.json_util import dumps
-   >>> dumps(
+   >>> dumps(  # doctest: +NORMALIZE_WHITESPACE
    ...     [
    ...         {"foo": [1, 2]},
    ...         {"bar": {"hello": "world"}},
@@ -48,7 +51,8 @@ Example usage with :const:`RELAXED_JSON_OPTIONS` (the default):
    ...         {"bin": Binary(b"\x01\x02\x03\x04")},
    ...     ]
    ... )
-   '[{"foo": [1, 2]}, {"bar": {"hello": "world"}}, {"code": {"$code": "function x() { return 1; }"}}, {"bin": {"$binary": {"base64": "AQIDBA==", "subType": "00"}}}]'
+   '[{"foo": [1, 2]}, {"bar": {"hello": "world"}}, {"code": {"$code": "function x() { return 1;
+    }"}}, {"bin": {"$binary": {"base64": "AQIDBA==", "subType": "00"}}}]'
 
 Example usage (with :const:`CANONICAL_JSON_OPTIONS`):
 
@@ -56,7 +60,7 @@ Example usage (with :const:`CANONICAL_JSON_OPTIONS`):
 
    >>> from bson import Binary, Code
    >>> from bson.json_util import dumps, CANONICAL_JSON_OPTIONS
-   >>> dumps(
+   >>> dumps(  # doctest: +NORMALIZE_WHITESPACE
    ...     [
    ...         {"foo": [1, 2]},
    ...         {"bar": {"hello": "world"}},
@@ -65,7 +69,9 @@ Example usage (with :const:`CANONICAL_JSON_OPTIONS`):
    ...     ],
    ...     json_options=CANONICAL_JSON_OPTIONS,
    ... )
-   '[{"foo": [{"$numberInt": "1"}, {"$numberInt": "2"}]}, {"bar": {"hello": "world"}}, {"code": {"$code": "function x() { return 1; }"}}, {"bin": {"$binary": {"base64": "AQIDBA==", "subType": "00"}}}]'
+   '[{"foo": [{"$numberInt": "1"}, {"$numberInt": "2"}]}, {"bar": {"hello": "world"}}, {"code":
+    {"$code": "function x() { return 1; }"}}, {"bin": {"$binary": {"base64": "AQIDBA==", "subType":
+    "00"}}}]'
 
 Example usage (with :const:`LEGACY_JSON_OPTIONS`):
 
@@ -73,7 +79,7 @@ Example usage (with :const:`LEGACY_JSON_OPTIONS`):
 
    >>> from bson import Binary, Code
    >>> from bson.json_util import dumps, LEGACY_JSON_OPTIONS
-   >>> dumps(
+   >>> dumps(  # doctest: +NORMALIZE_WHITESPACE
    ...     [
    ...         {"foo": [1, 2]},
    ...         {"bar": {"hello": "world"}},
@@ -82,7 +88,8 @@ Example usage (with :const:`LEGACY_JSON_OPTIONS`):
    ...     ],
    ...     json_options=LEGACY_JSON_OPTIONS,
    ... )
-   '[{"foo": [1, 2]}, {"bar": {"hello": "world"}}, {"code": {"$code": "function x() { return 1; }", "$scope": {}}}, {"bin": {"$binary": "AQIDBA==", "$type": "00"}}]'
+   '[{"foo": [1, 2]}, {"bar": {"hello": "world"}}, {"code": {"$code": "function x() { return 1; }",
+    "$scope": {}}}, {"bin": {"$binary": "AQIDBA==", "$type": "00"}}]'
 
 Alternatively, you can manually pass the `default` to :func:`json.dumps`.
 It won't handle :class:`~bson.binary.Binary` and :class:`~bson.code.Code`
@@ -111,13 +118,11 @@ import json
 import math
 import re
 import uuid
-from collections.abc import Mapping, MutableMapping, Sequence
+from collections.abc import Callable, Mapping, MutableMapping, Sequence
 from typing import (
     TYPE_CHECKING,
     Any,
-    Callable,
-    Optional,
-    Union,
+    Self,
     cast,
 )
 
@@ -143,12 +148,12 @@ from bson.timestamp import Timestamp
 from bson.tz_util import utc
 
 _RE_OPT_TABLE = {
-    "i": re.I,
-    "l": re.L,
-    "m": re.M,
-    "s": re.S,
-    "u": re.U,
-    "x": re.X,
+    "i": re.IGNORECASE,
+    "l": re.LOCALE,
+    "m": re.MULTILINE,
+    "s": re.DOTALL,
+    "u": re.UNICODE,
+    "x": re.VERBOSE,
 }
 
 
@@ -247,7 +252,7 @@ class JSONOptions(_BASE_CLASS):
     document_class: type[MutableMapping[str, Any]]
 
     def __init__(self, *args: Any, **kwargs: Any):
-        """Encapsulates JSON options for :func:`dumps` and :func:`loads`.
+        """Encapsulate JSON options for :func:`dumps` and :func:`loads`.
 
         :param strict_number_long: If ``True``, :class:`~bson.int64.Int64` objects
             are encoded to MongoDB Extended JSON's *Strict mode* type
@@ -281,7 +286,9 @@ class JSONOptions(_BASE_CLASS):
             return DatetimeMS objects when the underlying datetime is
             out-of-range and 'datetime_clamp' to clamp to the minimum and
             maximum possible datetimes. Defaults to 'datetime'. See
-            `handling out of range datetimes <https://www.mongodb.com/docs/languages/python/pymongo-driver/current/data-formats/dates-and-times/#handling-out-of-range-datetimes>`_ for details.
+            `handling out of range datetimes
+            <https://www.mongodb.com/docs/languages/python/pymongo-driver/current/data-formats/dates-and-times/#handling-out-of-range-datetimes>`_
+            for details.
         :param args: arguments to :class:`~bson.codec_options.CodecOptions`
         :param kwargs: arguments to :class:`~bson.codec_options.CodecOptions`
 
@@ -303,14 +310,14 @@ class JSONOptions(_BASE_CLASS):
         super().__init__()
 
     def __new__(
-        cls: type[JSONOptions],
-        strict_number_long: Optional[bool] = None,
-        datetime_representation: Optional[int] = None,
-        strict_uuid: Optional[bool] = None,
+        cls,
+        strict_number_long: bool | None = None,
+        datetime_representation: int | None = None,
+        strict_uuid: bool | None = None,
         json_mode: int = JSONMode.RELAXED,
         *args: Any,
         **kwargs: Any,
-    ) -> JSONOptions:
+    ) -> Self:
         kwargs["tz_aware"] = kwargs.get("tz_aware", False)
         if kwargs["tz_aware"]:
             kwargs["tzinfo"] = kwargs.get("tzinfo", utc)
@@ -324,7 +331,7 @@ class JSONOptions(_BASE_CLASS):
                 "JSONOptions.datetime_representation must be one of LEGACY, "
                 "NUMBERLONG, or ISO8601 from DatetimeRepresentation."
             )
-        self = cast(JSONOptions, super().__new__(cls, *args, **kwargs))
+        self = cast("Self", super().__new__(cls, *args, **kwargs))
         if json_mode not in (JSONMode.LEGACY, JSONMode.RELAXED, JSONMode.CANONICAL):
             raise ValueError(
                 "JSONOptions.json_mode must be one of LEGACY, RELAXED, or CANONICAL from JSONMode."
@@ -372,12 +379,14 @@ class JSONOptions(_BASE_CLASS):
         return (
             f"strict_number_long={self.strict_number_long!r}, "
             f"datetime_representation={self.datetime_representation!r}, "
-            f"strict_uuid={self.strict_uuid!r}, json_mode={self.json_mode!r}, {super()._arguments_repr()}"
+            f"strict_uuid={self.strict_uuid!r}, json_mode={self.json_mode!r}, "
+            f"{super()._arguments_repr()}"
         )
 
     def with_options(self, **kwargs: Any) -> JSONOptions:
-        """
-        Make a copy of this JSONOptions, overriding some options::
+        """Make a copy of this JSONOptions, overriding some options.
+
+        For example::
 
             >>> from bson.json_util import CANONICAL_JSON_OPTIONS
             >>> CANONICAL_JSON_OPTIONS.tz_aware
@@ -433,9 +442,9 @@ The same as :const:`RELAXED_JSON_OPTIONS`.
 
 
 def dumps(obj: Any, *args: Any, **kwargs: Any) -> str:
-    """Helper function that wraps :func:`json.dumps`.
+    """Wrap :func:`json.dumps` to handle BSON types.
 
-    Recursive function that handles all BSON types including
+    Recursively handles all BSON types including
     :class:`~bson.binary.Binary` and :class:`~bson.code.Code`.
 
     :param json_options: A :class:`JSONOptions` instance used to modify the
@@ -453,8 +462,8 @@ def dumps(obj: Any, *args: Any, **kwargs: Any) -> str:
     return json.dumps(_json_convert(obj, json_options), *args, **kwargs)
 
 
-def loads(s: Union[str, bytes, bytearray], *args: Any, **kwargs: Any) -> Any:
-    """Helper function that wraps :func:`json.loads`.
+def loads(s: str | bytes | bytearray, *args: Any, **kwargs: Any) -> Any:
+    """Wrap :func:`json.loads` to handle BSON types.
 
     Automatically passes the object_hook for BSON type conversion.
 
@@ -488,9 +497,7 @@ def loads(s: Union[str, bytes, bytearray], *args: Any, **kwargs: Any) -> Any:
 
 
 def _json_convert(obj: Any, json_options: JSONOptions = DEFAULT_JSON_OPTIONS) -> Any:
-    """Recursive helper method that converts BSON types so they can be
-    converted into json.
-    """
+    """Recursive helper method that converts BSON types so they can be converted into json."""
     if hasattr(obj, "items"):
         return {k: _json_convert(v, json_options) for k, v in obj.items()}
     elif hasattr(obj, "__iter__") and not isinstance(obj, (str, bytes)):
@@ -530,7 +537,7 @@ def _parse_legacy_regex(doc: Any, dummy0: Any) -> Any:
     return Regex(pattern, flags)
 
 
-def _parse_legacy_uuid(doc: Any, json_options: JSONOptions) -> Union[Binary, uuid.UUID]:
+def _parse_legacy_uuid(doc: Any, json_options: JSONOptions) -> Binary | uuid.UUID:
     """Decode a JSON legacy $uuid to Python UUID."""
     if len(doc) != 1:
         raise TypeError(f"Bad $uuid, extra field(s): {doc}")
@@ -542,7 +549,7 @@ def _parse_legacy_uuid(doc: Any, json_options: JSONOptions) -> Union[Binary, uui
         return uuid.UUID(doc["$uuid"])
 
 
-def _binary_or_uuid(data: Any, subtype: int, json_options: JSONOptions) -> Union[Binary, uuid.UUID]:
+def _binary_or_uuid(data: Any, subtype: int, json_options: JSONOptions) -> Binary | uuid.UUID:
     # special handling for UUID
     if subtype in ALL_UUID_SUBTYPES:
         uuid_representation = json_options.uuid_representation
@@ -559,11 +566,11 @@ def _binary_or_uuid(data: Any, subtype: int, json_options: JSONOptions) -> Union
         return binary_value.as_uuid(uuid_representation)
 
     if subtype == 0:
-        return cast(uuid.UUID, data)
+        return cast("uuid.UUID", data)
     return Binary(data, subtype)
 
 
-def _parse_legacy_binary(doc: Any, json_options: JSONOptions) -> Union[Binary, uuid.UUID]:
+def _parse_legacy_binary(doc: Any, json_options: JSONOptions) -> Binary | uuid.UUID:
     if isinstance(doc["$type"], int):
         doc["$type"] = "{:02x}".format(doc["$type"])
     subtype = int(doc["$type"], 16)
@@ -573,7 +580,7 @@ def _parse_legacy_binary(doc: Any, json_options: JSONOptions) -> Union[Binary, u
     return _binary_or_uuid(data, subtype, json_options)
 
 
-def _parse_canonical_binary(doc: Any, json_options: JSONOptions) -> Union[Binary, uuid.UUID]:
+def _parse_canonical_binary(doc: Any, json_options: JSONOptions) -> Binary | uuid.UUID:
     binary = doc["$binary"]
     b64 = binary["base64"]
     subtype = binary["subType"]
@@ -590,7 +597,7 @@ def _parse_canonical_binary(doc: Any, json_options: JSONOptions) -> Union[Binary
 
 def _parse_canonical_datetime(
     doc: Any, json_options: JSONOptions
-) -> Union[datetime.datetime, DatetimeMS]:
+) -> datetime.datetime | DatetimeMS:
     """Decode a JSON datetime to python datetime.datetime."""
     dtm = doc["$date"]
     if len(doc) != 1:
@@ -777,13 +784,13 @@ def _parse_canonical_minkey(doc: Any, dummy0: Any) -> MinKey:
 def _parse_canonical_maxkey(doc: Any, dummy0: Any) -> MaxKey:
     """Decode a JSON MaxKey to bson.max_key.MaxKey."""
     if type(doc["$maxKey"]) is not int or doc["$maxKey"] != 1:
-        raise TypeError("$maxKey value must be 1: %s", (doc,))
+        raise TypeError(f"$maxKey value must be 1: {doc}")
     if len(doc) != 1:
-        raise TypeError(f"Bad $minKey, extra field(s): {doc}")
+        raise TypeError(f"Bad $maxKey, extra field(s): {doc}")
     return MaxKey()
 
 
-def _parse_binary(doc: Any, json_options: JSONOptions) -> Union[Binary, uuid.UUID]:
+def _parse_binary(doc: Any, json_options: JSONOptions) -> Binary | uuid.UUID:
     if "$type" in doc:
         return _parse_legacy_binary(doc, json_options)
     else:
@@ -1070,7 +1077,7 @@ _VARIABLE_SIZE_TABLE: dict[Any, Callable[[Any], int]] = {
 
 
 def get_size(obj: Any, max_size: int, current_size: int = 0) -> int:
-    """Recursively finds size of objects"""
+    """Recursively find the size of objects."""
     if current_size >= max_size:
         return current_size
 

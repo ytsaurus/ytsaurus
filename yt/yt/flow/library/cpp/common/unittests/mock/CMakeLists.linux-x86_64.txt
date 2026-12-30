@@ -33,6 +33,7 @@ target_link_libraries(common-unittests-mock PUBLIC
   yutil
   cpp-testing-gtest_extensions
   library-cpp-common
+  library-cpp-status_profiler
 )
 
 target_sources(common-unittests-mock PRIVATE

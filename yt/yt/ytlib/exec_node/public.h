@@ -61,6 +61,7 @@ YT_DEFINE_ERROR_ENUM(
     ((OverlayLayerPreparationFailed)         (1150))
     ((InvalidNbdDiskRequest)                 (1151))
     ((UserJobWithoutLayers)                  (1152))
+    ((InvalidRootVolumeConfiguration)        (1153))
 );
 
 // COMPAT(pogorelov): Remove in 26.3.

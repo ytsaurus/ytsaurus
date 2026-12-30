@@ -17,6 +17,10 @@ SRCS(
     producer.cpp
     proto_accessor.cpp
     read_session_event.cpp
+    reader_buffer_metrics.cpp
+    reader_metrics.cpp
+    topic_metrics_source.cpp
+    writer_metrics.cpp
     read_session_impl.ipp
     read_session.h
     read_session.cpp
@@ -32,6 +36,7 @@ SRCS(
 
 PEERDIR(
     contrib/libs/ydb-cpp-sdk/src/library/kafka
+    contrib/libs/ydb-cpp-sdk/src/client/impl/observability/error_category
     contrib/libs/ydb-cpp-sdk/src/library/grpc/client
     library/cpp/monlib/dynamic_counters
     library/cpp/monlib/metrics

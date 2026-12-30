@@ -1,12 +1,21 @@
 from helpers import get_object_attribute_cache_config
 
-from yt_commands import (authors, raises_yt_error, create, create_dynamic_table, exists, sync_mount_table, write_table,
-                         sync_create_cells, create_user, get, make_ace, set, remove, wait)
+from yt_commands import (authors, create, create_dynamic_table, create_user, exists, get,
+                         insert_rows, issue_token, make_ace, raises_yt_error, read_table, remove, set,
+                         sync_create_cells, sync_mount_table, sync_unmount_table, trim_rows, wait, write_table)
 
-from base import ClickHouseTestBaseWithSharedClique, Clique, QueryFailedError, enable_sequoia
+from base import (ClickHouseTestBase, ClickHouseTestBaseWithSharedClique, Clique, QueryFailedError,
+                  enable_sequoia)
 
 import yt.yson as yson
 
+import pytest
+
+from confluent_kafka import Consumer, TopicPartition
+from google.protobuf import descriptor_pb2, message_factory
+
+import gzip
+import re
 import time
 
 
@@ -101,7 +110,23 @@ class TestClickHouseDdl(ClickHouseTestBaseWithSharedClique):
                 )
             assert not exists(definition_path)
 
-            clique.make_query("CREATE TABLE " + definition, user="broker_ddl_manager")
+            create("map_node", definition_path)
+            with raises_yt_error(message_pattern="already exists and has type"):
+                clique.make_query("CREATE TABLE IF NOT EXISTS " + definition, user="broker_ddl_manager")
+            assert get(definition_path + "/@type") == "map_node"
+            remove(definition_path)
+
+            with raises_yt_error(message_pattern="kafka_broker_list.* cannot override the named collection"):
+                clique.make_query(
+                    "CREATE TABLE " + definition + " SETTINGS kafka_broker_list = '127.0.0.1:2'",
+                    user="broker_ddl_manager",
+                )
+            assert not exists(definition_path)
+
+            clique.make_query(
+                "CREATE TABLE " + definition + " SETTINGS kafka_group_name = 'events-reader'",
+                user="broker_ddl_manager",
+            )
             assert get(definition_path + "/@type") == "document"
             assert get(definition_path + "/@chyt_object_type") == "table"
             definition_id = get(definition_path + "/@id")
@@ -117,13 +142,56 @@ class TestClickHouseDdl(ClickHouseTestBaseWithSharedClique):
             clique.make_query("DROP TABLE broker_events")
             assert not exists(definition_path)
 
+            inline_definition = "CREATE TABLE broker_events (payload String) ENGINE = BrokerTopic SETTINGS "
+            for name, value, error in (
+                ("kafka_topic_list", r"events\0other", "kafka_topic_list.* contains a NUL byte"),
+                ("kafka_broker_list", r"127.0.0.1:1\0other", "kafka_broker_list.* contains a NUL byte"),
+                ("kafka_group_name", r"group\0other", "kafka_group_name.* contains a NUL byte"),
+                ("kafka_broker_list", " , , ", "requires at least one broker"),
+            ):
+                settings = {
+                    "kafka_broker_list": "127.0.0.1:1",
+                    "kafka_topic_list": "events",
+                }
+                settings[name] = value
+                settings_clause = ", ".join(f"{key} = '{setting}'" for key, setting in settings.items())
+                with raises_yt_error(message_pattern=error):
+                    clique.make_query(inline_definition + settings_clause)
+                assert not exists(definition_path)
+
+            clique.make_query(inline_definition + "kafka_broker_list = '127.0.0.1:1', kafka_topic_list = 'events'")
+            show_create = clique.make_query("SHOW CREATE TABLE broker_events")[0]["statement"]
+            assert "kafka_broker_list = '127.0.0.1:1'" in show_create
+            clique.make_query("DROP TABLE broker_events")
+            assert not exists(definition_path)
+
+            typed_definition = (
+                "CREATE TABLE broker_events (a UInt8, b UInt8) ENGINE = BrokerTopic(events) "
+                "SETTINGS kafka_format = "
+            )
+            for input_format, error in (("Pretty", "requires an input format"),
+                                        ("protobufsingle", "kafka_schema must have")):
+                with raises_yt_error(message_pattern=error):
+                    clique.make_query(typed_definition + f"'{input_format}'")
+                assert not exists(definition_path)
+
+            clique.make_query(typed_definition + "'RowBinary', logbroker_payload_codec = 'gzip'")
+            show_create = clique.make_query("SHOW CREATE TABLE broker_events")[0]["statement"]
+            assert "kafka_format = 'RowBinary'" in show_create
+            assert "logbroker_payload_codec = 'gzip'" in show_create
+            with raises_yt_error(message_pattern="CHYT_TEST_BROKER_TOKEN.* is empty"):
+                clique.make_query("SELECT b FROM broker_events")
+
+            clique.make_query("DROP TABLE broker_events")
+            assert not exists(definition_path)
+
     @authors("buyval01")
     def test_broker_table_with_unusable_definition(self):
         clique = Clique(1)
         definitions = [
             ("missing_collection", "(payload String)", "BrokerTopic(missing)",
              "requires a server-configured named collection"),
-            ("wrong_type", "(payload UInt8)", "BrokerTopic(missing)",
+            ("wrong_type", "(payload UInt8)", "BrokerTopic",
              "Broker column .* must have type"),
             ("wrong_engine", "(payload String)", "Memory",
              "Persisted broker table requires engine"),
@@ -288,3 +356,294 @@ class TestClickHouseDdl(ClickHouseTestBaseWithSharedClique):
 @enable_sequoia
 class TestClickHouseDdlSequoia(TestClickHouseDdl):
     pass
+
+
+class TestClickHouseBrokerRead(ClickHouseTestBase):
+    NUM_KAFKA_PROXIES = 1
+
+    def _create_broker_queue(self):
+        sync_create_cells(1)
+        create_user("broker_reader")
+        token, _ = issue_token("broker_reader")
+        queue_path = f"{self.tmp_path}/events"
+        create_dynamic_table(queue_path, tablet_count=2, schema=[
+            {"name": "key", "type": "string"},
+            {"name": "value", "type": "string", "required": True},
+        ])
+        set(queue_path + "/@acl/end", make_ace("allow", "broker_reader", "read"))
+        sync_mount_table(queue_path)
+
+        config_patch = {
+            "clickhouse": {
+                "named_collections": {
+                    "events": {
+                        "kafka_broker_list": self.Env.get_kafka_proxy_address(),
+                        "kafka_topic_list": queue_path,
+                        "kafka": {
+                            "security_protocol": "SASL_PLAINTEXT",
+                            "sasl_username": "broker_reader",
+                            "sasl_password": token,
+                        },
+                    },
+                },
+            },
+        }
+        return queue_path, config_patch
+
+    @authors("buyval01")
+    def test_broker_table_read(self):
+        queue_path, config_patch = self._create_broker_queue()
+        collection = config_patch["clickhouse"]["named_collections"]["events"]
+        brokers = collection["kafka_broker_list"]
+        collection["kafka_broker_list"] = yson.to_yson_type("", attributes={"overridable": True})
+        collection["kafka_topic_list"] = "//nonexistent"
+        collection["kafka_format"] = "RowBinary"
+        insert_rows(queue_path, [
+            {"$tablet_index": 0, "key": "event", "value": gzip.compress(bytes((1, 11)))},
+            {"$tablet_index": 0, "key": "event", "value": gzip.compress(bytes((2, 22)))},
+            {"$tablet_index": 1, "key": "event", "value": gzip.compress(bytes((3, 33)))},
+            {"$tablet_index": 1, "key": "event", "value": gzip.compress(bytes((4, 44)))},
+        ])
+
+        with Clique(1, config_patch=config_patch) as clique:
+            clique.make_query(
+                "CREATE TABLE broker_events (a UInt8, b UInt8) ENGINE = BrokerTopic(events) "
+                f"SETTINGS kafka_broker_list = '{brokers}', kafka_topic_list = '{queue_path}', "
+                "kafka_poll_timeout_ms = 60000, logbroker_payload_codec = 'gzip'",
+            )
+            assert clique.make_query(
+                "SELECT b, _partition, _offset FROM broker_events ORDER BY _partition, _offset",
+            ) == [
+                {"b": 11, "_partition": 0, "_offset": 0},
+                {"b": 22, "_partition": 0, "_offset": 1},
+                {"b": 33, "_partition": 1, "_offset": 0},
+                {"b": 44, "_partition": 1, "_offset": 1},
+            ]
+
+            insert_rows(queue_path, [{"$tablet_index": 1, "key": "event", "value": b"bad gzip"}])
+            assert clique.make_query(
+                "SELECT _partition, _offset FROM broker_events ORDER BY _partition, _offset",
+            ) == [
+                {"_partition": 0, "_offset": 0},
+                {"_partition": 0, "_offset": 1},
+                {"_partition": 1, "_offset": 0},
+                {"_partition": 1, "_offset": 1},
+                {"_partition": 1, "_offset": 2},
+            ]
+            with raises_yt_error("Cannot decode record from broker topic") as errors:
+                clique.make_query("SELECT b FROM broker_events")
+            assert re.search(r"\bpartition[ :]+1\b", str(errors[0]))
+            assert re.search(r"\boffset[ :]+2\b", str(errors[0]))
+
+    @authors("buyval01")
+    def test_broker_table_materialized_view_requires_topic_id(self):
+        _, config_patch = self._create_broker_queue()
+        target_path = f"{self.tmp_path}/target"
+        create("table", target_path, attributes={"schema": [{"name": "payload", "type": "string"}]})
+        with Clique(1, config_patch=config_patch) as clique:
+            clique.make_query("CREATE TABLE broker_events (payload String) ENGINE = BrokerTopic(events)")
+            with raises_yt_error("Broker does not expose a topic ID"):
+                clique.make_query(
+                    f"CREATE MATERIALIZED VIEW mv TO \"{target_path}\" AS SELECT payload FROM broker_events",
+                )
+            assert not exists(f"{clique.storage_artifacts_path}/YT.mv")
+            assert not read_table(target_path)
+
+    @authors("buyval01")
+    def test_broker_table_materialized_view_creation(self):
+        queue_path, config_patch = self._create_broker_queue()
+        config_patch["yt"] = {"materialized_views": {"allow_broker_topics_without_id": True}}
+        insert_rows(queue_path, [
+            {"$tablet_index": 0, "key": "event", "value": "trimmed"},
+            {"$tablet_index": 0, "key": "event", "value": "first"},
+            {"$tablet_index": 0, "key": "event", "value": "second"},
+            {"$tablet_index": 1, "key": "event", "value": "third"},
+        ])
+        trim_rows(queue_path, 0, 1)
+
+        collection = config_patch["clickhouse"]["named_collections"]["events"]
+        consumer = Consumer({
+            "bootstrap.servers": collection["kafka_broker_list"],
+            "group.id": "broker_mv",
+            "security.protocol": collection["kafka"]["security_protocol"],
+            "sasl.mechanisms": "PLAIN",
+            "sasl.username": collection["kafka"]["sasl_username"],
+            "sasl.password": collection["kafka"]["sasl_password"],
+        })
+        try:
+            first_offset, end_offset = consumer.get_watermark_offsets(TopicPartition(queue_path, 0), timeout=5)
+            assert first_offset in (0, 1)
+            assert end_offset == 3
+        finally:
+            consumer.close()
+
+        target_path = f"{self.tmp_path}/target"
+        create("table", target_path, attributes={"schema": [{"name": "payload", "type": "string"}]})
+        with Clique(1, config_patch=config_patch) as clique:
+            clique.make_query("CREATE TABLE broker_events (payload String) ENGINE = BrokerTopic(events)")
+            source_id = get(f"{clique.storage_artifacts_path}/YT.broker_events/@id")
+            for name, populate, expected in [
+                ("mv", 0, [(0, 3, 3), (1, 1, 1)]),
+                ("mv_populate", 1, [(0, first_offset, 3), (1, 0, 1)]),
+            ]:
+                clique.make_query(
+                    f"CREATE MATERIALIZED VIEW {name} TO \"{target_path}\" AS SELECT payload FROM broker_events",
+                    settings={"chyt.materialized_view_populate": populate},
+                )
+                path = f"{clique.storage_artifacts_path}/YT.{name}"
+                config = yson.loads(yson.get_bytes(get(path + "/@value")))
+                assert config["source_type"] == "broker_topic"
+                assert config["source_object_id"] == source_id
+                assert config["broker_source_identity"]
+                assert "broker_topic_id" not in config
+
+                view_id = get(path + "/@id")
+                progress = get(f"{clique.materialized_views_path}/progress/{view_id}")
+                assert all(p["object_id"] == source_id for p in progress["partitions"])
+                assert sorted(
+                    (p["partition_index"], p["next_row_index"], p["total_row_count"])
+                    for p in progress["partitions"]
+                ) == expected
+            assert not read_table(target_path)
+
+    @authors("buyval01")
+    @pytest.mark.parametrize(("recreate_topic", "repeat_source"), [(False, False), (True, False), (False, True)])
+    def test_broker_table_materialized_view(self, recreate_topic: bool, repeat_source: bool) -> None:
+        """Check one-row refresh batches and how source changes affect progress."""
+        queue_path, config_patch = self._create_broker_queue()
+        config_patch["yt"] = {
+            "election_manager": {
+                "lock_path": f"{self.tmp_path}/leader_lock",
+                "lock_acquisition_period": 300,
+            },
+            "materialized_views": {
+                "scan_period": 100,
+                "max_rows_per_refresh": 1,
+                "allow_broker_topics_without_id": True,
+            },
+        }
+        target_path = f"{self.tmp_path}/target"
+        broker_path = f"{self.tmp_path}/broker.events"
+        output_schema = [{"name": "b", "type": "uint64"}]
+        create("table", target_path, attributes={"schema": output_schema})
+
+        with Clique(1, config_patch=config_patch) as clique:
+            for name in (f"`{broker_path}`", "broker_lookup"):
+                clique.make_query(
+                    f"CREATE TABLE {name} (a UInt8, b UInt8) ENGINE = BrokerTopic(events) "
+                    "SETTINGS kafka_format = 'RowBinary'",
+                )
+            source = f"YT.`{broker_path}`"
+            if recreate_topic:
+                select = f"SELECT b FROM {source} LIMIT 1 SETTINGS enable_analyzer = 0"
+            else:
+                predicate = (
+                    f"src.b < (SELECT max(b) FROM {source})" if repeat_source
+                    else "src.b <= (SELECT max(b) FROM YT.broker_lookup)"
+                )
+                select = (
+                    f"SELECT src.* EXCEPT (a) REPLACE (sum(src.b) AS b) FROM {source} AS src "
+                    f"WHERE {predicate} HAVING count() > 0 "
+                    "SETTINGS chyt.storage_conflict_resolve_mode = 'yt'"
+                )
+            clique.make_query(
+                f"CREATE MATERIALIZED VIEW mv TO \"{target_path}\" AS {select}",
+            )
+
+            if not repeat_source:
+                create("table", broker_path, attributes={"schema": output_schema})
+                write_table(broker_path, [{"b": 99}])
+            insert_rows(queue_path, [
+                {"$tablet_index": 0, "key": "event", "value": bytes((1, 11))},
+                {"$tablet_index": 0, "key": "event", "value": bytes((2, 22))},
+                {"$tablet_index": 1, "key": "event", "value": bytes((3, 33))},
+            ])
+            view_path = f"{clique.storage_artifacts_path}/YT.mv"
+            view_id = get(view_path + "/@id")
+            progress_path = f"{clique.materialized_views_path}/progress/{view_id}"
+
+            def get_offsets():
+                return sorted(
+                    (partition["partition_index"], partition["next_row_index"])
+                    for partition in get(progress_path)["partitions"]
+                )
+
+            wait(lambda: get_offsets() == [(0, 2), (1, 1)])
+            config = yson.loads(yson.get_bytes(get(view_path + "/@value")))
+            assert all(p["object_id"] == config["source_object_id"] for p in get(progress_path)["partitions"])
+            expected = [{"b": 11}, {"b": 22}] if repeat_source else [{"b": 11}, {"b": 22}, {"b": 33}]
+            assert sorted(read_table(target_path), key=lambda row: row["b"]) == expected
+
+            if recreate_topic:
+                error_path = progress_path + "/last_error"
+                if "broker_topic_id" not in config:
+                    # Wait for the coordinator to see the simulated ID before replacing the topic.
+                    config["broker_topic_id"] = "AAAAAAAAAAAAAAAAAAAAAQ"
+                    set(view_path, yson.dumps(config, yson_format="text"))
+                    clique.make_query("DROP TABLE broker_lookup")
+                    wait(lambda: "Broker topic ID changed" in get(error_path))
+
+                sync_unmount_table(queue_path)
+                remove(queue_path)
+                create_dynamic_table(queue_path, tablet_count=2, schema=[
+                    {"name": "key", "type": "string"},
+                    {"name": "value", "type": "string", "required": True},
+                ])
+                set(queue_path + "/@acl/end", make_ace("allow", "broker_reader", "read"))
+                sync_mount_table(queue_path)
+                insert_rows(queue_path, [
+                    {"$tablet_index": 0, "key": "event", "value": bytes((4, 44))},
+                    {"$tablet_index": 0, "key": "event", "value": bytes((5, 55))},
+                    {"$tablet_index": 0, "key": "event", "value": bytes((6, 66))},
+                    {"$tablet_index": 1, "key": "event", "value": bytes((7, 77))},
+                ])
+                revision_path = progress_path + "/@revision"
+                revision = get(revision_path)
+                wait(lambda: get(revision_path) != revision and "Broker topic ID changed" in get(error_path))
+                assert get_offsets() == [(0, 2), (1, 1)]
+            else:
+                clique.make_query(f"DROP TABLE `{broker_path}`", settings={
+                    "chyt.storage_conflict_resolve_mode": "clique",
+                })
+                wait(lambda: "changed after the materialized view was created" in get(progress_path)["last_error"])
+            assert sorted(read_table(target_path), key=lambda row: row["b"]) == expected
+
+    @authors("buyval01")
+    def test_broker_table_protobuf_read(self, tmp_path):
+        queue_path, config_patch = self._create_broker_queue()
+        config_patch["clickhouse"]["format_schema_path"] = str(tmp_path)
+        (tmp_path / "events.proto").write_text(
+            'syntax = "proto3"; message Event { uint64 score = 1; }',
+        )
+        descriptor_default_score = 17
+        descriptor_set = descriptor_pb2.FileDescriptorSet()
+        schema = descriptor_set.file.add(name="events.proto", syntax="proto2")
+        schema.message_type.add(name="Event").field.add(
+            name="score",
+            number=1,
+            label=descriptor_pb2.FieldDescriptorProto.LABEL_OPTIONAL,
+            type=descriptor_pb2.FieldDescriptorProto.TYPE_UINT64,
+            default_value=str(descriptor_default_score),
+        )
+        (tmp_path / "events.desc").write_bytes(descriptor_set.SerializeToString())
+        event_class = message_factory.GetMessages(descriptor_set.file)["Event"]
+        event = gzip.compress(event_class(score=42).SerializeToString())
+        insert_rows(queue_path, [
+            {"$tablet_index": 0, "key": "event", "value": event},
+            {"$tablet_index": 0, "key": "event", "value": gzip.compress(b"")},
+            {"$tablet_index": 0, "key": "event", "value": b""},
+        ])
+
+        with Clique(1, config_patch=config_patch) as clique:
+            for extension, default_score in (("proto", 0), ("desc", descriptor_default_score)):
+                table = f"events_{extension}"
+                clique.make_query(
+                    f"CREATE TABLE {table} (score UInt64) ENGINE = BrokerTopic(events) "
+                    "SETTINGS kafka_format = 'ProtobufSingle', logbroker_payload_codec = 'gzip', "
+                    f"kafka_schema = 'events.{extension}:Event'",
+                )
+                assert clique.make_query(f"SELECT score, _offset FROM {table} ORDER BY _offset") == [
+                    {"score": 42, "_offset": 0},
+                    {"score": default_score, "_offset": 1},
+                    {"score": default_score, "_offset": 2},
+                ]

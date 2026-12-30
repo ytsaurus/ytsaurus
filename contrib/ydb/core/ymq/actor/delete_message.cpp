@@ -1,0 +1,214 @@
+#include "action.h"
+#include "error.h"
+#include "log.h"
+#include "params.h"
+
+#include "topic_pqrb_metrics.h"
+
+#include <contrib/ydb/core/persqueue/public/mlp/mlp.h>
+#include <contrib/ydb/core/ymq/base/helpers.h>
+#include <contrib/ydb/core/ymq/base/limits.h>
+
+#include <util/generic/map.h>
+
+namespace NKikimr::NSQS {
+
+class TDeleteMessageActor
+    : public TActionActor<TDeleteMessageActor>
+{
+    enum class EDeleteStatus {
+        OK,
+        NotFound,
+        Failed,
+    };
+
+public:
+    TDeleteMessageActor(const NKikimrClient::TSqsRequest& sourceSqsRequest, bool isBatch, THolder<IReplyCallback> cb)
+        : TActionActor(sourceSqsRequest, isBatch ? EAction::DeleteMessageBatch : EAction::DeleteMessage, std::move(cb))
+        , IsBatch_(isBatch)
+    {
+    }
+
+    bool DoValidate() override {
+        if (!GetQueueName()) {
+            MakeError(Response_.MutableDeleteMessage(), NErrors::MISSING_PARAMETER, "No QueueName parameter.");
+            return false;
+        }
+
+        if (IsBatch_) {
+            if (BatchRequest().EntriesSize() == 0) {
+                MakeError(Response_.MutableDeleteMessageBatch(), NErrors::EMPTY_BATCH_REQUEST);
+                return false;
+            } else if (BatchRequest().EntriesSize() > TLimits::MaxBatchSize) {
+                MakeError(Response_.MutableDeleteMessageBatch(), NErrors::TOO_MANY_ENTRIES_IN_BATCH_REQUEST);
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+private:
+    void AppendEntry(const TDeleteMessageRequest& entry, TDeleteMessageResponse* resp, size_t requestIndexInBatch) {
+        try {
+            TReceipt receipt;
+            if (!TryDecodeReceiptHandle(entry.GetReceiptHandle(), receipt)) {
+                RLOG_SQS_WARN("Failed to decode receipt handle " << entry.GetReceiptHandle());
+                MakeError(resp, NErrors::RECEIPT_HANDLE_IS_INVALID);
+                return;
+            }
+            RLOG_SQS_DEBUG("Decoded receipt handle: " << receipt);
+
+            if (receipt.GetSource() != TReceipt::Topic) {
+                throw yexception() << "Invalid receipt handle source";
+            }
+
+            const NPQ::NMLP::TMessageId messageId(static_cast<ui32>(receipt.GetShard()), receipt.GetOffset());
+            MLPEntries_.push_back({messageId, requestIndexInBatch});
+            MLPRequest_.Messages.push_back(messageId);
+        } catch (...) {
+            RLOG_SQS_WARN("Failed to process receipt handle " << entry.GetReceiptHandle() << ": " << CurrentExceptionMessage());
+            MakeError(resp, NErrors::RECEIPT_HANDLE_IS_INVALID);
+        }
+    }
+
+    void ProcessAnswer(TDeleteMessageResponse* resp, EDeleteStatus status) {
+        switch (status) {
+            case EDeleteStatus::OK:
+            case EDeleteStatus::NotFound:
+                break;
+            case EDeleteStatus::Failed:
+                MakeError(resp, NErrors::INTERNAL_FAILURE);
+                break;
+        }
+    }
+
+    TError* MutableErrorDesc() override {
+        return IsBatch_ ? Response_.MutableDeleteMessageBatch()->MutableError() : Response_.MutableDeleteMessage()->MutableError();
+    }
+
+    void DoAction() override {
+        Become(&TThis::StateFunc);
+
+        if (IsBatch_) {
+            for (size_t i = 0, size = BatchRequest().EntriesSize(); i < size; ++i) {
+                const auto& entry = BatchRequest().GetEntries(i);
+                auto* response = Response_.MutableDeleteMessageBatch()->AddEntries();
+                response->SetId(entry.GetId());
+                AppendEntry(entry, response, i);
+            }
+        } else {
+            AppendEntry(Request(), Response_.MutableDeleteMessage(), 0);
+        }
+
+        if (!MLPRequest_.Messages.empty()) {
+            MLPRequest_.DatabasePath = GetDatabaseName();
+            MLPRequest_.TopicName = GetTopicName();
+            MLPRequest_.Consumer = ConsumerName;
+            Register(NPQ::NMLP::CreateCommitter(SelfId(), std::move(MLPRequest_)));
+            WaitingForCommit_ = true;
+        }
+
+        if (!WaitingForCommit_) {
+            SendReplyAndDie();
+        }
+    }
+
+    TString DoGetQueueName() const override {
+        return IsBatch_ ? BatchRequest().GetQueueName() : Request().GetQueueName();
+    }
+
+    STATEFN(StateFunc) {
+        switch (ev->GetTypeRewrite()) {
+            hFunc(TEvWakeup, HandleWakeup);
+            hFunc(NPQ::NMLP::TEvChangeResponse, Handle);
+        }
+    }
+
+    void Handle(NPQ::NMLP::TEvChangeResponse::TPtr& ev) {
+        TMap<std::pair<ui32, ui64>, NPQ::NMLP::EOperationResult> results;
+        if (ev->Get()->Status == Ydb::StatusIds::SUCCESS) {
+            for (const auto& message : ev->Get()->Messages) {
+                results.emplace(std::pair(message.MessageId.PartitionId, message.MessageId.Offset), message.Status);
+            }
+        }
+
+        auto status = [&](const NPQ::NMLP::TMessageId& messageId) {
+            const auto it = results.find(std::pair(messageId.PartitionId, messageId.Offset));
+            if (it == results.end()) {
+                return EDeleteStatus::Failed;
+            }
+            switch (it->second) {
+                case NPQ::NMLP::EOperationResult::Success:
+                    return EDeleteStatus::OK;
+                case NPQ::NMLP::EOperationResult::NotFound:
+                    return EDeleteStatus::NotFound;
+                case NPQ::NMLP::EOperationResult::NotInFlight:
+                case NPQ::NMLP::EOperationResult::Failed:
+                    return EDeleteStatus::Failed;
+            }
+            Y_UNREACHABLE();
+        };
+
+        ui32 deletedCount = 0;
+        for (const auto& [messageId, entryIndex] : MLPEntries_) {
+            const auto messageStatus = status(messageId);
+            if (messageStatus == EDeleteStatus::OK) {
+                ++deletedCount;
+            }
+            if (IsBatch_) {
+                Y_ABORT_UNLESS(entryIndex < Response_.GetDeleteMessageBatch().EntriesSize());
+                ProcessAnswer(Response_.MutableDeleteMessageBatch()->MutableEntries(entryIndex), messageStatus);
+            } else {
+                ProcessAnswer(Response_.MutableDeleteMessage(), messageStatus);
+            }
+        }
+
+        if (QueueCounters_ && deletedCount > 0 && !ShouldReportTopicActionMetricsToPqrb()) {
+            ADD_COUNTER_COUPLE(QueueCounters_, DeleteMessage_Count, deleted_count_per_second, deletedCount);
+        }
+
+        ReportTopicDeleteMetricsToPqrb(ev->Get()->BalancerTabletId, deletedCount);
+        SetBalancerTabletId(ev->Get()->BalancerTabletId);
+        SendReplyAndDie();
+    }
+
+    void ReportTopicDeleteMetricsToPqrb(ui64 balancerTabletId, ui32 deletedCount) {
+        if (deletedCount == 0) {
+            return;
+        }
+
+        NKikimrPQ::TEvTopicSqsActionMetrics metrics;
+        auto* deleteMetrics = IsBatch_ ? metrics.MutableDeleteMessageBatch() : metrics.MutableDeleteMessage();
+        deleteMetrics->SetDeleteMessageCount(deletedCount);
+        SendTopicPqrbMetrics(balancerTabletId, GetDatabaseName(), GetTopicName(), metrics);
+    }
+
+    const TDeleteMessageRequest& Request() const {
+        return SourceSqsRequest_.GetDeleteMessage();
+    }
+
+    const TDeleteMessageBatchRequest& BatchRequest() const {
+        return SourceSqsRequest_.GetDeleteMessageBatch();
+    }
+
+private:
+    const bool IsBatch_;
+    bool WaitingForCommit_ = false;
+    NPQ::NMLP::TCommitterSettings MLPRequest_;
+    struct TMLPEntry {
+        NPQ::NMLP::TMessageId MessageId;
+        size_t EntryIndex;
+    };
+    std::vector<TMLPEntry> MLPEntries_;
+};
+
+IActor* CreateDeleteMessageActor(const NKikimrClient::TSqsRequest& sourceSqsRequest, THolder<IReplyCallback> cb) {
+    return new TDeleteMessageActor(sourceSqsRequest, false, std::move(cb));
+}
+
+IActor* CreateDeleteMessageBatchActor(const NKikimrClient::TSqsRequest& sourceSqsRequest, THolder<IReplyCallback> cb) {
+    return new TDeleteMessageActor(sourceSqsRequest, true, std::move(cb));
+}
+
+} // namespace NKikimr::NSQS

@@ -7,6 +7,7 @@ You configure the behavior of integration tests using `--test-param NAME=VAL`:
 || `RUNNER_LOG_LEVEL` | | `Error`, `Info`, `Debug`, … | Sets the logging level for the process that runs the pipeline (runner). ||
 || `PAUSE_BEFORE_FLOW_PROCESS_FEDERATION_TEARDOWN` | `0` | `0`, `1` | Pauses the test before stopping Flow processes. Combined with `--test-disable-timeout`, this lets you keep the local {{product-name}} and the Flow process federation running for a long time so you can study them at your own pace via the UI. ||
 || `EXTERNAL_YT_CONFIG` | (not set) | YSON — see below | Runs the pipeline on real external {{product-name}} clusters instead of the local recipe. ||
+|| `YTFLOW_CPU_LIMIT`, `YTFLOW_CPU_TO_VCPU_FACTOR` | | | [CPU budget](../../flow/concepts/spec.md#cpu-budget): automatic pool sizing and override precedence. ||
 |#
 
 Examples:

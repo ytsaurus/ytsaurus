@@ -448,7 +448,8 @@ TInstant TDyntableLeases::ValidateAndTouchPartitionLease(
     }
 
     if (!existence || !expiration) {
-        THROW_ERROR_EXCEPTION("Partition lease is absent or revoked")
+        THROW_ERROR_EXCEPTION(EErrorCode::JobLeaseExpired, "Partition lease is absent or revoked")
+            .With(FlowNonRetriableAttribute, true)
             .With("partition_id", partitionId)
             .With("has_existence", existence.has_value())
             .With("has_expiration", expiration.has_value());
@@ -456,14 +457,16 @@ TInstant TDyntableLeases::ValidateAndTouchPartitionLease(
     // Both rows must name this job: a revocation in progress has already rewritten one of them,
     // and a reassignment has rewritten both.
     if (existence->JobId != jobId || expiration->JobId != jobId) {
-        THROW_ERROR_EXCEPTION("Partition lease belongs to another job")
+        THROW_ERROR_EXCEPTION(EErrorCode::JobLeaseExpired, "Partition lease belongs to another job")
+            .With(FlowNonRetriableAttribute, true)
             .With("partition_id", partitionId)
             .With("lease_job_id", existence->JobId)
             .With("revoked_job_id", expiration->JobId)
             .With("job_id", jobId);
     }
     if (deadline < now) {
-        THROW_ERROR_EXCEPTION("Partition leases have expired")
+        THROW_ERROR_EXCEPTION(EErrorCode::JobLeaseExpired, "Partition leases have expired")
+            .With(FlowNonRetriableAttribute, true)
             .With("partition_id", partitionId)
             .With("expiration_instant", deadline)
             .With("transaction_start_instant", now);

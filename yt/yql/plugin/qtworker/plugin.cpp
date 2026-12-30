@@ -177,7 +177,7 @@ public:
         YQL_LOG(INFO) << Format("Default YQL version for API and CLI is set (Version: %v)", versionStringBuf);
 
         auto initialDynamicConfig = New<TYqlPluginDynamicConfig>();
-        initialDynamicConfig->Load(NYTree::ConvertToNode(options.InitialDynamicConfig));
+        initialDynamicConfig->Load(options.InitialDynamicConfig);
         YT_VERIFY(initialDynamicConfig->MaxSupportedYqlVersion);
 
         if (options.EnableGetUsedClusters) {
@@ -367,7 +367,7 @@ public:
             TStringInput input(protoConfig);
             ParseFromTextFormat(input, protoGatewaysConfig, EParseFromTextFormatOption::AllowUnknownField);
 
-            if (YqlPluginForGetUsedClusters_ && flavor == "default") {
+            if (YqlPluginForGetUsedClusters_ && flavor == DefaultFlavor) {
                 auto defaultConfig = CloneYsonStruct(config);
                 defaultConfig->GatewaysConfig = SerializeProtoToYson(protoGatewaysConfig);
                 YqlPluginForGetUsedClusters_->OnDynamicConfigChanged(std::move(defaultConfig));
@@ -533,8 +533,11 @@ private:
             snapshot != GatewaysConfigSnapshotByFlavor_.end())
         {
             return snapshot->second;
+        } else if (flavor == DefaultFlavor) {
+            return StaticGatewaysSnapshot_;
         }
-        return StaticGatewaysSnapshot_;
+
+        ythrow yexception() << "No gateways config is present for flavor '" << flavor << "'";
     }
 
     TConstActiveQueryConfigPtr GetQueryConfig(TQueryId queryId)

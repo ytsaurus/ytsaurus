@@ -21,8 +21,7 @@ import inspect
 import io
 import math
 from collections import abc
-from collections.abc import Iterable, Mapping
-from typing import Any, NoReturn, Optional, cast
+from typing import TYPE_CHECKING, Any, NoReturn, Self, cast
 
 from bson.int64 import Int64
 from bson.objectid import ObjectId
@@ -44,12 +43,11 @@ from gridfs.grid_file_shared import (
     _clear_entity_type_registry,
 )
 from pymongo import ASCENDING, DESCENDING, WriteConcern, _csot
-from pymongo.asynchronous.client_session import AsyncClientSession
 from pymongo.asynchronous.collection import AsyncCollection
 from pymongo.asynchronous.cursor import AsyncCursor
 from pymongo.asynchronous.database import AsyncDatabase
 from pymongo.asynchronous.helpers import anext
-from pymongo.common import validate_string
+from pymongo.common import validate_string, validate_string_or_none
 from pymongo.errors import (
     BulkWriteError,
     ConfigurationError,
@@ -61,10 +59,16 @@ from pymongo.errors import (
 from pymongo.helpers_shared import _check_write_command_response
 from pymongo.read_preferences import ReadPreference, _ServerMode
 
+if TYPE_CHECKING:
+    from collections.abc import Iterable, Mapping
+    from types import TracebackType
+
+    from pymongo.asynchronous.client_session import AsyncClientSession
+
 _IS_SYNC = False
 
 
-def _disallow_transactions(session: Optional[AsyncClientSession]) -> None:
+def _disallow_transactions(session: AsyncClientSession | None) -> None:
     if session and session.in_transaction:
         raise InvalidOperation("GridFS does not support multi-document transactions")
 
@@ -158,7 +162,7 @@ class AsyncGridFS:
             await grid_file.write(data)
             return grid_file._id
 
-    async def get(self, file_id: Any, session: Optional[AsyncClientSession] = None) -> AsyncGridOut:
+    async def get(self, file_id: Any, session: AsyncClientSession | None = None) -> AsyncGridOut:
         """Get a file from GridFS by ``"_id"``.
 
         Returns an instance of :class:`~gridfs.grid_file.GridOut`,
@@ -179,9 +183,9 @@ class AsyncGridFS:
 
     async def get_version(
         self,
-        filename: Optional[str] = None,
-        version: Optional[int] = -1,
-        session: Optional[AsyncClientSession] = None,
+        filename: str | None = None,
+        version: int | None = -1,
+        session: AsyncClientSession | None = None,
         **kwargs: Any,
     ) -> AsyncGridOut:
         """Get a file from GridFS by ``"filename"`` or metadata fields.
@@ -201,6 +205,8 @@ class AsyncGridFS:
         ``-3``, version ``1`` is the same as version ``-2``, and
         version ``2`` is the same as version ``-1``.
 
+        Raises :class:`TypeError` if `filename` is not a string or `None`.
+
         Raises :class:`~gridfs.errors.NoFile` if no such version of
         that file exists.
 
@@ -211,12 +217,16 @@ class AsyncGridFS:
             :class:`~pymongo.client_session.AsyncClientSession`
         :param kwargs: find files by custom metadata.
 
+        .. versionchanged:: 4.20.2
+           Raise :class:`TypeError` if `filename` is not a string or `None`.
+
         .. versionchanged:: 3.6
            Added ``session`` parameter.
 
         .. versionchanged:: 3.1
            ``get_version`` no longer ensures indexes.
         """
+        validate_string_or_none("filename", filename)
         query = kwargs
         if filename is not None:
             query["filename"] = filename
@@ -238,20 +248,25 @@ class AsyncGridFS:
 
     async def get_last_version(
         self,
-        filename: Optional[str] = None,
-        session: Optional[AsyncClientSession] = None,
+        filename: str | None = None,
+        session: AsyncClientSession | None = None,
         **kwargs: Any,
     ) -> AsyncGridOut:
-        """Get the most recent version of a file in GridFS by ``"filename"``
-        or metadata fields.
+        """Get the most recent version of a file in GridFS.
 
+        The file is matched by ``"filename"`` or metadata fields.
         Equivalent to calling :meth:`get_version` with the default
         `version` (``-1``).
+
+        Raises :class:`TypeError` if `filename` is not a string or `None`.
 
         :param filename: ``"filename"`` of the file to get, or `None`
         :param session: a
             :class:`~pymongo.client_session.AsyncClientSession`
         :param kwargs: find files by custom metadata.
+
+        .. versionchanged:: 4.20.2
+           Raise :class:`TypeError` if `filename` is not a string or `None`.
 
         .. versionchanged:: 3.6
            Added ``session`` parameter.
@@ -259,7 +274,7 @@ class AsyncGridFS:
         return await self.get_version(filename=filename, session=session, **kwargs)
 
     # TODO add optional safe mode for chunk removal?
-    async def delete(self, file_id: Any, session: Optional[AsyncClientSession] = None) -> None:
+    async def delete(self, file_id: Any, session: AsyncClientSession | None = None) -> None:
         """Delete a file from GridFS by ``"_id"``.
 
         Deletes all data belonging to the file with ``"_id"``:
@@ -287,9 +302,8 @@ class AsyncGridFS:
         await self._files.delete_one({"_id": {"$eq": file_id}}, session=session)
         await self._chunks.delete_many({"files_id": {"$eq": file_id}}, session=session)
 
-    async def list(self, session: Optional[AsyncClientSession] = None) -> list[str]:
-        """List the names of all files stored in this instance of
-        :class:`GridFS`.
+    async def list(self, session: AsyncClientSession | None = None) -> list[str]:
+        """List the names of all files stored in this instance of :class:`GridFS`.
 
         :param session: a
             :class:`~pymongo.client_session.AsyncClientSession`
@@ -311,11 +325,11 @@ class AsyncGridFS:
 
     async def find_one(
         self,
-        filter: Optional[Any] = None,
-        session: Optional[AsyncClientSession] = None,
+        filter: Any | None = None,
+        session: AsyncClientSession | None = None,
         *args: Any,
         **kwargs: Any,
-    ) -> Optional[AsyncGridOut]:
+    ) -> AsyncGridOut | None:
         """Get a single file from gridfs.
 
         All arguments to :meth:`find` are also valid arguments for
@@ -356,8 +370,7 @@ class AsyncGridFS:
         arbitrary queries on the files collection. Can be combined
         with other modifiers for additional control. For example::
 
-          for grid_out in fs.find({"filename": "lisa.txt"},
-                                  no_cursor_timeout=True):
+          for grid_out in fs.find({"filename": "lisa.txt"}, no_cursor_timeout=True):
               data = grid_out.read()
 
         would iterate through all versions of "lisa.txt" stored in GridFS.
@@ -411,8 +424,8 @@ class AsyncGridFS:
 
     async def exists(
         self,
-        document_or_id: Optional[Any] = None,
-        session: Optional[AsyncClientSession] = None,
+        document_or_id: Any | None = None,
+        session: AsyncClientSession | None = None,
         **kwargs: Any,
     ) -> bool:
         """Check if a file exists in this instance of :class:`GridFS`.
@@ -470,8 +483,8 @@ class AsyncGridFSBucket:
         db: AsyncDatabase[Any],
         bucket_name: str = "fs",
         chunk_size_bytes: int = DEFAULT_CHUNK_SIZE,
-        write_concern: Optional[WriteConcern] = None,
-        read_preference: Optional[_ServerMode] = None,
+        write_concern: WriteConcern | None = None,
+        read_preference: _ServerMode | None = None,
     ) -> None:
         """Create a new instance of :class:`GridFSBucket`.
 
@@ -531,12 +544,11 @@ class AsyncGridFSBucket:
     def open_upload_stream(
         self,
         filename: str,
-        chunk_size_bytes: Optional[int] = None,
-        metadata: Optional[Mapping[str, Any]] = None,
-        session: Optional[AsyncClientSession] = None,
+        chunk_size_bytes: int | None = None,
+        metadata: Mapping[str, Any] | None = None,
+        session: AsyncClientSession | None = None,
     ) -> AsyncGridIn:
-        """Opens a Stream that the application can write the contents of the
-        file to.
+        """Open a Stream that the application can write the contents of the file to.
 
         The user must specify the filename, and can choose to add any
         additional information in the metadata field of the file document or
@@ -546,8 +558,8 @@ class AsyncGridFSBucket:
           my_db = MongoClient().test
           fs = GridFSBucket(my_db)
           with fs.open_upload_stream(
-                "test_file", chunk_size_bytes=4,
-                metadata={"contentType": "text/plain"}) as grid_in:
+              "test_file", chunk_size_bytes=4, metadata={"contentType": "text/plain"}
+          ) as grid_in:
               grid_in.write("data I want to store!")
           # uploaded on close
 
@@ -586,12 +598,11 @@ class AsyncGridFSBucket:
         self,
         file_id: Any,
         filename: str,
-        chunk_size_bytes: Optional[int] = None,
-        metadata: Optional[Mapping[str, Any]] = None,
-        session: Optional[AsyncClientSession] = None,
+        chunk_size_bytes: int | None = None,
+        metadata: Mapping[str, Any] | None = None,
+        session: AsyncClientSession | None = None,
     ) -> AsyncGridIn:
-        """Opens a Stream that the application can write the contents of the
-        file to.
+        """Open a Stream that the application can write the contents of the file to.
 
         The user must specify the file id and filename, and can choose to add
         any additional information in the metadata field of the file document
@@ -601,10 +612,8 @@ class AsyncGridFSBucket:
           my_db = MongoClient().test
           fs = GridFSBucket(my_db)
           with fs.open_upload_stream_with_id(
-                ObjectId(),
-                "test_file",
-                chunk_size_bytes=4,
-                metadata={"contentType": "text/plain"}) as grid_in:
+              ObjectId(), "test_file", chunk_size_bytes=4, metadata={"contentType": "text/plain"}
+          ) as grid_in:
               grid_in.write("data I want to store!")
           # uploaded on close
 
@@ -647,11 +656,11 @@ class AsyncGridFSBucket:
         self,
         filename: str,
         source: Any,
-        chunk_size_bytes: Optional[int] = None,
-        metadata: Optional[Mapping[str, Any]] = None,
-        session: Optional[AsyncClientSession] = None,
+        chunk_size_bytes: int | None = None,
+        metadata: Mapping[str, Any] | None = None,
+        session: AsyncClientSession | None = None,
     ) -> ObjectId:
-        """Uploads a user file to a GridFS bucket.
+        """Upload a user file to a GridFS bucket.
 
         Reads the contents of the user file from `source` and uploads
         it to the file `filename`. Source can be a string or file-like object.
@@ -663,7 +672,8 @@ class AsyncGridFSBucket:
               "test_file",
               "data I want to store!",
               chunk_size_bytes=4,
-              metadata={"contentType": "text/plain"})
+              metadata={"contentType": "text/plain"},
+          )
 
         Returns the _id of the uploaded file.
 
@@ -690,7 +700,7 @@ class AsyncGridFSBucket:
         ) as gin:
             await gin.write(source)
 
-        return cast(ObjectId, gin._id)
+        return cast("ObjectId", gin._id)
 
     @_csot.apply
     async def upload_from_stream_with_id(
@@ -698,11 +708,11 @@ class AsyncGridFSBucket:
         file_id: Any,
         filename: str,
         source: Any,
-        chunk_size_bytes: Optional[int] = None,
-        metadata: Optional[Mapping[str, Any]] = None,
-        session: Optional[AsyncClientSession] = None,
+        chunk_size_bytes: int | None = None,
+        metadata: Mapping[str, Any] | None = None,
+        session: AsyncClientSession | None = None,
     ) -> None:
-        """Uploads a user file to a GridFS bucket with a custom file id.
+        """Upload a user file to a GridFS bucket with a custom file id.
 
         Reads the contents of the user file from `source` and uploads
         it to the file `filename`. Source can be a string or file-like object.
@@ -715,7 +725,8 @@ class AsyncGridFSBucket:
               "test_file",
               "data I want to store!",
               chunk_size_bytes=4,
-              metadata={"contentType": "text/plain"})
+              metadata={"contentType": "text/plain"},
+          )
 
         Raises :exc:`~gridfs.errors.NoFile` if no such version of
         that file exists.
@@ -743,10 +754,9 @@ class AsyncGridFSBucket:
             await gin.write(source)
 
     async def open_download_stream(
-        self, file_id: Any, session: Optional[AsyncClientSession] = None
+        self, file_id: Any, session: AsyncClientSession | None = None
     ) -> AsyncGridOut:
-        """Opens a Stream from which the application can read the contents of
-        the stored file specified by file_id.
+        """Open a Stream from which the application can read the stored file specified by file_id.
 
         For example::
 
@@ -776,10 +786,9 @@ class AsyncGridFSBucket:
 
     @_csot.apply
     async def download_to_stream(
-        self, file_id: Any, destination: Any, session: Optional[AsyncClientSession] = None
+        self, file_id: Any, destination: Any, session: AsyncClientSession | None = None
     ) -> None:
-        """Downloads the contents of the stored file specified by file_id and
-        writes the contents to `destination`.
+        """Download the contents of the stored file specified by file_id to `destination`.
 
         For example::
 
@@ -788,7 +797,7 @@ class AsyncGridFSBucket:
           # Get _id of file to read
           file_id = fs.upload_from_stream("test_file", "data I want to store!")
           # Get file to write to
-          file = open('myfile','wb+')
+          file = open("myfile", "wb+")
           fs.download_to_stream(file_id, file)
           file.seek(0)
           contents = file.read()
@@ -811,9 +820,10 @@ class AsyncGridFSBucket:
                 destination.write(chunk)
 
     @_csot.apply
-    async def delete(self, file_id: Any, session: Optional[AsyncClientSession] = None) -> None:
-        """Given an file_id, delete this stored file's files collection document
-        and associated chunks from a GridFS bucket.
+    async def delete(self, file_id: Any, session: AsyncClientSession | None = None) -> None:
+        """Given an file_id, delete this stored file from a GridFS bucket.
+
+        Deletes the stored file's files collection document and associated chunks.
 
         For example::
 
@@ -840,10 +850,11 @@ class AsyncGridFSBucket:
 
     @_csot.apply
     async def delete_by_name(
-        self, filename: str, session: Optional[AsyncClientSession] = None
+        self, filename: str, session: AsyncClientSession | None = None
     ) -> None:
-        """Given a filename, delete this stored file's files collection document(s)
-        and associated chunks from a GridFS bucket.
+        """Given a filename, delete this stored file from a GridFS bucket.
+
+        Deletes the stored file's files collection document(s) and associated chunks.
 
         For example::
 
@@ -854,13 +865,16 @@ class AsyncGridFSBucket:
 
         Raises :exc:`~gridfs.errors.NoFile` if no file with the given filename exists.
 
+        Raises :exc:`~TypeError` if `filename` is not a string.
+
         :param filename: The name of the file to be deleted.
         :param session: a :class:`~pymongo.client_session.AsyncClientSession`
 
         .. versionadded:: 4.12
         """
+        validate_string("filename", filename)
         _disallow_transactions(session)
-        files = self._files.find({"filename": filename}, {"_id": 1}, session=session)
+        files = self._files.find({"filename": {"$eq": filename}}, {"_id": 1}, session=session)
         file_ids = [file["_id"] async for file in files]
         res = await self._files.delete_many({"_id": {"$in": file_ids}}, session=session)
         await self._chunks.delete_many({"files_id": {"$in": file_ids}}, session=session)
@@ -868,7 +882,7 @@ class AsyncGridFSBucket:
             raise NoFile(f"no file could be deleted because none matched filename {filename!r}")
 
     def find(self, *args: Any, **kwargs: Any) -> AsyncGridOutCursor:
-        """Find and return the files collection documents that match ``filter``
+        """Find and return the files collection documents that match ``filter``.
 
         Returns a cursor that iterates across files matching
         arbitrary queries on the files collection. Can be combined
@@ -876,8 +890,7 @@ class AsyncGridFSBucket:
 
         For example::
 
-          for grid_data in fs.find({"filename": "lisa.txt"},
-                                  no_cursor_timeout=True):
+          for grid_data in fs.find({"filename": "lisa.txt"}, no_cursor_timeout=True):
               data = grid_data.read()
 
         would iterate through all versions of "lisa.txt" stored in GridFS.
@@ -915,10 +928,9 @@ class AsyncGridFSBucket:
         return AsyncGridOutCursor(self._collection, *args, **kwargs)
 
     async def open_download_stream_by_name(
-        self, filename: str, revision: int = -1, session: Optional[AsyncClientSession] = None
+        self, filename: str, revision: int = -1, session: AsyncClientSession | None = None
     ) -> AsyncGridOut:
-        """Opens a Stream from which the application can read the contents of
-        `filename` and optional `revision`.
+        """Open a Stream from which the application can read `filename` and optional `revision`.
 
         For example::
 
@@ -974,17 +986,16 @@ class AsyncGridFSBucket:
         filename: str,
         destination: Any,
         revision: int = -1,
-        session: Optional[AsyncClientSession] = None,
+        session: AsyncClientSession | None = None,
     ) -> None:
-        """Write the contents of `filename` (with optional `revision`) to
-        `destination`.
+        """Write the contents of `filename` (with optional `revision`) to `destination`.
 
         For example::
 
           my_db = MongoClient().test
           fs = GridFSBucket(my_db)
           # Get file to write to
-          file = open('myfile','wb')
+          file = open("myfile", "wb")
           fs.download_to_stream_by_name("test_file", file)
 
         Raises :exc:`~gridfs.errors.NoFile` if no such version of
@@ -1022,9 +1033,9 @@ class AsyncGridFSBucket:
                 destination.write(chunk)
 
     async def rename(
-        self, file_id: Any, new_filename: str, session: Optional[AsyncClientSession] = None
+        self, file_id: Any, new_filename: str, session: AsyncClientSession | None = None
     ) -> None:
-        """Renames the stored file with the specified file_id.
+        """Rename the stored file with the specified file_id.
 
         For example::
 
@@ -1054,9 +1065,9 @@ class AsyncGridFSBucket:
             )
 
     async def rename_by_name(
-        self, filename: str, new_filename: str, session: Optional[AsyncClientSession] = None
+        self, filename: str, new_filename: str, session: AsyncClientSession | None = None
     ) -> None:
-        """Renames the stored file with the specified filename.
+        """Rename the stored file with the specified filename.
 
         For example::
 
@@ -1067,19 +1078,23 @@ class AsyncGridFSBucket:
 
         Raises :exc:`~gridfs.errors.NoFile` if no file with the given filename exists.
 
+        Raises :exc:`~TypeError` if `filename` is not a string.
+
         :param filename: The filename of the file to be renamed.
         :param new_filename: The new name of the file.
         :param session: a :class:`~pymongo.client_session.AsyncClientSession`
 
         .. versionadded:: 4.12
         """
+        validate_string("filename", filename)
         _disallow_transactions(session)
         result = await self._files.update_many(
-            {"filename": filename}, {"$set": {"filename": new_filename}}, session=session
+            {"filename": {"$eq": filename}}, {"$set": {"filename": new_filename}}, session=session
         )
         if not result.matched_count:
             raise NoFile(
-                f"no files could be renamed {new_filename!r} because none matched filename {filename!r}"
+                f"no files could be renamed {new_filename!r} "
+                f"because none matched filename {filename!r}"
             )
 
 
@@ -1089,10 +1104,10 @@ class AsyncGridIn:
     def __init__(
         self,
         root_collection: AsyncCollection[Any],
-        session: Optional[AsyncClientSession] = None,
+        session: AsyncClientSession | None = None,
         **kwargs: Any,
     ) -> None:
-        """Write a file to GridFS
+        """Write a file to GridFS.
 
         Application developers should generally not need to
         instantiate this class directly - instead see the methods
@@ -1144,7 +1159,8 @@ class AsyncGridIn:
         """
         if not isinstance(root_collection, AsyncCollection):
             raise TypeError(
-                f"root_collection must be an instance of AsyncCollection, not {type(root_collection)}"
+                f"root_collection must be an instance of AsyncCollection, "
+                f"not {type(root_collection)}"
             )
 
         if not root_collection.write_concern.acknowledged:
@@ -1210,13 +1226,13 @@ class AsyncGridIn:
 
     @property
     def closed(self) -> bool:
-        """Is this file closed?"""
+        """Whether this file is closed."""
         return self._closed
 
     _id: Any = _a_grid_in_property("_id", "The ``'_id'`` value for this file.", read_only=True)
-    filename: Optional[str] = _a_grid_in_property("filename", "Name of this file.")
-    name: Optional[str] = _a_grid_in_property("filename", "Alias for `filename`.")
-    content_type: Optional[str] = _a_grid_in_property(
+    filename: str | None = _a_grid_in_property("filename", "Name of this file.")
+    name: str | None = _a_grid_in_property("filename", "Alias for `filename`.")
+    content_type: str | None = _a_grid_in_property(
         "contentType", "DEPRECATED, will be removed in PyMongo 5.0. Mime-type for this file."
     )
     length: int = _a_grid_in_property("length", "Length (in bytes) of this file.", closed_only=True)
@@ -1224,9 +1240,10 @@ class AsyncGridIn:
     upload_date: datetime.datetime = _a_grid_in_property(
         "uploadDate", "Date that this file was uploaded.", closed_only=True
     )
-    md5: Optional[str] = _a_grid_in_property(
+    md5: str | None = _a_grid_in_property(
         "md5",
-        "DEPRECATED, will be removed in PyMongo 5.0. MD5 of the contents of this file if an md5 sum was created.",
+        "DEPRECATED, will be removed in PyMongo 5.0. MD5 of the contents of this file "
+        "if an md5 sum was created.",
         closed_only=True,
     )
 
@@ -1259,7 +1276,8 @@ class AsyncGridIn:
                     )
                 else:
                     raise AttributeError(
-                        "AsyncGridIn does not support __setattr__ after being closed(). Set the attribute before closing the file or use AsyncGridIn.set() instead"
+                        "AsyncGridIn does not support __setattr__ after being closed(). "
+                        "Set the attribute before closing the file or use AsyncGridIn.set() instead"
                     )
 
     async def set(self, name: str, value: Any) -> None:
@@ -1438,11 +1456,16 @@ class AsyncGridIn:
     def writeable(self) -> bool:
         return True
 
-    async def __aenter__(self) -> AsyncGridIn:
+    async def __aenter__(self) -> Self:
         """Support for the context manager protocol."""
         return self
 
-    async def __aexit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> Any:
+    async def __aexit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc_val: BaseException | None,
+        exc_tb: TracebackType | None,
+    ) -> Any:
         """Support for the context manager protocol.
 
         Close the file if no exceptions occur and allow exceptions to propagate.
@@ -1467,11 +1490,11 @@ class AsyncGridOut(GRIDOUT_BASE_CLASS):  # type: ignore
     def __init__(
         self,
         root_collection: AsyncCollection[Any],
-        file_id: Optional[int] = None,
-        file_document: Optional[Any] = None,
-        session: Optional[AsyncClientSession] = None,
+        file_id: int | None = None,
+        file_document: Any | None = None,
+        session: AsyncClientSession | None = None,
     ) -> None:
-        """Read a file from GridFS
+        """Read a file from GridFS.
 
         Application developers should generally not need to
         instantiate this class directly - instead see the methods
@@ -1504,7 +1527,8 @@ class AsyncGridOut(GRIDOUT_BASE_CLASS):  # type: ignore
         """
         if not isinstance(root_collection, AsyncCollection):
             raise TypeError(
-                f"root_collection must be an instance of AsyncCollection, not {type(root_collection)}"
+                f"root_collection must be an instance of AsyncCollection, "
+                f"not {type(root_collection)}"
             )
         _disallow_transactions(session)
 
@@ -1529,7 +1553,7 @@ class AsyncGridOut(GRIDOUT_BASE_CLASS):  # type: ignore
     _id: Any = _a_grid_out_property("_id", "The ``'_id'`` value for this file.")
     filename: str = _a_grid_out_property("filename", "Name of this file.")
     name: str = _a_grid_out_property("filename", "Alias for `filename`.")
-    content_type: Optional[str] = _a_grid_out_property(
+    content_type: str | None = _a_grid_out_property(
         "contentType", "DEPRECATED, will be removed in PyMongo 5.0. Mime-type for this file."
     )
     length: int = _a_grid_out_property("length", "Length (in bytes) of this file.")
@@ -1537,15 +1561,16 @@ class AsyncGridOut(GRIDOUT_BASE_CLASS):  # type: ignore
     upload_date: datetime.datetime = _a_grid_out_property(
         "uploadDate", "Date that this file was first uploaded."
     )
-    aliases: Optional[list[str]] = _a_grid_out_property(
+    aliases: list[str] | None = _a_grid_out_property(
         "aliases", "DEPRECATED, will be removed in PyMongo 5.0. List of aliases for this file."
     )
-    metadata: Optional[Mapping[str, Any]] = _a_grid_out_property(
+    metadata: Mapping[str, Any] | None = _a_grid_out_property(
         "metadata", "Metadata attached to this file."
     )
-    md5: Optional[str] = _a_grid_out_property(
+    md5: str | None = _a_grid_out_property(
         "md5",
-        "DEPRECATED, will be removed in PyMongo 5.0. MD5 of the contents of this file if an md5 sum was created.",
+        "DEPRECATED, will be removed in PyMongo 5.0. MD5 of the contents of this file "
+        "if an md5 sum was created.",
     )
 
     _file: Any
@@ -1615,8 +1640,10 @@ class AsyncGridOut(GRIDOUT_BASE_CLASS):  # type: ignore
         return True
 
     async def readchunk(self) -> bytes:
-        """Reads a chunk at a time. If the current position is within a
-        chunk the remainder of the chunk is returned.
+        """Read a chunk at a time.
+
+        If the current position is within a chunk the remainder of the
+        chunk is returned.
         """
         await self.open()
         received = len(self._buffer) - self._buffer_pos
@@ -1644,7 +1671,7 @@ class AsyncGridOut(GRIDOUT_BASE_CLASS):  # type: ignore
         return chunk_data
 
     async def _read_size_or_line(self, size: int = -1, line: bool = False) -> bytes:
-        """Internal read() and readline() helper."""
+        """Implement read() and readline()."""
         await self.open()
         remainder = int(self.length) - self._position
         if size < 0 or size > remainder:
@@ -1695,8 +1722,7 @@ class AsyncGridOut(GRIDOUT_BASE_CLASS):  # type: ignore
         return b"".join(data)
 
     async def read(self, size: int = -1) -> bytes:
-        """Read at most `size` bytes from the file (less if there
-        isn't enough data).
+        """Read at most `size` bytes from the file (less if there isn't enough data).
 
         The bytes are returned as an instance of :class:`bytes`
         If `size` is negative or omitted all data is read.
@@ -1757,9 +1783,9 @@ class AsyncGridOut(GRIDOUT_BASE_CLASS):  # type: ignore
         return True
 
     def __aiter__(self) -> AsyncGridOut:
-        """Return an iterator over all of this file's data.
+        r"""Return an iterator over all of this file's data.
 
-        The iterator will return lines (delimited by ``b'\\n'``) of
+        The iterator will return lines (delimited by ``b'\n'``) of
         :class:`bytes`. This can be useful when serving files
         using a webserver that handles such an iterator efficiently.
 
@@ -1796,16 +1822,17 @@ class AsyncGridOut(GRIDOUT_BASE_CLASS):  # type: ignore
     def writable(self) -> bool:
         return False
 
-    async def __aenter__(self) -> AsyncGridOut:
-        """Makes it possible to use :class:`AsyncGridOut` files
-        with the async context manager protocol.
-        """
+    async def __aenter__(self) -> Self:
+        """Enable using :class:`AsyncGridOut` files with the async context manager protocol."""
         return self
 
-    async def __aexit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> Any:
-        """Makes it possible to use :class:`AsyncGridOut` files
-        with the async context manager protocol.
-        """
+    async def __aexit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc_val: BaseException | None,
+        exc_tb: TracebackType | None,
+    ) -> Any:
+        """Enable using :class:`AsyncGridOut` files with the async context manager protocol."""
         await self.close()
         return False
 
@@ -1819,7 +1846,7 @@ class AsyncGridOut(GRIDOUT_BASE_CLASS):  # type: ignore
     def isatty(self) -> bool:
         return False
 
-    def truncate(self, size: Optional[int] = None) -> NoReturn:
+    def truncate(self, size: int | None = None) -> NoReturn:
         # See https://docs.python.org/3/library/io.html#io.IOBase.writable
         # for why truncate has to raise.
         raise io.UnsupportedOperation("truncate")
@@ -1842,7 +1869,7 @@ class _AsyncGridOutChunkIterator:
         self,
         grid_out: AsyncGridOut,
         chunks: AsyncCollection[Any],
-        session: Optional[AsyncClientSession],
+        session: AsyncClientSession | None,
         next_chunk: Any,
     ) -> None:
         self._id = grid_out._id
@@ -1854,7 +1881,7 @@ class _AsyncGridOutChunkIterator:
         self._num_chunks = math.ceil(float(self._length) / self._chunk_size)
         self._cursor = None
 
-    _cursor: Optional[AsyncCursor[Any]]
+    _cursor: AsyncCursor[Any] | None
 
     def expected_chunk_length(self, chunk_n: int) -> int:
         if chunk_n < self._num_chunks - 1:
@@ -1948,23 +1975,23 @@ class AsyncGridOutIterator:
 
 
 class AsyncGridOutCursor(AsyncCursor):  # type: ignore[type-arg]
-    """A cursor / iterator for returning GridOut objects as the result
-    of an arbitrary query against the GridFS files collection.
+    """A cursor / iterator for returning GridOut objects.
+
+    The GridOut objects are the result of an arbitrary query against the GridFS files collection.
     """
 
     def __init__(
         self,
         collection: AsyncCollection[Any],
-        filter: Optional[Mapping[str, Any]] = None,
+        filter: Mapping[str, Any] | None = None,
         skip: int = 0,
         limit: int = 0,
         no_cursor_timeout: bool = False,
-        sort: Optional[Any] = None,
+        sort: Any | None = None,
         batch_size: int = 0,
-        session: Optional[AsyncClientSession] = None,
+        session: AsyncClientSession | None = None,
     ) -> None:
-        """Create a new cursor, similar to the normal
-        :class:`~pymongo.cursor.Cursor`.
+        """Create a new cursor, similar to the normal :class:`~pymongo.cursor.Cursor`.
 
         Should not be called directly by application developers - see
         the :class:`~gridfs.GridFS` method :meth:`~gridfs.GridFS.find` instead.
@@ -1996,16 +2023,13 @@ class AsyncGridOutCursor(AsyncCursor):  # type: ignore[type-arg]
         next_file = await super().next()
         return AsyncGridOut(self._root_collection, file_document=next_file, session=self.session)
 
-    async def to_list(self, length: Optional[int] = None) -> list[AsyncGridOut]:
+    async def to_list(self, length: int | None = None) -> list[AsyncGridOut]:
         """Convert the cursor to a list."""
         if length is None:
             return [x async for x in self]  # noqa: C416,RUF100
         if length < 1:
             raise ValueError("to_list() length must be greater than 0")
-        ret = []
-        for _ in range(length):
-            ret.append(await self.next())
-        return ret
+        return [await self.next() for _ in range(length)]
 
     __anext__ = next
 
@@ -2015,6 +2039,6 @@ class AsyncGridOutCursor(AsyncCursor):  # type: ignore[type-arg]
     def remove_option(self, *args: Any, **kwargs: Any) -> NoReturn:
         raise NotImplementedError("Method does not exist for GridOutCursor")
 
-    def _clone_base(self, session: Optional[AsyncClientSession]) -> AsyncGridOutCursor:
-        """Creates an empty GridOutCursor for information to be copied into."""
+    def _clone_base(self, session: AsyncClientSession | None) -> AsyncGridOutCursor:
+        """Create an empty GridOutCursor for information to be copied into."""
         return AsyncGridOutCursor(self._root_collection, session=session)

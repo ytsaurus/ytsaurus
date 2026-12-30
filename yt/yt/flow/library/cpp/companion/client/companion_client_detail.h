@@ -5,6 +5,7 @@
 #include "companion_client.h"
 
 #include <yt/yt/flow/library/cpp/companion/client/companion_proxy.h>
+#include <yt/yt/flow/library/cpp/status_profiler/public.h>
 
 #include <yt/yt/core/misc/backoff_strategy.h>
 #include <yt/yt/core/misc/config.h>
@@ -12,6 +13,8 @@
 #include <yt/yt/library/profiling/sensor.h>
 
 #include <library/cpp/yt/system/spin_lock.h>
+
+#include <atomic>
 
 namespace NYT::NFlow::NCompanion {
 
@@ -23,28 +26,13 @@ class TCompanionClient
 public:
     //! |profiler| receives the client's retry counters.
     TCompanionClient(
-        const std::string& address,
-        const TDuration& timeout,
-        const TExponentialBackoffOptions& backoffOptions,
-        const IStatusProfilerPtr& statusProfiler,
-        NProfiling::TProfiler profiler = {});
-
-    TCompanionClient(
-        const std::string& address,
-        ECompanionTransport transport,
-        const TDuration& timeout,
-        const TExponentialBackoffOptions& backoffOptions,
-        const IStatusProfilerPtr& statusProfiler,
-        NProfiling::TProfiler profiler = {},
-        size_t maxBatchRpcSize = MaxCompanionBatchRpcSize);
-
-    TCompanionClient(
         const TCompanionExecutionConfig& config,
         const std::string& address,
         const TDuration& timeout,
+        const TDuration& processBatchTimeout,
         const TExponentialBackoffOptions& backoffOptions,
         const IStatusProfilerPtr& statusProfiler,
-        NProfiling::TProfiler profiler,
+        NProfiling::TProfiler profiler = {},
         size_t maxBatchRpcSize = MaxCompanionBatchRpcSize);
 
     ~TCompanionClient() override = default;
@@ -68,19 +56,13 @@ public:
         ECompanionResourceCommand command,
         const NYson::TYsonString& argument) override;
 
-private:
-    TCompanionClient(
-        TCompanionProxy proxy,
-        ECompanionTransport transport,
-        const TDuration& timeout,
-        const TExponentialBackoffOptions& backoffOptions,
-        const IStatusProfilerPtr& statusProfiler,
-        NProfiling::TProfiler profiler,
-        size_t maxBatchRpcSize);
+    TFuture<TCompanionOrderedSourceExecuteResponsePtr> OrderedSourceExecute(
+        const TCompanionOrderedSourceExecuteRequestPtr& request) override;
 
+private:
     template <typename TResponse>
-    TFuture<TResponse> ExecuteWithRetry(
-        const TCallback<TFuture<TResponse>()>& callback,
+    TResponse ExecuteWithRetry(
+        const TCallback<TErrorOr<TResponse>()>& callback,
         const std::string& operationName);
 
     void ProfileRetry(const std::string& operationName);
@@ -88,7 +70,10 @@ private:
 private:
     const ECompanionTransport Transport_;
     const size_t MaxBatchRpcSize_;
+    // The peer's receive limit applies only to requests on this client.
+    std::atomic<size_t> MaxBatchRequestSize_;
     const TDuration Timeout_;
+    const TDuration ProcessBatchTimeout_;
     const TExponentialBackoffOptions BackoffOptions_;
     const NLogging::TLogger Logger;
     const TCompanionProxy CompanionProxy_;

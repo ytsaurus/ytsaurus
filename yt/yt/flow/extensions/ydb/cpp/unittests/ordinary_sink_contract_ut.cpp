@@ -5,6 +5,7 @@
 #include <yt/yt/flow/extensions/ydb/cpp/state.h>
 #include <yt/yt/flow/extensions/ydb/cpp/writer.h>
 #include <yt/yt/flow/extensions/ydb/cpp/ydb_topic_driver.h>
+#include <yt/yt/flow/library/cpp/status_profiler/status_profiler.h>
 
 namespace NYT::NFlow::NOrdinarySinkContract {
 namespace {

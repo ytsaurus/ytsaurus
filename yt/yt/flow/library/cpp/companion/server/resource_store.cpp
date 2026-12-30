@@ -6,7 +6,7 @@
 #include <yt/yt/flow/library/cpp/common/resource.h>
 #include <yt/yt/flow/library/cpp/common/spec.h>
 
-#include <yt/yt/flow/library/cpp/misc/status_profiler.h>
+#include <yt/yt/flow/library/cpp/status_profiler/status_profiler.h>
 
 #include <yt/yt/core/concurrency/bounded_concurrency_invoker.h>
 #include <yt/yt/core/concurrency/scheduler_api.h>
@@ -61,20 +61,27 @@ TResourceCommandOutcome ErrorOutcome(TError error)
 
 TResourceCommandOutcome StaleIncarnationOutcome(
     const TResourceId& resourceId,
-    const TResourceInstanceId& requestedIncarnationId,
-    const TResourceInstanceId& currentIncarnationId)
+    const TInitResourceCommandArg& arg)
 {
     return TResourceCommandOutcome{
         .Status = ECompanionResourceExecuteStatus::StaleResourceIncarnation,
         .Error = TError(
-            "Resource %Qv incarnation %v is stale; current incarnation is %v",
+            "Resource %Qv incarnation %v at generation %v is stale",
             resourceId,
-            requestedIncarnationId,
-            currentIncarnationId),
+            arg.IncarnationId,
+            arg.IncarnationGeneration),
     };
 }
 
 } // namespace
+
+////////////////////////////////////////////////////////////////////////////////
+
+bool TResourceStore::TEntry::IsActiveIncarnation() const
+{
+    YT_ASSERT_SPINLOCK_AFFINITY(Lock);
+    return IncarnationGeneration && ActiveIncarnationGeneration == IncarnationGeneration;
+}
 
 ////////////////////////////////////////////////////////////////////////////////
 
@@ -101,22 +108,73 @@ TFuture<TResourceCommandOutcome> TResourceStore::Execute(
     ECompanionResourceCommand command,
     const NYson::TYsonString& argument)
 {
-    if (command == ECompanionResourceCommand::Init) {
-        auto entry = GetOrCreateEntry(resourceId);
-        return BIND(&TResourceStore::DoInit, MakeStrong(this), resourceId, entry, argument)
-            .AsyncVia(entry->LifecycleInvoker)
-            .Run();
+    if (command != ECompanionResourceCommand::Init && command != ECompanionResourceCommand::Unload) {
+        return MakeFuture(TResourceCommandOutcome{
+            .Status = ECompanionResourceExecuteStatus::Unsupported,
+            .Error = TError("Unsupported resource command %Qv", command),
+        });
     }
-    if (command == ECompanionResourceCommand::Unload) {
-        auto entry = GetOrCreateEntry(resourceId);
-        return BIND(&TResourceStore::DoUnload, MakeStrong(this), resourceId, entry, argument)
-            .AsyncVia(entry->LifecycleInvoker)
-            .Run();
+
+    // Parse before admission: a malformed command must not interrupt a valid load.
+    std::optional<TInitResourceCommandArg> init;
+    TResourceInstanceId incarnationId;
+    ui64 incarnationGeneration;
+    try {
+        if (command == ECompanionResourceCommand::Init) {
+            init = ParseArgument<TInitResourceCommandArg>(argument);
+            incarnationId = init->IncarnationId;
+            incarnationGeneration = init->IncarnationGeneration;
+        } else {
+            auto unload = ParseArgument<TUnloadResourceCommandArg>(argument);
+            incarnationId = unload.IncarnationId;
+            incarnationGeneration = unload.IncarnationGeneration;
+        }
+    } catch (const std::exception& ex) {
+        return MakeFuture(ErrorOutcome(TError(ex)));
     }
-    return MakeFuture(TResourceCommandOutcome{
-        .Status = ECompanionResourceExecuteStatus::Unsupported,
-        .Error = TError("Unsupported resource command %Qv", command),
-    });
+
+    auto entry = GetOrCreateEntry(resourceId);
+    IResourcePtr loading;
+    {
+        auto guard = Guard(entry->Lock);
+        bool current = entry->IncarnationGeneration == incarnationGeneration && entry->IncarnationId == incarnationId;
+        if (!current) {
+            if (incarnationGeneration > entry->HighestIncarnationGeneration) {
+                entry->HighestIncarnationGeneration = incarnationGeneration;
+            } else if (init) {
+                return MakeFuture(StaleIncarnationOutcome(resourceId, *init));
+            }
+
+            if (!init) {
+                return MakeFuture(TResourceCommandOutcome{});
+            }
+
+            entry->IncarnationId = incarnationId;
+            entry->IncarnationGeneration = incarnationGeneration;
+        } else if (!init) {
+            entry->IncarnationGeneration.reset();
+        }
+
+        if (entry->State == EResourceEntryState::Loading && !entry->IsActiveIncarnation()) {
+            loading = entry->Resource;
+        }
+    }
+
+    auto callback = init
+        ? BIND(&TResourceStore::DoInit, MakeStrong(this), resourceId, entry, std::move(*init))
+        : BIND(&TResourceStore::DoUnload, MakeStrong(this), resourceId, entry, incarnationId, incarnationGeneration);
+    auto futureOutcome = callback.AsyncVia(entry->LifecycleInvoker)
+        .Run();
+
+    // #Stop can run user callbacks. Interrupt only the instance observed
+    // under the lock; cleanup stays on the lifecycle invoker.
+    if (loading) {
+        loading->Stop();
+    }
+
+    // Admission may already have hidden the old instance. Canceling the
+    // response must not skip the queued command that retires it.
+    return futureOutcome.ToImmediatelyCancelable(/*propagateCancelation*/ false);
 }
 
 IResourcePtr TResourceStore::FindInitializedResource(
@@ -129,8 +187,8 @@ IResourcePtr TResourceStore::FindInitializedResource(
     IResourcePtr resource;
     {
         auto guard = Guard(entry->Lock);
-        if (entry->State == EState::Initialized &&
-            entry->HasIncarnation &&
+        if (entry->State == EResourceEntryState::Initialized &&
+            entry->IsActiveIncarnation() &&
             entry->IncarnationId == reference.IncarnationId &&
             entry->ConfigurationGeneration == reference.ConfigurationGeneration)
         {
@@ -138,18 +196,6 @@ IResourcePtr TResourceStore::FindInitializedResource(
         }
     }
     return resource && resource->GetStatus().Error.IsOK() ? resource : nullptr;
-}
-
-std::vector<TCompanionResourceInstanceReference> TResourceStore::FindUninitialized(
-    const std::vector<TCompanionResourceInstanceReference>& references) const
-{
-    std::vector<TCompanionResourceInstanceReference> result;
-    for (const auto& reference : references) {
-        if (!FindInitializedResource(reference)) {
-            result.push_back(reference);
-        }
-    }
-    return result;
 }
 
 TResourceStore::TEntryPtr TResourceStore::FindEntry(const TResourceId& resourceId) const
@@ -175,10 +221,9 @@ TResourceStore::TEntryPtr TResourceStore::GetOrCreateEntry(const TResourceId& re
 TResourceCommandOutcome TResourceStore::DoInit(
     TResourceId resourceId,
     TEntryPtr entry,
-    NYson::TYsonString argument)
+    const TInitResourceCommandArg& arg)
 {
     try {
-        auto arg = ParseArgument<TInitResourceCommandArg>(argument);
         TEntry::TAppliedSpecs incomingSpecs{
             .Spec = NYson::ConvertToYsonString(arg.Spec).ToString(),
             .DynamicSpec = NYson::ConvertToYsonString(arg.DynamicSpec).ToString(),
@@ -187,41 +232,27 @@ TResourceCommandOutcome TResourceStore::DoInit(
                 : TString(),
         };
 
-        // NB: Incarnation generations are monotone only within one companion
-        // process lifetime: the store is in-memory and the worker-side
-        // generation counter resets on worker restart. This is sound because
-        // the companion process is always worker-managed, so a restarted
-        // worker always talks to a freshly spawned companion with an empty
-        // store.
-        if (entry->HasIncarnation) {
-            if (arg.IncarnationGeneration < entry->IncarnationGeneration ||
-                (arg.IncarnationGeneration == entry->IncarnationGeneration &&
-                    arg.IncarnationId != entry->IncarnationId) ||
-                (arg.IncarnationId == entry->IncarnationId && entry->Retired))
-            {
-                return StaleIncarnationOutcome(
-                    resourceId,
-                    arg.IncarnationId,
-                    entry->IncarnationId);
+        IResourcePtr detached;
+        bool newIncarnation;
+        {
+            auto guard = Guard(entry->Lock);
+            // Retirement also fences retries queued behind the interrupted load.
+            if (entry->IncarnationGeneration != arg.IncarnationGeneration) {
+                return StaleIncarnationOutcome(resourceId, arg);
+            }
+
+            newIncarnation = entry->ActiveIncarnationGeneration != arg.IncarnationGeneration;
+            if (newIncarnation) {
+                detached = std::move(entry->Resource);
+                entry->State = EResourceEntryState::Registered;
+                entry->ActiveIncarnationGeneration = arg.IncarnationGeneration;
+                entry->ConfigurationGeneration = 0;
             }
         }
 
-        const bool newIncarnation =
-            !entry->HasIncarnation || arg.IncarnationGeneration > entry->IncarnationGeneration;
         if (newIncarnation) {
-            IResourcePtr detached;
-            {
-                auto guard = Guard(entry->Lock);
-                detached = std::move(entry->Resource);
-                entry->State = EState::Registered;
-                entry->IncarnationId = arg.IncarnationId;
-                entry->IncarnationGeneration = arg.IncarnationGeneration;
-                entry->ConfigurationGeneration = 0;
-                entry->HasIncarnation = true;
-                entry->Retired = false;
-            }
             if (detached) {
-                detached->GetCancelableContext()->Cancel(TError(NYT::EErrorCode::Canceled, "Resource instance stopped"));
+                detached->Stop();
             }
             entry->ResetApplied();
             entry->ResetPending();
@@ -233,15 +264,22 @@ TResourceCommandOutcome TResourceStore::DoInit(
             return InitializeCleanInstance(resourceId, entry, arg, incomingSpecs);
         }
 
-        if (arg.ConfigurationGeneration < entry->ConfigurationGeneration) {
-            return entry->State == EState::Initialized
+        // Replaying an older dependency snapshot must not cancel an in-flight
+        // revision switch by rebuilding the last applied generation.
+        const auto latestGeneration = entry->PendingSpecs
+            ? entry->PendingConfigurationGeneration
+            : entry->ConfigurationGeneration;
+        if (arg.ConfigurationGeneration < latestGeneration) {
+            return entry->State == EResourceEntryState::Initialized
                 ? TResourceCommandOutcome{}
                 : TResourceCommandOutcome{
                     .Status = ECompanionResourceExecuteStatus::ResourceNotInitialized,
                     .Error = TError(
-                        "Resource %Qv is not initialized at configuration generation %v",
+                        "Cannot initialize resource %Qv at generation %v while generation %v is %v",
                         resourceId,
-                        entry->ConfigurationGeneration),
+                        arg.ConfigurationGeneration,
+                        latestGeneration,
+                        entry->PendingSpecs ? "pending" : "unavailable"),
                   };
         }
 
@@ -258,7 +296,7 @@ TResourceCommandOutcome TResourceStore::DoInit(
         // A reconfigure waiting for the hosted resource to reach its target
         // revision converges on retries of the very same init: re-poll the
         // cheap revision state instead of rebuilding the instance.
-        if (entry->State == EState::Reconfiguring &&
+        if (entry->State == EResourceEntryState::Reconfiguring &&
             entry->PendingSpecs == incomingSpecs &&
             entry->PendingConfigurationGeneration == arg.ConfigurationGeneration &&
             !dependencyReferencesChanged)
@@ -290,7 +328,7 @@ TResourceCommandOutcome TResourceStore::DoInit(
                     arg.IncarnationId,
                     arg.ConfigurationGeneration));
             }
-            if (entry->State == EState::Initialized &&
+            if (entry->State == EResourceEntryState::Initialized &&
                 !dependencyReferencesChanged)
             {
                 const auto status = entry->Resource->GetStatus();
@@ -301,7 +339,7 @@ TResourceCommandOutcome TResourceStore::DoInit(
         }
 
         if (dependencyReferencesChanged ||
-            entry->State != EState::Initialized)
+            entry->State != EResourceEntryState::Initialized)
         {
             return InitializeCleanInstance(resourceId, entry, arg, incomingSpecs);
         }
@@ -313,7 +351,7 @@ TResourceCommandOutcome TResourceStore::DoInit(
             {
                 auto guard = Guard(entry->Lock);
                 detached = std::move(entry->Resource);
-                entry->State = EState::ReconfigureFailed;
+                entry->State = EResourceEntryState::ReconfigureFailed;
             }
             entry->ResetPending();
         }
@@ -327,44 +365,28 @@ TResourceCommandOutcome TResourceStore::DoInit(
 TResourceCommandOutcome TResourceStore::DoUnload(
     TResourceId resourceId,
     TEntryPtr entry,
-    NYson::TYsonString argument)
+    TResourceInstanceId incarnationId,
+    ui64 incarnationGeneration)
 {
-    TUnloadResourceCommandArg arg;
-    try {
-        arg = ParseArgument<TUnloadResourceCommandArg>(argument);
-    } catch (const std::exception& ex) {
-        return ErrorOutcome(TError(ex));
-    }
-
-    if (!entry->HasIncarnation) {
-        {
-            auto guard = Guard(entry->Lock);
-            entry->State = EState::Registered;
-            entry->IncarnationId = arg.IncarnationId;
-            entry->HasIncarnation = true;
-            entry->Retired = true;
-        }
-        entry->ResetApplied();
-        entry->ResetPending();
-        return {};
-    }
-
-    if (entry->Retired || arg.IncarnationId != entry->IncarnationId) {
-        return {};
-    }
-
     IResourcePtr detached;
+    std::optional<ui64> detachedIncarnationGeneration;
     {
         auto guard = Guard(entry->Lock);
-        entry->State = EState::Registered;
+        // A successor may already be admitted but not yet running.
+        if (entry->ActiveIncarnationGeneration > incarnationGeneration) {
+            return {};
+        }
+        entry->State = EResourceEntryState::Registered;
         detached = std::move(entry->Resource);
-        entry->Retired = true;
+        detachedIncarnationGeneration = entry->ActiveIncarnationGeneration;
     }
+
     if (detached) {
-        detached->GetCancelableContext()->Cancel(TError(NYT::EErrorCode::Canceled, "Resource instance stopped"));
+        detached->Stop();
         YT_TLOG_INFO("Companion resource unloaded")
             .With("ResourceId", resourceId)
-            .With("IncarnationId", arg.IncarnationId);
+            .With("RequestedIncarnationId", incarnationId)
+            .With("DetachedIncarnationGeneration", detachedIncarnationGeneration);
     }
     entry->ResetApplied();
     entry->ResetPending();
@@ -425,7 +447,7 @@ TResourceCommandOutcome TResourceStore::InitializeCleanInstance(
     IResourcePtr detached;
     {
         auto guard = Guard(entry->Lock);
-        entry->State = EState::Registered;
+        entry->State = EResourceEntryState::Registered;
         detached = std::move(entry->Resource);
     }
     if (detached) {
@@ -459,6 +481,27 @@ TResourceCommandOutcome TResourceStore::InitializeCleanInstance(
         dependency->GetCancelableContext()->PropagateTo(resource->GetCancelableContext());
     }
 
+    auto abortLoad = Finally([&] {
+        {
+            auto guard = Guard(entry->Lock);
+            entry->Resource.Reset();
+            entry->State = EResourceEntryState::Registered;
+        }
+
+        resource->Stop();
+    });
+
+    // Retirement can arrive during construction. Register the instance under
+    // the same lock as admission, before calling #Load.
+    {
+        auto guard = Guard(entry->Lock);
+        if (!entry->IsActiveIncarnation()) {
+            return StaleIncarnationOutcome(resourceId, arg);
+        }
+        entry->Resource = resource;
+        entry->State = EResourceEntryState::Loading;
+    }
+
     YT_TLOG_INFO("Loading companion resource")
         .With("ResourceId", resourceId)
         .With("ResourceClass", className)
@@ -487,10 +530,7 @@ TResourceCommandOutcome TResourceStore::InitializeCleanInstance(
         const auto loadedStatus = resource->GetStatus();
         loadedStatus.Error.ThrowOnError();
     } catch (const std::exception& ex) {
-        resource->GetCancelableContext()->Cancel(TError(ex));
-        throw;
-    } catch (...) {
-        resource->GetCancelableContext()->Cancel(TError(NYT::EErrorCode::Canceled, "Resource instance stopped"));
+        resource->Stop(TError(ex));
         throw;
     }
 
@@ -498,10 +538,14 @@ TResourceCommandOutcome TResourceStore::InitializeCleanInstance(
     entry->DependencyReferences = arg.Dependencies;
     {
         auto guard = Guard(entry->Lock);
-        entry->Resource = std::move(resource);
+        // A successful load can race with retirement before #Stop runs.
+        if (!entry->IsActiveIncarnation()) {
+            return StaleIncarnationOutcome(resourceId, arg);
+        }
         entry->ConfigurationGeneration = arg.ConfigurationGeneration;
-        entry->State = EState::Initialized;
+        entry->State = EResourceEntryState::Initialized;
     }
+    abortLoad.Release();
     YT_TLOG_INFO("Companion resource initialized")
         .With("ResourceId", resourceId)
         .With("IncarnationId", arg.IncarnationId)
@@ -520,7 +564,7 @@ TResourceCommandOutcome TResourceStore::ApplyReconfigure(
     dynamicContext->TargetRevision = arg.ResourceRevision;
     {
         auto guard = Guard(entry->Lock);
-        entry->State = EState::Reconfiguring;
+        entry->State = EResourceEntryState::Reconfiguring;
     }
     try {
         entry->Resource->Reconfigure(dynamicContext);
@@ -534,7 +578,7 @@ TResourceCommandOutcome TResourceStore::ApplyReconfigure(
         {
             auto guard = Guard(entry->Lock);
             detached = std::move(entry->Resource);
-            entry->State = EState::ReconfigureFailed;
+            entry->State = EResourceEntryState::ReconfigureFailed;
         }
         detached->GetCancelableContext()->Cancel(TError(ex));
         entry->ResetPending();
@@ -592,7 +636,7 @@ TResourceCommandOutcome TResourceStore::TryCommitReconfigure(
     {
         auto guard = Guard(entry->Lock);
         entry->ConfigurationGeneration = configurationGeneration;
-        entry->State = EState::Initialized;
+        entry->State = EResourceEntryState::Initialized;
     }
     YT_TLOG_INFO("Companion resource reconfigured")
         .With("ResourceId", resourceId)

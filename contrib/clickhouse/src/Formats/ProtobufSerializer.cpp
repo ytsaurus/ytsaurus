@@ -1231,7 +1231,7 @@ namespace
                 {
                     write_function = [this](const DecimalType & decimal) { writeInt(decimalToNumber<Int64>(decimal)); };
                     read_function = [this]() -> DecimalType { return numberToDecimal(readInt()); };
-                    default_function = [this]() -> DecimalType { return numberToDecimal(field_descriptor.default_value_int64()); };
+                    default_function = [this]() -> DecimalType { return numberToDecimal<Int64>(field_descriptor.default_value_int64()); };
                     break;
                 }
 
@@ -1239,7 +1239,7 @@ namespace
                 {
                     write_function = [this](const DecimalType & decimal) { writeSInt(decimalToNumber<Int64>(decimal)); };
                     read_function = [this]() -> DecimalType { return numberToDecimal(readSInt()); };
-                    default_function = [this]() -> DecimalType { return numberToDecimal(field_descriptor.default_value_int64()); };
+                    default_function = [this]() -> DecimalType { return numberToDecimal<Int64>(field_descriptor.default_value_int64()); };
                     break;
                 }
 
@@ -1247,7 +1247,7 @@ namespace
                 {
                     write_function = [this](const DecimalType & decimal) { writeUInt(decimalToNumber<UInt64>(decimal)); };
                     read_function = [this]() -> DecimalType { return numberToDecimal(readUInt()); };
-                    default_function = [this]() -> DecimalType { return numberToDecimal(field_descriptor.default_value_uint64()); };
+                    default_function = [this]() -> DecimalType { return numberToDecimal<UInt64>(field_descriptor.default_value_uint64()); };
                     break;
                 }
 
@@ -1271,7 +1271,7 @@ namespace
                 {
                     write_function = [this](const DecimalType & decimal) { writeFixed<UInt64>(decimalToNumber<UInt64>(decimal)); };
                     read_function = [this]() -> DecimalType { return numberToDecimal(readFixed<UInt64>()); };
-                    default_function = [this]() -> DecimalType { return numberToDecimal(field_descriptor.default_value_uint64()); };
+                    default_function = [this]() -> DecimalType { return numberToDecimal<UInt64>(field_descriptor.default_value_uint64()); };
                     break;
                 }
 
@@ -1279,7 +1279,7 @@ namespace
                 {
                     write_function = [this](const DecimalType & decimal) { writeFixed<Int64>(decimalToNumber<Int64>(decimal)); };
                     read_function = [this]() -> DecimalType { return numberToDecimal(readFixed<Int64>()); };
-                    default_function = [this]() -> DecimalType { return numberToDecimal(field_descriptor.default_value_int64()); };
+                    default_function = [this]() -> DecimalType { return numberToDecimal<Int64>(field_descriptor.default_value_int64()); };
                     break;
                 }
 

@@ -21,6 +21,7 @@ GO_TEST_SRCS(
     controller_test.go
     credentials_test.go
     defaults_test.go
+    options_test.go
 )
 
 END()

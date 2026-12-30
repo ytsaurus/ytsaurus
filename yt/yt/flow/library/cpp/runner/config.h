@@ -44,6 +44,7 @@ struct TFlowNodeConfig
 
     TAuthenticatorConfigPtr Authenticator;
 
+    //! Deprecated; use #NAuth::TTvmManagerConfig (tvm_manager).
     NAuth::TTvmServiceConfigPtr Tvm;
     NBus::NTcp::TBusServerConfigPtr BusServer;
     NRpc::TServerConfigPtr RpcServer;

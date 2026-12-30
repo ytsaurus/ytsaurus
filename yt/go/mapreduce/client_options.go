@@ -58,11 +58,11 @@ type Config struct {
 	// ShouldRetryTooManyOperationsError determines whether the StartOperation
 	// that caused the yterrors.CodeTooManyOperations error should be retried.
 	ShouldRetryTooManyOperationsError bool
-	// TmpDirPath is the directiry where the operation binary will be uploaded.
+	// TmpDirPath holds temporary uploads of the operation binary and local files.
 	//
 	// Default value is '//tmp/go_binary'.
 	TmpDirPath ypath.Path
-	// CacheDirPath is the directory for the file cache of operation binaries.
+	// CacheDirPath is the shared file cache for operation binaries and local files.
 	//
 	// Default value is '//tmp/go_binary/file_cache'.
 	CacheDirPath ypath.Path

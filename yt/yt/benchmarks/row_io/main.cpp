@@ -144,6 +144,8 @@ void RunBenchmark(
         totals.OutputBlockCount += statistics.OutputBlockCount;
         totals.OutputChunkCount += statistics.OutputChunkCount;
     }
+    state->counters["sort_key_count"] = dataset.Schema->GetKeyColumnCount();
+    state->counters["sort_validation_enabled"] = 1;
     ReportStatistics(
         state,
         dataset,
@@ -177,19 +179,22 @@ void RegisterRandomCases(
 {
     for (const auto& [columnCount, rowCount] : {std::pair{8, 32768}, std::pair{32, 8192}}) {
         for (int batchRowCount : {128, 1024}) {
-            auto name = Format(
-                "%v/columns:%v/rows:%v/batch_rows:%v",
-                formatName,
-                columnCount,
-                rowCount,
-                batchRowCount);
-            RegisterCase(name, formatYson, {
-                .BatchRowCount = batchRowCount,
-                .ArrowDictionaryEncoding = dictionaryEncoding,
-                .DatasetFactory = [columnCount, rowCount] {
-                    return GenerateRandomDataset(columnCount, rowCount);
-                },
-            });
+            for (bool sortKeys : {false, true}) {
+                auto name = Format(
+                    "%v/columns:%v/rows:%v/batch_rows:%v/sort_keys:%v",
+                    formatName,
+                    columnCount,
+                    rowCount,
+                    batchRowCount,
+                    static_cast<int>(sortKeys));
+                RegisterCase(name, formatYson, {
+                    .BatchRowCount = batchRowCount,
+                    .ArrowDictionaryEncoding = dictionaryEncoding,
+                    .DatasetFactory = [columnCount, rowCount, sortKeys] {
+                        return GenerateRandomDataset(columnCount, rowCount, sortKeys);
+                    },
+                });
+            }
         }
     }
 }
@@ -208,15 +213,21 @@ void RegisterCases(
     }
 
     for (int batchRowCount : {128, 1024, 4096}) {
-        auto name = Format("%v/batch_rows:%v", formatName, batchRowCount);
-        RegisterCase(name, formatYson, {
-            .BatchRowCount = batchRowCount,
-            .ArrowDictionaryEncoding = dictionaryEncoding,
-            .DatasetFactory = [datasetPath] {
-                return ReadLocalDataset(datasetPath);
-            },
-            .DatasetLabel = datasetPath,
-        });
+        for (bool sortKeys : {false, true}) {
+            auto name = Format(
+                "%v/batch_rows:%v/sort_keys:%v",
+                formatName,
+                batchRowCount,
+                static_cast<int>(sortKeys));
+            RegisterCase(name, formatYson, {
+                .BatchRowCount = batchRowCount,
+                .ArrowDictionaryEncoding = dictionaryEncoding,
+                .DatasetFactory = [datasetPath, sortKeys] {
+                    return ReadLocalDataset(datasetPath, sortKeys);
+                },
+                .DatasetLabel = datasetPath,
+            });
+        }
     }
 }
 
@@ -240,6 +251,9 @@ void RegisterArrowCases(const std::string& formatName, const std::string& format
     RegisterCases("Yson", "<format=binary>yson");
     RegisterCases("YsonText", "<format=text>yson");
     RegisterArrowCases("Arrow", "arrow");
+    RegisterArrowCases(
+        "ArrowColumnar",
+        "<use_columnar_batch=%true;enable_integral_type_conversion=%false>arrow");
     RegisterCases("Json", "<annotate_with_types=%true>json");
     return true;
 }();

@@ -388,9 +388,12 @@ def _apply_job_statuses(flow_view, computations, raw_specs, to_stream_id, collec
         computation.max_cpu_usage = max(computation.max_cpu_usage, (cpu_usage_30s, partition_id))
         computation.retryable_errors.update(retryable_errors)
 
-        for stream_id, stream_traverse in partition_job_status["last_traverse_data"]["node"]["streams"].items():
+        streams = current_job_status.get("stream_reports")
+        if not streams:
+            streams = partition_job_status.get("last_traverse_data", {}).get("node", {}).get("streams", {})
+        for stream_id, stream in streams.items():
             if stream_id in raw_spec["output_stream_ids"] or stream_id in raw_spec["timer_streams"]:
-                computation.system_watermarks.update(stream_traverse["system_watermark"], partition_id)
+                computation.system_watermarks.update(stream["system_watermark"], partition_id)
 
         # Epoch part times.
         epoch_part_times = current_job_status.get("epoch_part_times", {})
@@ -418,6 +421,16 @@ def _apply_job_statuses(flow_view, computations, raw_specs, to_stream_id, collec
                     _update_edge_limit_info(edge, limit_type, raw_status, partition_id)
 
     return is_full, job_counts, input_edges, output_edges
+
+
+def _buffer_message_tooltip(message):
+    text = message.get("text", "")
+    if text.startswith("buffers: "):
+        return text
+    if text.startswith("Buffers: "):
+        details = (message.get("markdown_text") or "").replace("**", "")
+        return text + "\n" + details if details else text
+    return None
 
 
 def _build_from_describe(describe, flow_view):
@@ -496,9 +509,10 @@ def _build_from_describe(describe, flow_view):
                 if stream_id is None:
                     continue
                 for message in edge.get("messages", []):
-                    if message.get("text", "").startswith("buffers: "):
+                    tooltip = _buffer_message_tooltip(message)
+                    if tooltip is not None:
                         info = edges.setdefault((computation_id, stream_id), EdgeLimitInfo())
-                        info.buffer_info = message["text"]
+                        info.buffer_info = tooltip
                         break
 
     _fill_stream_specs(streams, {k: v for k, v in raw_specs.items() if k in computations}, to_stream_id)

@@ -19,8 +19,10 @@ struct IDryRunHydraManager
     //! Must be called after #DryRunLoadSnapshot.
     virtual void DryRunCheckInvariants() = 0;
 
-    //! Replays changelog.
-    virtual void DryRunReplayChangelog(IChangelogPtr changelog) = 0;
+    //! Replays through the target mutation (inclusive).
+    virtual void DryRunReplayChangelog(
+        IChangelogPtr changelog,
+        std::optional<TReachableState> targetState = {}) = 0;
 
     //! Emulates recovery completion.
     virtual void DryRunCompleteRecovery() = 0;

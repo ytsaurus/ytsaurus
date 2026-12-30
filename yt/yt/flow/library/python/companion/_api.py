@@ -2,42 +2,16 @@
 
 import os
 import sys
-from typing import Any, Callable, Dict, List, Optional
+from typing import Any, Callable, Dict, Optional
 
 from .computation import (
-    BatchFunction,
     Computation,
-    RowFunction,
     SourceComputation,
     _classify_callable,
 )
 from .context import PipelineContext
 from .resource import FlowResource, resource_class_name
-from .row import ExtendedMessage
 from .server import GrpcServerExecution
-
-# ---------- Adapter classes ----------
-
-
-class _FunctionRowAdapter(RowFunction):
-    """Wraps a plain fn(message, output, ctx) as a RowFunction."""
-
-    def __init__(self, fn: Callable):
-        self._fn = fn
-
-    def on_message(self, message: ExtendedMessage, output, ctx):
-        self._fn(message, output, ctx)
-
-
-class _FunctionBatchAdapter(BatchFunction):
-    """Wraps a plain fn(messages, output, ctx) as a BatchFunction."""
-
-    def __init__(self, fn: Callable):
-        self._fn = fn
-
-    def on_messages(self, messages: List[ExtendedMessage], output, ctx):
-        self._fn(messages, output, ctx)
-
 
 # ---------- Pipeline ----------
 
@@ -55,7 +29,6 @@ class Pipeline:
             state = ctx.state("word-state", message)
             data = state.get_or_default({"word": word, "count": 0})
             data["count"] += 1
-            state.set(data)
 
         pipeline.run()
     """
@@ -74,6 +47,7 @@ class Pipeline:
         computation_id: str,
         *,
         source: bool = False,
+        mode: Optional[str] = None,
         proto_external_states: Optional[Dict[str, type]] = None,
         joined_proto_external_states: Optional[Dict[str, type]] = None,
     ):
@@ -82,6 +56,7 @@ class Pipeline:
         Args:
             computation_id: Unique identifier for the computation.
             source: If True, creates a SourceComputation.
+            mode: ``"row"`` or ``"batch"``. See :meth:`add` for implicit mode selection.
             proto_external_states: Profile manager names mapped to protobuf message classes.
             joined_proto_external_states: Profile joiner names mapped to protobuf message classes.
 
@@ -94,6 +69,7 @@ class Pipeline:
                 computation_id,
                 fn,
                 source=source,
+                mode=mode,
                 proto_external_states=proto_external_states,
                 joined_proto_external_states=joined_proto_external_states,
             )
@@ -129,6 +105,7 @@ class Pipeline:
         fn: Any,
         *,
         source: bool = False,
+        mode: Optional[str] = None,
         proto_external_states: Optional[Dict[str, type]] = None,
         joined_proto_external_states: Optional[Dict[str, type]] = None,
     ):
@@ -136,12 +113,19 @@ class Pipeline:
 
         Args:
             computation_id: Unique identifier for the computation.
-            fn: A callable, RowFunction, BatchFunction, or class with on_message/on_messages.
+            fn: A synchronous function or callable instance, or a class or instance with
+                ``on_message`` or ``on_messages``. Classes are instantiated without arguments.
             source: If True, creates a SourceComputation.
+            mode: ``"row"`` or ``"batch"``. Set this to choose a handler method on
+                objects with multiple entry points. By default, classes and non-callable
+                instances use their message callback, preferring ``on_message``.
+                ``RowFunction`` and ``BatchFunction`` instances keep their protocol.
+                Plain functions and other callable instances receive a batch if
+                their first parameter is named ``messages``.
             proto_external_states: Profile manager names mapped to protobuf message classes.
             joined_proto_external_states: Profile joiner names mapped to protobuf message classes.
         """
-        process_fn, function_type = _classify_callable(fn)
+        process_fn, function_type = _classify_callable(fn, mode=mode)
 
         if source:
             comp = SourceComputation(
@@ -162,18 +146,24 @@ class Pipeline:
         )
 
     def run(self, *, port: Optional[int] = None):
-        """Entry point with two modes, selected by ``YT_FLOW_COMPANION_CONFIG``:
+        """Launch the pipeline or serve it as a companion.
 
-        * unset → host launch: enrich the pipeline spec to ship this binary as the companion and
-          hand off to flow_server (``--config <pipeline.yson> [--flow-bin <flow_server>]``; without
-          ``--flow-bin``, ``$YT_FLOW_BIN``), which bootstraps the pipeline.
-        * set → flow_server spawned us as the companion: run the gRPC companion server.
+        When neither ``YT_FLOW_MODE`` nor ``YT_FLOW_COMPANION_CONFIG`` is set, launch
+        flow_server with the enriched pipeline spec. Use
+        ``--config <pipeline.yson> [--flow-bin <flow_server>]``, or set ``YT_FLOW_BIN``
+        in place of ``--flow-bin``. Pass ``--dump-config`` to print the prepared static spec and exit.
+
+        A Flow node sets both variables to start the gRPC companion server. The
+        mode must be ``Worker`` or ``Controller`` and the config must be a YSON map.
         """
-        if "YT_FLOW_COMPANION_CONFIG" not in os.environ:
-            from yt.yt.flow.library.python.runner import launch, parse_launch_args
+        if "YT_FLOW_MODE" not in os.environ and "YT_FLOW_COMPANION_CONFIG" not in os.environ:
+            from yt.yt.flow.library.python.runner import launch, parse_launch_options
 
+            options = parse_launch_options(sys.argv)
             launch(
-                *parse_launch_args(sys.argv),
+                options.config,
+                options.flow_bin,
+                dump_config=options.dump_config,
                 proto_external_states=self._context.get_proto_external_states(),
                 joined_proto_external_states=self._context.get_joined_proto_external_states(),
             )

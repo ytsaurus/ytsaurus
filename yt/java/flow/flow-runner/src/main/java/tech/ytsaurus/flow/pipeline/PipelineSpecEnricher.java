@@ -1,16 +1,19 @@
 package tech.ytsaurus.flow.pipeline;
 
 import java.io.File;
+import java.util.ArrayDeque;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
 
+import org.jspecify.annotations.Nullable;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import tech.ytsaurus.core.tables.TableSchema;
 import tech.ytsaurus.flow.stream.FlowStream;
 import tech.ytsaurus.ysontree.YTree;
-import tech.ytsaurus.ysontree.YTreeBuilder;
 import tech.ytsaurus.ysontree.YTreeMapNode;
 import tech.ytsaurus.ysontree.YTreeNode;
 
@@ -21,7 +24,7 @@ import tech.ytsaurus.ysontree.YTreeNode;
  *
  * <p>For a vanilla launch it also completes every Java companion resource (the classpath of the
  * shipped jars unless the resource declares its own, and the java binary of the resolved job
- * environment) and validates that each one declares a {@code main_class}: the class the worker
+ * environment) and validates that each one declares a {@code main_class}: the class the host
  * starts the companion with is set in the pipeline spec, not derived.
  */
 public final class PipelineSpecEnricher {
@@ -78,10 +81,10 @@ public final class PipelineSpecEnricher {
     }
 
     /**
-     * Fails when a companion resource has no class for the worker to start.
+     * Fails when a companion resource has no class for its host to start.
      *
      * <p>{@code main_class} defaults to an empty string on the C++ side, so a spec missing it is
-     * accepted by {@code flow_server} and only fails once a worker tries to launch the JVM. Catching
+     * accepted by {@code flow_server} and only fails once a node tries to launch the JVM. Catching
      * it here keeps the failure at the launch, where it is actionable.
      *
      * @param spec the static pipeline spec, already enriched.
@@ -102,67 +105,85 @@ public final class PipelineSpecEnricher {
         }
     }
 
-    /**
-     * True when some Java companion resource declares no {@code classpath}, so the launcher must ship
-     * the companion jars; a declared classpath names jars the job environment already holds.
-     */
-    static boolean needsShippedJars(YTreeMapNode spec) {
-        for (YTreeMapNode resource : javaCompanionResources(spec).values()) {
-            YTreeMapNode parameters = resource.get(KEY_PARAMETERS)
-                    .filter(YTreeNode::isMapNode)
-                    .map(YTreeNode::mapNode)
-                    .orElse(null);
-            if (parameters == null || declaredClasspath(parameters).isEmpty()) {
-                return true;
+    /** Returns the resources a role can load, including dependencies of its direct requirements. */
+    static Set<String> requiredResourceIds(YTreeMapNode spec, String role) {
+        var pending = new ArrayDeque<String>();
+        for (YTreeNode computation : childMap(spec, "computations").values()) {
+            childMap(computation.mapNode(), "required_resource_ids").forEach((resourceId, description) -> {
+                if (description.mapNode().get(role).map(PipelineSpecEnricher::resourceRoleEnabled).orElse(true)) {
+                    pending.add(resourceId);
+                }
+            });
+        }
+
+        Map<String, YTreeNode> resources = childMap(spec, KEY_RESOURCES);
+        var visited = new HashSet<String>();
+        while (!pending.isEmpty()) {
+            String resourceId = pending.removeFirst();
+            YTreeNode resource = resources.get(resourceId);
+            if (visited.add(resourceId) && resource != null && resource.isMapNode()) {
+                // Dependencies are loaded in the same task as the parent. Aliases name the
+                // resolved resources inside their consumers; map keys are the resource IDs.
+                pending.addAll(childMap(resource.mapNode(), "dependencies").keySet());
             }
         }
-        return false;
+        return visited;
     }
 
-    /**
-     * Completes every companion resource under {@code spec.resources} for the vanilla launch: the
-     * classpath of the shipped jars where the resource declares none, and the java binary resolved
-     * by the job environment. Every other resource key, including the hand-written
-     * {@code main_class} and {@code classpath}, survives.
-     */
-    static void patchCompanionResources(YTreeMapNode spec, JobEnvironment environment) {
-        Map<String, YTreeMapNode> companions = javaCompanionResources(spec);
-        if (companions.isEmpty()) {
-            return;
+    private static boolean resourceRoleEnabled(YTreeNode value) {
+        if (value.isBooleanNode()) {
+            return value.boolValue();
         }
-        YTreeMapNode resources = spec.getOrThrow(KEY_RESOURCES).mapNode();
-        for (Map.Entry<String, YTreeMapNode> entry : companions.entrySet()) {
-            YTreeMapNode resource = entry.getValue();
-            YTreeMapNode oldParameters = resource.get(KEY_PARAMETERS)
-                    .filter(YTreeNode::isMapNode)
-                    .map(YTreeNode::mapNode)
-                    .orElseThrow(() -> new IllegalArgumentException(
-                            "Missing parameters in TJavaCompanionManager resource"));
+        // Flow also accepts integer and string representations of a YSON boolean.
+        String flag = value.isIntegerNode() ? Long.toString(value.longValue()) : value.stringValue();
+        return switch (flag) {
+            case "1", "true" -> true;
+            case "0", "false" -> false;
+            default -> throw new IllegalArgumentException("Invalid resource role flag: " + flag);
+        };
+    }
 
-            String handWrittenBinPath = oldParameters.get(KEY_JDK_BIN_PATH)
-                    .map(YTreeNode::stringValue)
-                    .orElse(null);
+    private static Map<String, YTreeNode> childMap(YTreeMapNode parent, String key) {
+        return parent.get(key).filter(YTreeNode::isMapNode).map(YTreeNode::asMap).orElseGet(Map::of);
+    }
 
-            YTreeBuilder newParameters = oldParameters.toMapBuilder()
-                    .key(KEY_JDK_BIN_PATH).value(environment.resolveJdkBinPath(handWrittenBinPath));
-            String classpath = declaredClasspath(oldParameters);
-            if (classpath.isEmpty()) {
-                classpath = CompanionJars.COMPANION_JARS_DIR + File.separator + "*";
-                newParameters.key(KEY_CLASSPATH).value(classpath);
-                log.info("Java companion resource {}: classpath {} of the shipped jars", entry.getKey(), classpath);
-            } else {
-                log.info("Java companion resource {}: classpath {} from the job environment, as declared",
-                        entry.getKey(), classpath);
+    /** Completes one companion resource and returns whether its classpath needs shipped jars. */
+    static boolean patchCompanionResource(
+            String resourceId,
+            YTreeMapNode resource,
+            JobEnvironment environment,
+            YTreeMapNode task,
+            @Nullable YTreeMapNode otherTask
+    ) {
+        YTreeMapNode parameters = resource.get(KEY_PARAMETERS)
+                .filter(YTreeNode::isMapNode)
+                .map(YTreeNode::mapNode)
+                .orElseThrow(() -> new IllegalArgumentException(
+                        "Missing parameters in TJavaCompanionManager resource"));
+
+        String handWrittenBinPath = parameters.get(KEY_JDK_BIN_PATH).map(YTreeNode::stringValue).orElse(null);
+        String javaPath = environment.resolveJdkBinPath(handWrittenBinPath, task);
+        if (otherTask != null) {
+            String controllerJavaPath = environment.resolveJdkBinPath(handWrittenBinPath, otherTask);
+            if (!javaPath.equals(controllerJavaPath)) {
+                throw new IllegalStateException(
+                        ("Java companion resource %s requires the same Java binary path on both tasks"
+                                + " (worker: %s, controller: %s)").formatted(resourceId, javaPath, controllerJavaPath));
             }
-
-            resources.put(entry.getKey(), resource.toMapBuilder()
-                    .key(KEY_PARAMETERS).value(newParameters.buildMap())
-                    .buildMap());
         }
+        parameters.put(KEY_JDK_BIN_PATH, YTree.stringNode(javaPath));
+
+        if (!declaredClasspath(parameters).isEmpty()) {
+            return false;
+        }
+        String classpath = CompanionJars.COMPANION_JARS_DIR + File.separator + "*";
+        parameters.put(KEY_CLASSPATH, YTree.stringNode(classpath));
+        log.info("Java companion resource {}: classpath {} of the shipped jars", resourceId, classpath);
+        return true;
     }
 
     /** The {@code TJavaCompanionManager} entries of {@code spec.resources}, keyed by resource id. */
-    private static Map<String, YTreeMapNode> javaCompanionResources(YTreeMapNode spec) {
+    static Map<String, YTreeMapNode> javaCompanionResources(YTreeMapNode spec) {
         YTreeNode resourcesNode = spec.get(KEY_RESOURCES).orElse(null);
         if (resourcesNode == null || !resourcesNode.isMapNode()) {
             return Map.of();

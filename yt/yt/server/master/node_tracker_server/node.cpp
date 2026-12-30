@@ -43,6 +43,7 @@
 #include <yt/yt/core/ypath/token.h>
 
 #include <yt/yt/core/phoenix/type_def.h>
+#include <yt/yt/core/phoenix/yson_def.h>
 
 #include <atomic>
 
@@ -94,8 +95,6 @@ void TCellSlot::RegisterMetadata(auto&& registrar)
     PHOENIX_REGISTER_FIELD(6, PreloadFailedStoreCount);
 }
 
-PHOENIX_DEFINE_TYPE(TCellSlot);
-
 ////////////////////////////////////////////////////////////////////////////////
 
 bool TNode::TCellNodeDescriptor::IsReliable() const
@@ -112,6 +111,7 @@ void TNode::TCellNodeDescriptor::RegisterMetadata(auto&& registrar)
 }
 
 PHOENIX_DEFINE_TYPE(TNode::TCellNodeDescriptor);
+PHOENIX_DEFINE_YSON_DUMPABLE_TYPE_MIXIN(TNode::TCellNodeDescriptor);
 
 ////////////////////////////////////////////////////////////////////////////////
 
@@ -426,17 +426,29 @@ bool TNode::HasTag(const std::optional<std::string>& tag) const
 
 TNodeDescriptor TNode::GetDescriptor(EAddressType addressType) const
 {
-    auto host = GetHost();
-    auto* rack = GetRack();
-    auto* dataCenter = GetDataCenter();
+    return TNodeDescriptor(GetDescriptorView(addressType));
+}
 
-    return TNodeDescriptor(
+TNodeDescriptorView<THashSet<std::string>> TNode::GetDescriptorView(EAddressType addressType) const
+{
+    auto host = GetHost();
+    auto rack = host ? host->GetRack() : nullptr;
+    auto dataCenter = rack ? rack->GetDataCenter() : nullptr;
+
+    return TNodeDescriptorView(
         GetAddressesOrThrow(addressType),
-        host ? std::optional(host->GetName()) : std::nullopt,
-        rack ? std::optional(rack->GetName()) : std::nullopt,
-        dataCenter ? std::optional(dataCenter->GetName()) : std::nullopt,
-        std::vector(Tags_.begin(), Tags_.end()),
+        host ? std::optional(host->GetNameView()) : std::nullopt,
+        rack ? std::optional(rack->GetNameView()) : std::nullopt,
+        dataCenter ? std::optional(dataCenter->GetNameView()) : std::nullopt,
+        Tags_,
         (GetAggregatedState() == ENodeState::Online) ? std::optional(TInstant::Now()) : std::nullopt);
+}
+
+void TNode::FillDescriptor(
+    NNodeTrackerClient::NProto::TNodeDescriptor* protoDescriptor,
+    EAddressType addressType) const
+{
+    ToProto(protoDescriptor, GetDescriptorView(addressType));
 }
 
 void TNode::InitializeStates(
@@ -755,10 +767,9 @@ void TNode::RegisterMetadata(auto&& registrar)
     registrar.AfterLoad([] (TThis* this_, auto& /*context*/) {
         this_->ComputeDefaultAddress();
         this_->ComputeFillFactorsAndTotalSpace();
+        this_->ComputeSessionCount();
     });
 }
-
-PHOENIX_DEFINE_TYPE(TNode);
 
 TChunkPtrWithReplicaInfo TNode::PickRandomReplica(int mediumIndex)
 {
@@ -1119,6 +1130,16 @@ bool TNode::HasMedium(int mediumIndex) const
     return it != locations.end();
 }
 
+TMediumSet TNode::GetMediumSet() const
+{
+    TMediumSet mediumSet;
+    const auto& locations = DataNodeStatistics_.chunk_locations();
+    for (const auto& location : locations) {
+        mediumSet.insert(location.medium_index());
+    }
+    return mediumSet;
+}
+
 std::optional<double> TNode::GetFillFactor(int mediumIndex) const
 {
     return GetOrDefault(FillFactors_, mediumIndex);
@@ -1427,6 +1448,11 @@ bool TCellSlot::IsWarmedUp() const
         (PeerState == EPeerState::Leading || PeerState == EPeerState::Following);
 }
 
+PHOENIX_DEFINE_TYPE(TCellSlot);
+PHOENIX_DEFINE_YSON_DUMPABLE_TYPE_MIXIN(TCellSlot);
+
+////////////////////////////////////////////////////////////////////////////////
+
 i64 TNode::ComputeTotalChunkRemovalQueuesSize() const
 {
     return std::transform_reduce(
@@ -1450,6 +1476,17 @@ i64 TNode::ComputeTotalDestroyedReplicaCount() const
             return location->GetDestroyedReplicasCount();
         });
 }
+
+bool TNode::CheckDataNodeIsAliveAndUnchanged(NHydra::TRevision revision) const
+{
+    return IsObjectAlive(this) &&
+        HasAliveLocalState() &&
+        ReportedDataNodeHeartbeat() &&
+        RegistrationRevision_ == revision;
+}
+
+PHOENIX_DEFINE_TYPE(TNode);
+PHOENIX_DEFINE_YSON_DUMPABLE_TYPE_MIXIN(TNode);
 
 ////////////////////////////////////////////////////////////////////////////////
 

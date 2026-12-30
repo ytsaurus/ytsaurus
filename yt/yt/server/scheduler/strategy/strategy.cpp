@@ -38,6 +38,9 @@
 
 #include <library/cpp/yt/memory/atomic_intrusive_ptr.h>
 
+#include <library/cpp/yt/string/string.h>
+#include <library/cpp/yt/string/string_builder.h>
+
 #include <library/cpp/yt/system/atomic_object.h>
 
 namespace NYT::NScheduler::NStrategy {
@@ -892,6 +895,12 @@ public:
 
     TFuture<void> ValidateOperationStart(const IOperation* operation) override
     {
+        // A module may have been removed since a reviving operation was submitted.
+        if (operation->GetState() == EOperationState::Starting) {
+            if (auto error = CheckSpecifiedSchedulingModules(operation); !error.IsOK()) {
+                return MakeFuture(std::move(error));
+            }
+        }
         return ValidateOperationPoolsCanBeUsed(operation, operation->GetRuntimeParameters());
     }
 
@@ -1842,6 +1851,44 @@ private:
         const auto& trees = snapshot->Trees();
         auto treeIndex = FindTreeIndexForNode(trees, nodeAddress, nodeTags);
         return treeIndex == InvalidTreeIndex ? nullptr : trees[treeIndex];
+    }
+
+    TError CheckSpecifiedSchedulingModules(const IOperation* operation) const
+    {
+        for (const auto& [treeId, options] : operation->GetRuntimeParameters()->SchedulingOptionsPerPoolTree) {
+            if (options->Offloading) {
+                continue;
+            }
+
+            const auto spec = operation->GetStrategySpecForTree(treeId);
+            if (!spec->SchedulingModules) {
+                continue;
+            }
+
+            const auto tree = FindTree(treeId);
+            if (!tree) {
+                return TError("Pool tree %Qv not found", treeId);
+            }
+
+            std::vector<std::string> unknownModules;
+            for (const auto& module : *spec->SchedulingModules) {
+                if (!tree->IsKnownSchedulingModule(module)) {
+                    unknownModules.push_back(module);
+                }
+            }
+            if (!unknownModules.empty()) {
+                std::ranges::sort(unknownModules);
+                auto quotedModules = JoinToString(
+                    unknownModules,
+                    [] (TStringBuilderBase* builder, const std::string& module) {
+                        builder->AppendFormat("%Qv", module);
+                    });
+                return TError("Unknown scheduling modules in pool tree %Qv: %v", treeId, quotedModules)
+                    .With("tree_id", treeId)
+                    .With("unknown_modules", unknownModules);
+            }
+        }
+        return {};
     }
 
     TFuture<void> ValidateOperationPoolsCanBeUsed(const IOperation* operation, const TOperationRuntimeParametersPtr& runtimeParameters)

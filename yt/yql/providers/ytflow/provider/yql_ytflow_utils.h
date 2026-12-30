@@ -6,6 +6,7 @@
 
 #include <yt/yql/providers/ytflow/expr_nodes/yql_ytflow_expr_nodes.h>
 
+#include <util/generic/hash.h>
 #include <util/generic/hash_set.h>
 #include <util/generic/maybe.h>
 #include <util/generic/string.h>
@@ -21,6 +22,13 @@ class Any;
 } // namespace google::protobuf
 
 namespace NYql {
+
+TExprNode::TPtr BuildExprFromSExprFactory(
+    TStringBuf factorySExpr,
+    TExprNode::TListType dependencies,
+    TPositionHandle pos,
+    TExprContext& ctx,
+    TTypeAnnotationContext& types);
 
 IDataProvider* GetDataProvider(
     const TExprNode& node,
@@ -112,6 +120,19 @@ TExprNode::TPtr BuildOperationSource(
     TSyncMap& syncList,
     TExprContext& ctx,
     const TTypeAnnotationContext& typeCtx);
+
+struct TAggregateCombineOutput {
+    TExprNode::TPtr Lambda;
+    const TTypeAnnotationNode* KeyType = nullptr;
+    const TStructExprType* RowType = nullptr;
+};
+
+TAggregateCombineOutput BuildAggregateCombineOutput(
+    TPositionHandle pos,
+    const TVector<NNodes::TCoAtom>& keys,
+    const TStructExprType& rowType,
+    const TTypeAnnotationNode& savedStateType,
+    TExprContext& ctx);
 
 const TStructExprType* FilterMembers(
     const TStructExprType* structType,

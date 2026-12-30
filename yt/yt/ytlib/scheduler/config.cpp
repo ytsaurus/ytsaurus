@@ -879,10 +879,6 @@ void TOperationSpecBase::Register(TRegistrar registrar)
         .GreaterThanOrEqual(0)
         .LessThanOrEqual(150);
 
-    registrar.Parameter("job_proxy_memory_overcommit_limit", &TThis::JobProxyMemoryOvercommitLimit)
-        .Default()
-        .GreaterThanOrEqual(0);
-
     registrar.Parameter("job_proxy_ref_counted_tracker_log_period", &TThis::JobProxyRefCountedTrackerLogPeriod)
         .Default(TDuration::Seconds(5));
 
@@ -944,6 +940,9 @@ void TOperationSpecBase::Register(TRegistrar registrar)
     registrar.Parameter("job_proxy_resource_overdraft_memory_multiplier", &TThis::JobProxyResourceOverdraftMemoryMultiplier)
         .InRange(1.0, 10.0)
         .Default(std::nullopt);
+
+    registrar.Parameter("enable_adaptive_tmpfs_memory_reserve", &TThis::EnableAdaptiveTmpfsMemoryReserve)
+        .Default(false);
 
     registrar.Parameter("fail_on_job_restart", &TThis::FailOnJobRestart)
         .Default(false);
@@ -1571,7 +1570,10 @@ void TUserJobSpec::Register(TRegistrar registrar)
         }
 
         for (const auto& [variableName, _] : spec->Environment) {
-            NControllerAgent::ValidateEnvironmentVariableName(variableName);
+            // User job environments accept empty names because some clients emit them for unset options.
+            if (!variableName.empty()) {
+                NControllerAgent::ValidateEnvironmentVariableName(variableName);
+            }
         }
 
         for (const auto& [sidecarName, _] : spec->Sidecars) {
@@ -2017,6 +2019,10 @@ void TSortOperationSpecBase::Register(TRegistrar registrar)
 
     registrar.Parameter("use_push_based_shuffle", &TThis::UsePushBasedShuffle)
         .Default(false);
+
+    registrar.Preprocessor([] (TSortOperationSpecBase* spec) {
+        spec->EnableJobInterrupts = false;
+    });
 
     registrar.Postprocessor([] (TSortOperationSpecBase* spec) {
         if (spec->UsePushBasedShuffle) {
@@ -3035,6 +3041,8 @@ void TStrategyOperationSpec::Register(TRegistrar registrar)
         .Alias("scheduling_segment_data_centers")
         .NonEmpty()
         .Default();
+    registrar.Parameter("scheduling_module_tag_filter", &TThis::SchedulingModuleTagFilter)
+        .Default();
     registrar.Parameter("enable_limiting_ancestor_check", &TThis::EnableLimitingAncestorCheck)
         .Default(true);
     registrar.Parameter("is_gang", &TThis::IsGang)
@@ -3053,6 +3061,10 @@ void TStrategyOperationSpec::Register(TRegistrar registrar)
             THROW_ERROR_EXCEPTION("%Qv size must be not greater than %v",
                 "scheduling_modules",
                 MaxSchedulingModuleCount);
+        }
+        if (spec->SchedulingModuleTagFilter.Size() > MaxSchedulingTagRuleCount) {
+            THROW_ERROR_EXCEPTION("Specifying more than %v tokens in scheduling module tag filter is not allowed",
+                MaxSchedulingTagRuleCount);
         }
         if (spec->ScheduleInSingleTree && (spec->TentativePoolTrees || spec->UseDefaultTentativePoolTrees)) {
             THROW_ERROR_EXCEPTION("%Qv option cannot be used simultaneously with tentative pool trees (check %Qv and %Qv)",

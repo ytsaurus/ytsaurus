@@ -39,7 +39,6 @@ DEPENDS(
 PEERDIR(
     contrib/python/dirty-equals
     library/python/port_manager
-    yql/library/langver/python
     yql/essentials/providers/common/proto
     yt/yt/tests/conftest_lib
     yt/python/yt/environment/components/yql_agent
@@ -47,6 +46,7 @@ PEERDIR(
 )
 
 DATA(
+    arcadia/yql/essentials/data/language/langver.json
     arcadia/yt/yql/cfg/tests/gateways.conf
 )
 

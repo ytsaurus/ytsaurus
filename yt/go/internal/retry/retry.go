@@ -2,13 +2,22 @@ package retry
 
 import (
 	"errors"
+	"io"
 	"net"
 	"net/http"
+	"time"
 
+	"go.ytsaurus.tech/library/go/ptr"
 	"go.ytsaurus.tech/yt/go/yterrors"
 )
 
 const codeBalancerServiceUnavailable yterrors.ErrorCode = 1_000_000
+
+const (
+	defaultRetryBackoff    = 3 * time.Second
+	chunkErrorRetryBackoff = 60 * time.Second
+	rateLimitRetryBackoff  = 60 * time.Second
+)
 
 func hasRetriableCode(err error) bool {
 	var ytErr *yterrors.Error
@@ -134,6 +143,68 @@ func IsMutationResultUnknown(err error) bool {
 		yterrors.ContainsErrorCode(err, yterrors.CodeTimeout) ||
 		yterrors.ContainsErrorCode(err, yterrors.CodeUnavailable) ||
 		yterrors.ContainsErrorCode(err, codeBalancerServiceUnavailable)
+}
+
+// TryGetReadBackoffDuration is TryGetBackoffDuration for reads, where a stream cut by EOF and a banned proxy are retriable too.
+func TryGetReadBackoffDuration(err error) *time.Duration {
+	if d := TryGetBackoffDuration(err); d != nil {
+		return d
+	}
+	if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) || IsProxyBannedError(err) {
+		return ptr.T(defaultRetryBackoff)
+	}
+	return nil
+}
+
+// TryGetBackoffDuration returns how long to wait before retrying a request after err, or nil if err is not retriable.
+func TryGetBackoffDuration(err error) *time.Duration {
+	var httpErr *yterrors.HTTPError
+	if errors.As(err, &httpErr) {
+		switch httpErr.StatusCode {
+		case http.StatusTooManyRequests:
+			return ptr.T(rateLimitRetryBackoff)
+		case http.StatusInternalServerError, http.StatusServiceUnavailable:
+			return ptr.T(defaultRetryBackoff)
+		}
+	}
+
+	errorCodes := yterrors.GetErrorCodes(err)
+
+	if _, ok := errorCodes[yterrors.CodeRequestQueueSizeLimitExceeded]; ok {
+		return ptr.T(rateLimitRetryBackoff)
+	}
+	if _, ok := errorCodes[yterrors.CodeRPCRequestQueueSizeLimitExceeded]; ok {
+		return ptr.T(rateLimitRetryBackoff)
+	}
+
+	if IsRetriableChunkError(err) {
+		return ptr.T(chunkErrorRetryBackoff)
+	}
+
+	if IsRetriableHTTPResponseError(err) {
+		return ptr.T(defaultRetryBackoff)
+	}
+
+	var opErr *net.OpError
+	if errors.As(err, &opErr) && opErr.Op == "dial" {
+		var lookupErr *net.DNSError
+		if errors.As(err, &lookupErr) && lookupErr.IsNotFound {
+			return nil
+		}
+
+		if tcp, ok := opErr.Addr.(*net.TCPAddr); ok && tcp.IP.IsLoopback() {
+			return nil
+		}
+
+		return ptr.T(defaultRetryBackoff)
+	}
+
+	var netErr net.Error
+	if errors.As(err, &netErr) {
+		return ptr.T(defaultRetryBackoff)
+	}
+
+	return nil
 }
 
 func isRetriableChunkError(codes map[yterrors.ErrorCode]struct{}) bool {

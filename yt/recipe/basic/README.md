@@ -10,6 +10,15 @@ Comma separated list of cluster names (e.g. `first,second`). Recipe starts speci
 
 Yson-map specifying additional options for `yt.local.start`, check [documentation](https://yt.yandex-team.ru/docs/other/local-mode#publichnyj-interfejs)
 
+The recipe starts `group_components` on the first cluster in `YT_CLUSTER_NAMES` after linking all clusters.
+
+### `YT_WITH_PANDO` (default `no`)
+
+Start one shared Pando deployment for the recipe clusters, with one master and one worker by
+default. Pando stores its metadata on the first cluster in `YT_CLUSTER_NAMES`. The recipe
+exports `PANDO_MASTER_GRPC_INSECURE_ADDR`. To override the counts, set
+`group_components=[{name=pando;config={count=1;worker_count=0;};}]` in `YT_CONFIG_PATCH`.
+
 ### `YT_CLUSTER_CONFIG_PATCHES` (default: `{}`)
 Yson-map where key is cluster name and value is additional yson config for this cluster.
 

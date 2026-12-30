@@ -4,8 +4,28 @@ import "yt_proto/yt/core/misc/proto/guid.proto";
 
 ////////////////////////////////////////////////////////////////////////////////
 
+// A successful reply acknowledges receipt only. PushMessages reports delivery.
+message TReqStagePart
+{
+    required NYT.NProto.TGuid connection_id = 1;
+    required int64 attempt = 2;
+    required int32 part_index = 3;
+    required int32 part_count = 4;
+    required int32 first_record = 5;
+    required int32 record_count = 6;
+    required int64 byte_size = 7;
+    // Hint for speculative key computation when all records belong to one destination.
+    optional NYT.NProto.TGuid job_id = 8;
+    required int64 memory_size = 9;
+}
+
+message TRspStagePart
+{ }
+
+////////////////////////////////////////////////////////////////////////////////
+
 // Per-message data (meta + payload) is carried as self-delimiting flat records inside
-// the request attachments[0], grouped by destination job.
+// the request attachment or staged parts, grouped by destination job.
 // See common/message_batch.h (TMessageBatchSerializer).
 message TReqPushMessages
 {
@@ -15,15 +35,35 @@ message TReqPushMessages
         // Buckets. One bucket describes several messages with close order timestamp.
         repeated uint64 min_order_timestamps = 2 [packed = true];
         repeated int64 inflated_byte_sizes = 3 [packed = true];
+        // Memory for the next transfer, including its already staged prefix.
+        optional int64 requested_memory = 4;
+        optional int64 head_memory = 5;
+        optional int64 head_id = 6;
+        optional int64 head_inflated_bytes = 7;
+        optional int64 carried_memory = 8;
+        optional int64 carried_inflated_bytes = 9;
+        optional int64 exclusive_task_id = 10;
+        // The larger of wire and decoded bytes required for one indivisible head.
+        optional int64 head_batch_bytes = 11;
     }
 
     message TJobData
     {
         required NYT.NProto.TGuid job_id = 1;
-        // Number of this job's message records inside attachments[0].
+        // Number of this job's message records.
         // Records of all jobs are concatenated in (job order, message order).
         optional int32 message_count = 2 [default = 0];
         repeated TStreamOffer offers = 3;
+        // Distinct source jobs of this job's message records; required if message_count > 0.
+        // Each job ID takes two entries: Parts64[0], then Parts64[1].
+        repeated fixed64 source_job_ids = 4 [packed = true];
+        // Runs of consecutive message records from one source job, in record order: the position of
+        // the run's job ID in source_job_ids (counted in job IDs, not entries) and the run's record
+        // count. Run lengths are positive and sum up to message_count.
+        repeated int32 source_run_indexes = 5 [packed = true];
+        repeated int32 source_run_lengths = 6 [packed = true];
+        // Per-record charge against the destination stream's reservation in parallel mode.
+        repeated int64 memory_sizes = 7 [packed = true];
     }
 
     optional NYT.NProto.TGuid connection_id = 1;
@@ -32,18 +72,29 @@ message TReqPushMessages
     // Max number of finished-message-id records the worker reports per response.
     // The real cap comes from the dynamic spec; the default here is max int64, i.e. effectively unlimited.
     optional int64 max_processed_batch_size = 4 [default = 9223372036854775807];
+    // Version of the layout in which the sender found the source jobs alive; required if any job
+    // carries message records.
+    optional int64 source_layout_version = 5;
+
+    // Monotonic within a connection, including polls and single-part pushes.
+    optional int64 attempt = 6;
+    optional int32 part_count = 7;
+    optional int64 requested_bytes = 8;
+    optional int32 requested_records = 9;
+    // Allow two consecutive staging reservations within the same byte and record limits.
+    optional bool request_lookahead = 10;
+    // Keep the second reservation for staging the next attempt.
+    optional bool use_lookahead = 11;
 }
 
 message TRspPushMessages
 {
-    message TStreamLimit
-    {
-        required string stream_id = 1;
+    reserved 6;
 
-        // Jobs and their limits.
-        repeated NYT.NProto.TGuid job_ids = 2;
-        repeated int64 inflated_next_batch_byte_limits = 3 [packed = true];
-    }
+    // attachments[0] carries processed message IDs. attachments[1] carries one varuint32 count
+    // per request job record followed by that many (varuint32 stream index, varuint64 positive
+    // inflated byte limit) pairs. Stream indices are zero-based in the lexicographically sorted
+    // destination input set. Only the first occurrence of a repeated job carries grants.
 
     message TJobProcessedMessages
     {
@@ -59,9 +110,31 @@ message TRspPushMessages
     repeated int32 message_states = 1 [packed = true];
     optional int64 offset = 2;
     repeated TJobProcessedMessages processed_jobs = 3;
-    repeated TStreamLimit stream_limits = 6;
     required NYT.NProto.TGuid connection_id = 4;
     required bool reset = 5 [default = false];
+    // All message records were declined because the receiver has not yet seen the sender's layout;
+    // the sender should retry later.
+    optional bool layout_mismatch = 7 [default = false];
+    // The receiver's layout version, absent before its first layout.
+    optional int64 receiver_layout_version = 8;
+    // Limits per reservation, starting with the next attempt on this connection.
+    // Separate bounds for the total wire size and the estimated decoded message size.
+    optional int64 granted_bytes = 9;
+    optional int32 granted_records = 10;
+    // The second reservation is for staging only until the first attempt succeeds.
+    optional bool granted_lookahead = 11;
+
+    message TTransfer
+    {
+        required int32 job_index = 1;
+        required sint64 stream_spec_id = 2;
+        required int64 memory_size = 3;
+        optional int64 exclusive_task_id = 4;
+    }
+
+    // Shared by both attempts, replaced on each successful admission.
+    repeated TTransfer transfers = 12;
+    optional int64 grant_lifetime_us = 13;
 }
 
 ////////////////////////////////////////////////////////////////////////////////

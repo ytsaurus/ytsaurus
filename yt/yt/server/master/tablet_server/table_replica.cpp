@@ -6,6 +6,7 @@
 #include <yt/yt/server/master/cell_master/serialize.h>
 
 #include <yt/yt/core/phoenix/type_def.h>
+#include <yt/yt/core/phoenix/yson_def.h>
 
 namespace NYT::NTabletServer {
 
@@ -42,8 +43,6 @@ void TTableReplica::RegisterMetadata(auto&& registrar)
     PHOENIX_REGISTER_FIELD(10, Atomicity_);
 }
 
-PHOENIX_DEFINE_TYPE(TTableReplica);
-
 void TTableReplica::ThrowInvalidState()
 {
     THROW_ERROR_EXCEPTION("Table replica %v is in %Qlv state",
@@ -76,6 +75,9 @@ int TTableReplica::GetErrorCount() const
     }
     return errorCount;
 }
+
+PHOENIX_DEFINE_TYPE(TTableReplica);
+PHOENIX_DEFINE_YSON_DUMPABLE_TYPE_MIXIN(TTableReplica);
 
 ////////////////////////////////////////////////////////////////////////////////
 

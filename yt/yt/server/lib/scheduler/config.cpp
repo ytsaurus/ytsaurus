@@ -12,6 +12,7 @@
 
 #include <yt/yt/ytlib/scheduler/config.h>
 
+#include <yt/yt/core/misc/arithmetic_formula.h>
 #include <yt/yt/core/misc/config.h>
 
 namespace NYT::NScheduler {
@@ -276,6 +277,9 @@ void TGpuSchedulingPolicyTestingOptions::Register(TRegistrar registrar)
 
 void TGpuSchedulingPolicyModuleConfig::Register(TRegistrar registrar)
 {
+    registrar.Parameter("tags", &TThis::Tags)
+        .Default();
+
     registrar.Parameter("module_reconsideration_timeout", &TThis::ModuleReconsiderationTimeout)
         .Default();
 
@@ -283,6 +287,9 @@ void TGpuSchedulingPolicyModuleConfig::Register(TRegistrar registrar)
         .Default();
 
     registrar.Postprocessor([&] (TGpuSchedulingPolicyModuleConfig* config) {
+        for (const auto& tag : config->Tags.GetSourceTags()) {
+            ValidateBooleanFormulaVariable(tag);
+        }
         if (config->ModuleShareToNetworkPriority) {
             ValidateModuleShareToNetworkPriority(*config->ModuleShareToNetworkPriority);
         }
@@ -319,6 +326,12 @@ void TGpuSchedulingPolicyConfig::Register(TRegistrar registrar)
         .Default();
 
     registrar.Parameter("module_configs", &TThis::ModuleConfigs)
+        .Default();
+
+    registrar.Parameter("full_host_module_bound_preferred_module_tag_filter", &TThis::FullHostModuleBoundPreferredModuleTagFilter)
+        .Default();
+
+    registrar.Parameter("full_host_non_gang_preferred_module_tag_filter", &TThis::FullHostNonGangPreferredModuleTagFilter)
         .Default();
 
     registrar.Parameter("priority_module_binding_timeout", &TThis::PriorityModuleBindingTimeout)
@@ -712,6 +725,8 @@ void TStrategyTreeConfig::Register(TRegistrar registrar)
         .Default(false);
 
     registrar.Parameter("enable_step_function_for_gang_operations", &TThis::EnableStepFunctionForGangOperations)
+        .Default(false);
+    registrar.Parameter("enable_discrete_fair_share_redistribution", &TThis::EnableDiscreteFairShareRedistribution)
         .Default(false);
     registrar.Parameter("enable_fifo_children_reordering_for_guarantee_utilization", &TThis::EnableFifoChildrenReorderingForGuaranteeUtilization)
         .Default(false);

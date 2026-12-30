@@ -2,6 +2,7 @@ package flowtest
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"math"
 	"testing"
@@ -50,6 +51,36 @@ var (
 	wordSchema  = Schema("word:string")
 	countSchema = Schema("word:string", "count:int64")
 )
+
+func TestExternalStateTimestamps(t *testing.T) {
+	computation := flow.NewRowComputation("timestamps", flow.RowFunc(
+		func(_ context.Context, rt flow.Runtime, msg flow.ExtendedMessage, _ flow.OutputCollector) error {
+			state, err := flow.OpenExternalState(rt, "/state", msg)
+			require.NoError(t, err)
+			seconds, err := state.GetTimestamp()
+			require.NoError(t, err)
+			require.Equal(t, uint64(5), seconds)
+			joined, err := flow.OpenJoinedExternalState(rt, "/joined", msg)
+			require.NoError(t, err)
+			joinedSeconds, err := joined.GetTimestamp()
+			require.NoError(t, err)
+			require.Zero(t, joinedSeconds)
+			return state.SetTimestamp(seconds + 1)
+		}))
+
+	h := New(t, computation, Options{
+		Streams:                       map[string]flow.Schema{"words": wordSchema},
+		KeySchema:                     wordSchema,
+		ExternalStates:                map[string]flow.Schema{"/state": Schema("ts:int64")},
+		JoinedExternalStates:          map[string]flow.Schema{"/joined": Schema("last:uint64")},
+		ExternalStateTimestamps:       map[string]flow.StateTimestamp{"/state": {Column: "ts", UnitsPerSecond: 1000}},
+		JoinedExternalStateTimestamps: map[string]flow.StateTimestamp{"/joined": {Column: "last", UnitsPerSecond: 1}},
+	})
+	key := h.Key(Row{"word": "one"})
+	h.PutExternalState("/state", key, Row{"ts": int64(5999)})
+	response := h.Process(h.KeyedMessage("words", key, Row{"word": "one"}))
+	require.Equal(t, Row{"ts": int64(6000)}, response.ExternalStateRow("/state", key))
+}
 
 type counter struct{}
 
@@ -205,7 +236,10 @@ func TestHarnessReportsClearedInternalState(t *testing.T) {
 		InternalStates: []string{"words"},
 	})
 	key := h.Key(Row{"word": "hello"})
+	other := h.Key(Row{"word": "world"})
 	h.PutInternalStateYSON("words", key, counterState{Count: 1})
+	h.PutInternalStateYSON("words", other, counterState{Count: 2})
+	h.PutInternalStateYSON("words", other, counterState{Count: 7})
 
 	r := h.Process(h.Timer(key, 100))
 
@@ -213,10 +247,16 @@ func TestHarnessReportsClearedInternalState(t *testing.T) {
 	require.False(t, ok)
 	require.True(t, r.InternalStateReset("words", key))
 
-	next := h.Process(h.KeyedMessage("words", key, Row{"word": "hello"}))
-	var state counterState
-	require.True(t, next.InternalStateYSON("words", key, &state))
-	require.Equal(t, int64(1), state.Count)
+	hello := h.KeyedMessage("words", key, Row{"word": "hello"})
+	world := h.KeyedMessage("words", other, Row{"word": "world"})
+	require.Equal(t, []Row{
+		{"word": "hello", "count": int64(1)},
+		{"word": "world", "count": int64(8)},
+	}, h.Process(hello, world).Rows())
+	require.Equal(t, []Row{
+		{"word": "world", "count": int64(9)},
+		{"word": "hello", "count": int64(2)},
+	}, h.Process(world, hello).Rows())
 }
 
 type timerRecorder struct {
@@ -302,6 +342,116 @@ func TestHarnessRunsABatchComputationOnce(t *testing.T) {
 
 	require.Len(t, r.Groups(), 1)
 	require.Equal(t, []Row{{"word": "batch", "count": int64(2)}}, r.Rows())
+}
+
+func swiftMapHarness(tb testing.TB, parameters map[string]any) *Harness {
+	return New(tb, flow.NewBatchComputation("summer", batchSummer{}), Options{
+		Streams:    map[string]flow.Schema{"words": wordSchema, "counts": countSchema},
+		KeySchema:  wordSchema,
+		Parameters: parameters,
+		SwiftMap:   true,
+	})
+}
+
+func TestHarnessRejectsAMergedGroupUnderSwiftMapHostingWithoutTheFlag(t *testing.T) {
+	h := swiftMapHarness(t, nil)
+	key := h.Key(Row{"word": "hello"})
+
+	err := h.ProcessError(
+		h.KeyedMessage("words", key, Row{"word": "a"}),
+		h.KeyedMessage("words", key, Row{"word": "b"}),
+	)
+
+	require.ErrorContains(t, err, "allow_batching_with_relaxed_guarantees")
+}
+
+func TestHarnessAllowsAMergedGroupWhenBatchingIsAllowed(t *testing.T) {
+	h := swiftMapHarness(t, map[string]any{"allow_batching_with_relaxed_guarantees": true})
+	key := h.Key(Row{"word": "hello"})
+
+	r := h.Process(
+		h.KeyedMessage("words", key, Row{"word": "a"}),
+		h.KeyedMessage("words", key, Row{"word": "b"}),
+	)
+
+	require.Len(t, r.Groups(), 1)
+	require.Equal(t, []Row{{"word": "batch", "count": int64(2)}}, r.Rows())
+}
+
+func TestHarnessAllowsASingleParentGroupUnderSwiftMapHosting(t *testing.T) {
+	h := swiftMapHarness(t, nil)
+	key := h.Key(Row{"word": "hello"})
+
+	r := h.Process(h.KeyedMessage("words", key, Row{"word": "a"}))
+
+	require.Len(t, r.Groups(), 1)
+}
+
+func TestHarnessRejectsTimersUnderSwiftMapHosting(t *testing.T) {
+	h := swiftMapHarness(t, nil)
+
+	err := h.ProcessError(h.Timer(h.Key(Row{"word": "hello"}), 100))
+
+	require.ErrorContains(t, err, "only messages")
+}
+
+type orphanOutput struct{}
+
+func (orphanOutput) OnMessages(_ context.Context, rt flow.Runtime, _ []flow.ExtendedMessage, out flow.OutputCollector) error {
+	b, err := rt.MessageBuilder("counts")
+	if err != nil {
+		return err
+	}
+	msg, err := b.Set("word", "orphan").Finish()
+	if err != nil {
+		return err
+	}
+	out.WithParentIDs().AddMessage(msg)
+	return nil
+}
+
+func TestHarnessRejectsAParentlessGroupUnderSwiftMapHosting(t *testing.T) {
+	h := New(t, flow.NewBatchComputation("orphan", orphanOutput{}), Options{
+		Streams:   map[string]flow.Schema{"words": wordSchema, "counts": countSchema},
+		KeySchema: wordSchema,
+		SwiftMap:  true,
+	})
+
+	err := h.ProcessError(h.Message("words", Row{"word": "hello"}))
+
+	require.ErrorContains(t, err, "at least one parent")
+}
+
+type timerEmitter struct{}
+
+func (timerEmitter) OnMessage(context.Context, flow.Runtime, flow.ExtendedMessage, flow.OutputCollector) error {
+	return nil
+}
+
+func (timerEmitter) OnTimer(_ context.Context, rt flow.Runtime, _ flow.Timer, out flow.OutputCollector) error {
+	b, err := rt.MessageBuilder("counts")
+	if err != nil {
+		return err
+	}
+	msg, err := b.Set("word", "tick").Finish()
+	if err != nil {
+		return err
+	}
+	out.AddMessage(msg)
+	return nil
+}
+
+func TestHarnessExemptsTimerParentGroupsOutsideSwiftMapHosting(t *testing.T) {
+	h := New(t, flow.NewRowComputation("ticker", timerEmitter{}), Options{
+		Streams:   map[string]flow.Schema{"words": wordSchema, "counts": countSchema},
+		KeySchema: wordSchema,
+	})
+	timer := h.Timer(h.Key(Row{"word": "hello"}), 100)
+
+	r := h.Process(timer)
+
+	require.Len(t, r.Groups(), 1)
+	require.Equal(t, []string{timer.ID}, r.Groups()[0].ParentIDs)
 }
 
 type filter struct {
@@ -428,6 +578,70 @@ func TestHarnessRejectsUnknownInputStream(t *testing.T) {
 	})
 	require.Contains(t, reported, `input stream "clicks" is not in Streams`)
 }
+
+type stubResource struct{}
+
+func (stubResource) Load(context.Context, *flow.ResourceContext) error { return nil }
+
+func TestHarnessHandsResourcesToUserCode(t *testing.T) {
+	view := stubResource{}
+	var observed flow.Resource
+	var missingErr error
+	computation := flow.NewRowComputation("reader", flow.RowFunc(
+		func(_ context.Context, rt flow.Runtime, _ flow.ExtendedMessage, _ flow.OutputCollector) error {
+			var err error
+			if observed, err = rt.GetResource("view"); err != nil {
+				return err
+			}
+			_, missingErr = rt.GetResource("absent")
+			return nil
+		}))
+
+	h := New(t, computation, Options{
+		Streams:   map[string]flow.Schema{"words": wordSchema},
+		Resources: map[string]flow.Resource{"view": view},
+	})
+
+	h.Process(h.Message("words", Row{"word": "hello"}))
+
+	require.Equal(t, view, observed)
+	require.ErrorIs(t, missingErr, flow.ErrResourceNotAvailable)
+}
+
+func TestUseResourceTypesTheLookup(t *testing.T) {
+	type dictionary interface {
+		flow.Resource
+		Lookup(string) string
+	}
+	var typed stubResource
+	var typedErr, wrongTypeErr, interfaceErr, missingErr error
+	computation := flow.NewRowComputation("reader", flow.RowFunc(
+		func(_ context.Context, rt flow.Runtime, _ flow.ExtendedMessage, _ flow.OutputCollector) error {
+			typed, typedErr = flow.UseResource[stubResource](rt, "view")
+			_, wrongTypeErr = flow.UseResource[*otherResource](rt, "view")
+			_, interfaceErr = flow.UseResource[dictionary](rt, "view")
+			_, missingErr = flow.UseResource[stubResource](rt, "absent")
+			return nil
+		}))
+
+	h := New(t, computation, Options{
+		Streams:   map[string]flow.Schema{"words": wordSchema},
+		Resources: map[string]flow.Resource{"view": stubResource{}},
+	})
+
+	h.Process(h.Message("words", Row{"word": "hello"}))
+
+	require.NoError(t, typedErr)
+	require.Equal(t, stubResource{}, typed)
+	// A wrong binding names the alias and both types instead of panicking.
+	require.ErrorContains(t, wrongTypeErr, `"view"`)
+	require.ErrorContains(t, wrongTypeErr, "stubResource")
+	require.ErrorContains(t, wrongTypeErr, "want *flowtest.otherResource")
+	require.ErrorContains(t, interfaceErr, "want flowtest.dictionary")
+	require.ErrorIs(t, missingErr, flow.ErrResourceNotAvailable)
+}
+
+type otherResource struct{ stubResource }
 
 type failing struct{}
 
@@ -643,4 +857,331 @@ func TestToRowSkipsNullCells(t *testing.T) {
 	require.NoError(t, err)
 
 	require.Equal(t, Row{"word": "hello"}, ToRow(p))
+}
+
+type labeler struct{}
+
+func (l labeler) OnMessage(_ context.Context, rt flow.Runtime, msg flow.ExtendedMessage, out flow.OutputCollector) error {
+	word, err := msg.Payload.String("word")
+	if err != nil {
+		return err
+	}
+	return l.label(rt, msg, word, out)
+}
+
+func (l labeler) OnTimer(_ context.Context, rt flow.Runtime, timer flow.Timer, out flow.OutputCollector) error {
+	word, err := timer.Key.String("word")
+	if err != nil {
+		return err
+	}
+	return l.label(rt, timer, word, out)
+}
+
+func (l labeler) OnVisit(_ context.Context, rt flow.Runtime, visit flow.Visit, out flow.OutputCollector) error {
+	word, err := visit.Key.String("word")
+	if err != nil {
+		return err
+	}
+	return l.label(rt, visit, word, out)
+}
+
+func (labeler) label(rt flow.Runtime, input flow.Input, word string, out flow.OutputCollector) error {
+	label, err := joinedString(rt, "/word-metadata", input, "label")
+	if err != nil {
+		return err
+	}
+	plan, err := joinedString(rt, "/plan", input, "plan")
+	if err != nil {
+		return err
+	}
+
+	b, err := rt.MessageBuilder("labeled")
+	if err != nil {
+		return err
+	}
+	labeled, err := b.Set("word", word).Set("label", label).Set("plan", plan).Finish()
+	if err != nil {
+		return err
+	}
+	out.AddMessage(labeled)
+	return nil
+}
+
+// joinedString returns the column of the row a joined state holds for an input, and "<none>"
+// where it holds none — including where the run read no row of that state at all.
+func joinedString(rt flow.Runtime, name string, input flow.Input, column string) (string, error) {
+	joined, err := flow.OpenJoinedExternalState(rt, name, input)
+	if errors.Is(err, flow.ErrStateNotRead) {
+		return "<none>", nil
+	}
+	if err != nil {
+		return "", err
+	}
+
+	row, ok := joined.Get()
+	if !ok {
+		return "<none>", nil
+	}
+	return row.String(column)
+}
+
+// The joiners of tests/companion/all_states_cpp: "/word-metadata" is keyed on a hash of the join
+// column, and that hash is an expression no companion can evaluate. "/plan" declares no override
+// and is addressed by the computation's own key.
+func labelerHarnessKeyedBy(tb testing.TB, keySchema flow.Schema) *Harness {
+	return New(tb, flow.NewRowComputation("labeler", labeler{}), Options{
+		Streams: map[string]flow.Schema{
+			"words":   Schema("word:string", "count:int64"),
+			"labeled": Schema("word:string", "label:string", "plan:string"),
+		},
+		KeySchema: keySchema,
+		JoinedExternalStates: map[string]flow.Schema{
+			"/word-metadata": Schema("label:string"),
+			"/plan":          Schema("plan:string"),
+		},
+		JoinerKeySchemas: map[string]flow.Schema{
+			"/word-metadata": JoinerKeySchema(
+				"hash uint64 required expression farm_hash(word)",
+				"word string required",
+			),
+		},
+	})
+}
+
+// Grouping by "count" leaves the override key out of reach of the input's own key.
+func labelerHarness(tb testing.TB) *Harness {
+	return labelerHarnessKeyedBy(tb, Schema("count:int64"))
+}
+
+func labelerMessage(h *Harness, word string, count int64) flow.ExtendedMessage {
+	return h.KeyedMessage("words", h.Key(Row{"count": count}), Row{"word": word, "count": count})
+}
+
+func TestHarnessDeduplicatesKeysAfterProjection(t *testing.T) {
+	h := labelerHarness(t)
+	first := labelerMessage(h, "z", 2)
+	second := labelerMessage(h, "a", 2)
+	third := labelerMessage(h, "z", 1)
+	timer := h.Timer(h.Key(Row{"count": 4}), 100)
+	visit := h.Visit(h.Key(Row{"count": 3}))
+	batch := flow.Batch{
+		Messages: []flow.ExtendedMessage{first, second, third},
+		Timers:   []flow.Timer{timer},
+		Visits:   []flow.Visit{visit, visit},
+	}
+
+	keys := h.batchKeys(batch, nil)
+	require.Equal(t, []flow.Payload{first.Key, third.Key, timer.Key, visit.Key}, keys)
+
+	override, ok := h.job.JoinerKeySchema("/word-metadata")
+	require.True(t, ok)
+	var rows []Row
+	for _, key := range h.batchKeys(batch, &override) {
+		rows = append(rows, ToRow(key))
+	}
+	require.Equal(t, []Row{{"word": "z"}, {"word": "a"}, {"count": int64(3)}}, rows)
+}
+
+func TestHarnessResolvesAJoinedStateByItsKeySchemaOverride(t *testing.T) {
+	h := labelerHarness(t)
+	h.PutJoinedExternalState("/word-metadata", h.JoinerKey("/word-metadata", Row{"word": "hello"}), Row{"label": "greeting"})
+	h.PutJoinedExternalState("/plan", h.Key(Row{"count": int64(3)}), Row{"plan": "gold"})
+
+	r := h.Process(labelerMessage(h, "hello", 3))
+
+	require.Equal(t, []Row{{"word": "hello", "label": "greeting", "plan": "gold"}}, r.Rows())
+}
+
+func TestHarnessMatchesCompositeJoinKeysAcrossEncodings(t *testing.T) {
+	const name = "/profiles"
+	ids := flow.NewSchema(schema.Schema{Columns: []schema.Column{
+		{Name: "ids", ComplexType: schema.List{Item: schema.TypeInt64}},
+	}})
+	computation := flow.NewRowComputation("lookup", flow.RowFunc(
+		func(_ context.Context, rt flow.Runtime, msg flow.ExtendedMessage, _ flow.OutputCollector) error {
+			label, err := joinedString(rt, name, msg, "label")
+			require.NoError(t, err)
+			require.Equal(t, "hit", label)
+			return nil
+		}))
+	h := New(t, computation, Options{
+		Streams:              map[string]flow.Schema{"in": ids},
+		KeySchema:            Schema("bucket:int64"),
+		JoinedExternalStates: map[string]flow.Schema{name: Schema("label:string")},
+		JoinerKeySchemas:     map[string]flow.Schema{name: ids},
+	})
+	key := h.JoinerKey(name, Row{"ids": []byte("[1;]")})
+	h.PutJoinedExternalState(name, key, Row{"label": "hit"})
+	group := h.Key(Row{"bucket": int64(1)})
+	result := h.Process(
+		h.KeyedMessage("in", group, Row{"ids": []int64{1}}),
+		h.KeyedMessage("in", group, Row{"ids": []byte("[1;]")}),
+	)
+	require.Equal(t, Row{"label": "hit"}, result.JoinedExternalStateRow(name, key))
+}
+
+func TestHarnessIgnoresTheExpressionColumnOfAKeySchemaOverride(t *testing.T) {
+	h := labelerHarness(t)
+	// The worker fills the hash in; a message it is not resolvable from still addresses the state.
+	key := h.JoinerKey("/word-metadata", Row{"hash": uint64(42), "word": "hello"})
+	h.PutJoinedExternalState("/word-metadata", key, Row{"label": "greeting"})
+	h.PutJoinedExternalState("/plan", h.Key(Row{"count": int64(3)}), Row{"plan": "gold"})
+
+	r := h.Process(labelerMessage(h, "hello", 3))
+
+	require.Equal(t, []Row{{"word": "hello", "label": "greeting", "plan": "gold"}}, r.Rows())
+	require.Equal(t, Row{"label": "greeting"}, r.JoinedExternalStateRow("/word-metadata", key))
+}
+
+func TestHarnessMissesAJoinedStateTheOverrideKeyDoesNotName(t *testing.T) {
+	h := labelerHarness(t)
+	h.PutJoinedExternalState("/word-metadata", h.JoinerKey("/word-metadata", Row{"word": "hello"}), Row{"label": "greeting"})
+	h.PutJoinedExternalState("/plan", h.Key(Row{"count": int64(3)}), Row{"plan": "gold"})
+	h.PutJoinedExternalState("/plan", h.Key(Row{"count": int64(5)}), Row{"plan": "silver"})
+
+	r := h.Process(labelerMessage(h, "hello", 3), labelerMessage(h, "bye", 5))
+
+	// "bye" shares no override key with the stored state; its own key still resolves "/plan".
+	require.Equal(t, []Row{
+		{"word": "hello", "label": "greeting", "plan": "gold"},
+		{"word": "bye", "label": "<none>", "plan": "silver"},
+	}, r.Rows())
+}
+
+func TestHarnessResolvesAJoinerWithoutAnOverrideByTheInputKey(t *testing.T) {
+	h := labelerHarness(t)
+	h.PutJoinedExternalState("/word-metadata", h.JoinerKey("/word-metadata", Row{"word": "hello"}), Row{"label": "greeting"})
+	h.PutJoinedExternalState("/plan", h.Key(Row{"count": int64(3)}), Row{"plan": "gold"})
+
+	// Same word, another key: "/plan" misses where "/word-metadata" still hits.
+	r := h.Process(labelerMessage(h, "hello", 3), labelerMessage(h, "hello", 7))
+
+	require.Equal(t, []Row{
+		{"word": "hello", "label": "greeting", "plan": "gold"},
+		{"word": "hello", "label": "greeting", "plan": "<none>"},
+	}, r.Rows())
+}
+
+func TestHarnessResolvesAnOverrideForATimerFromItsKey(t *testing.T) {
+	// Grouping by "word" is what brings the override key within reach of an input with no payload;
+	// the extra "count" column keeps the input's own key a layout of its own.
+	h := labelerHarnessKeyedBy(t, Schema("word:string", "count:int64"))
+	h.PutJoinedExternalState("/word-metadata", h.JoinerKey("/word-metadata", Row{"word": "hello"}), Row{"label": "greeting"})
+	key := h.Key(Row{"word": "hello", "count": int64(3)})
+
+	r := h.Process(h.Timer(key, 100))
+
+	require.Equal(t, []Row{
+		{"word": "hello", "label": "greeting", "plan": "<none>"},
+	}, r.Rows())
+}
+
+// A visit already carries the bucket key, which the worker inserts verbatim rather than projecting
+// onto the override, so the harness must not project it either. The spec rejects a key-visitor
+// stream feeding an override joiner, so this cannot arise in production; the test pins the parity.
+func TestHarnessDoesNotProjectAVisitOntoAnOverride(t *testing.T) {
+	h := labelerHarnessKeyedBy(t, Schema("word:string", "count:int64"))
+	h.PutJoinedExternalState("/word-metadata", h.JoinerKey("/word-metadata", Row{"word": "hello"}), Row{"label": "greeting"})
+
+	r := h.Process(h.Visit(h.Key(Row{"word": "hello", "count": int64(3)})))
+
+	require.Equal(t, []Row{
+		{"word": "hello", "label": "<none>", "plan": "<none>"},
+	}, r.Rows())
+}
+
+func TestSameColumns(t *testing.T) {
+	s := Schema("one:string", "two:string")
+	require.True(t, sameColumns(Schema(), Schema()))
+	require.True(t, sameColumns(s, Schema("one:int64", "two:string")))
+	require.False(t, sameColumns(s, Schema("two:string", "one:string")))
+	require.False(t, sameColumns(s, Schema("one:string", "three:string")))
+	require.False(t, sameColumns(s, Schema("one:string")))
+}
+
+func BenchmarkSameColumns(b *testing.B) {
+	columns := make([]string, 64)
+	for i := range columns {
+		columns[i] = fmt.Sprintf("column%d:string", i)
+	}
+	left, right := Schema(columns...), Schema(columns...)
+
+	b.ReportAllocs()
+	for b.Loop() {
+		sameColumns(left, right)
+	}
+}
+
+func TestHarnessRefusesAJoinedStateKeyedByTheComputationKey(t *testing.T) {
+	reported := failure(t, func(tb testing.TB) {
+		h := labelerHarness(tb)
+		h.PutJoinedExternalState("/word-metadata", h.Key(Row{"count": int64(3)}), Row{"label": "greeting"})
+	})
+	require.Contains(t, reported, "build the key with JoinerKey")
+}
+
+// A computation key of the same arity as the override would pass an arity-only guard and be
+// rebound positionally, indexing the state under a column the caller never named.
+func TestHarnessRefusesAJoinedStateKeyedByASameArityComputationKey(t *testing.T) {
+	reported := failure(t, func(tb testing.TB) {
+		h := labelerHarnessKeyedBy(tb, Schema("id:uint64", "name:string"))
+		h.PutJoinedExternalState(
+			"/word-metadata",
+			h.Key(Row{"id": uint64(7), "name": "hello"}),
+			Row{"label": "greeting"},
+		)
+	})
+	require.Contains(t, reported, "build the key with JoinerKey")
+}
+
+func TestHarnessRefusesAnOverrideOfComputedColumnsOnly(t *testing.T) {
+	reported := failure(t, func(tb testing.TB) {
+		New(tb, flow.NewRowComputation("labeler", labeler{}), Options{
+			Streams:              map[string]flow.Schema{"words": Schema("word:string")},
+			KeySchema:            Schema("count:int64"),
+			JoinedExternalStates: map[string]flow.Schema{"/word-metadata": Schema("label:string")},
+			JoinerKeySchemas: map[string]flow.Schema{
+				"/word-metadata": JoinerKeySchema("hash uint64 expression farm_hash(word)"),
+			},
+		})
+	})
+	require.Contains(t, reported, "no column an expression does not compute")
+}
+
+func TestHarnessRefusesAJoinerKeyOfAStateWithoutAnOverride(t *testing.T) {
+	reported := failure(t, func(tb testing.TB) {
+		labelerHarness(tb).JoinerKey("/plan", Row{"count": int64(3)})
+	})
+	require.Contains(t, reported, `"/plan" declares no key schema override`)
+}
+
+func TestHarnessRefusesAnOverrideOfAnUndeclaredJoinedState(t *testing.T) {
+	reported := failure(t, func(tb testing.TB) {
+		New(tb, flow.NewRowComputation("labeler", labeler{}), Options{
+			Streams:          map[string]flow.Schema{"words": Schema("word:string")},
+			KeySchema:        Schema("count:int64"),
+			JoinerKeySchemas: map[string]flow.Schema{"/word-metadata": JoinerKeySchema("word string")},
+		})
+	})
+	require.Contains(t, reported, `undeclared joined external state "/word-metadata"`)
+}
+
+func TestJoinerKeySchemaParsesColumnModifiers(t *testing.T) {
+	columns := JoinerKeySchema(
+		"hash uint64 required expression farm_hash(word, 1)",
+		"word string required",
+		"tag string",
+	).Columns()
+
+	require.Equal(t, []schema.Column{
+		{Name: "hash", Type: schema.TypeUint64, Required: true, Expression: "farm_hash(word, 1)"},
+		{Name: "word", Type: schema.TypeBytes, Required: true},
+		{Name: "tag", Type: schema.TypeBytes},
+	}, columns)
+}
+
+func TestJoinerKeySchemaPanicsOnAnUnparsableColumn(t *testing.T) {
+	require.Panics(t, func() { JoinerKeySchema("word") })
+	require.Panics(t, func() { JoinerKeySchema("word string sorted") })
+	require.Panics(t, func() { JoinerKeySchema("word string expression") })
 }

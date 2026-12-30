@@ -106,7 +106,7 @@ IChannelFactoryPtr CreateNativeAuthenticationInjectingChannelFactory(
     }
 
     if (!tvmService) {
-        tvmService = TNativeAuthenticationManager::Get()->GetTvmService();
+        tvmService = TNativeAuthenticationManager::Get()->TryGetTvmService();
     }
 
     if (!tvmService) {
@@ -130,7 +130,7 @@ IChannelPtr CreateNativeAuthenticationInjectingChannel(
     }
 
     if (!tvmService) {
-        tvmService = TNativeAuthenticationManager::Get()->GetTvmService();
+        tvmService = TNativeAuthenticationManager::Get()->TryGetTvmService();
     }
 
     if (!tvmService) {

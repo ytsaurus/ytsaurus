@@ -2,9 +2,13 @@
 #include <yt/yt/flow/library/cpp/runner/root_clients_cache.h>
 #include <yt/yt/flow/library/cpp/runner/vanilla_launcher.h>
 
+#include <yt/yt/flow/library/cpp/common/spec.h>
+
 #include <yt/yt/flow/library/cpp/controller/config.h>
 
 #include <yt/yt/flow/library/cpp/companion/client/config.h>
+
+#include <yt/yt/flow/library/cpp/misc/testing/env_guard.h>
 
 #include <yt/yt/flow/library/cpp/vanilla/spec.h>
 
@@ -25,10 +29,13 @@
 
 #include <yt/yt/core/logging/config.h>
 
+#include <yt/yt/core/misc/collection_helpers.h>
+
 #include <yt/yt/core/yson/string.h>
 
 #include <yt/yt/core/ytree/attributes.h>
 #include <yt/yt/core/ytree/convert.h>
+#include <yt/yt/core/ytree/ypath_client.h>
 
 #include <util/folder/tempdir.h>
 
@@ -248,7 +255,7 @@ TEST(TVanillaNodeConfigTest, CarriesCompanionPort)
     auto nodeConfig = BuildDefaultVanillaNodeConfig(
         MakePipelinePath(),
         /*proxyRole*/ std::nullopt,
-        /*workerPortCount*/ std::nullopt);
+        /*portCount*/ std::nullopt);
 
     ASSERT_TRUE(nodeConfig->Companion);
     EXPECT_GT(nodeConfig->Companion->Port, 0);
@@ -262,9 +269,164 @@ TEST(TVanillaNodeConfigTest, OmitsCompanionPortForYtAllocatedPorts)
     auto nodeConfig = BuildDefaultVanillaNodeConfig(
         MakePipelinePath(),
         /*proxyRole*/ std::nullopt,
-        /*workerPortCount*/ 2);
+        /*portCount*/ 2);
 
     EXPECT_FALSE(nodeConfig->Companion);
+}
+
+TEST(TVanillaNodeConfigTest, AllocatedPortsOverrideNodeAndCreateCompanion)
+{
+    NTesting::TEnvGuard rpc("YT_PORT_0", "12080");
+    NTesting::TEnvGuard monitoring("YT_PORT_1", "12081");
+    NTesting::TEnvGuard companionRpc("YT_PORT_2", "12082");
+    NTesting::TEnvGuard companionMonitoring("YT_PORT_3", "12083");
+    auto config = BuildDefaultVanillaNodeConfig(MakePipelinePath(), /*proxyRole*/ {}, /*portCount*/ 4);
+    ASSERT_FALSE(config->Companion);
+
+    NDetail::ApplyVanillaPortsFromEnvironment(config.Get());
+
+    EXPECT_EQ(config->RpcPort, 12080);
+    EXPECT_EQ(config->BusServer->Port, 12080);
+    EXPECT_EQ(config->MonitoringPort, 12081);
+    ASSERT_TRUE(config->Companion);
+    EXPECT_EQ(config->Companion->Port, 12082);
+    EXPECT_EQ(config->Companion->MonitoringPort, 12083);
+}
+
+TEST(TVanillaNodeConfigTest, MixedPortsGiveTheFixedTaskBothDefaultCompanionPorts)
+{
+    for (bool controllerHasFixedPorts : {false, true}) {
+        SCOPED_TRACE(controllerHasFixedPorts);
+        auto config = MakeVanillaConfig("network_project=#");
+        config->Controller->PortCount = controllerHasFixedPorts ? 0 : 2;
+        config->Worker->PortCount = controllerHasFixedPorts ? 4 : 0;
+
+        auto configs = NDetail::BuildVanillaNodeConfigs(MakePipelinePath(), /*proxyRole*/ {}, config);
+
+        EXPECT_FALSE(configs.Common->Companion);
+        ASSERT_TRUE(configs.FixedTaskOverride);
+        auto fixed = PatchVanillaNodeConfig(
+            configs.Common,
+            ConvertToNode(TYsonStringBuf(TStringBuf(*configs.FixedTaskOverride))));
+        ASSERT_TRUE(fixed->Companion);
+        EXPECT_GT(fixed->Companion->Port, 0);
+        EXPECT_GT(fixed->Companion->MonitoringPort, 0);
+        EXPECT_NE(fixed->Companion->Port, fixed->Companion->MonitoringPort);
+    }
+}
+
+TEST(TVanillaNodeConfigTest, MixedPortsPreserveExplicitCompanionPortsWithoutAllocatedSlots)
+{
+    auto config = MakeVanillaConfig(R"(
+        network_project=#;
+        controller={count=1;port_count=0};
+        node_config={
+            monitoring_port=12081;
+            companion={port=12082;monitoring_port=12083;http_poller_threads=3};
+        };
+    )");
+    config->Worker->PortCount = 2;
+    auto configs = NDetail::BuildVanillaNodeConfigs(MakePipelinePath(), /*proxyRole*/ {}, config);
+
+    ASSERT_TRUE(configs.Common->Companion);
+    EXPECT_EQ(configs.Common->Companion->Port, 12082);
+    EXPECT_EQ(configs.Common->Companion->MonitoringPort, 12083);
+    EXPECT_EQ(configs.Common->Companion->HttpPollerThreads, 3);
+    EXPECT_EQ(configs.Common->MonitoringPort, 12081);
+
+    EXPECT_FALSE(configs.FixedTaskOverride);
+
+    NTesting::TEnvGuard rpc("YT_PORT_0", "13080");
+    NTesting::TEnvGuard monitoring("YT_PORT_1", "13081");
+    NTesting::TEnvGuard noCompanionRpc("YT_PORT_2");
+    NTesting::TEnvGuard noCompanionMonitoring("YT_PORT_3");
+    NDetail::ApplyVanillaPortsFromEnvironment(configs.Common.Get());
+    EXPECT_EQ(configs.Common->RpcPort, 13080);
+    EXPECT_EQ(configs.Common->MonitoringPort, 13081);
+    EXPECT_EQ(configs.Common->Companion->Port, 12082);
+    EXPECT_EQ(configs.Common->Companion->MonitoringPort, 12083);
+}
+
+TEST(TVanillaNodeConfigTest, MixedPortsFillOnlyMissingDefaultsOnTheFixedTask)
+{
+    auto config = MakeVanillaConfig(R"(
+        network_project=#;
+        controller={count=1;port_count=0};
+        node_config={companion={monitoring_port=0;http_poller_threads=3}};
+    )");
+    auto configs = NDetail::BuildVanillaNodeConfigs(MakePipelinePath(), /*proxyRole*/ {}, config);
+
+    ASSERT_TRUE(configs.Common->Companion);
+    EXPECT_EQ(configs.Common->Companion->Port, 0);
+    ASSERT_TRUE(configs.FixedTaskOverride);
+    auto fixed = PatchVanillaNodeConfig(
+        configs.Common,
+        ConvertToNode(TYsonStringBuf(TStringBuf(*configs.FixedTaskOverride))));
+    ASSERT_TRUE(fixed->Companion);
+    EXPECT_EQ(fixed->Companion->Port, 10082);
+    EXPECT_EQ(fixed->Companion->MonitoringPort, 0);
+    EXPECT_EQ(fixed->Companion->HttpPollerThreads, 3);
+}
+
+TEST(TVanillaNodeConfigTest, AllocatedTasksPreserveExplicitCompanionPorts)
+{
+    auto config = MakeVanillaConfig(R"(
+        network_project=#;
+        node_config={companion={port=12082;monitoring_port=12083}};
+    )");
+    auto configs = NDetail::BuildVanillaNodeConfigs(MakePipelinePath(), /*proxyRole*/ {}, config);
+
+    EXPECT_FALSE(configs.FixedTaskOverride);
+    ASSERT_TRUE(configs.Common->Companion);
+    EXPECT_EQ(configs.Common->Companion->Port, 12082);
+    EXPECT_EQ(configs.Common->Companion->MonitoringPort, 12083);
+}
+
+TEST(TVanillaConfigTest, LocalFilesWithTheSameNameMustShareTheSource)
+{
+    auto parse = [] (TStringBuf workerPath) {
+        return ConvertTo<TVanillaConfigPtr>(TYsonStringBuf(Format(R"({
+            enable=%%true; pool=test;
+            controller={count=1;local_files={companion="controller.bin"}};
+            worker={count=1;local_files={companion="%v"}};
+        })",
+            workerPath)));
+    };
+    EXPECT_NO_THROW(parse("controller.bin"));
+    EXPECT_THROW_WITH_SUBSTRING(parse("worker.bin"), "different local files");
+}
+
+TEST(TVanillaControllerPortCountTest, IncreasesPortCountForReachableCompanionManager)
+{
+    auto spec = ConvertTo<TPipelineSpecPtr>(TYsonStringBuf(R"({
+        resources={
+            Root={resource_class_name=TestResource;dependencies={Middle={alias=middle}}};
+            Middle={resource_class_name=TestResource;dependencies={Manager={alias=manager}}};
+            Manager={resource_class_name="NYT::NFlow::NCompanion::TJavaCompanionManager"};
+        };
+        computations={Computation={
+            computation_class_name=TestComputation;
+            required_resource_ids={Root={worker=%false;alias=root}};
+        }};
+    })"));
+    auto getPortCount = [&] (std::optional<int> portCount) {
+        return NDetail::GetVanillaControllerPortCount(portCount, spec);
+    };
+
+    auto config = MakeVanillaConfig("network_project=#");
+    EXPECT_EQ(getPortCount(config->Controller->PortCount), std::optional<int>(3));
+    EXPECT_EQ(getPortCount(1), std::optional<int>(3));
+    EXPECT_EQ(getPortCount(3), std::optional<int>(3));
+    EXPECT_EQ(getPortCount(5), std::optional<int>(5));
+    EXPECT_EQ(getPortCount(0), std::optional<int>(0));
+    EXPECT_EQ(getPortCount(std::nullopt), std::nullopt);
+
+    GetOrCrash(spec->Resources, TResourceId("Manager"))->ResourceClassName = "NYT::NFlow::NCompanion::TCompanionManager";
+    EXPECT_EQ(getPortCount(2), std::optional<int>(3));
+
+    const auto& computation = GetOrCrash(spec->Computations, TComputationId("Computation"));
+    GetOrCrash(computation->RequiredResourceIds, TResourceId("Root"))->Controller = false;
+    EXPECT_EQ(getPortCount(2), std::optional<int>(2));
 }
 
 // The sandbox is discarded with the operation, so the job stderr — the one artifact YT retains
@@ -274,7 +436,7 @@ TEST(TVanillaNodeConfigTest, MirrorsInfoLogToStderr)
     auto nodeConfig = BuildDefaultVanillaNodeConfig(
         MakePipelinePath(),
         /*proxyRole*/ std::nullopt,
-        /*workerPortCount*/ std::nullopt);
+        /*portCount*/ std::nullopt);
     auto loggingConfig = nodeConfig->GetSingletonConfig<NLogging::TLogManagerConfig>();
 
     auto writersFor = [&] (TStringBuf category, NLogging::ELogLevel level) {
@@ -362,6 +524,49 @@ TEST(TVanillaSpecTest, CarriesMaxStderrCount)
     auto spec = BuildVanillaOperationSpec(TVanillaSpec{.MaxStderrCount = 7});
 
     EXPECT_EQ(ConvertTo<int>(spec->GetChildOrThrow("max_stderr_count")), 7);
+}
+
+TEST(TFlowVanillaOperationSpecTest, LinksThePipelineGraphAndKeepsTheCallerDescription)
+{
+    auto callerDescription = ConvertToNode(TYsonStringBuf(R"(<owner=caller>{
+        caller_kind=batch;
+        caller_request_id=request-id;
+        caller_page=<_type_tag=url>"/caller/requests/request-id";
+        nested={values=[1;2]};
+    })"))
+        ->AsMap();
+    auto callerDescriptionSnapshot = CloneNode(callerDescription);
+
+    TFlowVanillaOptions options;
+    options.NodeConfig = BuildDefaultVanillaNodeConfig(
+        MakePipelinePath(),
+        /*proxyRole*/ std::nullopt,
+        /*portCount*/ std::nullopt);
+    options.RuntimeCluster = "runtime-cluster";
+    options.Alias = "*flow-alias";
+    options.Title = "Flow title";
+    options.Description = callerDescription;
+
+    auto expectedDescription = CloneNode(callerDescription)->AsMap();
+    expectedDescription->AddChild(
+        "Flow UI",
+        ConvertToNode(TYsonStringBuf(R"yson(<_type_tag=url>{
+            href="/pipeline-cluster/flows/graph?path=%2F%2Ftmp%2Fpipeline";
+            text="pipeline-cluster://tmp/pipeline";
+            title="Open pipeline graph";
+        })yson")));
+
+    for (int launch = 0; launch < 2; ++launch) {
+        auto spec = NDetail::BuildFlowVanillaOperationSpec(options, /*tasks*/ {});
+
+        EXPECT_TRUE(AreNodesEqual(spec->GetChildOrThrow("description"), expectedDescription))
+            << ConvertToYsonString(spec->GetChildOrThrow("description"), EYsonFormat::Text).ToString();
+        EXPECT_EQ(spec->GetChildValueOrThrow<std::string>("alias"), "*flow-alias");
+        EXPECT_EQ(spec->GetChildValueOrThrow<std::string>("title"), "Flow title");
+        EXPECT_FALSE(spec->GetChildOrThrow("annotations")->AsMap()->FindChild("description"));
+    }
+    EXPECT_TRUE(AreNodesEqual(callerDescription, callerDescriptionSnapshot));
+    EXPECT_FALSE(callerDescription->GetParent());
 }
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -484,6 +689,8 @@ class TBuildVanillaTaskSpecTest
     : public ::testing::Test
 {
 protected:
+    NTesting::TEnvGuard CpuLimitEnvGuard_{"YTFLOW_CPU_LIMIT"};
+    NTesting::TEnvGuard CpuFactorEnvGuard_{"YTFLOW_CPU_TO_VCPU_FACTOR"};
     TTempDir Dir_;
     std::string NodeConfigPath_ = WriteTestFile(Dir_, "node_config");
     std::string UserFilePath_ = WriteTestFile(Dir_, "user_file");
@@ -532,6 +739,28 @@ protected:
         return result;
     }
 };
+
+TEST_F(TBuildVanillaTaskSpecTest, PersistsCpuEnvironmentWithoutRequiringSecrets)
+{
+    TVanillaSpec spec;
+    {
+        NTesting::TEnvGuard limit("YTFLOW_CPU_LIMIT", "6000");
+        NTesting::TEnvGuard factor("YTFLOW_CPU_TO_VCPU_FACTOR", "1.5");
+        spec.Tasks.push_back(Build(MakeTask(), /*localBinaryPath*/ std::nullopt, /*libraries*/ {}));
+    }
+    NTesting::TEnvGuard limit("YTFLOW_CPU_LIMIT");
+    NTesting::TEnvGuard factor("YTFLOW_CPU_TO_VCPU_FACTOR");
+    auto worker = BuildVanillaOperationSpec(spec)->GetChildOrThrow("tasks")->AsMap()->GetChildOrThrow("worker")->AsMap();
+    auto environment = ConvertTo<THashMap<std::string, std::string>>(worker->GetChildOrThrow("environment"));
+
+    ASSERT_TRUE(environment.contains("YTFLOW_CPU_LIMIT"));
+    ASSERT_TRUE(environment.contains("YTFLOW_CPU_TO_VCPU_FACTOR"));
+    EXPECT_EQ(GetOrCrash(environment, "YTFLOW_CPU_LIMIT"), "6000");
+    EXPECT_EQ(GetOrCrash(environment, "YTFLOW_CPU_TO_VCPU_FACTOR"), "1.5");
+    auto emptyTask = Build(MakeTask(), /*localBinaryPath*/ std::nullopt, /*libraries*/ {});
+    EXPECT_FALSE(emptyTask.Environment.contains("YTFLOW_CPU_LIMIT"));
+    EXPECT_FALSE(emptyTask.Environment.contains("YTFLOW_CPU_TO_VCPU_FACTOR"));
+}
 
 TEST_F(TBuildVanillaTaskSpecTest, ShipsSharedLibrariesWithTheUploadedBinary)
 {
@@ -898,7 +1127,7 @@ TEST(TPatchVanillaNodeConfigTest, SwitchingToChaosKeepsTheChaosDefaults)
     auto nodeConfig = BuildDefaultVanillaNodeConfig(
         MakePipelinePath(),
         /*proxyRole*/ {},
-        /*workerPortCount*/ {});
+        /*portCount*/ {});
     ASSERT_EQ(nodeConfig->Controller->ElectionManager.GetType(), NController::EElectionBackend::Cypress);
 
     auto patched = PatchVanillaNodeConfig(
@@ -919,7 +1148,7 @@ TEST(TPatchVanillaNodeConfigTest, SwitchingToDyntableKeepsTheDyntableDefaults)
     auto nodeConfig = BuildDefaultVanillaNodeConfig(
         MakePipelinePath(),
         /*proxyRole*/ {},
-        /*workerPortCount*/ {});
+        /*portCount*/ {});
 
     auto patched = PatchVanillaNodeConfig(
         nodeConfig,
@@ -939,7 +1168,7 @@ TEST(TPatchVanillaNodeConfigTest, KeepsTheElectionSettingsWhenTheBackendStays)
     auto nodeConfig = BuildDefaultVanillaNodeConfig(
         MakePipelinePath(),
         /*proxyRole*/ {},
-        /*workerPortCount*/ {});
+        /*portCount*/ {});
 
     auto patched = PatchVanillaNodeConfig(
         nodeConfig,

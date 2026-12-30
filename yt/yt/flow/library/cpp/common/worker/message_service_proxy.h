@@ -17,6 +17,7 @@ public:
     DEFINE_RPC_PROXY(TMessageServiceProxy, MessageService,
         .SetProtocolVersion(3));
 
+    DEFINE_RPC_PROXY_METHOD(NProto, StagePart);
     DEFINE_RPC_PROXY_METHOD(NProto, PushMessages);
 };
 

@@ -67,6 +67,10 @@ public:
     T* operator->() const;
     T* Get() const noexcept;
 
+    //! Writes Unix seconds in the state's configured timestamp format.
+    void SetTimestamp(TSystemTimestamp timestamp);
+    //! Writes |timestamp| only if it is later than #GetTimestamp() in Unix seconds.
+    void AdvanceTimestamp(TSystemTimestamp timestamp);
     void Clear();
 };
 
@@ -104,6 +108,15 @@ private:
 
 ////////////////////////////////////////////////////////////////////////////////
 
+struct TMutableStateKeyClientOptions
+{
+    //! Preload input keys before processing. If false, await a successful #PreloadKeyStates()
+    //! before reading those keys with #GetState().
+    bool AutoPreload = true;
+};
+
+////////////////////////////////////////////////////////////////////////////////
+
 //! Persistent typed key-indexed handle over an R/W state. Backed (via
 //! #IMutableStateKeyProvider) by either the internal job-side store or an
 //! external state manager. #GetState() hands out an epoch-scoped #TStateAccessor.
@@ -118,7 +131,8 @@ public:
     TStateAccessor<T> GetState(const TInputMessageConstPtr& message) const;
     TStateAccessor<T> GetState(const TInputTimerConstPtr& timer) const;
     //! Preloads the keys of |inputContext|, optionally only those of the selected entity kinds
-    //! (e.g. ``{.Visits = false}``); incremental within an epoch, see #IMutableStateKeyProvider.
+    //! (e.g. ``{.Visits = false}``). Preloading is incremental within an epoch.
+    //! Wait for each preload to finish before starting another on this client.
     TFuture<void> PreloadKeyStates(const THashSet<TKey>& keys) const;
     TFuture<void> PreloadKeyStates(const IInputContextPtr& inputContext) const;
     TFuture<void> PreloadKeyStates(const IInputContextPtr& inputContext, const TExtractKeysOptions& options) const;
@@ -144,6 +158,9 @@ class TJoinedStateKeyClient
 {
 public:
     TJoinedStateKeyClient() = default;
+
+    //! Direct construction with |T| = void supports #ExtractKeys() and #ResolveKey()
+    //! without binding a payload type. #InitExternalStateClient() requires the actual type.
     explicit TJoinedStateKeyClient(IJoinedStateKeyProviderPtr provider);
 
     TConstStateAccessor<T> GetState(const TKey& key) const;

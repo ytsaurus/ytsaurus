@@ -34,6 +34,7 @@ target_link_libraries(unittester-exec-node PUBLIC
   build-cow-off
   cpp-testing-gtest
   cpp-testing-gtest_main
+  lib-nbd-memory
   yt-server-node
   yt-server-tools
   yt-ytlib-test_framework
@@ -57,6 +58,7 @@ target_link_options(unittester-exec-node PRIVATE
 )
 
 target_sources(unittester-exec-node PRIVATE
+  ${PROJECT_SOURCE_DIR}/yt/yt/server/node/exec_node/unittests/gpu_manager_ut.cpp
   ${PROJECT_SOURCE_DIR}/yt/yt/server/node/exec_node/unittests/pending_downloads_tracker_ut.cpp
 )
 

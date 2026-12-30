@@ -1,44 +1,17 @@
 # Async Request in {{product-name}} Flow (Python)
 
-This example shows a two-component [pipeline](../../../../flow/concepts/glossary.md#pipeline) that implements asynchronous request processing. One [computation](../../../../flow/concepts/glossary.md#stream-and-computation) routes events into requests and accumulates responses. The other performs computation without [state](../../../../flow/concepts/glossary.md#state). This is a Python implementation of a similar [C++ example](../../../../flow/cpp/examples/async_request.md).
+This example shows how to send requests between computations and accumulate results by key. It's the Python version of the [C++ example](../../../../flow/cpp/examples/async_request.md).
 
 [Source code]({{source-root}}/yt/yt/flow/examples/python/async_request)
 
-## Structure
+## Request processing {#structure} {#структура}
 
-The pipeline includes two computations:
+1. The `state` computation receives an event from the `event` stream and sends a request to the `request` stream. The `keep_state` function generates a random 64-bit `request_id`. This ID connects the request to its response.
+1. The `processor` computation receives the request. The `process_request` function computes the length of the string and sends it to the `response` stream with the key and request ID. The request contains all the data needed for this computation.
+1. When the response returns to `state`, `keep_state` adds the length to `total_length` in the `/state` external state for the message key. The `state.update()` method updates the field in the external state row.
 
-1. **`state`** (`StateKeeperFunction`) — a stateful computation that:
-   - Accepts events from the `event` stream and generates requests to the `request` stream with a unique `request_id`.
-   - Accepts responses from the `response` stream and accumulates the total length (`total_length`) in the external [state](../../../../flow/concepts/glossary.md#state).
+## Pipeline code {#pipeline-code} {#__main__py} {#state_keeper_functionpy} {#request_processor_functionpy} {#ключевые-паттерны} {#key-patterns}
 
-2. **`processor`** (`RequestProcessorFunction`) — a stateless computation that accepts requests from the `request` stream and immediately returns a response (the length of the request string) to the `response` stream.
+The `@pipeline.computation("state")` and `@pipeline.computation("processor")` decorators register plain functions. The [pipeline spec](../../../../flow/concepts/glossary.md#spec-and-dynamic-spec) defines the computation IDs and connects the streams.
 
-The `event → request → response → state` cycle closes between the two computations.
-
-## `state_keeper_function.py`
-
-This file handles routing of incoming streams (`event` / `response`) and working with the external state.
-
-{% code '/yt/yt/flow/examples/python/async_request/state_keeper_function.py' lang='python' lines='[BEGIN state_keeper]-[END state_keeper]' %}
-
-## `request_processor_function.py`
-
-This is a stateless request handler: it calculates the length of the request string and returns the response.
-
-{% code '/yt/yt/flow/examples/python/async_request/request_processor_function.py' lang='python' lines='[BEGIN request_processor]-[END request_processor]' %}
-
-## `__main__.py`
-
-This is the entry point: it creates the pipeline and registers both computations.
-
-{% code '/yt/yt/flow/examples/python/async_request/__main__.py' lang='python' lines='[BEGIN main]-[END main]' %}
-
-## Key patterns
-
-- **Routing by `stream_id`**: the `if stream_id == "event" / "response"` branching lets a single computation handle multiple input streams with different logic.
-- **Generating a unique `request_id`**: `random.getrandbits(64)` ensures correlation between the request and the response in the asynchronous cycle.
-- **External state** via `ctx.external_state("/state", message)`: the `to_builder()` / `set()` pattern supports cumulative updates to the external state.
-- **Stateless computation**: `RequestProcessorFunction` doesn’t use state — it’s a pure transformation of a request into a response, which lets you scale it independently.
-- **Two-component pipeline**: `pipeline.add("state", ...)` and `pipeline.add("processor", ...)` register the computations. The streams between them are described in the [spec](../../../../flow/concepts/glossary.md#spec-and-dynamic-spec).
-
+{% code '/yt/yt/flow/examples/python/async_request/__main__.py' lang='python' lines='[BEGIN example]-[END example]' %}

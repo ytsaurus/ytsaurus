@@ -64,18 +64,11 @@ public:
         SourceTransformer = CreateSourceTransformer(parameters->SourceType);
         SourceSchema = parameters->SourceSchema;
 
-        const auto& outputIndicesByOutputStreamId = parameters->OutputIndicesByOutputStreamId;
-
         const auto& streamSpecStorage = GetContext()->StreamSpecStorage;
 
-        THashMap<ui32, TVector<TOutputStreamInfo>> outputStreamInfosByOutputIndex;
-        for (const auto& [outputStreamId, outputIndex] : outputIndicesByOutputStreamId) {
-            outputStreamInfosByOutputIndex[FromString<ui32>(outputIndex)].push_back(
-                TOutputStreamInfo{
-                    .StreamId = outputStreamId,
-                    .OutputSchema = streamSpecStorage->GetSchema(outputStreamId),
-                });
-        }
+        auto outputInfosByOutputIndex = BuildOutputInfosByOutputIndex(
+            parameters->OutputIndicesByOutputStreamId,
+            *streamSpecStorage);
 
         auto runtimeSettings = parameters->RuntimeSettings.empty()
             ? MakeRuntimeSettings()
@@ -84,13 +77,12 @@ public:
         MapComputationGraphWithCodecs = CreateMapComputationGraphWithCodecs(
             parameters->LambdaFile,
             parameters->SourceSchema,
-            std::move(outputStreamInfosByOutputIndex),
+            std::move(outputInfosByOutputIndex),
             parameters->UdfPaths,
             EInputMode::SingleMessage,
             parameters->LangVersion,
             parameters->OptLLVM,
             std::move(runtimeSettings),
-            parameters->InjectInputMessageId,
             GetContext()->Profiler,
             GetContext()->ConverterCache,
             ResolveMapComputationGraphResources(GetContext()->StaticResources));

@@ -47,6 +47,8 @@ public:
 
     void EnqueueFinishedAllocation(TAllocationPtr allocation);
 
+    NYTree::IYPathServicePtr GetOrchidService() const;
+
     using TRspHeartbeat = NRpc::TTypedClientResponse<
         NScheduler::NProto::NNode::TRspHeartbeat>;
     using TReqHeartbeat = NRpc::TTypedClientRequest<
@@ -69,6 +71,8 @@ private:
         TInstant LastSentHeartbeatTime;
         TInstant LastFullyProcessedHeartbeatTime;
         TInstant LastThrottledHeartbeatTime;
+        std::optional<std::string> LastSentRack;
+        std::optional<std::string> LastSentDataCenter;
     };
 
     THeartbeatInfo HeartbeatInfo_;

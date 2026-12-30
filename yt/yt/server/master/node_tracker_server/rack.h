@@ -10,6 +10,8 @@
 
 #include <library/cpp/yt/misc/property.h>
 
+#include <string_view>
+
 namespace NYT::NNodeTrackerServer {
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -26,12 +28,15 @@ public:
 public:
     using TObject::TObject;
 
+    std::string_view GetNameView() const Y_LIFETIME_BOUND;
+
     std::string GetLowercaseObjectName() const override;
     std::string GetCapitalizedObjectName() const override;
     NYPath::TYPath GetObjectPath() const override;
 
 private:
     PHOENIX_DECLARE_TYPE(TRack, 0x75c4ba4a);
+    PHOENIX_DECLARE_YSON_DUMPABLE_POLYMORPHIC_MIXIN(TRack);
 };
 
 DEFINE_MASTER_OBJECT_TYPE(TRack)

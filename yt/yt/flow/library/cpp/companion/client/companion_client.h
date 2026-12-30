@@ -47,6 +47,10 @@ struct ICompanionClient
         const TResourceId& resourceId,
         ECompanionResourceCommand command,
         const NYson::TYsonString& argument) = 0;
+
+    //! Executes one ordered source request. The caller owns retries and delivery semantics.
+    virtual TFuture<TCompanionOrderedSourceExecuteResponsePtr> OrderedSourceExecute(
+        const TCompanionOrderedSourceExecuteRequestPtr& request) = 0;
 };
 
 DEFINE_REFCOUNTED_TYPE(ICompanionClient);

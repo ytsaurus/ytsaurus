@@ -61,7 +61,6 @@
 #include <yt/yt/ytlib/cypress_client/cypress_ypath_proxy.h>
 #include <yt/yt/ytlib/cypress_client/rpc_helpers.h>
 
-#include <yt/yt/ytlib/sequoia_client/connection.h>
 #include <yt/yt/ytlib/sequoia_client/client.h>
 #include <yt/yt/ytlib/sequoia_client/transaction.h>
 
@@ -1984,6 +1983,15 @@ void TObjectManager::ValidatePrerequisites(
                 path)
                 .With(ex);
         }
+        // Remote plugin content changes are not reflected in the Cypress revision.
+        if (trunkNode->GetType() == EObjectType::Plugin) {
+            THROW_ERROR_EXCEPTION(
+                NObjectClient::EErrorCode::PrerequisiteCheckFailed,
+                "Prerequisite check failed: revision prerequisites are not supported for plugin nodes")
+                .With("path", path)
+                .With("node_id", trunkNode->GetId());
+        }
+
         if (GetDynamicConfig()->ProhibitPrerequisiteRevisionsDifferFromExecutionPaths) {
             ValidatePrerequisiteRevisionPaths(requestHeader, targetObjectId, additionalObjectIds, trunkNode->GetId())
                 .ThrowOnError();
@@ -2346,8 +2354,7 @@ void TObjectManager::HydraPrepareDestroyObjects(
 TFuture<void> TObjectManager::DestroySequoiaObjects(std::unique_ptr<NProto::TReqDestroyObjects> request)
 {
     return Bootstrap_
-        ->GetSequoiaConnection()
-        ->CreateClient(GetRootAuthenticationIdentity())
+        ->GetRootSequoiaClient()
         ->StartTransaction(
             ESequoiaTransactionType::ObjectDestruction,
             /*options*/ {},

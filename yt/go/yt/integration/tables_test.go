@@ -2,6 +2,8 @@ package integration
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/base64"
 	"fmt"
 	"io"
 	"strings"
@@ -15,10 +17,12 @@ import (
 	"go.ytsaurus.tech/library/go/core/xerrors"
 	"go.ytsaurus.tech/library/go/ptr"
 	"go.ytsaurus.tech/yt/go/schema"
+	"go.ytsaurus.tech/yt/go/skiff"
 	"go.ytsaurus.tech/yt/go/ypath"
 	"go.ytsaurus.tech/yt/go/yson"
 	"go.ytsaurus.tech/yt/go/yt"
 	"go.ytsaurus.tech/yt/go/yt/internal/httpclient"
+	"go.ytsaurus.tech/yt/go/yterrors"
 	"go.ytsaurus.tech/yt/go/yttest"
 )
 
@@ -715,6 +719,290 @@ func TestReadTableRawResume(t *testing.T) {
 			})
 		}
 	}
+}
+
+func TestReadTable(t *testing.T) {
+	suite := NewSuite(t)
+
+	suite.RunClientTests(t, []ClientTest{
+		{Name: "ReadTable", Test: suite.TestReadTable},
+		{Name: "ReadTableUnsupportedOptions", Test: suite.TestReadTableUnsupportedOptions, SkipHTTP: true},
+	})
+}
+
+func (s *Suite) TestReadTable(ctx context.Context, t *testing.T, yc yt.Client) {
+	// Random values keep the compressed table larger than the window of a response stream in the rpc client.
+	rows := make([]testRow, 12000)
+	for i := range rows {
+		value := make([]byte, 1536)
+		_, _ = rand.Read(value)
+		rows[i] = testRow{Key: fmt.Sprintf("%09d", i), Value: base64.StdEncoding.EncodeToString(value)}
+	}
+	path := s.TmpPath()
+	require.NoError(t, s.UploadSlice(path, rows))
+
+	rowRange := &ypath.Rich{Path: path, Ranges: []ypath.Range{ypath.Interval(ypath.RowIndex(100), ypath.RowIndex(110))}}
+	smart := &yt.ReadTableOptions{Smart: ptr.Bool(true)}
+	smartSkiff := &yt.ReadTableOptions{Smart: ptr.Bool(true), Format: skiff.MustInferFormat(&testRow{})}
+
+	tx, err := yc.BeginTx(ctx, nil)
+	require.NoError(t, err)
+	defer func() { _ = tx.Abort() }()
+
+	txTable := s.TmpPath()
+	_, err = tx.CreateNode(ctx, txTable, yt.NodeTable, nil)
+	require.NoError(t, err)
+
+	for _, tc := range []struct {
+		name     string
+		client   yt.TableClient
+		path     ypath.YPath
+		options  *yt.ReadTableOptions
+		expected []testRow
+	}{
+		{name: "Table", client: yc, path: path, expected: rows},
+		{name: "Range", client: yc, path: rowRange, expected: rows[100:110]},
+		{name: "Smart", client: yc, path: rowRange, options: smart, expected: rows[100:110]},
+		{name: "SmartSkiff", client: yc, path: rowRange, options: smartSkiff, expected: rows[100:110]},
+		{name: "Tx", client: tx, path: txTable},
+		{name: "SmartTx", client: tx, path: rowRange, options: smart, expected: rows[100:110]},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r, err := tc.client.ReadTable(ctx, tc.path, tc.options)
+			require.NoError(t, err)
+			defer func() { _ = r.Close() }()
+
+			var rowCount int
+			for r.Next() {
+				var row testRow
+				require.NoError(t, r.Scan(&row))
+				require.Less(t, rowCount, len(tc.expected))
+				require.Equal(t, tc.expected[rowCount], row)
+				rowCount++
+			}
+			require.NoError(t, r.Err())
+			require.Len(t, tc.expected, rowCount)
+		})
+	}
+
+	t.Run("StartRowIndexOnly", func(t *testing.T) {
+		r, err := yc.ReadTable(ctx, rowRange, &yt.ReadTableOptions{StartRowIndexOnly: ptr.Bool(true)})
+		require.NoError(t, err)
+		defer func() { _ = r.Close() }()
+
+		startRowIndex, ok := yt.StartRowIndex(r)
+		require.True(t, ok)
+		require.Equal(t, int64(100), startRowIndex)
+
+		require.False(t, r.Next())
+		require.NoError(t, r.Err())
+	})
+
+	t.Run("ControlAttributes", func(t *testing.T) {
+		controlAttributes := map[string]any{
+			"enable_row_index":     true,
+			"enable_key_switch":    false,
+			"enable_any_unpacking": true,
+		}
+		r, err := yc.ReadTable(ctx, rowRange, &yt.ReadTableOptions{ControlAttributes: controlAttributes})
+		require.NoError(t, err)
+		defer func() { _ = r.Close() }()
+
+		require.True(t, r.Next())
+		var control yson.ValueWithAttrs
+		require.NoError(t, r.Scan(&control))
+		require.Equal(t, map[string]any{"row_index": int64(100)}, control.Attrs)
+
+		var readRows []testRow
+		for r.Next() {
+			var row testRow
+			require.NoError(t, r.Scan(&row))
+			readRows = append(readRows, row)
+		}
+		require.NoError(t, r.Err())
+		require.Equal(t, rows[100:110], readRows)
+	})
+
+	t.Run("Close", func(t *testing.T) {
+		r, err := yc.ReadTable(ctx, path, nil)
+		require.NoError(t, err)
+
+		rowCount, ok := yt.ApproximateRowCount(r)
+		require.True(t, ok)
+		require.Equal(t, int64(len(rows)), rowCount)
+
+		require.True(t, r.Next())
+		require.NoError(t, r.Close())
+	})
+
+	t.Run("TableOutsideTx", func(t *testing.T) {
+		_, err := yc.ReadTable(ctx, txTable, nil)
+		require.True(t, yterrors.ContainsResolveError(err), err)
+	})
+}
+
+func (s *Suite) TestReadTableUnsupportedOptions(ctx context.Context, t *testing.T, yc yt.Client) {
+	path := s.TmpPath()
+	_, err := yc.CreateNode(ctx, path, yt.NodeTable, nil)
+	require.NoError(t, err)
+
+	_, err = yc.ReadTable(ctx, path, &yt.ReadTableOptions{Format: "dsv"})
+	require.ErrorContains(t, err, "unexpected output format")
+
+	r, err := yc.ReadTable(ctx, path, &yt.ReadTableOptions{Smart: ptr.Bool(true), Format: "dsv"})
+	require.NoError(t, err)
+	defer func() { _ = r.Close() }()
+	require.False(t, r.Next())
+	require.ErrorContains(t, r.Err(), "unexpected output format")
+
+	for _, smart := range []*bool{nil, ptr.Bool(true)} {
+		controlAttributes := map[string]any{"enable_key_switch": true}
+		_, err = yc.ReadTable(ctx, path, &yt.ReadTableOptions{Smart: smart, ControlAttributes: controlAttributes})
+		require.Error(t, err)
+	}
+}
+
+func TestTablePartitions(t *testing.T) {
+	suite := NewSuite(t)
+
+	suite.RunClientTests(t, []ClientTest{
+		{Name: "TablePartitions", Test: suite.TestTablePartitions},
+		{Name: "TablePartitionReaderConfig", Test: suite.TestTablePartitionReaderConfig, SkipHTTP: true},
+	})
+}
+
+func (s *Suite) TestTablePartitions(ctx context.Context, t *testing.T, yc yt.Client) {
+	tableSchema := schema.Schema{Columns: []schema.Column{
+		{Name: "key", ComplexType: schema.TypeInt64},
+		{Name: "list", ComplexType: schema.List{Item: schema.TypeString}},
+	}}
+	rows := make([]map[string]any, 100)
+	for i := range rows {
+		rows[i] = map[string]any{"key": int64(i), "list": []any{fmt.Sprintf("%09d", i)}}
+	}
+	path := s.TmpPath()
+	mustCreateTable(ctx, t, s.YT, path, tableSchema)
+	mustWriteRowsYSON(ctx, t, s.YT, path, rows)
+
+	const firstRow, lastRow = 10, 90
+	rowRange := ypath.Interval(ypath.RowIndex(firstRow), ypath.RowIndex(lastRow))
+	options := &yt.PartitionTablesOptions{
+		DataWeightPerPartition: 200,
+		PartitionMode:          ptr.T(yt.PartitionModeOrdered),
+		EnableCookies:          ptr.Bool(true),
+	}
+	result, err := yc.PartitionTables(ctx, []ypath.YPath{path.Rich().AddRange(rowRange)}, options)
+	require.NoError(t, err)
+	partitions := result.Partitions
+	require.Greater(t, len(partitions), 1)
+
+	tx, err := yc.BeginTx(ctx, nil)
+	require.NoError(t, err)
+	defer func() { _ = tx.Abort() }()
+
+	skiffSchema := skiff.FromTableSchema(tableSchema)
+	for _, tc := range []struct {
+		name    string
+		client  yt.TableClient
+		options *yt.ReadTablePartitionOptions
+	}{
+		{name: "YSON", client: yc},
+		{name: "Skiff", client: yc, options: &yt.ReadTablePartitionOptions{
+			Format:      skiff.Format{Name: "skiff", TableSchemas: []any{&skiffSchema}},
+			TableSchema: &tableSchema,
+		}},
+		{name: "Tx", client: tx},
+		{name: "HTTPClient", client: s.YT},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			lower := int64(firstRow)
+			for _, partition := range partitions {
+				upper := lower + partition.AggregateStatistics.RowCount
+				expectedRange := ypath.Interval(ypath.RowIndex(lower), ypath.RowIndex(upper))
+				require.Equal(t, []ypath.Rich{*path.Rich().AddRange(expectedRange)}, partition.TableRanges)
+
+				r, err := tc.client.ReadTablePartition(ctx, partition.Cookie, tc.options)
+				require.NoError(t, err)
+				defer func() { _ = r.Close() }()
+
+				var readRows []map[string]any
+				for r.Next() {
+					var row map[string]any
+					require.NoError(t, r.Scan(&row))
+					readRows = append(readRows, row)
+				}
+				require.NoError(t, r.Err())
+				require.Equal(t, rows[lower:upper], readRows)
+
+				lower = upper
+			}
+			require.Equal(t, int64(lastRow), lower)
+		})
+	}
+
+	t.Run("ControlAttributes", func(t *testing.T) {
+		r, err := yc.ReadTablePartition(ctx, partitions[1].Cookie, &yt.ReadTablePartitionOptions{
+			ControlAttributes: map[string]any{"enable_row_index": true},
+		})
+		require.NoError(t, err)
+		defer func() { _ = r.Close() }()
+
+		require.True(t, r.Next())
+		var control yson.ValueWithAttrs
+		require.NoError(t, r.Scan(&control))
+		require.Equal(t, map[string]any{"row_index": *partitions[1].TableRanges[0].Ranges[0].Lower.RowIndex}, control.Attrs)
+	})
+
+	t.Run("MaxPartitionCount", func(t *testing.T) {
+		result, err := yc.PartitionTables(ctx, []ypath.YPath{path}, &yt.PartitionTablesOptions{
+			DataWeightPerPartition: 1,
+			MaxPartitionCount:      ptr.Int(1),
+		})
+		require.NoError(t, err)
+		require.Len(t, result.Partitions, 1)
+		require.Equal(t, int64(len(rows)), result.Partitions[0].AggregateStatistics.RowCount)
+		require.Empty(t, result.Partitions[0].Cookie)
+	})
+
+	t.Run("TableInTx", func(t *testing.T) {
+		txTable := s.TmpPath()
+		_, err := tx.CreateNode(ctx, txTable, yt.NodeTable, nil)
+		require.NoError(t, err)
+
+		_, err = tx.PartitionTables(ctx, []ypath.YPath{txTable}, options)
+		require.NoError(t, err)
+
+		_, err = yc.PartitionTables(ctx, []ypath.YPath{txTable}, options)
+		require.True(t, yterrors.ContainsResolveError(err), err)
+	})
+}
+
+func (s *Suite) TestTablePartitionReaderConfig(ctx context.Context, t *testing.T, yc yt.Client) {
+	path := s.TmpPath()
+	require.NoError(t, s.UploadSlice(path, []exampleRow{{"foo", 1}}))
+
+	// The cookie comes from the HTTP client.
+	result, err := s.YT.PartitionTables(ctx, []ypath.YPath{path}, &yt.PartitionTablesOptions{
+		DataWeightPerPartition: 1,
+		EnableCookies:          ptr.Bool(true),
+	})
+	require.NoError(t, err)
+	require.Len(t, result.Partitions, 1)
+
+	r, err := yc.ReadTablePartition(ctx, result.Partitions[0].Cookie, &yt.ReadTablePartitionOptions{
+		TableReader: map[string]any{"replication_reader_timeout": yson.Duration(10 * time.Second)},
+	})
+	require.NoError(t, err)
+	defer func() { _ = r.Close() }()
+	require.True(t, r.Next())
+	var row exampleRow
+	require.NoError(t, r.Scan(&row))
+	require.Equal(t, exampleRow{"foo", 1}, row)
+
+	_, err = yc.ReadTablePartition(ctx, result.Partitions[0].Cookie, &yt.ReadTablePartitionOptions{
+		TableReader: map[string]any{"window_size": -1},
+	})
+	require.ErrorContains(t, err, "window_size")
 }
 
 func readAllTableRaw(ctx context.Context, t *testing.T, yc yt.Client, path ypath.YPath, options *yt.ReadTableOptions) string {

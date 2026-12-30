@@ -4,6 +4,8 @@
 
 #include <yt/yt/server/master/cell_master/public.h>
 
+#include <yt/yt/core/phoenix/yson_decl.h>
+
 namespace NYT::NObjectServer {
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -77,6 +79,9 @@ private:
     void MaybeCopyOnWrite();
     void ResetToDefaultConstructed();
 };
+
+template <CCoWObject TObjectPart>
+void Serialize(const TObjectPartCoWPtr<TObjectPart>& ptr, NYson::IYsonConsumer* consumer);
 
 ////////////////////////////////////////////////////////////////////////////////
 

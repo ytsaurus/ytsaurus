@@ -20,6 +20,7 @@ add_library(library-cpp-vanilla)
 target_link_libraries(library-cpp-vanilla PUBLIC
   contrib-libs-cxxsupp
   yutil
+  library-cpp-common
   library-cpp-native_client
   yt-yt-client
   yt-client-cache

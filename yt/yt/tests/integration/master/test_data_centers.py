@@ -1038,3 +1038,50 @@ class TestPerMediumDataCenterBans(TestDataCentersBase):
         set("//sys/media/ssd/@config/banned_storage_data_centers", ["d0"])
         wait(lambda: check("ssd", ["d2"]))
         assert check("default", ["d0", "d2"])
+
+
+@pytest.mark.enabled_multidaemon
+class TestMediumCreationDataCenterPlacement(TestDataCentersBase):
+    NUM_NODES = 6
+    STORE_LOCATION_COUNT = 1
+
+    def teardown_method(self, method):
+        locations = ls("//sys/chunk_locations")
+        for location in locations:
+            remove(f"//sys/chunk_locations/{location}/@medium_override", force=True)
+        wait(lambda: all(
+            get(f"//sys/chunk_locations/{location}/@statistics/medium_name") == "default"
+            for location in locations
+        ))
+        super().teardown_method(method)
+
+    @authors("aleksandra-zh")
+    @pytest.mark.parametrize("two_random_choices", [False, True])
+    def test_new_medium_placement(self, two_random_choices):
+        self._init_data_center_aware_replicator()
+        set(
+            "//sys/@config/chunk_manager/enable_two_random_choices_write_target_allocation",
+            two_random_choices,
+        )
+        set("//sys/@config/chunk_manager/banned_storage_data_centers", ["d0"])
+        set("//sys/@config/chunk_manager/temporarily_unavailable_storage_data_centers", ["d1"])
+
+        # Keep placement configuration unchanged after creating the medium.
+        medium = f"created_{two_random_choices}"
+        create_domestic_medium(medium)
+        set_account_disk_space_limit("tmp", get_account_disk_space_limit("tmp", "default"), medium)
+        locations = ls("//sys/chunk_locations")
+        for location in locations:
+            set(f"//sys/chunk_locations/{location}/@medium_override", medium)
+        wait(lambda: all(
+            get(f"//sys/chunk_locations/{location}/@statistics/medium_name") == medium
+            for location in locations
+        ))
+
+        create("table", "//tmp/t", attributes={
+            "primary_medium": medium,
+            "replication_factor": 2,
+        })
+        write_table("//tmp/t", [{"x": 42}])
+        chunk_id = get_singular_chunk_id("//tmp/t")
+        wait(lambda: self._get_replica_data_centers(chunk_id) == ["d2", "d2"])

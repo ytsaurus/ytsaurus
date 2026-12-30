@@ -40,6 +40,7 @@ SRCS(
     yql_ytflow_message_holder.cpp
     yql_ytflow_metrics.cpp
     yql_ytflow_node_factory.cpp
+    yql_ytflow_output_message_writer.cpp
     yql_ytflow_source_transformer.cpp
     yql_ytflow_secure_params.cpp
     yql_ytflow_stream_value.cpp
@@ -47,7 +48,9 @@ SRCS(
     yql_ytflow_logbroker_source_transformer.cpp
     yql_ytflow_timing_guard.cpp
     yql_ytflow_utils.cpp
+    yql_ytflow_stateful_aggregate.cpp
     GLOBAL yql_ytflow_hopping_aggregate.cpp
+    GLOBAL yql_ytflow_session_aggregate.cpp
     GLOBAL yql_ytflow_resources.cpp
     GLOBAL yql_ytflow_source_map.cpp
     GLOBAL yql_ytflow_swift_map.cpp

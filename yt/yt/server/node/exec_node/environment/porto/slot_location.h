@@ -20,6 +20,14 @@ void CleanPortoSlotResources(
 
 #ifdef _linux_
 
+struct TVolumesPreparationResult;
+
+TFuture<void> PreparePortoRootVolumeDirectories(
+    const TVolumesPreparationResult& result,
+    const TPortoJobFSSecretaryPtr& fsSecretary,
+    const IInvokerPtr& jobInvoker,
+    const TCallback<TFuture<void>(const IVolumePtr&)>& createDirectories);
+
 TFuture<void> CreatePortoRootVolumeDirectories(
     TNonNullPtr<TSlotLocation> location,
     const IVolumePtr& rootVolume,

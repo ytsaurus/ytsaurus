@@ -80,6 +80,7 @@ struct TDynamicSequoiaManagerConfig
     bool Enable;
     bool EnableCypressTransactionsInSequoia;
     bool EnableGroundUpdateQueues;
+    TDuration MaxSnapshotCapturePause;
 
     // COMPAT(kvk1920)
     bool EnableAsyncSequoiaTransactionStart;

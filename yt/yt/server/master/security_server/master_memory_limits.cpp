@@ -6,6 +6,7 @@
 #include <yt/yt/server/master/cell_master/serialize.h>
 
 #include <yt/yt/core/phoenix/type_def.h>
+#include <yt/yt/core/phoenix/yson_def.h>
 
 #include <yt/yt/core/ytree/fluent.h>
 
@@ -33,8 +34,6 @@ void TMasterMemoryLimits::RegisterMetadata(auto&& registrar)
             NYT::Save(context, this_->PerCell.AsUnderlying());
         })();
 }
-
-PHOENIX_DEFINE_TYPE(TMasterMemoryLimits);
 
 bool TMasterMemoryLimits::IsViolatedBy(const TMasterMemoryLimits& that) const noexcept
 {
@@ -196,6 +195,9 @@ TMasterMemoryLimits TMasterMemoryLimits::Infinity()
         .PerCell{TLimit64::Infinity()},
     };
 }
+
+PHOENIX_DEFINE_TYPE(TMasterMemoryLimits);
+PHOENIX_DEFINE_YSON_DUMPABLE_TYPE_MIXIN(TMasterMemoryLimits);
 
 ////////////////////////////////////////////////////////////////////////////////
 

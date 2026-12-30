@@ -68,6 +68,7 @@ private:
     mutable YT_DECLARE_SPIN_LOCK(TSpinLock, Lock_);
     std::vector<TPendingChaosLeaseWatch> PendingChaosLeaseWatches_;
     TPromise<void> ChaosLeaseWatchReceivedPromise_ = NewPromise<void>();
+
     std::vector<TPingBatchContextPtr> PendingChaosLeasePingBatches_;
     TPromise<void> ChaosLeasePingBatchReceivedPromise_ = NewPromise<void>();
 

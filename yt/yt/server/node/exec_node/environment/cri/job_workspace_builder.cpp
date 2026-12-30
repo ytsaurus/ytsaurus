@@ -69,7 +69,7 @@ private:
         return OKFuture;
     }
 
-    TFuture<void> DoPrepareRootVolume() override
+    TFuture<void> DoPrepareRootVolumes() override
     {
         YT_ASSERT_THREAD_AFFINITY(JobThread);
 
@@ -78,7 +78,7 @@ private:
 
         const auto& dockerImage = Context_.FSSecretary->GetDockerImage();
 
-        if (!dockerImage && Context_.FSSecretary->GetRootVolumeParams()) {
+        if (!dockerImage && Context_.FSSecretary->GetJobRootVolumeParams()) {
             return MakeFuture(TError(
                 NExecNode::EErrorCode::LayerUnpackingFailed,
                 "Layers are not supported in CRI job environment"));
@@ -145,39 +145,42 @@ private:
 
         return slot->PrepareNonRootVolumes(
             Context_.Job->GetId(),
-            ResultHolder_.RootVolume,
+            GetJobRootVolume(),
             volumes,
-            Context_.UserSandboxOptions.JobVolumeMounts)
+            Context_.UserSandboxOptions.JobVolumeMounts,
+            Context_.FSSecretary)
             .AsUnique()
             .Apply(BIND([
                 jobId = Context_.Job->GetId(),
                 slot,
                 this,
                 this_ = MakeStrong(this)
-            ] (TErrorOr<std::vector<TVolumeResultPtr>>&& volumeResultsOrError) {
-                if (!volumeResultsOrError.IsOK()) {
+            ] (TErrorOr<TVolumesPreparationResult>&& resultOrError) {
+                if (!resultOrError.IsOK()) {
                     THROW_ERROR_EXCEPTION(NExecNode::EErrorCode::NonRootVolumePreparationFailed, "Failed to prepare non-root volumes")
-                        .With(volumeResultsOrError);
+                        .With(resultOrError);
                 }
 
-                auto& volumeResults = volumeResultsOrError.Value();
+                auto& result = resultOrError.Value();
+                if (!result.Error.IsOK()) {
+                    THROW_ERROR_EXCEPTION(NExecNode::EErrorCode::NonRootVolumePreparationFailed, "Failed to prepare non-root volumes")
+                        .With(result.Error);
+                }
 
                 YT_TLOG_DEBUG("Prepared non-root volumes")
                     .With("Volumes", MakeFormattableView(
-                        volumeResults,
+                        result.Volumes,
                         [] (TNonNullPtr<TStringBuilderBase> builder, const TVolumeResultPtr& result) {
                             builder->AppendFormat("{VolumeId: %v, VolumePath: %v}",
                                 result->VolumeId,
                                 result->Volume->GetPath());
                         }));
 
-                Context_.PreparedNonRootVolumes = std::move(volumeResults);
-
                 SetNowTime(TimePoints_.PrepareNonRootVolumesFinishTime);
             }).AsyncVia(Invoker_));
     }
 
-    TFuture<void> DoBindRootVolume() override
+    TFuture<void> DoBindJobRootVolume() override
     {
         YT_ASSERT_THREAD_AFFINITY(JobThread);
 
@@ -196,8 +199,6 @@ private:
         ValidateJobPhase(EJobPhase::LinkingVolumes);
 
         YT_TLOG_DEBUG("Link volumes is not supported in cri workspace");
-
-        ResultHolder_.PreparedNonRootVolumes = std::move(Context_.PreparedNonRootVolumes);
 
         return OKFuture;
     }

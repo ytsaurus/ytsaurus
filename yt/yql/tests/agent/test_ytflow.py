@@ -5,6 +5,7 @@ import os
 import os.path
 import resource
 import shutil
+import urllib.parse
 import urllib.request
 
 import pytest
@@ -15,7 +16,7 @@ import yt.yson as yson
 
 from library.python.port_manager import PortManager
 
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
 from datetime import datetime, timezone
 
 from yt.environment import init_operations_archive
@@ -25,7 +26,7 @@ from yt.environment.helpers import (
     wait_for_dynamic_config_update,
 )
 
-from yt.wrapper.flow_commands import PipelineState
+from yt.wrapper.flow_commands import PipelineState, get_pipeline_state
 from yt.wrapper.ypath import parse_ypath
 
 from yt.yql.tests.common.test_framework.test_utils import (
@@ -44,7 +45,7 @@ from yt_commands import (
     raises_yt_error, get, get_driver, wait,
 )
 
-from yt_queries import start_query
+from yt_queries import get_query, start_query
 from yt_queue_agent_test_base import TestQueueAgentBase
 
 
@@ -204,8 +205,6 @@ class TestYtflowBase(TestQueueAgentBase):
         "cluster_connection_dynamic_config_policy": "from_cluster_directory",
     }
 
-    COPY_YTSERVER = False
-
     MAX_YQL_VERSION = '2025.05'
     DEFAULT_YQL_UI_VERSION = '2025.01'
 
@@ -277,6 +276,18 @@ class TestYtflowBase(TestQueueAgentBase):
             gateway_threads=1,
             default_settings=[
                 dict(name='_RpcTimeout', value='10s'),
+                dict(name='ResultTimeout', value='2m'),
+                dict(name='_ResultTransactionTimeout', value='1m'),
+                dict(name='_ResultTransactionPingPeriod', value='10s'),
+                dict(name='_ResultCleanupBackoffInvocationCount', value='10'),
+                dict(name='_ResultCleanupBackoffMin', value='1s'),
+                dict(name='_ResultCleanupBackoffMax', value='5s'),
+                dict(name='_ResultCleanupBackoffMultiplier', value='1.5'),
+                dict(name='_ResultCleanupBackoffJitter', value='0.1'),
+                dict(name='_ResultRowsLimit', value='1000'),
+                dict(name='_ResultReadMaxRowCount', value='1024'),
+                dict(name='_ResultReadMaxDataWeight', value='4M'),
+                dict(name='_ResultReadPollInterval', value='100ms'),
                 dict(name='_MasterLockTimeout', value='2m'),
                 dict(name='_MasterLockPingPeriod', value='30s'),
                 # Controller timings (ms) patched into the controller job config.
@@ -304,6 +315,7 @@ class TestYtflowBase(TestQueueAgentBase):
                 dict(name='_FiniteStreams', value=str(run_vanilla_operation)),
                 dict(name='_YtUseSourceWatermark', value='false'),
                 dict(name='EnableComputationPatternResources', value='false'),
+                dict(name='DistinctAggregationMaxSetSize', value='10000'),
                 dict(name='_ControllerWriteFullLogsToYT', value='true'),
                 dict(name='_ControllerWriteLogsToFile', value='false'),
                 dict(name='_ControllerLogLevel', value='debug'),
@@ -562,6 +574,7 @@ class TestYtflowBase(TestQueueAgentBase):
             on_target_state_reached=None,
             success_condition=None,
             success_condition_timeout=120,
+            expect_pipeline_task=None,
         ):
             with ExitStack() as stack:
                 port_manager = stack.enter_context(PortManager())
@@ -579,32 +592,7 @@ class TestYtflowBase(TestQueueAgentBase):
                     "query.yql",
                 )
 
-                query_text_header = f"""
-use primary;
-
-pragma Engine = "ytflow";
-
-pragma Ytflow.Cluster = "primary";
-pragma Ytflow.PipelinePath = "{pipeline_path}";
-
-pragma Ytflow.YtConsumerPath = "{self.YT_CONSUMER_PATH}";
-pragma Ytflow.ControllerRpcPort = "{port_manager.get_port()}";
-pragma Ytflow.ControllerMonitoringPort = "{port_manager.get_port()}";
-pragma Ytflow.WorkerRpcPort = "{port_manager.get_port()}";
-pragma Ytflow.WorkerMonitoringPort = "{port_manager.get_port()}";
-
-pragma Ytflow.ControllerCount = "1";
-pragma Ytflow.ControllerCpuLimit = "1.0";
-pragma Ytflow.ControllerMemoryLimit = "1G";
-
-pragma Ytflow.WorkerCount = "1";
-pragma Ytflow.WorkerCpuLimit = "1.0";
-pragma Ytflow.WorkerMemoryLimit = "1G";
-
-{self.get_additional_query_pragmas()}
-"""
-
-                query_text = '\n'.join([query_text_header, query_text])
+                query_text = self._make_query_text(query_text, port_manager)
 
                 with open(query_text_path, "w") as f:
                     f.write(query_text)
@@ -630,6 +618,14 @@ pragma Ytflow.WorkerMemoryLimit = "1G";
                 stack.enter_context(worker_logs_replicator)
                 query = start_query("yql", query_text, settings={"yql_version": yql_version})
                 query.track()
+                if expect_pipeline_task is not None:
+                    progress = query.get()["progress"]
+                    if expect_pipeline_task:
+                        assert len(progress["yql_task_info"]["Write"][0]["Tasks"]) == 1
+                    else:
+                        assert "yql_task_info" not in progress
+                if target_state is None:
+                    return client
 
                 wait_if_flow_debug_requested(
                     client,
@@ -677,6 +673,67 @@ pragma Ytflow.WorkerMemoryLimit = "1G";
         finally:
             for stack in reversed(call_stacks):
                 stack.close()
+
+    def _make_query_text(self, query_text, port_manager):
+        query_text_header = f"""
+use primary;
+
+pragma Engine = "ytflow";
+
+pragma Ytflow.Cluster = "primary";
+pragma Ytflow.PipelinePath = "{self.PIPELINE_PATH}";
+
+pragma Ytflow.YtConsumerPath = "{self.YT_CONSUMER_PATH}";
+pragma Ytflow.ControllerRpcPort = "{port_manager.get_port()}";
+pragma Ytflow.ControllerMonitoringPort = "{port_manager.get_port()}";
+pragma Ytflow.WorkerRpcPort = "{port_manager.get_port()}";
+pragma Ytflow.WorkerMonitoringPort = "{port_manager.get_port()}";
+
+pragma Ytflow.ControllerCount = "1";
+pragma Ytflow.ControllerCpuLimit = "1.0";
+pragma Ytflow.ControllerMemoryLimit = "1G";
+
+pragma Ytflow.WorkerCount = "1";
+pragma Ytflow.WorkerCpuLimit = "1.0";
+pragma Ytflow.WorkerMemoryLimit = "1G";
+
+{self.get_additional_query_pragmas()}
+"""
+
+        return '\n'.join([query_text_header, query_text])
+
+    @contextmanager
+    def _result_query(self, query_text, yql_version=None, *, build_raw_result=False):
+        settings = {"yql_version": yql_version or self.MAX_YQL_VERSION}
+        if build_raw_result:
+            settings["build_raw_result"] = True
+
+        with PortManager() as ports:
+            query = start_query(
+                "yql",
+                self._make_query_text(query_text, ports),
+                settings=settings,
+            )
+            try:
+                yield query
+            finally:
+                if query.get_state() not in ("completed", "failed", "aborted"):
+                    query.abort()
+                    query.track(raise_on_unsuccess=False)
+
+    def _create_input_queue_with_value(self, count):
+        path = self._create_yt_table(dict(
+            schema=self._make_queue_schema([
+                {"name": "value", "type": "int64"},
+            ]),
+        ))
+        self._write_yt_table(path, [{"value": i} for i in range(count)])
+        return path
+
+    def _assert_results_cleaned(self):
+        client = self.Env.create_client()
+        path = self.PIPELINE_PATH + "/yql_ytflow_tmp"
+        wait(lambda: not client.exists(path) or not client.list(path))
 
     def get_additional_query_pragmas(self):
         return ""
@@ -749,6 +806,7 @@ insert into `{output_path}` select * from `{input_path}`;
                 else:
                     query.track()
                     assert "operation_id" not in client.get(path + "/@_yql_ytflow_vanilla_info")
+                    assert "yql_task_info" not in query.get()["progress"]
 
             path = self.PIPELINE_PATH
             deploy(path)
@@ -811,8 +869,368 @@ insert into `{output_path}` select * from `{input_path}`;
             assert client.get(path + "/yql_ytflow/@type") == "map_node"
 
 
+class TestYtflowPipelineDeployment(TestYtflowBase):
+    @pytest.fixture
+    def deploy(self, run_query):
+        def impl(mode, body, directory, target_state=PipelineState.Working, *, expect_pipeline_task=True):
+            return run_query(
+                f'pragma Ytflow.PipelineCreateMode = "{mode}";\n{body}',
+                target_state=target_state,
+                artifact_subdirectory=directory,
+                expect_pipeline_task=expect_pipeline_task,
+            )
+
+        return impl
+
+    @authors("spreis")
+    @pytest.mark.timeout(300)
+    @with_ytflow_default_settings(_FiniteStreams="false")
+    def test_pipeline_create_mode(self, query_tracker, yql_agent, deploy):
+        schema = self._make_queue_schema([{"name": "value", "type": "int64"}])
+        source = self._create_yt_table(dict(schema=schema))
+        first_output = self._allocate_yt_table_path()
+        next_output = self._allocate_yt_table_path()
+
+        def insert(output):
+            return f'insert into `{output}` select * from `{source}`;'
+
+        client = self.Env.create_client()
+        other_output = self._allocate_yt_table_path()
+        multiple_outputs = f"{insert(first_output)} {insert(other_output)}"
+        for directory, first in [("single", insert(first_output)), ("multiple", multiple_outputs)]:
+            with raises_yt_error("at most one deployment"):
+                deploy("replace", f"{first} COMMIT; {insert(next_output)}", directory)
+            assert not client.exists(self.PIPELINE_PATH)
+            assert not client.exists(first_output)
+            assert not client.exists(other_output)
+            assert not client.exists(next_output)
+
+        with raises_yt_error("YQL pipeline does not exist"):
+            deploy("update_only", insert(next_output), "update_missing")
+        assert not client.exists(self.PIPELINE_PATH)
+        assert not client.exists(next_output)
+
+        client = deploy("fail_if_exists", multiple_outputs, "create")
+        assert client.exists(other_output)
+        runtime_id = self.PIPELINE_PATH + "/@_yql_ytflow_vanilla_info/operation_id"
+        original_id = client.get(runtime_id)
+        original_spec = client.get_pipeline_spec(self.PIPELINE_PATH)
+        assert client.exists(first_output)
+
+        with raises_yt_error("already exists"):
+            deploy("fail_if_exists", insert(next_output), "duplicate")
+        skipped_output = self._allocate_yt_table_path()
+        deploy(
+            "skip_if_exists",
+            f"{insert(next_output)} {insert(skipped_output)}",
+            "skip",
+            expect_pipeline_task=False,
+        )
+        assert client.get(runtime_id) == original_id
+        assert client.get_pipeline_spec(self.PIPELINE_PATH) == original_spec
+        assert not client.exists(next_output)
+        assert not client.exists(skipped_output)
+
+        deploy("replace", insert(next_output), "replace")
+        assert client.get(runtime_id) != original_id
+        assert client.exists(next_output)
+
+        replaced_id = client.get(runtime_id)
+        replaced_spec = client.get_pipeline_spec(self.PIPELINE_PATH)
+        updated_output = self._allocate_yt_table_path()
+        deploy("update_only", insert(updated_output), "update_existing")
+        assert client.exists(updated_output)
+        assert client.get_pipeline_spec(self.PIPELINE_PATH) != replaced_spec
+        assert client.get(runtime_id) != replaced_id
+        wait(lambda: client.get_operation_state(replaced_id).is_finished())
+
+    @authors("spreis")
+    @pytest.mark.timeout(300)
+    @pytest.mark.parametrize(
+        "runtime_info",
+        [None, {}],
+        ids=["no-runtime-info", "missing-runtime-cluster"],
+    )
+    def test_pipeline_create_mode_after_failed_prepare(
+        self,
+        query_tracker,
+        yql_agent,
+        deploy,
+        runtime_info,
+    ):
+        schema = self._make_queue_schema([{"name": "value", "type": "int64"}])
+        source = self._create_yt_table(dict(schema=schema))
+        rows = [{"value": 37}]
+        self._write_yt_table(source, rows)
+        partial_output = self._allocate_yt_table_path()
+        retry_output = self._allocate_yt_table_path()
+        body = f'insert into `{partial_output}` select * from `{source}`;'
+        retry_body = f'insert into `{retry_output}` select * from `{source}`;'
+
+        client = self.Env.create_client()
+        # Consumer preparation runs after the pipeline directory and output table have been created.
+        client.create("map_node", self.YT_CONSUMER_PATH)
+        with raises_yt_error():
+            deploy("fail_if_exists", body, "first")
+        assert client.exists(partial_output)
+        assert not client.exists(self.PIPELINE_PATH + "/@_yql_ytflow_vanilla_info")
+
+        with raises_yt_error("YQL pipeline already exists"):
+            deploy("fail_if_exists", retry_body, "duplicate")
+        deploy("skip_if_exists", retry_body, "skip", target_state=None, expect_pipeline_task=False)
+        assert not client.exists(retry_output)
+
+        client.remove(self.YT_CONSUMER_PATH)
+        if runtime_info is not None:
+            client.set(self.PIPELINE_PATH + "/@_yql_ytflow_vanilla_info", runtime_info)
+        deploy("update_only", retry_body, "retry", target_state=PipelineState.Completed)
+        self._assert_yt_table_content(retry_output, rows)
+
+    @authors("spreis")
+    @pytest.mark.timeout(300)
+    def test_pipeline_create_mode_prepares_resources_before_previous_run_lookup(
+        self,
+        query_tracker,
+        yql_agent,
+        deploy,
+    ):
+        client = self.Env.create_client()
+        client.create("map_node", self.PIPELINE_PATH + "/yql_ytflow", recursive=True)
+        client.set(
+            self.PIPELINE_PATH + "/@_yql_ytflow_vanilla_operation_id",
+            "invalid-operation-id",
+        )
+        schema = self._make_queue_schema([{"name": "value", "type": "int64"}])
+        source = self._create_yt_table(dict(schema=schema))
+
+        for mode in ("replace", "update_only"):
+            output = self._allocate_yt_table_path()
+            body = f'insert into `{output}` select * from `{source}`;'
+            with raises_yt_error("invalid-operation-id"):
+                deploy(mode, body, mode, target_state=None)
+            assert client.exists(output)
+
+
 class TestYtflow(TestYtflowBase):
     NUM_TEST_PARTITIONS = 8
+
+    @authors("artemmashin")
+    @pytest.mark.timeout(240)
+    @pytest.mark.parametrize("take", [0, 2, 1000, 1001])
+    def test_result_limit(self, query_tracker, yql_agent, take):
+        path = self._create_input_queue_with_value(1002)
+        with self._result_query(f"select value from `{path}` limit {take};") as query:
+            query.track()
+            rows = query.read_result(0)
+            assert len(rows) == min(take, 1000)
+            assert bool(query.get_result(0)["is_truncated"]) == (take >= 1000)
+            assert all(0 <= row["value"] < 1002 for row in rows)
+        self._assert_results_cleaned()
+
+    @authors("artemmashin")
+    @pytest.mark.timeout(180)
+    def test_result_rows_limit_pragma(self, query_tracker, yql_agent):
+        path = self._create_input_queue_with_value(2)
+
+        with self._result_query(f"""
+pragma ResultRowsLimit = "2";
+select value from `{path}`;
+select value from `{path}` limit 1;
+select value from `{path}` limit 3;
+""") as query:
+            query.track()
+            assert query.get()["result_count"] == 3
+
+            assert_items_equal(query.read_result(0), [{"value": 0}, {"value": 1}])
+
+            assert len(query.read_result(1)) == 1
+            assert not query.get_result(1)["is_truncated"]
+
+            assert_items_equal(query.read_result(2), [{"value": 0}, {"value": 1}])
+
+        self._assert_results_cleaned()
+
+    @authors("artemmashin")
+    @pytest.mark.timeout(180)
+    def test_independent_results(self, query_tracker, yql_agent):
+        path = self._create_input_queue_with_value(2100)
+
+        with self._result_query(f"""
+$input = select value from `{path}`;
+select value from $input where value < 1050;
+select value from $input where value >= 1050 limit 2;
+""") as query:
+            query.track()
+
+            assert len(query.read_result(0)) == 1000
+            assert query.get_result(0)["is_truncated"]
+
+            assert len(query.read_result(1)) == 2
+            assert not query.get_result(1)["is_truncated"]
+
+        self._assert_results_cleaned()
+
+    @authors("artemmashin")
+    @pytest.mark.timeout(180)
+    def test_select_into_result(self, query_tracker, yql_agent):
+        path = self._create_input_queue_with_value(2)
+
+        with self._result_query(
+            f"select value from `{path}` into result named_result limit 2;",
+            build_raw_result=True,
+        ) as query:
+            query.track()
+            assert query.get()["result_count"] == 1
+
+            raw_rows = query.read_result(0, use_raw_result=True)
+            raw_result = raw_rows[0]["raw_result"]
+            assert raw_result["Label"] == "named_result"
+            assert_items_equal(query.read_result(0), [{"value": 0}, {"value": 1}])
+
+        self._assert_results_cleaned()
+
+    @authors("artemmashin")
+    @pytest.mark.timeout(180)
+    def test_multiple_select_into_result(self, query_tracker, yql_agent):
+        path = self._create_input_queue_with_value(3)
+
+        with self._result_query(f"""
+$input = select value from `{path}`;
+select value from $input where value < 2 into result first limit 2;
+select value from $input where value = 2 into result second limit 1;
+""", build_raw_result=True) as query:
+            query.track()
+            assert query.get()["result_count"] == 2
+
+            expected_results = [
+                ("first", [{"value": 0}, {"value": 1}]),
+                ("second", [{"value": 2}]),
+            ]
+
+            for index, (label, rows) in enumerate(expected_results):
+                raw_rows = query.read_result(index, use_raw_result=True)
+                raw_result = raw_rows[0]["raw_result"]
+                assert raw_result["Label"] == label
+                assert_items_equal(query.read_result(index), rows)
+
+        self._assert_results_cleaned()
+
+    @authors("artemmashin")
+    @pytest.mark.timeout(180)
+    @pytest.mark.parametrize("order", [
+        pytest.param(("select_a", "insert_a"), id="select-before-insert"),
+        pytest.param(("insert_a", "select_a"), id="insert-before-select"),
+        pytest.param(("insert_a", "insert_b", "select_a", "select_b"), id="grouped"),
+        pytest.param(("select_a", "insert_a", "select_b", "insert_b"), id="interleaved"),
+    ])
+    def test_result_query_skips_persistent_inserts(self, query_tracker, yql_agent, order):
+        source = self._create_input_queue_with_value(3)
+
+        output_schema = self._make_queue_schema([{"name": "value", "type": "int64"}])
+        outputs = {
+            name: self._create_yt_table(dict(schema=output_schema))
+            for name in order if name.startswith("insert_")
+        }
+
+        statements = {
+            "select_a": f"select value from `{source}` where value = 0 limit 1;",
+            "select_b": f"select value from `{source}` where value > 0 limit 2;",
+            **{name: f"insert into `{path}` select value from `{source}`;" for name, path in outputs.items()},
+        }
+
+        expected = {
+            "select_a": [{"value": 0}],
+            "select_b": [{"value": 1}, {"value": 2}],
+        }
+        expected_results = [expected[name] for name in order if name in expected]
+
+        with self._result_query("\n".join(statements[name] for name in order)) as query:
+            query.track()
+            assert query.get()["result_count"] == len(expected_results)
+            for index, rows in enumerate(expected_results):
+                assert_items_equal(query.read_result(index), rows)
+
+        for path in outputs.values():
+            self._assert_yt_table_content(path, [])
+        self._assert_results_cleaned()
+
+    @authors("artemmashin")
+    @pytest.mark.timeout(240)
+    def test_results_from_multiple_lambda_outputs(self, query_tracker, yql_agent):
+        path = self._create_input_queue_with_value(6)
+
+        with self._result_query(f"""
+$input = select value from `{path}`;
+$lambda = ($row) -> {{
+    $row_type = TypeOf($row);
+    $variant_type = Variant<$row_type, $row_type>;
+    return If(
+        $row.value % 2 == 0,
+        Variant($row, "0", $variant_type),
+        Variant($row, "1", $variant_type)
+    );
+}};
+$left_stream, $right_stream = process $input using $lambda(TableRow());
+select value from $left_stream limit 3;
+select value from $right_stream limit 3;
+""") as query:
+            query.track()
+            assert sorted(query.read_result(0), key=lambda row: row["value"]) == [
+                {"value": 0}, {"value": 2}, {"value": 4},
+            ]
+
+            assert sorted(query.read_result(1), key=lambda row: row["value"]) == [
+                {"value": 1}, {"value": 3}, {"value": 5},
+            ]
+
+            assert not query.get_result(0)["is_truncated"]
+            assert not query.get_result(1)["is_truncated"]
+        self._assert_results_cleaned()
+
+    @authors("artemmashin")
+    @pytest.mark.timeout(240)
+    def test_insufficient_finite_result_waits_for_abort(self, query_tracker, yql_agent):
+        path = self._create_input_queue_with_value(1)
+        client = self.Env.create_client()
+
+        with self._result_query(f'pragma Ytflow.YtPartitionCount = "2"; select value from `{path}` limit 2;') as query:
+            temporary = self.PIPELINE_PATH + "/yql_ytflow_tmp"
+            wait(lambda: client.exists(temporary) and bool(client.list(temporary)))
+
+            pipeline = temporary + "/pipeline_" + query.id
+            wait(lambda: get_pipeline_state(pipeline, client=client) is not None, ignore_exceptions=True)
+
+            wait_pipeline_state_or_failed_jobs(PipelineState.Completed, pipeline, client=client, timeout=120)
+
+            output_tables = pipeline + "/yql_ytflow/output_tables"
+            outputs = client.list(output_tables)
+            assert len(outputs) == 1
+            assert client.get(f"{output_tables}/{outputs[0]}/@tablet_count") == 1
+
+            consumer = pipeline + "/yql_ytflow/consumers/default_consumer"
+            wait(lambda: bool(list_queue_consumer_registrations(queue_path=path, consumer_path=consumer)))
+            assert query.get_state() == "running"
+
+            query.abort()
+            query.track(raise_on_unsuccess=False)
+            assert query.get_state() == "aborted"
+
+        self._assert_results_cleaned()
+        wait(lambda: not list_queue_consumer_registrations(queue_path=path, consumer_path=consumer))
+
+    @authors("artemmashin")
+    @pytest.mark.timeout(180)
+    def test_result_timeout(self, query_tracker, yql_agent):
+        path = self._create_input_queue_with_value(1)
+        with self._result_query(f"""
+pragma Ytflow.ResultTimeout = "20s";
+select value from `{path}` limit 2;
+""") as query:
+            with raises_yt_error("Ytflow result execution timed out"):
+                query.track()
+
+            assert query.get_state() == "failed"
+        self._assert_results_cleaned()
 
     @authors("ngc224")
     @pytest.mark.timeout(180)
@@ -881,131 +1299,6 @@ select * from `{input_table_path}`;
 """)
 
         self._assert_yt_table_content(out_table_path, input_data)
-
-    @authors("ngc224")
-    @pytest.mark.timeout(180)
-    @with_ytflow_default_settings(
-        _FiniteStreams="false",
-        _YtUseSourceWatermark="true",
-    )
-    def test_hopping_aggregate_skips_late_data(self, query_tracker, yql_agent, run_query):
-        input_table_path = self._create_yt_table(dict(
-            schema=self._make_queue_schema([
-                {"name": "key", "type": "string"},
-                {"name": "ts", "type": "uint32"},
-                {"name": "value", "type": "int64"},
-                {"name": "flow_queue_meta", "type": "any"},
-            ]),
-        ))
-
-        output_table_path = self._create_yt_table(dict(
-            schema=self._make_queue_schema([
-                {"name": "window_start", "type": "timestamp"},
-                {"name": "key", "type": "string"},
-                {"name": "sum_values", "type": "int64"},
-            ]),
-        ))
-
-        def data_row(timestamp, value, event_timestamp, key="foo"):
-            return {
-                "key": key,
-                "ts": timestamp,
-                "value": value,
-                "flow_queue_meta": {"event_timestamp": event_timestamp},
-            }
-
-        def heartbeat(timestamp):
-            return {"flow_queue_meta": {
-                "event_watermark": timestamp,
-                "pure_heartbeat": True,
-            }}
-
-        self._write_yt_table(input_table_path, [
-            data_row(timestamp=6, value=1, event_timestamp=6),
-            data_row(timestamp=8, value=10, event_timestamp=8),
-            heartbeat(timestamp=8),
-        ])
-
-        expected_rows = [
-            {
-                "window_start": ts(4),
-                "key": "foo",
-                "sum_values": 1,
-            },
-            {
-                "window_start": ts(6),
-                "key": "foo",
-                "sum_values": 131,
-            },
-            {
-                "window_start": ts(8),
-                "key": "foo",
-                "sum_values": 60,
-            },
-            {
-                "window_start": ts(10),
-                "key": "foo",
-                "sum_values": 30,
-            },
-            {
-                "window_start": ts(10),
-                "key": "non_expired",
-                "sum_values": 100000,
-            },
-            {
-                "window_start": ts(12),
-                "key": "non_expired",
-                "sum_values": 100000,
-            },
-        ]
-
-        first_window_closed = False
-
-        def output_ready(client, current_state):
-            nonlocal first_window_closed
-
-            rows = self._read_yt_table(output_table_path)
-            first_window_seen = any(
-                row["window_start"] == ts(4)
-                for row in rows
-            )
-
-            if not first_window_closed and first_window_seen:
-                self._write_yt_table(input_table_path, [
-                    data_row(timestamp=7, value=100, event_timestamp=9),
-                    data_row(timestamp=4, value=1000, event_timestamp=9, key="expired"),
-                    data_row(timestamp=9, value=20, event_timestamp=9),
-                    data_row(timestamp=5, value=10000, event_timestamp=9),
-                    data_row(timestamp=13, value=100000, event_timestamp=13, key="non_expired"),
-                    data_row(timestamp=11, value=30, event_timestamp=11),
-                    heartbeat(timestamp=16),
-                ])
-
-                first_window_closed = True
-
-            # Aggregate partitions flush independently; wait for every expected window.
-            seen_windows = {(row["window_start"], row["key"]) for row in rows}
-            return all(
-                (row["window_start"], row["key"]) in seen_windows
-                for row in expected_rows
-            )
-
-        run_query(f"""
-insert into `{output_table_path}`
-select
-    HOP_START() as window_start,
-    key,
-    sum(value) as sum_values
-from `{input_table_path}`
-group by
-    key,
-    HOP(Datetime::FromSeconds(Unwrap(ts)), "PT2S", "PT4S", "PT0S");
-""",
-            target_state=PipelineState.Working,
-            success_condition=output_ready,
-        )
-
-        self._assert_yt_table_content(output_table_path, expected_rows)
 
     @authors("spreis")
     @pytest.mark.timeout(300)
@@ -1426,6 +1719,37 @@ select key, value from `{input_table_path}`;
         self._assert_yt_table_key_columns(out_table_path, ["key"])
         self._assert_yt_table_content(out_table_path, input_data)
 
+    @authors("ngc224")
+    @pytest.mark.timeout(180)
+    def test_replace_into_sorted_table_with_ttl_column(self, query_tracker, yql_agent, run_query):
+        input_table_path = self._create_yt_table(dict(
+            schema=self._make_queue_schema([
+                {"name": "key", "type": "string"},
+                {"name": "ttl", "type": "uint64"},
+            ]),
+        ))
+
+        ttl = yson.YsonUint64(3_600_000)
+        self._write_yt_table(input_table_path, [
+            {"key": "with_ttl", "ttl": ttl},
+            {"key": "without_ttl"},
+        ])
+
+        out_table_path = self._create_yt_table(dict(schema=[
+            {"name": "key", "type": "string", "sort_order": "ascending"},
+            {"name": "$ttl", "type": "uint64"},
+        ]))
+
+        run_query(f"""
+replace into `{out_table_path}` with primary_key = "[key]"
+select key, ttl as `$ttl` from `{input_table_path}`;
+""")
+
+        self._assert_yt_table_content(out_table_path, [
+            {"key": "with_ttl", "$ttl": ttl},
+            {"key": "without_ttl", "$ttl": yson.YsonEntity()},
+        ])
+
     @authors("artemmashin")
     @pytest.mark.timeout(180)
     @pytest.mark.parametrize("key_columns", [("key_a", "key_b"), ("key_b", "key_a")])
@@ -1591,7 +1915,256 @@ select DateTime::Format('{datetime_format}')(DateTime::FromSeconds(value)) as ti
         self._assert_yt_table_content(out_table_path, expected_data)
 
 
-class TestYtflowRemoteCluster(TestYtflowBase):
+class TestYtflowAggregation(TestYtflowBase):
+    NUM_TEST_PARTITIONS = 8
+
+    def _create_aggregation_tables(self):
+        input_table_path = self._create_yt_table(dict(
+            schema=self._make_queue_schema([
+                {"name": "key", "type": "string"},
+                {"name": "ts", "type": "uint32"},
+                {"name": "value", "type": "int64"},
+                {"name": "flow_queue_meta", "type": "any"},
+            ]),
+        ))
+        output_table_path = self._create_yt_table(dict(
+            schema=self._make_queue_schema([
+                {"name": "window_start", "type": "timestamp"},
+                {"name": "key", "type": "string"},
+                {"name": "sum_values", "type": "int64"},
+            ]),
+        ))
+        return input_table_path, output_table_path
+
+    @staticmethod
+    def _data_row(timestamp, value, event_timestamp, key="foo"):
+        return {
+            "key": key,
+            "ts": timestamp,
+            "value": value,
+            "flow_queue_meta": {"event_timestamp": event_timestamp},
+        }
+
+    @staticmethod
+    def _heartbeat(timestamp):
+        return {"flow_queue_meta": {
+            "event_watermark": timestamp,
+            "pure_heartbeat": True,
+        }}
+
+    def _write_after_first_window(self, input_table_path, output_table_path, late_rows, expected_rows):
+        first_window_closed = False
+
+        def output_ready(client, current_state):
+            nonlocal first_window_closed
+
+            rows = self._read_yt_table(output_table_path)
+            seen_windows = {(row["window_start"], row["key"]) for row in rows}
+            first_window = expected_rows[0]
+            if not first_window_closed and (first_window["window_start"], first_window["key"]) in seen_windows:
+                self._write_yt_table(input_table_path, late_rows)
+                first_window_closed = True
+
+            # Aggregate partitions flush independently; wait for every expected window.
+            return all(
+                (row["window_start"], row["key"]) in seen_windows
+                for row in expected_rows
+            )
+
+        return output_ready
+
+    @authors("ngc224")
+    @pytest.mark.timeout(180)
+    @pytest.mark.parametrize("multiply_rows", [False, True])
+    @with_ytflow_default_settings(
+        _FiniteStreams="false",
+        _YtUseSourceWatermark="true",
+    )
+    def test_hopping_aggregate_skips_late_data(
+        self, query_tracker, yql_agent, run_query, multiply_rows
+    ):
+        input_table_path, output_table_path = self._create_aggregation_tables()
+
+        self._write_yt_table(input_table_path, [
+            self._data_row(timestamp=6, value=1, event_timestamp=6),
+            self._data_row(timestamp=8, value=10, event_timestamp=8),
+            self._heartbeat(timestamp=8),
+        ])
+
+        late_rows = [
+            self._data_row(timestamp=7, value=100, event_timestamp=9),
+            self._data_row(timestamp=4, value=1000, event_timestamp=9, key="expired"),
+            self._data_row(timestamp=9, value=20, event_timestamp=9),
+            self._data_row(timestamp=5, value=10000, event_timestamp=9),
+            self._data_row(timestamp=13, value=100000, event_timestamp=13, key="non_expired"),
+            self._data_row(timestamp=11, value=30, event_timestamp=11),
+            self._heartbeat(timestamp=16),
+        ]
+
+        expected_rows = [
+            {
+                "window_start": ts(4),
+                "key": "foo",
+                "sum_values": 1,
+            },
+            {
+                "window_start": ts(6),
+                "key": "foo",
+                "sum_values": 131,
+            },
+            {
+                "window_start": ts(8),
+                "key": "foo",
+                "sum_values": 60,
+            },
+            {
+                "window_start": ts(10),
+                "key": "foo",
+                "sum_values": 30,
+            },
+            {
+                "window_start": ts(10),
+                "key": "non_expired",
+                "sum_values": 100000,
+            },
+            {
+                "window_start": ts(12),
+                "key": "non_expired",
+                "sum_values": 100000,
+            },
+        ]
+
+        source = f"`{input_table_path}`"
+        stream = ""
+
+        if multiply_rows:
+            stream = f"""
+$rows = SELECT
+    key,
+    ts,
+    AsList(value, value) AS copies
+FROM {source};
+
+$stream = SELECT
+    key,
+    ts,
+    value
+FROM $rows
+FLATTEN LIST BY copies AS value;
+"""
+
+            source = "$stream"
+            for row in expected_rows:
+                row["sum_values"] *= 2
+
+        run_query(f"""
+{stream}
+insert into `{output_table_path}`
+select
+    HOP_START() as window_start,
+    key,
+    sum(value) as sum_values
+from {source}
+group by
+    key,
+    HOP(Datetime::FromSeconds(Unwrap(ts)), "PT2S", "PT4S", "PT0S");
+""",
+            target_state=PipelineState.Working,
+            success_condition=self._write_after_first_window(
+                input_table_path, output_table_path, late_rows, expected_rows
+            ),
+        )
+
+        self._assert_yt_table_content(output_table_path, expected_rows)
+
+    @authors("artemmashin")
+    @pytest.mark.timeout(180)
+    @with_ytflow_default_settings(
+        _FiniteStreams="false",
+        _YtUseSourceWatermark="true",
+    )
+    def test_session_aggregate_skips_late_data(self, query_tracker, yql_agent, run_query):
+        input_table_path, output_table_path = self._create_aggregation_tables()
+
+        self._write_yt_table(input_table_path, [
+            self._data_row(timestamp=2, value=1, event_timestamp=2, key="closed"),
+            self._data_row(timestamp=6, value=1, event_timestamp=6),
+            self._data_row(timestamp=8, value=10, event_timestamp=8),
+            self._heartbeat(timestamp=8),
+        ])
+
+        late_rows = [
+            # This event joins the active session despite preceding the watermark.
+            self._data_row(timestamp=7, value=100, event_timestamp=9),
+            # A fresh session ending exactly at the watermark must be rejected.
+            self._data_row(timestamp=4, value=1000, event_timestamp=9, key="expired"),
+            self._data_row(timestamp=9, value=20, event_timestamp=9),
+            # These events cannot revive closed sessions or create expired ones.
+            self._data_row(timestamp=2, value=1000, event_timestamp=9, key="closed"),
+            self._data_row(timestamp=1, value=10000, event_timestamp=9),
+            self._data_row(timestamp=13, value=100000, event_timestamp=13, key="non_expired"),
+            self._data_row(timestamp=11, value=30, event_timestamp=11),
+            self._heartbeat(timestamp=20),
+        ]
+
+        expected_rows = [
+            {
+                "window_start": ts(2),
+                "key": "closed",
+                "sum_values": 1,
+            },
+            {
+                "window_start": ts(6),
+                "key": "foo",
+                "sum_values": 161,
+            },
+            {
+                "window_start": ts(13),
+                "key": "non_expired",
+                "sum_values": 100000,
+            },
+        ]
+
+        run_query(f"""
+insert into `{output_table_path}`
+select
+    SessionStart() as window_start,
+    key,
+    sum(value) as sum_values
+from `{input_table_path}`
+group by
+    key,
+    SessionWindow(Datetime::FromSeconds(ts), Interval("PT4S"));
+""",
+            target_state=PipelineState.Working,
+            success_condition=self._write_after_first_window(
+                input_table_path, output_table_path, late_rows, expected_rows
+            ),
+        )
+
+        self._assert_yt_table_content(output_table_path, expected_rows)
+
+    @authors("artemmashin")
+    @pytest.mark.timeout(180)
+    def test_session_aggregate_rejects_null_timestamp(self, query_tracker, yql_agent, run_query):
+        input_table_path, output_table_path = self._create_aggregation_tables()
+        self._write_yt_table(input_table_path, [{"key": "foo", "ts": yson.YsonEntity(), "value": 1}])
+
+        with raises_yt_error("Failed to unwrap empty optional"):
+            run_query(f"""
+insert into `{output_table_path}`
+select
+    SessionStart() as window_start,
+    key,
+    sum(value) as sum_values
+from `{input_table_path}`
+group by
+    key,
+    SessionWindow(Datetime::FromSeconds(ts), Interval("PT4S"));
+""")
+
+
+class _YtflowRemoteClusterBase(TestYtflowBase):
     NUM_REMOTE_CLUSTERS = 2
     NUM_TEST_PARTITIONS = 4
 
@@ -1614,6 +2187,67 @@ class TestYtflowRemoteCluster(TestYtflowBase):
                 proxy_url=remote_env.get_http_proxy_address(),
             ))
 
+
+class TestYtflowUiLink(_YtflowRemoteClusterBase):
+    NUM_REMOTE_CLUSTERS = 1
+
+    @authors("ngc224")
+    @pytest.mark.timeout(180)
+    def test_remote_runtime_flow_ui_link(self, query_tracker, yql_agent, run_query):
+        schema = self._make_queue_schema([{"name": "value", "type": "string"}])
+        rows = [{"value": "foo"}]
+
+        input_table_path = self._create_yt_table(dict(schema=schema))
+        self._write_yt_table(input_table_path, rows)
+        output_table_path = self._create_yt_table(dict(schema=schema))
+
+        client = run_query(f"""
+pragma Ytflow.RuntimeCluster = "remote_0";
+
+insert into `{output_table_path}`
+select * from `{input_table_path}`;
+""")
+
+        self._assert_yt_table_content(output_table_path, rows)
+
+        vanilla_info = client.get(f"{self.PIPELINE_PATH}/@_yql_ytflow_vanilla_info")
+        remote_env = self.remote_envs[0]
+        assert vanilla_info["runtime_cluster"] == remote_env.id
+        operation = remote_env.create_client().get_operation(
+            vanilla_info["operation_id"],
+            attributes=["runtime_parameters", "spec"],
+            include_runtime=True,
+        )
+        runtime_description = operation.get("runtime_parameters", {}).get("annotations", {}).get("description")
+        description = runtime_description if runtime_description is not None else operation["spec"]["description"]
+        pipeline_cluster = self.Env.id
+        assert pipeline_cluster != remote_env.id
+        assert description["yql_pipeline_cluster"] == pipeline_cluster
+        assert description["yql_pipeline_path"] == self.PIPELINE_PATH
+        assert "yql_pipeline_url" not in description
+        link = description["Flow UI"]
+        assert dict(link.attributes) == {"_type_tag": "url"}
+        encoded_path = urllib.parse.quote(self.PIPELINE_PATH, safe="")
+        assert dict(link) == {
+            "href": f"/{pipeline_cluster}/flows/graph?path={encoded_path}",
+            "text": f"{pipeline_cluster}:{self.PIPELINE_PATH}",
+            "title": "Open pipeline graph",
+        }
+
+        query = get_query(description["yql_op_id"])
+        assert query["result_count"] == 0
+        writes = query["progress"]["yql_task_info"]["Write"]
+        assert len(writes) == 1
+        assert writes[0]["Tasks"] == [{
+            "Category": "ytflow",
+            "Cluster": pipeline_cluster,
+            "TaskId": self.PIPELINE_PATH,
+            "Url": link["href"],
+            "Flow": {"Cluster": pipeline_cluster, "PipelinePath": self.PIPELINE_PATH},
+        }]
+
+
+class TestYtflowRemoteCluster(_YtflowRemoteClusterBase):
     @authors("ngc224")
     @pytest.mark.timeout(180)
     @pytest.mark.parametrize("consumer_cluster", ["primary", "remote_1"])

@@ -124,9 +124,13 @@ class TestSequoiaInternals(YTEnvSetup):
         remove("//tmp/m1/m2")
 
     @authors("babenko")
-    def test_cannot_create_non_external_table(self):
+    def test_unsupported_node_creation(self):
         with raises_yt_error("Sequoia chunk owners cannot be non-external"):
             create("table", "//tmp/t", attributes={"external": False})
+
+        for path in ["//tmp/p", "//tmp/nested/p"]:
+            with raises_yt_error("Creation of \"plugin\" is not supported in Sequoia"):
+                create("plugin", path, attributes={"plugin_type": "test_plugin"}, recursive=True)
 
         assert not exists("//tmp/t")
         assert select_paths_from_ground() == ["//tmp"]
@@ -675,8 +679,7 @@ class TestSequoiaInternals(YTEnvSetup):
         def wait_for_counter_to_change():
             wait(lambda: value_counter.get() > 0, ignore_exceptions=True)
 
-        checker = self.spawn_additional_thread(name="wait for profiling counter to change",
-                                               target=wait_for_counter_to_change)
+        checker = self.submit_additional_task(wait_for_counter_to_change)
 
         # Last request empties the throttler, but we don't wait for it to be replenished.
         expected_time = REQUEST_COUNT - 1
@@ -685,7 +688,7 @@ class TestSequoiaInternals(YTEnvSetup):
         # add the multiplier to the expected time.
         assert measure_read_time() > expected_time * 0.9
 
-        checker.join()
+        checker.result()
 
         set(f"//sys/users/{username}/@request_limits/read_request_rate/clusterwide", 100)
         sleep(1)

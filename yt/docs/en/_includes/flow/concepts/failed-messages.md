@@ -2,7 +2,7 @@
 
 If a message cannot be processed now and your application allows deferring its processing, save it with `output->AddFailedMessage(message, error)` and return from its handler. Flow writes it to the `<pipeline_path>/failed_messages` system table and continues processing other messages. This avoids repeated job failures caused by the same invalid data.
 
-The mechanism is available for C++ functions running under the `NYT::NFlow::TProcessFunctionComputation` adapter inside the worker. Source, Swift, [process function graphs](../../../flow/cpp/process-functions.md#function-graph), and companions are not supported yet.
+The mechanism is available for C++ functions running under the `NYT::NFlow::TProcessFunctionComputation` or materialized-source `NYT::NFlow::TProcessFunctionTransformOrderedSourceComputation` adapter inside the worker. Swift, [process function graphs](../../../flow/cpp/process-functions.md#function-graph), and companions are not supported yet.
 
 1. Enable failed-message capture at the root of the pipeline's [static spec](../../../flow/concepts/spec.md). It is disabled by default:
 
@@ -33,7 +33,7 @@ The mechanism is available for C++ functions running under the `NYT::NFlow::TPro
 
 Pass the original `message` received by `ProcessMessage`. Exceptions are not caught automatically: an unhandled exception still fails the epoch.
 
-Writes to `failed_messages` commit atomically with the epoch's state and outputs. After a successful commit, the failed input is considered processed; if the write fails, the epoch does not commit. The table stores the payload, stream spec version ID (`stream_spec_id`), key, message and stream IDs, event timestamp, and the supplied error in `diagnostic`. The payload schema is stored in the pipeline's persistent stream spec history and is identified by `stream_spec_id`. The `failed_at` field contains the batch time in milliseconds.
+Writes to `failed_messages` commit atomically with the epoch's state and outputs. After a successful commit, the failed input is considered processed; if the write fails, the epoch does not commit. The table stores the payload, key, message and stream IDs, event timestamp, and the supplied error in `diagnostic`. For Transform, `stream_spec_id` contains the stream spec version ID. For Source, this field is `null`. The `failed_at` field contains the time of the epoch in which Flow writes the failure, in milliseconds.
 
 `AddFailedMessage` does not undo earlier state changes, emitted messages, or timers. Validate the input before these actions if you need to defer them for a failed message.
 
@@ -41,19 +41,21 @@ Writes to `failed_messages` commit atomically with the epoch's state and outputs
 
 Before using either command on an existing pipeline, [migrate its internal tables](../../../flow/devops/vanilla/releases.md#yt-sync) to the current definitions, including creating and mounting `<pipeline_path>/repaired_messages`. This table is required for both repair and discard.
 
-The `yt flow repair-failed-message` and `yt flow discard-failed-message` commands repair and discard failed messages, respectively. For repair, the stream must still be an input of the specified computation in the currently applied spec. Discard also works for errors whose computation or stream has since been removed.
+The `yt flow repair-failed-message` and `yt flow discard-failed-message` commands repair and discard failed messages, respectively. For repair, the stream must still be an input of the specified computation in the currently applied spec. Discard also works for errors whose computation or stream has since been removed. In this version, repair is available for Transform messages. Use discard for Source messages.
 
-`repair` takes the **complete** replacement payload as a YSON map with column names or a YSON list in stored schema order. In map form, specify every non-computed column, using `#` for absent optional values.
+Replay is currently supported only for unbounded input streams. Do not submit repair requests for finite inputs: replay is not yet coordinated with downstream completion or the final KeyVisitor pass. After an input completes, a request may remain `Queued`. If the job is still processing another input, a repair may be marked `Repaired` even though the completed downstream branch will not process its output.
 
-For example, for a payload schema `{key: uint64, value: int64}` and grouping key `[7u]`:
+Pass the complete serialized Flow row in the same binary format as `failed_messages.payload`. Pass the bytes to `--payload` as a quoted YSON string, or pass a byte string in the `payload` field of `flow_execute`. To retry the original message unchanged, pass its stored payload directly. The controller validates the row against the stored stream schema, checks its grouping key and size, and writes the supplied bytes to `repaired_messages.payload`.
+
+For a row with a `uint64` column containing `7u` and a `string` column containing `"abc"`:
 
 ```bash
 yt flow repair-failed-message //home/example/pipeline \
   --computation-id transform --message-id '"original-id"' \
-  --payload '{key=7u;value=42;}'
+  --payload '"\x00\x02\x00\x04\x07\x01\x10\x03abc"'
 ```
 
-`message_id` is an opaque byte string; copy it from `failed_messages` without changes. `--message-id` accepts a **YSON-encoded** string, including quotation marks. If `--computation-id` and `--message-id` match multiple rows, add `--stream-id`, `--key`, or both filters to select one row. This applies to both repair and discard. `--key` is the original positional YSON list from the table; keep computed key components. Binary payload strings use the same YSON escaping. `--event-timestamp <seconds>` changes the event timestamp; omitting it preserves the original value.
+`message_id` is an opaque byte string; copy it from `failed_messages` without changes. `--message-id` accepts a **YSON-encoded** string, including quotation marks. If `--computation-id` and `--message-id` match multiple rows, add `--stream-id`, `--key`, or both filters to select one row. This applies to both repair and discard. `--key` is the original positional YSON list from the table; keep computed key components. `--event-timestamp <seconds>` changes the event timestamp; omitting it preserves the original value.
 
 To permanently discard a message that has not been repaired:
 
@@ -62,7 +64,54 @@ yt flow discard-failed-message //home/example/pipeline \
   --computation-id transform --message-id '"original-id"'
 ```
 
-At this stage, `repair` only persists a replay request. Workers do not read `repaired_messages` yet. Automatic replay, notifications, list/gc commands, and UI will be added separately.
+## Replay {#replay}
+
+After `repair-failed-message`, the corrected message is passed to the same `ProcessMessage` that processed the original message. Its `message_id`, stream, and key are preserved. A `replay_status = Queued` response means that the request has been saved and is waiting to be processed. Processing is asynchronous and may not start immediately.
+
+To check the result, read the statuses from `<pipeline_path>/failed_messages`, filtering rows by `computation_id` and `message_id`:
+
+```bash
+yt select-rows \
+  'computation_id, stream_id, key, message_id,
+   replay_status, replay_attempts, replay_at, diagnostic
+   from [//home/example/pipeline/failed_messages]
+   where computation_id = "transform" and message_id = "original-id"'
+```
+
+If multiple rows match, also filter by `stream_id` and `key`.
+
+The `replay_status` field shows the result:
+
+- `Queued`: The message is waiting to be replayed. Check that the pipeline is running and the required input is still being processed. Only an identical repair command can be repeated in this state; changing the payload or discarding the message is not allowed. These actions become available again after the status changes to `Failed`.
+- `Repaired`: The message has been processed successfully. Its request has been removed from `repaired_messages`, while the row in `failed_messages` is retained for history.
+- `Failed`: During replay, the handler called `AddFailedMessage` again. Check the updated payload and `diagnostic`, then repair the message again or discard it.
+- `Discarded`: The message was rejected with `discard-failed-message` and will not be replayed.
+
+`replay_attempts` contains the number of completed replay attempts. `replay_at` is the time of the last attempt in milliseconds. After successful processing, the payload and `diagnostic` in `failed_messages` describe the last failure rather than the corrected version of the message.
+
+### Repeated failure {#repeated-failure}
+
+On a repeated failure, the same `failed_messages` row is updated with the new payload, event timestamp, failure time, and `diagnostic`. The message ID is preserved.
+
+For a row with the `Failed` status, call `repair-failed-message` again with a new payload or reject it with `discard-failed-message`. Repeating a repair command after an unsuccessful replay is treated as a new request. While the row remains `Queued`, repeating an identical command does not create another attempt.
+
+### Replay batch size {#replay-batch-size}
+
+By default, each job reads one repaired message per cycle. To increase this number for the pipeline, set `failure_handler.repaired_messages_max_rows_per_read`. The value must be positive. For example:
+
+```yson
+{
+    failure_handler = {
+        repaired_messages_max_rows_per_read = 100;
+        repaired_messages_poll_period = "60s";
+    };
+}
+```
+
+The effective row limit is the smaller of `failure_handler.repaired_messages_max_rows_per_read` and the target computation's `max_rows_per_batch`. The byte limit comes from that computation's `max_bytes_per_batch`. For example, a global repair limit of 100 and a computation row limit of 20 allow at most 20 repairs in one batch. Raising only the repair setting does not change ordinary input or timer batching.
+
+The global `failure_handler.repaired_messages_poll_period` controls the pause after a cycle that accepted no messages from eligible inputs. A nonempty cycle does not incur this pause.
+
 
 ## Metrics
 

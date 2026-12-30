@@ -23,7 +23,7 @@ import decimal
 import struct
 from collections.abc import Sequence
 from decimal import Decimal
-from typing import Any, Union
+from typing import Any
 
 from bson.codec_options import TypeDecoder, TypeEncoder
 
@@ -35,6 +35,7 @@ _EXPONENT_BIAS = 6176
 _EXPONENT_MAX = 6144
 _EXPONENT_MIN = -6143
 _MAX_DIGITS = 34
+_MAX_COEFFICIENT = 10**_MAX_DIGITS - 1
 
 _INF = 0x7800000000000000
 _NAN = 0x7C00000000000000
@@ -60,7 +61,7 @@ _CTX_OPTIONS = {
 }
 
 _DEC128_CTX = decimal.Context(**_CTX_OPTIONS.copy())  # type: ignore
-_VALUE_OPTIONS = Union[decimal.Decimal, float, str, tuple[int, Sequence[int], int]]
+_VALUE_OPTIONS = decimal.Decimal | float | str | tuple[int, Sequence[int], int]
 
 
 class DecimalEncoder(TypeEncoder):
@@ -68,7 +69,7 @@ class DecimalEncoder(TypeEncoder):
 
     For example::
         opts = CodecOptions(type_registry=TypeRegistry([DecimalEncoder()]))
-        bson.encode({"d": decimal.Decimal('1.0')}, codec_options=opts)
+        bson.encode({"d": decimal.Decimal("1.0")}, codec_options=opts)
 
     .. versionadded:: 4.15
     """
@@ -100,16 +101,14 @@ class DecimalDecoder(TypeDecoder):
 
 
 def create_decimal128_context() -> decimal.Context:
-    """Returns an instance of :class:`decimal.Context` appropriate
-    for working with IEEE-754 128-bit decimal floating point values.
-    """
+    """Return a :class:`decimal.Context` for IEEE-754 128-bit decimal floats."""
     opts = _CTX_OPTIONS.copy()
     opts["traps"] = []
     return decimal.Context(**opts)  # type: ignore
 
 
 def _decimal_to_128(value: _VALUE_OPTIONS) -> tuple[int, int]:
-    """Converts a decimal.Decimal to BID (high bits, low bits).
+    """Convert a decimal.Decimal to BID (high bits, low bits).
 
     :param value: An instance of decimal.Decimal
     """
@@ -157,7 +156,9 @@ def _decimal_to_128(value: _VALUE_OPTIONS) -> tuple[int, int]:
 
 
 class Decimal128:
-    """BSON Decimal128 type::
+    """BSON Decimal128 type.
+
+    ::
 
       >>> Decimal128(Decimal("0.0005"))
       Decimal128('0.0005')
@@ -269,9 +270,7 @@ class Decimal128:
             raise TypeError(f"Cannot convert {value!r} to Decimal128")
 
     def to_decimal(self) -> decimal.Decimal:
-        """Returns an instance of :class:`decimal.Decimal` for this
-        :class:`Decimal128`.
-        """
+        """Return an instance of :class:`decimal.Decimal` for this :class:`Decimal128`."""
         high = self.__high
         low = self.__low
         sign = 1 if (high & _SIGN) else 0
@@ -303,16 +302,20 @@ class Decimal128:
         mask = 0x0001000000000000
         arr[0] = (high & mask) >> 48
 
+        coefficient = int.from_bytes(arr, "big")
+        if coefficient > _MAX_COEFFICIENT:
+            # A significand of more than 34 digits is treated as 0.
+            return decimal.Decimal((sign, (0,), exponent))
+
         # cdecimal only accepts a tuple for digits.
-        digits = tuple(int(digit) for digit in str(int.from_bytes(arr, "big")))
+        digits = tuple(int(digit) for digit in str(coefficient))
 
         with decimal.localcontext(_DEC128_CTX) as ctx:
             return ctx.create_decimal((sign, digits, exponent))
 
     @classmethod
     def from_bid(cls: type[Decimal128], value: bytes) -> Decimal128:
-        """Create an instance of :class:`Decimal128` from Binary Integer
-        Decimal string.
+        """Create an instance of :class:`Decimal128` from BID string.
 
         :param value: 16 byte string (128-bit IEEE 754-2008 decimal floating
             point in Binary Integer Decimal (BID) format).
@@ -344,12 +347,12 @@ class Decimal128:
     def __getstate__(self) -> tuple[int, int]:
         return self.__high, self.__low
 
-    def __eq__(self, other: Any) -> bool:
+    def __eq__(self, other: object) -> bool:
         if isinstance(other, Decimal128):
             return self.bid == other.bid
         return NotImplemented
 
     __hash__ = None  # type: ignore[assignment]
 
-    def __ne__(self, other: Any) -> bool:
+    def __ne__(self, other: object) -> bool:
         return not self == other

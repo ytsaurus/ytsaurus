@@ -578,15 +578,17 @@ public:
             return cpuUsage.Value() > cpuSystemUsage.Value() ? cpuUsage.Value() - cpuSystemUsage.Value() : 0;
         } else if (cpuUsage.IsOK()) {
             return TError("Missing property %Qlv in Porto response", EStatField::CpuSystemUsage)
-                .With("container", Name_);
+                .With("container", Name_)
+                .With(cpuSystemUsage);
         } else {
             return TError("Missing property %Qlv in Porto response", EStatField::CpuUsage)
-                .With("container", Name_);
+                .With("container", Name_)
+                .With(cpuUsage);
         }
     }
 
     TResourceUsage GetResourceUsage(
-        const std::vector<EStatField>& fields) const override
+        TRange<EStatField> fields) const override
     {
         std::vector<std::string> properties;
         properties.push_back("absolute_name");

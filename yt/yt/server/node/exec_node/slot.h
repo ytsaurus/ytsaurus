@@ -142,7 +142,7 @@ struct IUserSlot
     //! Must be called before any action with slot.
     virtual void SetAllocationId(TAllocationId allocationId) = 0;
 
-    virtual TFuture<void> ValidateRootFS(const IVolumePtr& rootVolume) const = 0;
+    virtual TFuture<void> ValidateJobRootFS(const IVolumePtr& rootVolume) const = 0;
 
     virtual void ValidateEnabled() const = 0;
 };

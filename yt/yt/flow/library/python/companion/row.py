@@ -1,7 +1,9 @@
 """Row data classes: Message, ExtendedMessage, Timer, NewTimer, Payload, TableSchema."""
 
+from collections.abc import Mapping
 from dataclasses import dataclass
-from typing import Any, Optional
+from operator import index
+from typing import Any, Optional, SupportsIndex
 
 from yt.type_info.typing import PRIMITIVES_V1, PRIMITIVES_V3
 
@@ -9,7 +11,6 @@ from yt.wrapper.schema.table_schema import ColumnSchema  # noqa: F401 — re-exp
 from yt.wrapper.schema.table_schema import TableSchema as _YTTableSchema
 
 from .wire_protocol import ColumnValueType, UnversionedRow, UnversionedValue
-
 
 # Maps YT type name strings to type_info types.
 # V3 names first (e.g. "bool", "yson"), then V1 aliases on top (e.g. "boolean", "any").
@@ -25,6 +26,14 @@ _TI_NAME_TO_CVT = {
     'Uint16': ColumnValueType.UINT64,
     'Uint32': ColumnValueType.UINT64,
     'Uint64': ColumnValueType.UINT64,
+    "Date": ColumnValueType.UINT64,
+    "Datetime": ColumnValueType.UINT64,
+    "Timestamp": ColumnValueType.UINT64,
+    "Interval": ColumnValueType.INT64,
+    "Date32": ColumnValueType.INT64,
+    "Datetime64": ColumnValueType.INT64,
+    "Timestamp64": ColumnValueType.INT64,
+    "Interval64": ColumnValueType.INT64,
     'Float': ColumnValueType.DOUBLE,
     'Double': ColumnValueType.DOUBLE,
     'Bool': ColumnValueType.BOOLEAN,
@@ -80,6 +89,16 @@ EMPTY_SCHEMA = TableSchema()
 EMPTY_ROW = UnversionedRow(values=[])
 
 
+def _checked_integer(value: SupportsIndex, kind: ColumnValueType, column: str) -> int:
+    """Return a plain int after checking the wire type's range."""
+    value = index(value)
+    if kind == ColumnValueType.INT64 and not -(1 << 63) <= value < (1 << 63):
+        raise OverflowError(f"Value out of int64 range for {column}")
+    if kind == ColumnValueType.UINT64 and not 0 <= value < (1 << 64):
+        raise OverflowError(f"Value out of uint64 range for {column}")
+    return value
+
+
 class Payload:
     """Wraps UnversionedRow + TableSchema for named access to values."""
 
@@ -89,18 +108,33 @@ class Payload:
         self.row = row or EMPTY_ROW
         self.schema = schema or EMPTY_SCHEMA
 
+    def _snapshot(self) -> "Payload":
+        return self
+
     def get(self, column_name: str, value_type: type = None) -> Any:
-        """Get value by column name."""
+        """Return the raw value or None. Pass str to decode bytes as UTF-8."""
         column_id = self.schema.find_column(column_name)
         if column_id is None:
             return None
         return self.get_by_id(column_id, value_type)
 
+    def get_raw(self, column_name: str) -> Any:
+        """Return the value without decoding it, or None for a missing or null column."""
+        return self.get(column_name)
+
+    def as_mapping(self) -> Mapping[str, Any]:
+        """Return a read-only view over the non-null columns, with values decoded as in indexing.
+
+        Use get_raw() to read binary data that may not be valid UTF-8.
+        """
+        return _PayloadMapping(self)
+
     def get_by_id(self, column_id: int, value_type: type = None) -> Any:
         """Get value by column id."""
-        if column_id >= len(self.row.values):
+        values = self.row.values
+        if column_id >= len(values):
             return None
-        uv = self.row.values[column_id]
+        uv = values[column_id]
         if uv.type == ColumnValueType.NULL:
             return None
         value = uv.value
@@ -113,9 +147,10 @@ class Payload:
         column_id = self.schema.find_column(column_name)
         if column_id is None:
             raise KeyError(column_name)
-        if column_id >= len(self.row.values):
+        values = self.row.values
+        if column_id >= len(values):
             raise KeyError(column_name)
-        uv = self.row.values[column_id]
+        uv = values[column_id]
         if uv.type == ColumnValueType.NULL:
             raise KeyError(column_name)
         value = uv.value
@@ -128,24 +163,25 @@ class Payload:
         column_id = self.schema.find_column(column_name)
         if column_id is None:
             return False
-        if column_id >= len(self.row.values):
-            return False
-        return self.row.values[column_id].type != ColumnValueType.NULL
+        values = self.row.values
+        return column_id < len(values) and values[column_id].type != ColumnValueType.NULL
 
     def keys(self) -> list:
         """Return column names that have non-null values."""
+        schema = self.schema
         result = []
         for i, val in enumerate(self.row.values):
-            if val.type != ColumnValueType.NULL and i < len(self.schema):
-                result.append(self.schema.get_column_name(i))
+            if val.type != ColumnValueType.NULL and i < len(schema):
+                result.append(schema.get_column_name(i))
         return result
 
     def to_dict(self) -> dict:
         """Convert to a plain dict. Auto-decodes bytes to str for string columns."""
+        schema = self.schema
         result = {}
         for i, val in enumerate(self.row.values):
-            if val.type != ColumnValueType.NULL and i < len(self.schema):
-                name = self.schema.get_column_name(i)
+            if val.type != ColumnValueType.NULL and i < len(schema):
+                name = schema.get_column_name(i)
                 value = val.value
                 if val.type.is_string_like_type() and isinstance(value, bytes):
                     value = value.decode("utf-8")
@@ -158,7 +194,9 @@ class Payload:
         for i, val in enumerate(self.row.values):
             if i < len(builder.values):
                 builder.values[i] = UnversionedValue(
-                    column_id=val.column_id, type=val.type, value=val.value,
+                    column_id=val.column_id,
+                    type=val.type,
+                    value=val.value,
                 )
         return builder
 
@@ -169,14 +207,30 @@ class Payload:
 Payload.EMPTY = Payload(EMPTY_ROW, EMPTY_SCHEMA)
 
 
+class _PayloadMapping(Mapping):
+    def __init__(self, payload: Payload):
+        self._payload = payload
+
+    def __getitem__(self, column_name: str) -> Any:
+        return self._payload[column_name]
+
+    def __contains__(self, column_name: str) -> bool:
+        return column_name in self._payload
+
+    def __iter__(self):
+        return iter(self._payload.keys())
+
+    def __len__(self) -> int:
+        return len(self._payload.keys())
+
+
 class PayloadBuilder:
     """Mutable builder for Payload."""
 
     def __init__(self, schema: TableSchema):
         self.schema = schema
         self.values: list[UnversionedValue] = [
-            UnversionedValue(column_id=i, type=ColumnValueType.NULL)
-            for i in range(len(schema))
+            UnversionedValue(column_id=i, type=ColumnValueType.NULL) for i in range(len(schema))
         ]
 
     def set(self, column_name: str, value: Any) -> "PayloadBuilder":
@@ -199,15 +253,13 @@ class PayloadBuilder:
         return payload
 
     def reset(self):
-        self.values = [
-            UnversionedValue(column_id=i, type=ColumnValueType.NULL)
-            for i in range(len(self.schema))
-        ]
+        self.values = [UnversionedValue(column_id=i, type=ColumnValueType.NULL) for i in range(len(self.schema))]
 
 
 @dataclass
 class Message:
     """A message in the flow pipeline."""
+
     message_id: str
     event_timestamp: int = 0
     system_timestamp: int = 0
@@ -219,12 +271,14 @@ class Message:
 @dataclass
 class ExtendedMessage(Message):
     """Message with an additional key (from group_by_schema)."""
+
     key: Optional[Payload] = None
 
 
 @dataclass
 class Timer:
     """A timer event."""
+
     message_id: str
     event_timestamp: int = 0
     system_timestamp: int = 0
@@ -237,6 +291,7 @@ class Timer:
 @dataclass
 class NewTimer:
     """A timer created at the companion side."""
+
     trigger_timestamp: int = 0
     event_timestamp: int = 0
     stream_id: Optional[str] = None
@@ -245,6 +300,7 @@ class NewTimer:
 @dataclass
 class Visit:
     """A visit event emitted by a key-visitor stream."""
+
     message_id: str
     event_timestamp: int = 0
     system_timestamp: int = 0

@@ -21,6 +21,7 @@
 #include <yt/yt/flow/library/cpp/common/registry.h>
 #include <yt/yt/flow/library/cpp/common/schema.h>
 #include <yt/yt/flow/library/cpp/common/spec.h>
+#include <yt/yt/flow/library/cpp/common/stream_inflight.h>
 #include <yt/yt/flow/library/cpp/common/stream_spec_storage.h>
 #include <yt/yt/flow/library/cpp/common/time_provider.h>
 #include <yt/yt/flow/library/cpp/common/timer.h>
@@ -30,6 +31,7 @@
 
 #include <yt/yt/flow/library/cpp/distributed_throttler/public.h>
 
+#include <yt/yt/flow/library/cpp/tables/public.h>
 #include <yt/yt/flow/library/cpp/tables/transaction_manager.h>
 
 #include <yt/yt/flow/library/cpp/serializer/serializer.h>
@@ -44,6 +46,8 @@
 #include <yt/yt/client/table_client/unversioned_row.h>
 
 #include <yt/yt/core/actions/bind.h>
+
+#include <yt/yt/core/concurrency/throughput_throttler.h>
 
 #include <library/cpp/yt/memory/atomic_intrusive_ptr.h>
 
@@ -136,6 +140,8 @@ protected:
     //! Must be called from JobSerializedInvoker_.
     void ApplyPendingStates();
 
+    TFuture<void> GetStateChangedFuture() const;
+
     //! Registers an callback to be called when the dynamic computation spec changes.
     //! Callback called at the start of each RunIteration only if the dynamic spec changes.
     void SubscribeOnReconfigure(NYT::TCallback<void()> callback, EWatchReconfigure watchReconfigureMask = EWatchReconfigure::DynamicComputationSpec) final;
@@ -200,14 +206,18 @@ private:
 
     // Written from ControlSerializedInvoker_, read from JobSerializedInvoker_ (in ApplyPendingStates).
     TAtomicIntrusivePtr<TWatermarkState> PendingWatermarkState_;
-    TAtomicObject<std::optional<TStreamsTraverse>> PendingInputTraverse_;
-    TAtomicObject<std::optional<TInputProgress>> PendingInputProgress_;
     TAtomicIntrusivePtr<TDynamicComputationContext> PendingDynamicContext_;
+    TAtomicObject<TPromise<void>> StateChanged_ = NewPromise<void>();
+
+    // Control compares incoming inputs with the snapshot applied by the job.
+    YT_DECLARE_SPIN_LOCK(TSpinLock, InputsLock_);
+    std::optional<TStreamsTraverse> PendingInputTraverse_;
+    std::optional<TInputProgress> PendingInputProgress_;
+    TStreamsTraverse InputTraverse_;
+    TInputProgress InputProgress_;
 
     // Only from JobSerializedInvoker_.
     TWatermarkStatePtr WatermarkState_;
-    TStreamsTraverse InputTraverse_;
-    TInputProgress InputProgress_;
     TDynamicComputationContextPtr DynamicContext_;
     IComputation::TDynamicParametersPtr DynamicParameters_;
     IComputation::TDynamicPartitionSpecPtr DynamicPartitionSpec_;
@@ -220,6 +230,9 @@ private:
     TAtomicIntrusivePtr<TNodeTraverseData> NodeTraverse_;
 
 private:
+    template <class TInputs>
+    void SetPendingInputs(const TInputs& current, std::optional<TInputs>* pending, TInputs inputs);
+
     NTables::TTransactionManagerPtr CreateTransactionManager() const;
 };
 
@@ -353,8 +366,7 @@ bool IsKeyVisitorUpstreamCompleted(
 
 ////////////////////////////////////////////////////////////////////////////////
 
-//! Measures the share of the job lifetime spent blocked on each (limit type,
-//! stream), as reported in #TJobEntityLimitStatus::BlockedTimeShare.
+//! Measures the share of observed time spent blocked by each limit and stream.
 class TBlockedTimeAccountant
 {
 public:
@@ -364,8 +376,6 @@ public:
         TStreamId StreamId;
     };
 
-    explicit TBlockedTimeAccountant(TInstant startTime);
-
     //! Accounts the elapsed blocked and idle time for every known limit and stream.
     void Account(TInstant now, TDuration window, const std::vector<TBlockedLimit>& blocked);
 
@@ -373,13 +383,8 @@ public:
     void FillShares(THashMap<std::string, THashMap<TStreamId, TJobEntityLimitStatus>>* limits) const;
 
 private:
-    const TInstant StartTime_;
-
-    THashMap<std::string, THashMap<TStreamId, TSimpleEmaCounter>> Counters_;
-    TSimpleEmaCounter Lifetime_;
-    std::optional<TInstant> LastUpdate_;
-
-    double GetShare(const TSimpleEmaCounter& blocked) const;
+    TEmaWindow Window_;
+    THashMap<std::string, THashMap<TStreamId, TEmaCounterValue>> Counters_;
 };
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -505,6 +510,8 @@ protected:
         std::span<const TOutputMessageConstPtr> messages,
         const std::optional<TKey>& parentKey);
 
+    void RegisterFailedMessages(TSystemTimestamp systemTimestamp, std::vector<TFailedMessage>&& messages);
+
     template <class TCallback>
     void SubscribeRunIterationStart(TCallback callback)
     {
@@ -551,6 +558,7 @@ protected:
         THashMap<TStreamId, TBatchStatistics> skipped = {},
         const TBatchStatistics& otherInputs = {});
 
+    void WaitForEpochBackoff(TDuration delay) const;
     void WaitForBackoff(
         const TDynamicComputationSpecPtr& dynamicSpec,
         const TCheckOutputLimitsResult& outputLimitsCheckResult,
@@ -589,13 +597,15 @@ protected:
     //! dedup state if the key's range is later re-read.
     virtual bool HasPersistedKeyedOutput() const;
 
+    virtual NTables::TFailedMessagesStore* GetFailedMessagesStore() const;
+
     ISinkPtr GetSink(const TSinkId& sinkId) const;
 
     void PreloadKeyStates(const IInputContextPtr& inputContext);
 
     //! Maps each visitor-driven joiner (bound to a key-visitor stream via ``external_names``)
     //! to the keys of the visits that stream delivered in |inputContext|.
-    THashMap<std::string, THashSet<TKey>> CollectVisitorDrivenJoinerKeys(
+    THashMap<TStateName, THashSet<TKey>> CollectVisitorDrivenJoinerKeys(
         const IInputContextPtr& inputContext) const;
 
     TYsonMessagePtr ConvertToYsonMessage(const TInputMessageConstPtr& message) const
@@ -683,6 +693,10 @@ protected:
 
     TOutputSystemTimestampProvider OutputSystemTimestampProvider_;
 
+    NTables::TFailedMessagesStorePtr CreateFailedMessagesStore();
+    NTables::TRepairedMessagesStorePtr CreateRepairedMessagesStore();
+    TRepairReaderPtr CreateRepairReader(const NTables::TRepairedMessagesStorePtr& repairStore);
+
 private:
     struct TStreamMessageCounters
     {
@@ -690,25 +704,19 @@ private:
         NProfiling::TCounter LateMessages;
     };
 
-    struct TInflightSample
-    {
-        TInflightPointPtr Point;
-        i64 Index = 0;
-    };
-
     const TInstant StartTime_;
     const NProfiling::TCounter InputSkippedByExpressionCounter_;
 
     //! Blocked time of the input streams that something other than an output holds back,
     //! as reported in #TComputationStatus::InputLimits.
-    TBlockedTimeAccountant InputBlockedTimeAccountant_{StartTime_};
+    TBlockedTimeAccountant InputBlockedTimeAccountant_;
 
     YT_DECLARE_SPIN_LOCK(TSpinLock, LimitsLock_);
     THashMap<std::string, THashMap<TStreamId, TJobEntityLimitStatus>> InputLimits_;
     THashMap<std::string, THashMap<TStreamId, TJobEntityLimitStatus>> OutputLimits_;
 
     //! Touched from the run fiber only.
-    TBlockedTimeAccountant BlockedTimeAccountant_{StartTime_};
+    TBlockedTimeAccountant BlockedTimeAccountant_;
 
     YT_DECLARE_SPIN_LOCK(TSpinLock, Lock_);
     YT_DECLARE_SPIN_LOCK(TSpinLock, InflightHistoryLock_);
@@ -748,12 +756,13 @@ private:
     ISourcePtr CreateActiveSource();
     THashMap<TSinkId, ISinkPtr> CreateSinks();
     IInputStorePtr CreateInputStore();
+    NTables::IFrontierDeduplicationTablePtr CreateFrontierDeduplicationTable(TDynamicTableRequestSpecPtr tableRequest) const;
     ITimerStorePtr CreateTimerStore();
     IOutputStorePtr CreateOutputStore();
     THashMap<TStreamId, TKeyVisitorPtr> CreateKeyVisitors() const;
     TJobStateManagerPtr CreateStateManager() const;
     bool ComputeHasVisitorDrivenJoiners() const;
-    static void ValidateSpec(const TComputationSpec& spec);
+    static void ValidateSpec(const TComputationSpec& spec, const TSpecValidationContext& context);
 
     static THashMap<TStreamId, TStreamMessageCounters> CreateStreamMessageCounters(const NProfiling::TProfiler& profiler, const TComputationSpecPtr& spec);
 
@@ -761,6 +770,11 @@ private:
     static std::vector<TStreamId> GetOutputEventLagStreamIds(const TComputationSpecPtr& spec);
 
     void RefreshSourceHealth();
+    void FillInflightBounds(
+        TInflightPoint::TBoundsMap* result,
+        TSystemTimestamp reportTime,
+        TSystemTimestamp outputSystemWatermark,
+        const THashMap<TStreamId, TInflightStreamTraverseDataPtr>& inflights) const;
     void RecordInflightPoint(
         THashMap<TStreamId, TStreamProgressReportPtr> streamReports,
         TSystemTimestamp reportTime,

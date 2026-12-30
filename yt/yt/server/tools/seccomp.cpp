@@ -77,9 +77,9 @@ void SetupSeccomp()
         return;
     }
 
-#ifdef _x86_64_
+#if defined(_x86_64_)
     SeccompInit(AUDIT_ARCH_X86_64, EPERM);
-#elif __aarch64__
+#elif defined(_arm64_)
     SeccompInit(AUDIT_ARCH_AARCH64, EPERM);
 #else
     #error "Unknown architecture"

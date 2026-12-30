@@ -8,6 +8,7 @@
 #include <yt/yt/server/lib/hydra/hydra_context.h>
 
 #include <yt/yt/core/phoenix/type_def.h>
+#include <yt/yt/core/phoenix/yson_def.h>
 
 namespace NYT::NTransactionServer {
 
@@ -40,8 +41,6 @@ void TTransactionRotator::RegisterMetadata(auto&& registrar)
     PHOENIX_REGISTER_FIELD(1, Transaction_);
     PHOENIX_REGISTER_FIELD(2, PreviousTransaction_);
 }
-
-PHOENIX_DEFINE_TYPE(TTransactionRotator);
 
 void TTransactionRotator::Rotate()
 {
@@ -113,6 +112,9 @@ bool TTransactionRotator::OnTransactionFinished(TTransaction* transaction)
 
     return true;
 }
+
+PHOENIX_DEFINE_TYPE(TTransactionRotator);
+PHOENIX_DEFINE_YSON_DUMPABLE_TYPE_MIXIN(TTransactionRotator);
 
 ////////////////////////////////////////////////////////////////////////////////
 

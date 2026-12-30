@@ -52,6 +52,7 @@ target_link_options(yt-flow-library-cpp-client-unittests PRIVATE
 )
 
 target_sources(yt-flow-library-cpp-client-unittests PRIVATE
+  ${PROJECT_SOURCE_DIR}/yt/yt/flow/library/cpp/client/unittests/controller_channel_ut.cpp
   ${PROJECT_SOURCE_DIR}/yt/yt/flow/library/cpp/client/unittests/marker_validation_ut.cpp
 )
 

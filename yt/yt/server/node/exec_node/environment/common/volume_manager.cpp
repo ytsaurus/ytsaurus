@@ -3,6 +3,7 @@
 #include "tmpfs_volume.h"
 
 #include <yt/yt/server/node/exec_node/helpers.h>
+#include <yt/yt/server/node/exec_node/job_fs_secretary.h>
 #include <yt/yt/server/node/exec_node/private.h>
 #include <yt/yt/server/node/exec_node/volume_counters.h>
 #include <yt/yt/server/node/exec_node/volume_options.h>
@@ -45,11 +46,12 @@ public:
         , DetachUnmount_(detachedTmpfsUmount)
     { }
 
-    TFuture<std::vector<TVolumeResultPtr>> PrepareNonRootVolumes(
+    TFuture<TVolumesPreparationResult> PrepareNonRootVolumes(
         const std::optional<std::string>& sandboxPath,
         TJobId jobId,
         const std::vector<TBaseVolumeParamsPtr>& volumes,
-        const std::vector<TVolumeMountPtr>& volumeMounts) override
+        const std::vector<TVolumeMountPtr>& volumeMounts,
+        const TJobFSSecretaryPtr& fsSecretary) override
     {
         YT_VERIFY(sandboxPath);
         // Create debug tag.
@@ -58,23 +60,28 @@ public:
         auto future = OKFuture;
         auto result = std::make_shared<std::vector<TVolumeResultPtr>>();
         result->reserve(volumes.size());
+        auto onVolumePrepared = BIND([fsSecretary, result] (TVolumeResultPtr volume) {
+            fsSecretary->SetNonRootVolume(volume);
+            result->push_back(std::move(volume));
+        }).AsyncVia(GetCurrentInvoker());
+
         for (const auto& volume : volumes) {
             YT_VERIFY(volume->VolumeType == EVolumeType::Tmpfs);
             auto mountPath(GetVolumeMountPathByVolumeId(volume->VolumeId, volumeMounts));
             future = future
-                .Apply(BIND([tag, jobId, sandboxPath, volume, mountPath, result, this, this_ = MakeStrong(this)] {
+                .Apply(BIND([tag, jobId, sandboxPath, volume, mountPath, onVolumePrepared, this, this_ = MakeStrong(this)] () mutable {
                     return CreateTmpfsVolume(tag, jobId, *sandboxPath, StaticPointerCast<TTmpfsVolumeParams>(volume), mountPath)
-                        .Apply(
-                            BIND([result = std::move(result)] (TVolumeResultPtr volumeResult) {
-                                result->push_back(std::move(volumeResult));
-                            })
-                            .AsyncVia(GetCurrentInvoker())
-                        )
+                        .Apply(std::move(onVolumePrepared))
                         .ToUncancelable();
                 }));
         }
 
-        return future.Apply(BIND([result] { return std::move(*result); }));
+        return future.Apply(BIND([result] (const TError& error) {
+            return TVolumesPreparationResult{
+                .Volumes = std::move(*result),
+                .Error = error,
+            };
+        }));
     }
 
     void InitializeSlot(TNonNullPtr<TSlotLocation> /*location*/, int /*slotIndex*/) override

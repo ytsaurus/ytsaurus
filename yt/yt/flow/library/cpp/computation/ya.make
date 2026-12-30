@@ -26,8 +26,10 @@ SRCS(
     job_state/state_providers.cpp
     job_state/state_manager.cpp
     stores/compact_output_store.cpp
+    stores/frontier_deduplication_store.cpp
     stores/input_store.cpp
     stores/paged_timer_store.cpp
+    stores/repair_reader.cpp
     stores/timer_page_catalogue.cpp
     stores/timer_page_data.cpp
     stores/timer_store_conversion.cpp
@@ -56,13 +58,19 @@ PEERDIR(
     yt/yt/flow/library/cpp/common
     yt/yt/flow/library/cpp/distributed_throttler
     yt/yt/flow/library/cpp/resources
+    yt/yt/flow/library/cpp/status_profiler
     yt/yt/flow/library/cpp/tables
+    yt/yt/flow/library/cpp/computation/stores/proto
     yt/yt/flow/library/cpp/connectors/common
     yt/yt/flow/library/cpp/misc
     yt/yt/library/profiling/sensors_owner
 )
 
 END()
+
+RECURSE(
+    stores/proto
+)
 
 RECURSE_FOR_TESTS(
     unittests

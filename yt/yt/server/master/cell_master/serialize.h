@@ -273,6 +273,14 @@ DEFINE_ENUM(EMasterReign,
     ((ValidateDesiredTabletCountBeforeSet_27_1)                     (3412))  // alexelexa
     ((XorAndEvenOddErasureCodecs)                                   (3413))  // babenko
     ((DistributeOriginatorChunkSizes)                               (3414))  // dave11ar
+    ((IncreaseMaxMediumCount)                                       (3415))  // aleksandra-zh
+    ((ProjectionSecondaryIndices)                                   (3416))  // sabdenovch
+    ((CloneSequoiaMapNodesWithoutChildren)                          (3417))  // evanevannnn
+    ((RemoveEnableRecursiveNodeRemovalLocking)                      (3418))  // aleksandra-zh
+    ((IgnoreRepeatedNodeReachabilityUpdates)                        (3419))  // evanevannnn
+    ((PluginNodes)                                                  (3420))  // aleksandra-zh
+    ((ReplicateChunksToS3)                                          (3421))  // ponasenko-rs
+    ((UpdateRetryReadOnOrderedStoreRotationFlag)                    (3422))  // akozhikhov
 );
 
 static_assert(TEnumTraits<EMasterReign>::IsMonotonic, "Master reign enum is not monotonic");

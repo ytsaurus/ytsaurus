@@ -3,6 +3,7 @@
 #include "dynamic_spec.h"
 #include "file_provider.h"
 #include "public.h"
+#include "spec_validation.h"
 #include "yt_path_option.h"
 
 #include <yt/yt/flow/library/cpp/misc/retryable_client_spec.h>
@@ -291,32 +292,18 @@ DEFINE_REFCOUNTED_TYPE(TTimerSpec);
 
 ////////////////////////////////////////////////////////////////////////////////
 
-struct TKeyVisitorTimeFilterSpec
-    : public TTimerCondition
-{
-    EKeyVisitorMatchMode MatchMode{};
-
-    REGISTER_YSON_STRUCT(TKeyVisitorTimeFilterSpec);
-
-    static void Register(TRegistrar registrar);
-};
-
-DEFINE_REFCOUNTED_TYPE(TKeyVisitorTimeFilterSpec);
-
-////////////////////////////////////////////////////////////////////////////////
-
 struct TKeyVisitorStreamSpec
     : public NYTree::TYsonStruct
 {
     // Internal state names to visit.
     // Null means all internal states when ExternalNames is null too (the scan-all mode) and nothing
     // otherwise; empty means nothing.
-    std::optional<THashSet<std::string>> Names;
+    std::optional<THashSet<TStateName>> Names;
     // External-state-manager and joiner names to visit. A joiner is swept only when explicitly
     // listed here. A visitor-driven joiner may be listed in at most one key-visitor stream.
     // Null means all external state managers, but no joiners, when Names is null too (the scan-all
     // mode) and nothing otherwise; empty means nothing.
-    std::optional<THashSet<std::string>> ExternalNames;
+    std::optional<THashSet<TStateName>> ExternalNames;
 
     // Visitor-driven joiners swept alongside the stream without contributing keys: each is listed
     // over the same key ranges as the stream's own sources, so its rows are available to the
@@ -324,7 +311,7 @@ struct TKeyVisitorStreamSpec
     // against the keys of Names/ExternalNames. Disjoint with ExternalNames; the one-stream rule
     // above counts both lists.
     // Null means nothing, the same as empty.
-    std::optional<THashSet<std::string>> WeakExternalNames;
+    std::optional<THashSet<TStateName>> WeakExternalNames;
 
     // Input and source streams whose completion the visitor waits for before it may finalize.
     // Narrowing lets a visitor retire once the streams it actually feeds on are done, ignoring
@@ -333,9 +320,9 @@ struct TKeyVisitorStreamSpec
     // the visitor may finalize right away.
     std::optional<THashSet<TStreamId>> UpstreamStreams;
 
-    TKeyVisitorTimeFilterSpecPtr TimeFilter;
+    TTimerConditionPtr TimeFilter;
 
-    // Static — changing it invalidates persisted coverage intervals.
+    //! Target number of uniform hash buckets per partition.
     int BucketCount{};
 
     REGISTER_YSON_STRUCT(TKeyVisitorStreamSpec);
@@ -350,14 +337,8 @@ DEFINE_REFCOUNTED_TYPE(TKeyVisitorStreamSpec);
 struct TDynamicKeyVisitorStreamSpec
     : public NYTree::TYsonStruct
 {
-    //! Best-effort target wall-clock duration of one full sweep over the
-    //! partition's hash range — not a hard SLA. The throttler is shaped to
-    //! cover the range in `Period`; under throttler pressure (slow KeyStates
-    //! reads, congested backend) the achieved period grows and the sweep
-    //! drifts behind schedule. The drift is observable on the visit-stream:
-    //! every emitted visit carries `EventTimestamp = now − scheduleLag`, so
-    //! the watermark gap on the downstream consumer equals the staleness
-    //! of the visit relative to "when it was supposed to be visited".
+    //! Duration of a calendar round. A visit covers all missed rounds for its key.
+    //! Event time reflects generated progress. Stream lag reflects committed progress.
     TDuration Period;
 
     //! Maximum number of visits buffered between the background fill task
@@ -371,15 +352,10 @@ struct TDynamicKeyVisitorStreamSpec
     //! rollover schedule the next iteration immediately.
     TDuration BackgroundFillPeriod;
 
-    //! Schedule-lag threshold above which the visitor switches into catch-up
-    //! mode: each next read scans a slice wider than the throttler granted
-    //! by `CatchupSpeedupMultiplier`, so the accumulated lag drains back to
-    //! zero. Useful after restarts when the controller boot-up time piles
-    //! into the visit-stream's EventTimestamp.
+    //! Deprecated. Catch-up starts as soon as the scan falls behind.
     TDuration CatchupLagThreshold;
 
-    //! Throughput multiplier applied on top of the base throttler rate while
-    //! in catch-up mode. Must be strictly greater than 1.0.
+    //! Rate multiplier for overdue work. Values above 1.2 are capped at 1.2.
     double CatchupSpeedupMultiplier{};
 
     //! Whether the visitor follows the computation's upstreams, the way a source follows its
@@ -575,7 +551,7 @@ struct TStateJoinerSpec
     TComputationId ComputationId;
     //! State-client name within the target computation — the prefix it passed to ``InitClient``
     //! (must start with ``/``).
-    std::string StateName;
+    TStateName StateName;
     TStateJoinSpecPtr JoinOn;
     //! When ``true`` (default), framework auto-preloads keys before each ``DoProcess``.
     //! When ``false``, the computation must call ``PreloadKeyStates`` itself.
@@ -726,15 +702,15 @@ struct TComputationSpec
 
     //! External state managers/joiners bound to user-facing client names. Look up the
     //! ``ClassName`` of each entry in ``TRegistry`` to obtain the implementation.
-    THashMap<std::string, TExternalStateManagerSpecPtr> ExternalStateManagers;
-    THashMap<std::string, TExternalStateJoinerSpecPtr> ExternalStateJoiners;
+    THashMap<TStateName, TExternalStateManagerSpecPtr> ExternalStateManagers;
+    THashMap<TStateName, TExternalStateJoinerSpecPtr> ExternalStateJoiners;
 
     //! Read-only joiners over other computations' internal state, bound to client names.
-    THashMap<std::string, TStateJoinerSpecPtr> StateJoiners;
+    THashMap<TStateName, TStateJoinerSpecPtr> StateJoiners;
 
 
     THeavyHittersSpec HeavyHitters;
-    TPivotFinderSpec PivotFinder;
+    std::optional<TPivotFinderSpec> PivotFinder;
 
     TInputOrderingSpecPtr InputOrdering;
 
@@ -744,12 +720,16 @@ struct TComputationSpec
 
     bool AllowTimerSelfDependency{};
     std::optional<bool> UseCompactInputMessages;
+    //! Input deduplication of a transform; frontier modes apply to eligible input streams only.
+    EInputDeduplication InputDeduplication{};
 
     //! Timer store backend and page size. A backend change is applied by a conversion at
     //! the next job start; pages are split and merged gradually to approach the configured page size.
     ETimerStoreBackend TimerStoreBackend{};
     NYTree::TSize TimerPageSize;
 
+    bool NeedsPivots(const TPartitioningSpecPtr& partitioning) const;
+    std::optional<TPivotFinderSpec> ResolvePivotFinder(const TPartitioningSpecPtr& partitioning) const;
     bool UsesRangePartitioning() const;
     void ValidateRangePartitioning() const;
 
@@ -832,6 +812,9 @@ struct TExtendedComputationSpec
 {
     THashSet<TStreamId> AllStreamIds;
     THashMap<TStreamId, THashSet<TComputationId>> Subscribers;
+    //! Input streams whose producers all distribute messages in ID order per source.
+    //! Filled only for computations with frontier input deduplication.
+    THashSet<TStreamId> FrontierDeduplicationInputStreamIds;
 
     REGISTER_YSON_STRUCT(TExtendedComputationSpec);
 
@@ -910,6 +893,8 @@ struct TDynamicTableRequestSpec
     NYTree::TSize SelectMinLimit;
     i64 SelectLimitMultiplier{};
     NYTree::TSize SelectMaxLimit;
+    //! Byte budget of a page when the loaded rows carry their sizes.
+    NYTree::TSize SelectMaxDataWeight;
 
     REGISTER_YSON_STRUCT(TDynamicTableRequestSpec);
 
@@ -938,7 +923,7 @@ DEFINE_REFCOUNTED_TYPE(TDynamicStateSpec);
 struct TDynamicStateManagerSpec
     : public TDynamicStateSpec
 {
-    THashMap<std::string, TDynamicStateFormatSpecPtr> FormatOverrides;
+    THashMap<TStateName, TDynamicStateFormatSpecPtr> FormatOverrides;
 
     REGISTER_YSON_STRUCT(TDynamicStateManagerSpec);
 
@@ -952,6 +937,12 @@ DEFINE_REFCOUNTED_TYPE(TDynamicStateManagerSpec);
 struct TDynamicInputStoreSpec
     : public NYTree::TYsonStruct
 {
+    //! Frontier deduplication only.
+    TDynamicTableRequestSpecPtr TableRequest;
+    NCompression::ECodec StateCodec{};
+    //! How long a successor keeps a retired predecessor row after its newest entry passed the watermark.
+    TDuration RetiredFrontierDeduplicationDelay;
+
     REGISTER_YSON_STRUCT(TDynamicInputStoreSpec);
 
     static void Register(TRegistrar registrar);
@@ -1060,6 +1051,9 @@ struct TDynamicComputationSpec
 
     // TODO(mikari): revise parameters
 
+    // Caps the input buffer delay while draining after all upstream streams have drained.
+    std::optional<TDuration> DrainedBatchPeriod;
+
     // Would sleep for EmptyBatchBackoff if batch is empty.
     TDuration EmptyBatchBackoff;
 
@@ -1085,9 +1079,9 @@ struct TDynamicComputationSpec
 
     //! Dynamic counterpart of ``TComputationSpec::ExternalStateManagers``/``ExternalStateJoiners``.
     //! Keys must match the static side; missing entries default to empty dynamic parameters.
-    THashMap<std::string, TDynamicExternalStateManagerSpecPtr> ExternalStateManagers;
-    THashMap<std::string, TDynamicExternalStateJoinerSpecPtr> ExternalStateJoiners;
-    THashMap<std::string, TDynamicStateJoinerSpecPtr> StateJoiners;
+    THashMap<TStateName, TDynamicExternalStateManagerSpecPtr> ExternalStateManagers;
+    THashMap<TStateName, TDynamicExternalStateJoinerSpecPtr> ExternalStateJoiners;
+    THashMap<TStateName, TDynamicStateJoinerSpecPtr> StateJoiners;
 
     //! Limits of the async processors by name; a processor without an entry has the default limits.
     //! An entry for an unregistered processor fails the job.
@@ -1109,6 +1103,9 @@ struct TDynamicComputationSpec
 
     //! Input messages older than this by SystemTimestamp are processed first; zero disables the boost.
     TDuration StaleInputBoostAge;
+
+    //! Stop reporting a stream's limit after this much inactivity on that stream and connection. Zero disables the timeout.
+    TDuration InputStreamLimitIdleTimeout;
 
     //! Optional throttlers for the input batch.
     //! Before each Process step the computation draws its batch row count
@@ -1410,6 +1407,7 @@ struct TThroughputSpec
 
     TDuration CatchUpPeriod;
     double NormalBacklogBatchCount{};
+    double ReadRateLimitThreshold{};
     double MinimumGrowthFactor{};
     double MaximumSteadyGrowthFactor{};
     double MaximumCatchUpGrowthFactor{};
@@ -1507,7 +1505,7 @@ struct TDynamicBufferStateManagerSpec
     TDuration ManagePeriod;
     TDuration DemandWindow;
 
-    //! Sample window of the per-job epoch-cycle median.
+    //! Ignored. Kept for spec compatibility.
     int EpochCycleWindowSamples{};
     //! Bucket count of the windowed-max drain-rate estimator; changing it
     //! restarts the estimate.
@@ -1518,27 +1516,15 @@ struct TDynamicBufferStateManagerSpec
     TOneSideBufferSpecPtr InputBuffer;
     TOneSideBufferSpecPtr OutputBuffer;
 
-    //! V2 strategy: target floor = v2_gain_epochs × demand × epoch cycle (the
-    //! bandwidth-delay product, BDP), issued gradually (used + headroom, growth
-    //! gated on utilization). The demand × buffer-sizing window cap (max_duration,
-    //! or the automatic window when enabled) is raised by announced input backlog
-    //! or, for a producing output without automatic window selection, by its equal
-    //! share of half the worker pool; demand-backed limits are allocated before
-    //! speculative probes. Every non-override stream is issued at least
-    //! job_guarantee on top of the pool, so per side
-    //! Σissued ≤ pool + N_streams × job_guarantee.
+    //! Adaptive demand-based sizing with shared worker pools.
     bool EnableV2{};
-    //! Target buffered time as a count of epochs (the BDP floor is this many
-    //! epochs of demand): headroom for speed and latency spikes.
+    //! Short-term demand horizon in configured batch durations.
     double V2GainEpochs{};
     //! Include the announced-backlog offered rate in the demand estimate. Can be
     //! disabled if a producer's announced backlog over-reports the sustainable rate.
     bool V2UseOfferedRate{};
-    //! Minimal grant for a stream with pending backlog; must fit the largest message.
-    //! An oversubscribed pool may scale it down to the side's JobGuarantee, which is
-    //! the hard minimum. For a stream without an override and without pool
-    //! contention, the guaranteed minimum is
-    //! min(max(V2Floor, JobGuarantee), max(JobLimit, JobGuarantee)).
+    //! Upper bound on fast buffer discovery. For streams without an override,
+    //! #JobGuarantee sets the minimum limit.
     NYTree::TSize V2Floor;
     //! Headroom multiplies by this factor per manage tick while utilization is high.
     double V2HeadroomGrowthFactor{};
@@ -1568,7 +1554,16 @@ struct TDynamicMessageDistributorSpec
     NYTree::TSize SendQueueMaxBytesPerBatch;
     TDuration SendQueueBatchDuration;
 
+    int MaxParallelPushes{};
+    int MaxParallelPushesPerJob{};
+    NYTree::TSize PushPartSize;
+    NYTree::TSize MaxInFlightBytesPerConnection;
+    NYTree::TSize MaxInFlightBytes;
+
     TDuration PushMessagesTimeout;
+    int OfferRecalculationPeriodMultiplier{};
+    int OfferGCTimeoutMultiplier{};
+
     NCompression::ECodec CompressionCodec{};
 
     int ThreadCount{};
@@ -1671,6 +1666,21 @@ DEFINE_REFCOUNTED_TYPE(TDynamicStateCacheSpec);
 
 ////////////////////////////////////////////////////////////////////////////////
 
+struct TDynamicFailureHandlerSpec
+    : public NYTree::TYsonStruct
+{
+    TDuration RepairedMessagesPollPeriod;
+    i64 RepairedMessagesMaxRowsPerRead;
+
+    REGISTER_YSON_STRUCT(TDynamicFailureHandlerSpec);
+
+    static void Register(TRegistrar registrar);
+};
+
+DEFINE_REFCOUNTED_TYPE(TDynamicFailureHandlerSpec);
+
+////////////////////////////////////////////////////////////////////////////////
+
 struct TDynamicPipelineSpec
     : public NYTree::TYsonStruct
 {
@@ -1679,6 +1689,8 @@ struct TDynamicPipelineSpec
     THashMap<TComputationId, TDynamicComputationSpecPtr> Computations;
     THashMap<TResourceId, TDynamicResourceSpecPtr> Resources;
     THashMap<TThrottlerId, TDynamicThrottlerSpecPtr> Throttlers;
+
+    TDynamicFailureHandlerSpecPtr FailureHandler;
 
     TDynamicJobManagerSpecPtr JobManager;
     TDynamicMessageDistributorSpecPtr MessageDistributor;
@@ -1733,9 +1745,11 @@ DEFINE_REFCOUNTED_TYPE(TVersionedDynamicPipelineSpec);
 
 THashMap<TStreamId, std::vector<TStreamId>> BuildStreamGraph(const TPipelineSpecPtr& spec, bool addReadDelayEdges = false);
 void ValidateIsDirectedAcyclicGraph(const THashMap<TStreamId, std::vector<TStreamId>>& streamGraph);
-//! |pipelineCluster| is the cluster of YT paths with neither `cluster` nor `clusters` in the writer-conflict check.
-void ValidatePipelineSpec(const TPipelineSpecPtr& spec, const std::optional<std::string>& pipelineCluster = std::nullopt);
+void ValidatePipelineSpec(const TPipelineSpecPtr& spec, const TSpecValidationContext& context);
 void ValidateDynamicPipelineSpec(const TDynamicPipelineSpecPtr& spec);
+
+//! Resources required on the controller, including their transitive dependencies.
+THashSet<TResourceId> GetControllerResourceIds(const TPipelineSpecPtr& spec);
 
 //! Throws unless |id| is a valid ID of a user-defined entity of kind |entityKind|, such as a stream or a timer.
 void ValidateUserDefinedEntityId(TStringBuf entityKind, TStringBuf id);

@@ -13,6 +13,8 @@ struct TThroughputStreamObservation
 {
     std::optional<double> Ready;
     std::optional<double> Offered;
+    std::optional<double> ReadRateLimit;
+    std::optional<double> Processed;
 };
 
 struct TThroughputComputationObservation

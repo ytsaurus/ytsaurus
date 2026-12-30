@@ -21,6 +21,7 @@ TAG(
     ya:yt
     ya:force_sandbox
     ya:large_tests_on_single_slots
+    ya:strip_global_resources
 )
 
 

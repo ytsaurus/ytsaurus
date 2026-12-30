@@ -32,6 +32,7 @@
 #include <yt/yt/core/misc/collection_helpers.h>
 
 #include <yt/yt/core/phoenix/type_def.h>
+#include <yt/yt/core/phoenix/yson_def.h>
 
 namespace NYT::NChunkServer {
 
@@ -75,6 +76,7 @@ void TChunkExportData::RegisterMetadata(auto&& registrar)
 }
 
 PHOENIX_DEFINE_TYPE(TChunkExportData);
+PHOENIX_DEFINE_YSON_DUMPABLE_TYPE_MIXIN(TChunkExportData);
 
 ////////////////////////////////////////////////////////////////////////////////
 
@@ -339,8 +341,6 @@ void TChunk::RegisterMetadata(auto&& registrar)
     });
 }
 
-PHOENIX_DEFINE_TYPE(TChunk);
-
 void TChunk::AddParent(TChunkTree* parent)
 {
     ++Parents_[parent];
@@ -390,6 +390,18 @@ void TChunk::AddReplica(
                 .With("MediumIndex", medium->GetIndex());
             return;
         }
+
+        for (const auto& storedReplica : data->StoredReplicaList()) {
+            if (storedReplica == replica) {
+                YT_TLOG_DEBUG("Attempted to add already existing offshore replica, ignored")
+                    .With("ChunkId", GetId())
+                    .With("ReplicaState", replica.GetReplicaState())
+                    .With("ReplicaIndex", replica.GetReplicaIndex())
+                    .With("MediumIndex", medium->GetIndex());
+                return;
+            }
+        }
+
         if (approved) {
             ++data->ApprovedReplicaCount;
         } else {
@@ -1058,6 +1070,9 @@ TStoredChunkReplicaList TChunk::GetStoredReplicaList(bool includeNonOnlineReplic
     }
     return replicas;
 }
+
+PHOENIX_DEFINE_TYPE(TChunk);
+PHOENIX_DEFINE_YSON_DUMPABLE_TYPE_MIXIN(TChunk);
 
 ////////////////////////////////////////////////////////////////////////////////
 

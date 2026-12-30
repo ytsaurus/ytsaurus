@@ -2,9 +2,17 @@
 
 #include <yt/yt/server/master/chunk_server/chunk_list.h>
 
+#include <yt/yt/core/phoenix/type_def.h>
+#include <yt/yt/core/phoenix/yson_def.h>
+
 namespace NYT::NTabletServer {
 
 ////////////////////////////////////////////////////////////////////////////////
+
+void THunkTablet::RegisterMetadata(auto&& registrar)
+{
+    registrar.template BaseType<TTabletBase>();
+}
 
 std::string THunkTablet::GetLowercaseObjectName() const
 {
@@ -37,6 +45,9 @@ void THunkTablet::ValidateReshard() const
             chunkList->GetId());
     }
 }
+
+PHOENIX_DEFINE_TYPE(THunkTablet);
+PHOENIX_DEFINE_YSON_DUMPABLE_TYPE_MIXIN(THunkTablet);
 
 ////////////////////////////////////////////////////////////////////////////////
 

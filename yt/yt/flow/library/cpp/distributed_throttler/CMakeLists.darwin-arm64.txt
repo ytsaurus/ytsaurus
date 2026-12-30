@@ -33,7 +33,7 @@ target_link_libraries(library-cpp-distributed_throttler PUBLIC
   library-cpp-int128
   library-cpp-common
   cpp-distributed_throttler-proto
-  library-cpp-misc
+  library-cpp-status_profiler
   yt-yt-core
 )
 

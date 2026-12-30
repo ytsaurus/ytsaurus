@@ -35,7 +35,6 @@ target_allocator(yt-flow-library-cpp-buffers-unittests
 )
 
 target_sources(yt-flow-library-cpp-buffers-unittests PRIVATE
-  ${PROJECT_SOURCE_DIR}/yt/yt/flow/library/cpp/buffers/unittests/epoch_cycle_tracker_ut.cpp
   ${PROJECT_SOURCE_DIR}/yt/yt/flow/library/cpp/buffers/unittests/max_rate_estimator_ut.cpp
   ${PROJECT_SOURCE_DIR}/yt/yt/flow/library/cpp/buffers/unittests/offered_rate_estimator_ut.cpp
 )

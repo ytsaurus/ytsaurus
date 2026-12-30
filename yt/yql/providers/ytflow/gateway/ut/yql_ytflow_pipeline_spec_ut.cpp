@@ -9,6 +9,13 @@
 #include <yt/yql/providers/ytflow/integration/proto/yt.pb.h>
 
 #include <yt/yql/providers/ytflow/provider/yql_ytflow_configuration.h>
+#include <yt/yql/providers/ytflow/provider/yql_ytflow_constants.h>
+#include <yt/yql/providers/ytflow/provider/yql_ytflow_lambda_utils.h>
+
+#include <yql/essentials/core/type_ann/type_ann_expr.h>
+
+#include <yql/essentials/core/yql_expr_type_annotation.h>
+#include <yql/essentials/core/yql_opt_utils.h>
 
 #include <yql/essentials/minikql/invoke_builtins/mkql_builtins.h>
 
@@ -33,6 +40,8 @@
 
 #include <google/protobuf/any.pb.h>
 
+#include <util/generic/guid.h>
+
 #include <utility>
 
 namespace NYql::NYtflow::NPrivate {
@@ -42,6 +51,16 @@ using namespace NNodes;
 
 class TStreamTestIntegration : public TEmptyYtflowIntegration {
 public:
+    TExprNode::TPtr GetReadWorld(const TExprNode& read, TExprContext&) override
+    {
+        return read.HeadPtr();
+    }
+
+    TExprNode::TPtr GetWriteWorld(const TExprNode& write, TExprContext&) override
+    {
+        return write.HeadPtr();
+    }
+
     void FillSourceSettings(
         const TExprNode& sourceNode,
         ::google::protobuf::Any& settings,
@@ -59,7 +78,8 @@ public:
         }
 
         NProto::TPQSourceMessage source;
-        source.SetTopicPath("input");
+        source.SetDatabase("/Root/logbroker-federation/");
+        source.SetTopicPath("test/input");
         settings.PackFrom(source);
     }
 
@@ -78,7 +98,8 @@ public:
         }
 
         NProto::TPQSinkMessage sink;
-        sink.SetTopicPath("output");
+        sink.SetDatabase("/Root/logbroker-federation/");
+        sink.SetTopicPath("test/output");
         settings.PackFrom(sink);
     }
 };
@@ -102,10 +123,35 @@ private:
 class TPipelineStreamsTest : public testing::Test {
 protected:
     TExprContext Ctx_;
+    TYtflowConfiguration::TPtr Configuration_ = MakeIntrusive<TYtflowConfiguration>();
     const TPositionHandle Pos_ = Ctx_.AppendPosition(TPosition());
     const TStructExprType* RowType_ = Ctx_.MakeType<TStructExprType>(TVector<const TItemExprType*>{
         Ctx_.MakeType<TItemExprType>("payload", Ctx_.MakeType<TDataExprType>(NUdf::EDataSlot::String)),
     });
+
+    void SetUp() override
+    {
+        const auto onError = [] (const TString& message, bool) {
+            ADD_FAILURE() << message;
+            return false;
+        };
+
+        YQL_ENSURE(Configuration_->Dispatch(
+            NCommon::ALL_CLUSTERS, "LogbrokerConsumerPath", TString("test/consumer"),
+            NCommon::ISettingDispatcher::EStage::STATIC, onError));
+        YQL_ENSURE(Configuration_->Dispatch(
+            NCommon::ALL_CLUSTERS, "_FiniteStreams", TString("false"),
+            NCommon::ISettingDispatcher::EStage::STATIC, onError));
+        YQL_ENSURE(Configuration_->Dispatch(
+            NCommon::ALL_CLUSTERS, "_YtUseSourceWatermark", TString("false"),
+            NCommon::ISettingDispatcher::EStage::STATIC, onError));
+        YQL_ENSURE(Configuration_->Dispatch(
+            NCommon::ALL_CLUSTERS, "Cluster", TString("primary"),
+            NCommon::ISettingDispatcher::EStage::STATIC, onError));
+        YQL_ENSURE(Configuration_->Dispatch(
+            NCommon::ALL_CLUSTERS, "YtConsumerPath", TString("//tmp/pragma-consumer"),
+            NCommon::ISettingDispatcher::EStage::STATIC, onError));
+    }
 
     TCoLambda MakeLambda()
     {
@@ -143,6 +189,7 @@ protected:
     TExprNode::TPtr MakeOutput(const TExprNode::TPtr& operation)
     {
         auto output = Build<TYtflowOutput>(Ctx_, Pos_)
+            .Settings().Build()
             .Operation(operation)
             .OutputIndex().Value(0).Build()
             .Done().Ptr();
@@ -150,14 +197,33 @@ protected:
         return output;
     }
 
-    TExprNode::TPtr MakeMap(const TExprNode::TPtr& output)
+    TExprNode::TPtr MakeMap(
+        const TExprNode::TPtr& output,
+        bool shuffleByMessageId = false,
+        bool groupByPayload = true)
     {
+        auto settings = Ctx_.NewList(Pos_, {});
+
+        if (shuffleByMessageId) {
+            settings = AddSetting(
+                *settings,
+                Pos_,
+                TString(SHUFFLE_BY_MESSAGE_ID_SETTING),
+                nullptr,
+                Ctx_);
+        }
+
+        TVector<TStringBuf> groupByColumns;
+        if (groupByPayload) {
+            groupByColumns.push_back("payload");
+        }
+
         return Build<TYtflowSwiftMap>(Ctx_, Pos_)
             .World(Ctx_.NewWorld(Pos_))
             .Sources().Add(TExprBase(output)).Build()
-            .Settings().Build()
+            .Settings(TCoNameValueTupleList(std::move(settings)))
             .Lambda(MakeLambda())
-            .GroupByColumns().Add<TCoAtom>().Value("payload").Build().Build()
+            .GroupByColumns(MakeAtomList(Pos_, groupByColumns, Ctx_))
             .Done().Ptr();
     }
 
@@ -172,35 +238,79 @@ protected:
             .Done().Ptr();
     }
 
-    NYT::NFlow::TPipelineSpecPtr BuildSpec(TExprNode::TListType roots)
+    TExprNode::TPtr WithSourcePrefix(const TExprNode::TPtr& operation, TStringBuf prefix)
+    {
+        const auto read = TYtflowSourceMap(operation).Sources().Item(0)
+            .Cast<TYtflowPersistentSource>().Input().Cast<TYtflowReadWrap>().Input();
+        Configuration_->FreezeZeroVersion();
+        Configuration_->ComputationNamePrefix = TString(prefix);
+        Configuration_->PromoteVersion(read.Ref().Head());
+        return operation;
+    }
+
+    TExprNode::TPtr WithSinkPrefix(const TExprNode::TPtr& sinkNode, TStringBuf prefix)
+    {
+        const auto write = TYtflowPersistentSink(sinkNode).Write().Cast<TYtflowWriteWrap>().Input();
+        Configuration_->FreezeZeroVersion();
+        Configuration_->ComputationNamePrefix = TString(prefix);
+        Configuration_->PromoteVersion(write.Ref().Head());
+        return sinkNode;
+    }
+
+    TExprNode::TPtr MakeSession(const TExprNode::TPtr& source)
+    {
+        TTypeAnnotationContext types;
+        auto timestamp = Ctx_.MakeType<TDataExprType>(EDataSlot::Timestamp);
+        auto state = Ctx_.MakeType<TListExprType>(Ctx_.MakeType<TTupleExprType>(TTypeAnnotationNode::TListType{
+            timestamp, timestamp, Ctx_.MakeType<TDataExprType>(EDataSlot::Uint64), timestamp,
+        }));
+
+        auto update = BuildLambdaFromSExprFactory(R"((
+            (let factory (lambda '() (lambda '(stream saved watermark)
+                '(saved (List (ListType (TupleType (DataType 'Timestamp) (DataType 'Timestamp))))))))
+            (return factory)
+        ))", {}, Pos_, Ctx_, types);
+
+        auto postprocess = BuildLambdaFromSExprFactory(R"((
+            (let factory (lambda '(rowType) (lambda '(key saved timer)
+                '((Iterator (List (ListType (TupleType rowType (DataType 'Timestamp))))) saved (Bool 'false)
+                  (List (ListType (TupleType (DataType 'Timestamp) (DataType 'Timestamp))))))))
+            (return factory)
+        ))", {ExpandType(Pos_, *RowType_, Ctx_)}, Pos_, Ctx_, types);
+
+        YQL_ENSURE(UpdateLambdaAllArgumentsTypes(update, {Ctx_.MakeType<TStreamExprType>(RowType_), state, timestamp}, Ctx_));
+
+        YQL_ENSURE(UpdateLambdaAllArgumentsTypes(postprocess, {
+            Ctx_.MakeType<TDataExprType>(EDataSlot::String), state, timestamp}, Ctx_));
+
+        YQL_ENSURE(InstantAnnotateTypes(update, Ctx_, false, types));
+        YQL_ENSURE(InstantAnnotateTypes(postprocess, Ctx_, false, types));
+
+        return Build<TYtflowSessionAggregate>(Ctx_, Pos_)
+            .World(Ctx_.NewWorld(Pos_))
+            .Sources()
+                .Add(TExprBase(source))
+                .Build()
+            .Settings()
+                .Build()
+            .Keys()
+                .Add<TCoAtom>()
+                    .Value("payload")
+                    .Build()
+                .Build()
+            .UpdateStateLambda(std::move(update))
+            .PostprocessLambda(std::move(postprocess))
+            .SavedStateType(ExpandType(Pos_, *state, Ctx_))
+            .Done().Ptr();
+    }
+
+    TBuildPipelineSpecResult BuildSpecWithFiles(TExprNode::TListType roots)
     {
         TTypeAnnotationContext types;
         types.RuntimeSettings = MakeRuntimeSettings();
         auto provider = MakeIntrusive<TStreamTestProvider>();
         types.AddDataSource("test", provider);
         types.AddDataSink("test", provider);
-
-        auto onError = [] (const TString& message, bool) {
-            ADD_FAILURE() << message;
-            return false;
-        };
-
-        auto config = MakeIntrusive<TYtflowConfiguration>();
-        YQL_ENSURE(config->Dispatch(
-            NCommon::ALL_CLUSTERS, "LogbrokerConsumerPath", TString("consumer"),
-            NCommon::ISettingDispatcher::EStage::STATIC, onError));
-        YQL_ENSURE(config->Dispatch(
-            NCommon::ALL_CLUSTERS, "_FiniteStreams", TString("false"),
-            NCommon::ISettingDispatcher::EStage::STATIC, onError));
-        YQL_ENSURE(config->Dispatch(
-            NCommon::ALL_CLUSTERS, "_YtUseSourceWatermark", TString("false"),
-            NCommon::ISettingDispatcher::EStage::STATIC, onError));
-        YQL_ENSURE(config->Dispatch(
-            NCommon::ALL_CLUSTERS, "Cluster", TString("primary"),
-            NCommon::ISettingDispatcher::EStage::STATIC, onError));
-        YQL_ENSURE(config->Dispatch(
-            NCommon::ALL_CLUSTERS, "YtConsumerPath", TString("//tmp/pragma-consumer"),
-            NCommon::ISettingDispatcher::EStage::STATIC, onError));
 
         TYtflowGatewayConfig gatewayConfig;
         for (const auto& cluster : {"primary", "remote", "remote_0", "remote_1"}) {
@@ -213,15 +323,39 @@ protected:
         auto clusters = MakeIntrusive<TConfigClusters>(gatewayConfig);
 
         IYtflowGateway::TRunOptions runOptions;
-        runOptions.Config(std::make_shared<const TYtflowSettings>(*config)).Types(&types);
+        runOptions.Config(Configuration_->Snapshot()).Types(&types).VersionedConfig(Configuration_);
 
         NPrepare::TContext prepareCtx{Ctx_, runOptions, clusters};
         auto registry = NKikimr::NMiniKQL::CreateFunctionRegistry(NKikimr::NMiniKQL::CreateBuiltinRegistry());
-        THashMap<TStringBuf, ui32> computationCounters;
+        TComputationCounters computationCounters;
         TUserDataTable userDataBlocks;
         TBuildPipelineSpecContext buildCtx(prepareCtx, computationCounters, registry.Get(), userDataBlocks, {});
 
-        return BuildPipelineSpec(Ctx_.NewList(Pos_, std::move(roots)), buildCtx).PipelineSpec;
+        auto result = BuildPipelineSpec(
+            Ctx_.NewList(Pos_, std::move(roots)),
+            buildCtx);
+        result.PipelineSpec->Postprocess();
+        return result;
+    }
+
+    NYT::NFlow::TPipelineSpecPtr BuildSpec(TExprNode::TListType roots)
+    {
+        return BuildSpecWithFiles(std::move(roots)).PipelineSpec;
+    }
+
+    TString BuildSpecError(TExprNode::TListType roots)
+    {
+        try {
+            BuildSpec(std::move(roots));
+        } catch (const TErrorException& error) {
+            EXPECT_EQ(error.GetCode(), TIssuesIds::DEFAULT_ERROR);
+            EXPECT_EQ(ExceptionToIssue(error).GetSeverity(), TSeverityIds::S_ERROR);
+            EXPECT_TRUE(Ctx_.IssueManager.GetIssues().Empty());
+            return error.what();
+        }
+
+        ADD_FAILURE() << "Expected pipeline spec construction to throw";
+        return {};
     }
 
     TExprNode::TPtr MakeQueueSink(const TExprNode::TPtr& output, TString cluster, TString producer)
@@ -270,6 +404,125 @@ protected:
         }
     }
 };
+
+TEST_F(TPipelineStreamsTest, MessageIdShuffleOnlyChangesGroupingHash)
+{
+    auto source = MakeOutput(MakeSourceMap());
+    auto payloadShuffle = MakeOutput(MakeMap(source));
+    auto uniformShuffle = MakeOutput(MakeMap(
+        source,
+        /*shuffleByMessageId=*/ true,
+        /*groupByPayload=*/ false));
+
+    auto payloadAndUniformShuffle = MakeOutput(MakeMap(
+        source,
+        /*shuffleByMessageId=*/ true));
+
+    auto spec = BuildSpec({
+        MakeSink(payloadShuffle),
+        MakeSink(uniformShuffle),
+        MakeSink(payloadAndUniformShuffle),
+    });
+
+    THashSet<std::string> expressions;
+    for (auto& [_, computation] : spec->Computations) {
+        if (computation->ComputationClassName != "NYql::NYtflow::TSwiftMap") {
+            continue;
+        }
+
+        auto& columns = computation->GroupBySchema->Columns();
+
+        ASSERT_FALSE(columns.empty());
+        ASSERT_TRUE(columns.front().Expression());
+        EXPECT_EQ(columns.front().Name(), "hash");
+
+        auto& expression = *columns.front().Expression();
+        expressions.insert(expression);
+
+        if (expression == "farm_hash([$message_id])") {
+            EXPECT_EQ(columns.size(), 1u);
+        } else {
+            ASSERT_EQ(columns.size(), 2u);
+            EXPECT_EQ(columns.back().Name(), "payload");
+        }
+    }
+
+    EXPECT_EQ(expressions, (THashSet<std::string>{
+        "farm_hash([payload])",
+        "farm_hash([$message_id])",
+        "farm_hash([payload],[$message_id])",
+    }));
+
+    ASSERT_FALSE(spec->Streams.empty());
+    for (auto& [_, stream] : spec->Streams) {
+        ASSERT_EQ(stream->Schema->Columns().size(), 1u);
+        EXPECT_EQ(stream->Schema->Columns().front().Name(), "payload");
+    }
+}
+
+TEST_F(TPipelineStreamsTest, ComputationPrefixAppliesAcrossFanOut)
+{
+    auto output = MakeOutput(WithSourcePrefix(MakeSourceMap(), "orders"));
+    auto first = MakeOutput(MakeMap(output));
+    auto second = MakeOutput(MakeMap(output));
+    auto spec = BuildSpec({
+        WithSinkPrefix(MakeSink(first), "orders"),
+        WithSinkPrefix(MakeSink(second), "orders"),
+    });
+    ASSERT_EQ(spec->Computations.size(), 3);
+    for (const auto& [name, _] : spec->Computations) {
+        EXPECT_TRUE(name.Underlying().starts_with("orders_computation_"));
+    }
+}
+
+TEST_F(TPipelineStreamsTest, ComputationPrefixAcceptsRepeatedValues)
+{
+    auto source = WithSourcePrefix(MakeSourceMap(), "same");
+    auto sink = WithSinkPrefix(MakeSink(MakeOutput(source)), "same");
+    auto spec = BuildSpec({sink});
+    ASSERT_EQ(spec->Computations.size(), 1);
+    EXPECT_TRUE(spec->Computations.begin()->first.Underlying().starts_with("same_computation_"));
+}
+
+TEST_F(TPipelineStreamsTest, EmptySinkPrefixConflictsWithSourcePrefix)
+{
+    auto source = WithSourcePrefix(MakeSourceMap(), "source");
+    auto sink = WithSinkPrefix(MakeSink(MakeOutput(source)), "");
+    const auto error = BuildSpecError({sink});
+    EXPECT_TRUE(error.Contains("Conflicting ComputationNamePrefix"));
+    EXPECT_TRUE(error.Contains("\"\""));
+    EXPECT_TRUE(error.Contains("\"source\""));
+}
+
+TEST_F(TPipelineStreamsTest, ComputationPrefixRejectsConflictingSinks)
+{
+    auto output = MakeOutput(MakeSourceMap());
+    const auto error = BuildSpecError({
+        WithSinkPrefix(MakeSink(output), "first"),
+        WithSinkPrefix(MakeSink(output), "second"),
+    });
+    EXPECT_TRUE(error.Contains("Conflicting ComputationNamePrefix"));
+    EXPECT_TRUE(error.Contains("first"));
+    EXPECT_TRUE(error.Contains("second"));
+}
+
+TEST_F(TPipelineStreamsTest, ComputationPrefixRejectsConflictingFanIn)
+{
+    auto first = WithSourcePrefix(MakeSourceMap(), "first");
+    auto second = WithSourcePrefix(MakeSourceMap(), "second");
+    auto consumer = MakeMap(MakeOutput(first));
+    consumer = Ctx_.ChangeChild(*consumer, TYtflowOpBase::idx_Sources,
+        Ctx_.NewList(Pos_, {MakeOutput(first), MakeOutput(second)}));
+    const auto error = BuildSpecError({MakeSink(MakeOutput(consumer))});
+    EXPECT_TRUE(error.Contains("Conflicting ComputationNamePrefix"));
+}
+
+TEST_F(TPipelineStreamsTest, ComputationPrefixAbsentKeepsExistingNames)
+{
+    auto spec = BuildSpec({MakeSink(MakeOutput(MakeSourceMap()))});
+    ASSERT_EQ(spec->Computations.size(), 1);
+    EXPECT_EQ(spec->Computations.begin()->first.Underlying(), "computation_YtflowSourceMap_0");
+}
 
 TEST_F(TPipelineStreamsTest, WritesToLocalAndTwoRemoteQueuesWithDistinctProducers)
 {
@@ -413,7 +666,7 @@ void WithBuildPipelineSpecContext(
         .Types(&types);
 
     NPrepare::TContext prepareCtx{exprContext, runOptions, nullptr};
-    THashMap<TStringBuf, ui32> computationCounters;
+    TComputationCounters computationCounters;
     THashMap<TString, TString> secureParams;
     TBuildPipelineSpecContext buildCtx(
         prepareCtx,
@@ -438,6 +691,11 @@ public:
     IYtflowIntegration* GetYtflowIntegration() override
     {
         return this;
+    }
+
+    TExprNode::TPtr GetReadWorld(const TExprNode& read, TExprContext&) override
+    {
+        return read.HeadPtr();
     }
 
     void FillSourceSettings(
@@ -624,8 +882,12 @@ void PrepareTransformForPipelineValidation(
     // This key-visitor-only input is a minimal validation harness, not planner output
     // intended for execution. It avoids introducing unrelated global stream wiring.
     computationSpec->GroupBySchema = NYT::New<TTableSchema>(std::vector<TColumnSchema>{
-        TColumnSchema("hash", EValueType::Uint64, ESortOrder::Ascending),
+        TColumnSchema(
+            "hash",
+            EValueType::Uint64,
+            NYT::NTableClient::ESortOrder::Ascending),
     });
+
     computationSpec->KeyVisitorStreams.emplace(
         NYT::NFlow::TStreamId("validation-input"),
         NYT::New<NYT::NFlow::TKeyVisitorStreamSpec>());
@@ -658,6 +920,146 @@ TEST_F(TPipelineStreamsTest, SharedOutputCreatesOneStreamForTwoConsumers)
     auto second = MakeMap(output);
 
     AssertSharedStream(BuildSpec({first, second}));
+}
+
+TEST_F(TPipelineStreamsTest, LambdaFilesShareOneTagPerDeployment)
+{
+    auto source = MakeSourceMap("primary", "//tmp/consumer");
+    auto session = MakeSession(MakeOutput(source));
+    auto sink = MakeQueueSink(MakeOutput(session), "primary", "");
+    auto first = BuildSpecWithFiles({sink});
+    auto second = BuildSpecWithFiles({sink});
+
+    ASSERT_EQ(2u, first.PipelineSpec->Computations.size());
+    ASSERT_EQ(6u, first.Files.size());
+    THashSet<TString> files;
+    for (const auto& file : first.Files) {
+        EXPECT_TRUE(files.insert(file.Name).second);
+    }
+
+    TString tag;
+    for (const auto& [id, computation] : first.PipelineSpec->Computations) {
+        const auto it = second.PipelineSpec->Computations.find(id);
+        ASSERT_NE(second.PipelineSpec->Computations.end(), it) << id.Underlying();
+        const auto& next = it->second;
+        for (const auto* key : {"lambda_file", "update_state_lambda_file", "postprocess_lambda_file"}) {
+            auto node = computation->Parameters->FindChild(key);
+            if (!node) {
+                continue;
+            }
+
+            const auto name = node->GetValue<TString>();
+            EXPECT_NE(name, next->Parameters->GetChildValueOrThrow<TString>(key));
+            EXPECT_EQ(1u, files.erase(name));
+            EXPECT_EQ(1u, files.erase(name + ".yqls"));
+            const auto suffix = TStringBuf(name).RAfter('.');
+            if (tag.empty()) {
+                TGUID uuid;
+                ASSERT_TRUE(GetUuid(suffix, uuid));
+                tag = suffix;
+            }
+            EXPECT_EQ(tag, suffix);
+        }
+    }
+    EXPECT_TRUE(files.empty());
+}
+
+TEST_F(TPipelineStreamsTest, LambdaFileNameSuffixCanBeFixedOrEmpty)
+{
+    for (const TString& suffix : {TString("test_1-a"), TString()}) {
+        SCOPED_TRACE(suffix);
+        TYtflowGatewayConfig config;
+        auto* setting = config.AddDefaultSettings();
+        setting->SetName("_LambdaFileNameSuffix");
+        setting->SetValue(suffix);
+        Configuration_->Init(config);
+
+        auto result = BuildSpecWithFiles({MakeSourceMap()});
+        const TString expected = suffix.empty()
+            ? "computation_YtflowSourceMap_0_lambda"
+            : "computation_YtflowSourceMap_0_lambda.test_1-a";
+        ASSERT_EQ(2u, result.Files.size());
+        EXPECT_EQ(result.Files[0].Name, expected);
+        EXPECT_EQ(result.Files[1].Name, expected + ".yqls");
+        ASSERT_EQ(1u, result.PipelineSpec->Computations.size());
+        const auto& parameters = result.PipelineSpec->Computations.begin()->second->Parameters;
+        EXPECT_EQ(parameters->GetChildValueOrThrow<TString>("lambda_file"), expected);
+    }
+}
+
+TEST_F(TPipelineStreamsTest, RejectsInvalidLambdaFileNameSuffix)
+{
+    for (const TString& suffix : {TString("../file"), TString("a/b"), TString(37, 'x')}) {
+        SCOPED_TRACE(suffix);
+        EXPECT_FALSE(Configuration_->Dispatch(
+            NCommon::ALL_CLUSTERS,
+            "_LambdaFileNameSuffix",
+            suffix,
+            NCommon::ISettingDispatcher::EStage::CONFIG,
+            [] (const TString&, bool) {
+                return false;
+            }));
+    }
+}
+
+TEST_F(TPipelineStreamsTest, LongComputationPrefixFitsInLambdaFileNames)
+{
+    auto source = WithSourcePrefix(MakeSourceMap(), TString(220, 'x'));
+    auto result = BuildSpecWithFiles({source});
+    ASSERT_EQ(2u, result.Files.size());
+    ASSERT_EQ(1u, result.PipelineSpec->Computations.size());
+    const auto& parameters = result.PipelineSpec->Computations.begin()->second->Parameters;
+    EXPECT_EQ(result.Files[0].Name, parameters->GetChildValueOrThrow<TString>("lambda_file"));
+    EXPECT_EQ(result.Files[1].Name, result.Files[0].Name + ".yqls");
+    EXPECT_LE(result.Files[1].Name.size(), 255u);
+
+    auto rebuilt = BuildSpecWithFiles({source});
+    ASSERT_EQ(2u, rebuilt.Files.size());
+    TGUID firstId;
+    TGUID secondId;
+    ASSERT_TRUE(GetUuid(TStringBuf(result.Files[0].Name).RAfter('.'), firstId));
+    ASSERT_TRUE(GetUuid(TStringBuf(rebuilt.Files[0].Name).RAfter('.'), secondId));
+    EXPECT_NE(firstId, secondId);
+}
+
+TEST_F(TPipelineStreamsTest, SessionAggregateHasOnlyOrdinaryKeysAndEventTimeTimer)
+{
+    auto source = MakeSourceMap("primary", "//tmp/consumer");
+    auto session = MakeSession(MakeOutput(source));
+    auto sink = MakeQueueSink(MakeOutput(session), "primary", "");
+    auto spec = BuildSpec({sink});
+
+    int count = 0;
+    for (const auto& [_, computation] : spec->Computations) {
+        if (computation->ComputationClassName != "NYql::NYtflow::TSessionAggregate") {
+            continue;
+        }
+
+        ++count;
+        ASSERT_EQ(computation->GroupBySchema->GetColumnCount(), 2);
+        EXPECT_EQ(computation->GroupBySchema->Columns()[0].Name(), "hash");
+        EXPECT_EQ(computation->GroupBySchema->Columns()[1].Name(), "payload");
+
+        ASSERT_EQ(computation->TimerStreams.size(), 1u);
+        EXPECT_TRUE(computation->TimerStreams.at("timer")->DeduplicateEqualTimestamps);
+        EXPECT_TRUE(computation->AllowTimerSelfDependency);
+
+        auto expectedParents = computation->InputStreamIds;
+        expectedParents.insert("timer");
+        EXPECT_EQ(computation->StreamsDependency.at("timer"), expectedParents);
+
+        const auto& timer = computation->TimerStreams.at("timer");
+        ASSERT_TRUE(timer->Streams);
+        EXPECT_EQ(*timer->Streams, computation->InputStreamIds);
+        EXPECT_FALSE(timer->Streams->contains("timer"));
+
+        EXPECT_TRUE(computation->Parameters->FindChild("update_state_lambda_file"));
+        EXPECT_TRUE(computation->Parameters->FindChild("postprocess_lambda_file"));
+    }
+
+    EXPECT_EQ(count, 1);
+
+    EXPECT_NO_THROW(NYT::NFlow::ValidatePipelineSpec(spec, {}));
 }
 
 TEST_F(TPipelineStreamsTest, DistinctOutputsWithSameOperationAndIndexShareStream)
@@ -731,7 +1133,7 @@ TEST(TEnableComputationPatternResources, BuildContextStoresResolvedValue)
 {
     TExprContext exprContext;
     TTypeAnnotationContext types;
-    THashMap<TStringBuf, ui32> computationCounters;
+    TComputationCounters computationCounters;
     TUserDataTable userDataBlocks;
     THashMap<TString, TString> secureParams;
 
@@ -771,7 +1173,7 @@ TEST(TEnableComputationPatternResources, NoOperationSpecDoesNotGainResources)
             .Config(MakeConfig(TString(enabled ? "true" : "false")))
             .Types(&types);
         NPrepare::TContext prepareCtx{exprContext, runOptions, nullptr};
-        THashMap<TStringBuf, ui32> computationCounters;
+        TComputationCounters computationCounters;
         TBuildPipelineSpecContext buildCtx(
             prepareCtx,
             computationCounters,
@@ -834,6 +1236,7 @@ TEST(TPipelineOptLLVMTest, SerializesEffectiveValueForOperationsAndPatterns)
             IYtflowGateway::TRunOptions runOptions;
             runOptions
                 .Config(std::make_shared<const TYtflowSettings>(*config))
+                .VersionedConfig(config)
                 .Types(&types);
             NPrepare::TContext prepareCtx{
                 .ExprContext = exprContext,
@@ -842,7 +1245,7 @@ TEST(TPipelineOptLLVMTest, SerializesEffectiveValueForOperationsAndPatterns)
             };
             auto registry = NKikimr::NMiniKQL::CreateFunctionRegistry(
                 NKikimr::NMiniKQL::CreateBuiltinRegistry());
-            THashMap<TStringBuf, ui32> computationCounters;
+            TComputationCounters computationCounters;
             TUserDataTable userDataBlocks;
             THashMap<TString, TString> secureParams;
             TBuildPipelineSpecContext buildCtx(
@@ -852,7 +1255,8 @@ TEST(TPipelineOptLLVMTest, SerializesEffectiveValueForOperationsAndPatterns)
                 userDataBlocks,
                 secureParams);
 
-            auto pipelineSpec = BuildPipelineSpec(MakeSourceMap(exprContext), buildCtx).PipelineSpec;
+            auto sourceMap = MakeSourceMap(exprContext);
+            auto pipelineSpec = BuildPipelineSpec(sourceMap, buildCtx).PipelineSpec;
             ASSERT_EQ(1, pipelineSpec->Computations.size());
             const auto& computationSpec = pipelineSpec->Computations.begin()->second;
             ASSERT_EQ(
@@ -862,7 +1266,7 @@ TEST(TPipelineOptLLVMTest, SerializesEffectiveValueForOperationsAndPatterns)
                 AssertComputationPatternResource(
                     pipelineSpec,
                     NYT::NFlow::TResourceId("computation_YtflowSourceMap_0-lambda-computation-pattern"),
-                    "computation_YtflowSourceMap_0_lambda",
+                    computationSpec->Parameters->GetChildValueOrThrow<TString>("lambda_file"),
                     types,
                     expectedOptLLVM);
             } else {
@@ -997,7 +1401,7 @@ TEST(TComputationPatternResourcePlanning, TransformMapGetsSharedRegistryAndOwnPa
         pipelineSpec->Computations.emplace(
             NYT::NFlow::TComputationId(computationName),
             computationSpec);
-        NYT::NFlow::ValidatePipelineSpec(pipelineSpec);
+        NYT::NFlow::ValidatePipelineSpec(pipelineSpec, {});
     });
 }
 
@@ -1118,6 +1522,31 @@ TEST(TComputationPatternResourcePlanning, DisabledHoppingAggregatePatternResourc
             computationSpec->Parameters->GetChildValueOrThrow<TString>(
                 "postprocess_lambda_file"));
     });
+}
+
+TEST(TSessionAggregateResourcePlanning, UsesSharedStatefulResourceContract)
+{
+    TUserDataTable blocks;
+    for (bool enabled : {false, true}) {
+        WithBuildPipelineSpecContext(enabled, blocks, [&] (auto& ctx) {
+            auto pipeline = NYT::New<NYT::NFlow::TPipelineSpec>();
+            auto computation = NYT::New<NYT::NFlow::TComputationSpec>();
+            computation->Parameters->AddChild("update_state_lambda_file", NYT::NYTree::ConvertToNode("update"));
+            computation->Parameters->AddChild("postprocess_lambda_file", NYT::NYTree::ConvertToNode("postprocess"));
+            const TString name = "computation_YtflowSessionAggregate_0";
+            AddStatefulAggregateComputationPatternResources(name, computation, pipeline, ctx);
+            EXPECT_EQ(pipeline->Resources.size(), enabled ? 3u : 0u);
+            EXPECT_EQ(computation->RequiredResourceIds.size(), enabled ? 3u : 0u);
+            if (enabled) {
+                AssertPatternRequirements(computation,
+                    NYT::NFlow::TResourceId(name + "-update_state-computation-pattern"),
+                    "update_state_computation_pattern", 3, 2);
+                AssertPatternRequirements(computation,
+                    NYT::NFlow::TResourceId(name + "-postprocess-computation-pattern"),
+                    "postprocess_computation_pattern", 3, 2);
+            }
+        });
+    }
 }
 
 TEST(TComputationPatternResourcePlanning, HoppingAggregateGetsSharedRegistryAndTwoPatterns)

@@ -36,6 +36,7 @@ public:
 
 private:
     PHOENIX_DECLARE_TYPE(TSecondaryIndex, 0xf6567e00);
+    PHOENIX_DECLARE_YSON_DUMPABLE_POLYMORPHIC_MIXIN(TSecondaryIndex);
 };
 
 DEFINE_MASTER_OBJECT_TYPE(TSecondaryIndex)

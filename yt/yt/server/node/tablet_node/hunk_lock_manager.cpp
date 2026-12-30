@@ -374,14 +374,15 @@ public:
                     HunkStoreIdToLockingState_,
                     [&] (auto fluent, const auto& idToLockingState) {
                         const auto& lockingState = idToLockingState.second;
-                        fluent.Item("id").Value(idToLockingState.first);
-                        fluent.Item("persistent_lock_count").Value(lockingState.PersistentLockCount);
-                        fluent.Item("transient_lock_count").Value(lockingState.TransientLockCount);
-                        fluent.Item("last_change_time").Value(lockingState.LastChangeTime);
-                        fluent.Item("is_being_unlocked").Value(lockingState.IsBeingUnlocked);
-                        fluent.Item("hunk_cell_id").Value(lockingState.HunkCellId);
-                        fluent.Item("hunk_tablet_id").Value(lockingState.HunkTabletId);
-                        fluent.Item("hunk_mount_revision").Value(lockingState.HunkMountRevision);
+                        fluent.Item(ToString(idToLockingState.first)).BeginMap()
+                            .Item("persistent_lock_count").Value(lockingState.PersistentLockCount)
+                            .Item("transient_lock_count").Value(lockingState.TransientLockCount)
+                            .Item("last_change_time").Value(lockingState.LastChangeTime)
+                            .Item("is_being_unlocked").Value(lockingState.IsBeingUnlocked)
+                            .Item("hunk_cell_id").Value(lockingState.HunkCellId)
+                            .Item("hunk_tablet_id").Value(lockingState.HunkTabletId)
+                            .Item("hunk_mount_revision").Value(lockingState.HunkMountRevision)
+                        .EndMap();
                     })
             .EndMap();
     }

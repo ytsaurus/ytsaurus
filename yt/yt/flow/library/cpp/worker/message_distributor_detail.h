@@ -3,6 +3,8 @@
 #include "message_distributor.h"
 
 #include "buffer_state_manager.h"
+#include "connection_grants.h"
+#include "parallel_push.h"
 #include "private.h"
 
 #include <yt/yt/flow/library/cpp/common/worker/message_service_proxy.h>
@@ -13,11 +15,14 @@
 #include <yt/yt/flow/library/cpp/common/spec.h>
 #include <yt/yt/flow/library/cpp/common/timestamp_statistics.h>
 
+#include <yt/yt/flow/library/cpp/status_profiler/status_profiler.h>
+
 #include <yt/yt/core/actions/cancelable_context.h>
 
 #include <yt/yt/core/concurrency/action_queue.h>
 #include <yt/yt/core/concurrency/thread_pool.h>
 
+#include <yt/yt/core/misc/backoff_strategy.h>
 #include <yt/yt/core/misc/heap.h>
 
 #include <yt/yt/core/rpc/channel.h>
@@ -30,7 +35,10 @@
 #include <library/cpp/yt/memory/atomic_intrusive_ptr.h>
 
 #include <deque>
+#include <limits>
 #include <list>
+#include <memory>
+#include <mutex>
 
 namespace NYT::NFlow::NWorker {
 
@@ -80,13 +88,10 @@ struct TTask
     // Collocated with Id so std::set comparisons read both fields from one cache line
     // instead of chasing through Message->AlignmentTimestamp.
     TSystemTimestamp AlignmentTimestamp = ZeroSystemTimestamp;
-    // Mutable: a duplicate from a dead source's successor overwrites SourceJobId and OnDistributed in
-    // place with the live successor's. Neither is part of the task key, so mutating them through a set
-    // iterator is safe.
-    mutable TJobId SourceJobId;
+    TJobId SourceJobId;
     TComputationId ComputationId;
     TOutputMessageConstPtr Message;
-    mutable TOnDistributedCallback OnDistributed;
+    TOnDistributedCallback OnDistributed;
     TTimestampStatisticsGuard TimestampStatisticsGuard;
     TInstant CreateTime;
 
@@ -98,8 +103,22 @@ struct TTask
 
 struct TRoutedTask
 {
+    struct TTransferSize
+    {
+        i64 Wire = 0;
+        i64 Memory = 0;
+    };
+
     TJobId DestinationJobId;
     TTask Task;
+
+    // Only the serialized connection accesses this cache. A replay replaces the whole routed task.
+    // Until Wire is computed, Memory holds just the grouping key size captured during routing.
+    mutable TTransferSize Size;
+
+    const TTransferSize& GetTransferSize() const;
+    i64 GetMinBatchBytes() const;
+    TTaskKey GetPriority(const TStreamOrderingParams& params, TSystemTimestamp staleBound) const;
 };
 
 // Comparator for std::set<TRoutedTask> that orders by TTaskKey extracted from the task.
@@ -126,6 +145,18 @@ struct TRoutedTaskKeyComparator
 
 using TRoutedTaskSet = std::set<TRoutedTask, TRoutedTaskKeyComparator>;
 
+struct TTransferCursor
+{
+    NProto::TReqPushMessages::TStreamOffer* Offer = nullptr;
+    TRoutedTaskSet::const_iterator AfterFirst;
+    TRoutedTaskSet::const_iterator Next;
+    i64 OfferedInflatedBytes = 0;
+    i64 Remaining = 0;
+    std::optional<TTaskId> ExclusiveId;
+    bool Revalidate = false;
+    bool Missing = false;
+};
+
 ////////////////////////////////////////////////////////////////////////////////
 
 struct TOrderingTimestampBiases final
@@ -148,9 +179,15 @@ class TMessageDistributorState
     : public TRefCounted
 {
 public:
-    explicit TMessageDistributorState(IJobDirectoryPtr jobDirectory);
+    explicit TMessageDistributorState(
+        IJobDirectoryPtr jobDirectory,
+        IStatusProfilerPtr statusProfiler = GetNullStatusProfiler(),
+        const NProfiling::TProfiler& profiler = {});
 
     const IJobDirectoryPtr JobDirectory;
+    const IStatusProfilerPtr StatusProfiler;
+    const TPushByteWindow PushBytes{New<NConcurrency::TAsyncSemaphore>(128_MB)};
+    const NConcurrency::TAsyncSemaphorePtr PushSlots = New<NConcurrency::TAsyncSemaphore>(128);
     TAtomicIntrusivePtr<TPipelineSpec> PipelineSpec;
     TAtomicIntrusivePtr<TDynamicPipelineSpec> DynamicPipelineSpec;
     TAtomicIntrusivePtr<TMessageTransferingInfo> MessageTransferingInfo;
@@ -165,7 +202,15 @@ public:
 
     TMessageDistributorStatusPtr GetStatus() const;
 
+    void SetDynamicPipelineSpec(TDynamicPipelineSpecPtr spec);
+    void OnGrantErrorChanged(bool failed);
+
 private:
+    const IStatusErrorStatePtr GrantError_;
+
+    std::mutex GrantErrorMutex_;
+    int FailedConnectionCount_ = 0;
+
     YT_DECLARE_SPIN_LOCK(TSpinLock, StreamTimestampStatisticsLock_);
     THashMap<TStreamId, TTimestampStatisticsWithLockPtr> StreamTimestampStatistics_;
 
@@ -215,7 +260,8 @@ public:
         TStreamSpecStoragePtr streamSpecStorage,
         IInvokerPtr serializedInvoker,
         IInvokerPtr poolInvoker,
-        const NProfiling::TSensorsOwner& sensorsOwner);
+        const NProfiling::TSensorsOwner& sensorsOwner,
+        NRpc::IChannelFactoryPtr channelFactory = nullptr);
 
     ~TWorkerConnection() override;
 
@@ -226,7 +272,7 @@ public:
 
     void Start() noexcept;
 
-    void Send(std::deque<TRoutedTask> tasks) noexcept;
+    void Send(std::deque<TRoutedTask> tasks, const TJobDirectorySnapshotPtr& routingSnapshot) noexcept;
 
     void Reconfigure(const TDynamicMessageDistributorSpecPtr& dynamicSpec) noexcept;
 
@@ -234,21 +280,74 @@ protected:
     const NLogging::TLogger Logger;
 
 private:
+    struct TSentBatch
+    {
+        std::deque<TRoutedTask> Tasks;
+        TJobDirectorySnapshotPtr RoutingSnapshot;
+
+        TSentBatch(std::deque<TRoutedTask>&& tasks, const TJobDirectorySnapshotPtr& routingSnapshot);
+
+        TSentBatch(TSentBatch&&) = default;
+        TSentBatch& operator=(TSentBatch&&) = default;
+
+        TSentBatch(const TSentBatch&) = delete;
+        TSentBatch& operator=(const TSentBatch&) = delete;
+    };
+
     struct TJobState
     {
         struct TStreamQueuedState
         {
             TRoutedTaskSet Tasks;
             TExponentialThinnerPtr Thinner;
+            bool NeedsPrefixTrim = false;
+            i64 MemoryAttempt = 0;
+            i64 MemoryLimit = 0;
+            std::optional<TTaskId> ExclusiveId;
+            std::optional<TTaskId> RequestedHeadId;
 
             TStreamQueuedState();
         };
 
+        struct TTaskInfo
+        {
+            // Only queued tasks need ordering. Once accepted, keep the node for a possible reset.
+            TRoutedTaskSet::const_iterator Position;
+            TRoutedTaskSet::node_type Accepted;
+        };
+
+        TSharedRange<TStreamId> InputStreamOrder;
         THashMap<TStreamId, TStreamQueuedState> QueuedTasks;
-        THashMap<TStreamId, TRoutedTaskSet> AcceptedTasks;
-        absl::flat_hash_map<TMessageId, std::pair<TStreamId, TTaskKey>, ::THash<TMessageId>> MessageIdToTaskInfo; // For all tasks.
+        THashMap<TStreamId, i64> AcceptedCounts;
+        absl::flat_hash_map<TMessageId, TTaskInfo, ::THash<TMessageId>> MessageIdToTaskInfo;
 
         void ResetAccepted() noexcept;
+    };
+
+    struct TStreamPlan;
+
+    struct TLookahead
+    {
+        // This request is only a staging plan. Admission uses a freshly selected batch.
+        TMessageServiceProxy::TReqPushMessagesPtr Request;
+        TDynamicMessageDistributorSpecPtr Spec;
+        TStreamSpecsPtr StreamSpecs;
+        std::vector<TTaskId> TaskIds;
+        i64 Bytes = 0;
+    };
+
+    struct TFailedTransfers
+    {
+        THashMap<TJobId, std::shared_ptr<const TError>> ByJob;
+        std::weak_ptr<const TError> Current;
+    };
+
+    struct TLayoutMismatch
+    {
+        i64 Version = 0;
+        TInstant ObservedAt;
+        std::optional<i64> ReportedReceiverVersion;
+        IStatusErrorStatePtr Error;
     };
 
 private:
@@ -258,9 +357,25 @@ private:
     const IInvokerPtr SerializedInvoker_;
     const IInvokerPtr PoolInvoker_;
     THashMap<TJobId, TJobState> JobStates_;
-    THashMap<std::pair<TJobId, TStreamId>, i64> InflatedNextBatchByteLimit_;
+    TConnectionGrants Grants_;
+    bool HasGrantError_ = false;
 
-    TMessageServiceProxy MessageServiceProxy_;
+    std::unique_ptr<TFailedTransfers> FailedTransfers_;
+    std::mutex TransferErrorMutex_;
+    IStatusErrorStatePtr TransferError_;
+
+    TParallelPushSender ParallelSender_;
+    std::unique_ptr<TLookahead> Lookahead_;
+    i64 LookaheadRetryBytes_ = 0;
+    int RetryRecordLimit_ = MaxPushRecords;
+    TBackoffStrategy DataRetryBackoff_{TExponentialBackoffOptions{
+        .InvocationCount = std::numeric_limits<int>::max(),
+        .MinBackoff = TDuration::MilliSeconds(100),
+        .MaxBackoff = TDuration::Seconds(1),
+        .BackoffMultiplier = 2.0,
+    }};
+    TInstant NextDataRetry_;
+    i64 Attempt_ = 0;
     const std::string WorkerAddress_;
 
     TDuration BatchDuration_;
@@ -277,8 +392,12 @@ private:
 
     TInstant UpdateGaugesInstant_ = TInstant::Zero();
 
+    std::optional<TLayoutMismatch> LayoutMismatch_;
+
     YT_DECLARE_SPIN_LOCK(TSpinLock, SentTasksLock_);
-    std::vector<std::deque<TRoutedTask>> SentTasks_;
+    std::vector<TSentBatch> SentTasks_;
+
+    friend class TMessageDistributorTestPeer;
 
     // Counts handed-off tasks in benchmarks.
     friend class TMessageDistributorBenchmarkPeer;
@@ -298,6 +417,20 @@ private:
 
     // Return value: batch was full and successfully sent or not.
     bool DoRequest();
+
+    void RequestTransferMemory(std::vector<TStreamPlan>* plans, const TOrderingTimestampBiases& ordering, TInstant now, i64 window, int recordLimit, bool carry);
+
+    void UpdateLayoutMismatch(
+        i64 sourceVersion,
+        TInstant sourceObservedAt,
+        std::optional<i64> receiverVersion,
+        TInstant now);
+    void ClearLayoutMismatch();
+    bool TryDecodeGrants(TRange<TSharedRef> attachments);
+    void SetGrantError(bool failed);
+    void RecordTransferError(const NProto::TReqPushMessages& request, const TError& error, bool publish);
+    void ForgetFailedTransferJob(const TJobId& jobId);
+    void UpdateTransferError(const TError& error);
 };
 
 DEFINE_REFCOUNTED_TYPE(TWorkerConnection);
@@ -311,7 +444,8 @@ public:
     TMessageDistributor(
         IJobDirectoryPtr jobDirectory,
         NRpc::IChannelFactoryPtr channelFactory,
-        TStreamSpecStoragePtr streamSpecStorage);
+        TStreamSpecStoragePtr streamSpecStorage,
+        IStatusProfilerPtr statusProfiler = GetNullStatusProfiler());
 
     void Initialize();
 
@@ -370,6 +504,7 @@ private:
     friend class TMessageDistributorBenchmarkPeer;
     friend class TMessageDistributorTestPeer;
 
+    const NProfiling::TProfiler Profiler_;
     const TMessageDistributorStatePtr State_;
     const IJobDirectoryPtr JobDirectory_;
     const NRpc::IChannelFactoryPtr ChannelFactory_;
@@ -377,7 +512,6 @@ private:
     const NConcurrency::TActionQueuePtr UnknownTasksThread_;
     const NConcurrency::IThreadPoolPtr ThreadPool_;
     const IInvokerPtr SerializedInvoker_;
-    const NProfiling::TProfiler Profiler_;
     const NProfiling::TSensorsOwner SensorsOwner_;
     NProfiling::TGauge UnknownTaskQueueSizeGauge_;
     NProfiling::TCounter AddedUnknownTasks_;
@@ -458,6 +592,9 @@ public:
     // O(log(N)).
     void Erase(TKey key);
 
+    //! Extracts all entries strictly preceding |key|.
+    TExponentialThinnerPtr ExtractBefore(TKey key);
+
     // O(log(N) ^ 2).
     std::vector<std::pair<TSystemTimestamp, i64>> GetThinnedBuckets();
 
@@ -503,9 +640,11 @@ bool SelectTasksToSend(
     TTaskIterateFunction queuedTaskIterateFunction,
     const THashMap<std::pair<TStreamId, TComputationId>, TStreamOrderingParams>& streamOrderingParams,
     TInstant now,
-    THashMap<std::pair<TJobId, TStreamId>, i64> inflatedNextBatchByteLimit,
+    TConnectionGrants* grants,
     TWorkerConnection::TBatchLimiter& batchTotalLimiter,
-    TSelectedCallback selectedCallback)
+    TSelectedCallback selectedCallback,
+    TPushBudget* budget = nullptr,
+    TPushBudget* nextBudget = nullptr)
 {
     using TSet = TRoutedTaskSet;
     using TSetIterator = TSet::iterator;
@@ -518,6 +657,7 @@ bool SelectTasksToSend(
         TStreamOrderingParams OrderingParams;
         TSystemTimestamp StaleBound;
         i64* InflatedLimit = nullptr;
+        TTransferCursor* Transfer = nullptr;
     };
 
     struct THeapElement
@@ -535,30 +675,31 @@ bool SelectTasksToSend(
     const auto& Logger = WorkerLogger();
 #endif
 
-    auto getTaskPriority = [] (const TRoutedTask& routedTask, const TState& state) {
-        const auto& message = routedTask.Task.Message;
-        return TTaskKey(
-            MakeOrderingKey(message->AlignmentTimestamp, message->SystemTimestamp, state.OrderingParams, state.StaleBound),
-            routedTask.Task.Id);
-    };
+    if (grants->IsDefinitelyEmpty()) {
+        return false;
+    }
 
     std::deque<TState> states;
     std::vector<THeapElement> heap;
-    queuedTaskIterateFunction([&] (const auto& jobId, const auto& streamId, auto& tasks) {
-        if (!tasks.empty()) {
-            const auto it = tasks.begin();
+    queuedTaskIterateFunction(grants, [&] (const auto& jobId, auto& tasks, i64* inflatedLimit, TTransferCursor* transfer = nullptr) {
+        const auto it = transfer ? transfer->Next : tasks.begin();
+        if (it != tasks.end()) {
+            // The limit can only decrease during selection. A blocked front blocks the whole queue.
+            if (!inflatedLimit || *inflatedLimit < InflatedByteSize(it->Task.Message->ByteSize)) {
+                return;
+            }
+
             const auto orderingParams = GetOrDefault(streamOrderingParams, std::pair<TStreamId, TComputationId>(it->Task.Message->StreamId, it->Task.ComputationId));
-            // THashMap is node-based, so this slot reference stays valid as more queues insert below.
-            auto& inflatedLimit = inflatedNextBatchByteLimit[std::pair{jobId, streamId}];
             auto& state = states.emplace_back(TState{
                 .JobId = jobId,
                 .It = it,
                 .Set = &tasks,
                 .OrderingParams = orderingParams,
                 .StaleBound = GetStaleInputBoostBound(now, orderingParams.StaleInputBoostAge),
-                .InflatedLimit = &inflatedLimit,
+                .InflatedLimit = inflatedLimit,
+                .Transfer = transfer,
             });
-            heap.push_back(THeapElement{.TaskKey = getTaskPriority(*it, state), .State = &state});
+            heap.push_back(THeapElement{.TaskKey = it->GetPriority(state.OrderingParams, state.StaleBound), .State = &state});
         }
     });
 
@@ -570,7 +711,7 @@ bool SelectTasksToSend(
     auto advanceFront = [&] {
         auto* state = heap.front().State;
         if (++state->It != state->Set->end()) {
-            heap.front().TaskKey = getTaskPriority(*state->It, *state);
+            heap.front().TaskKey = state->It->GetPriority(state->OrderingParams, state->StaleBound);
             AdjustHeapFront(heap.begin(), heap.end());
         } else {
             dropFront();
@@ -587,16 +728,59 @@ bool SelectTasksToSend(
 
         // Charge the destination buffer's per-message inflation against the limit:
         // the input buffer accounts every accepted message as #InflatedByteSize() inflated bytes,
-        // and |inflatedNextBatchByteLimit| is computed from that same inflated-byte budget
+        // and |grants| are computed from that same inflated-byte budget
         // (TInputBuffer::RecalculateStreamLimits). Mirroring the inflation here keeps the source
         // and destination accounting in the same units.
         const i64 inflatedChargedSize = InflatedByteSize(it->Task.Message->ByteSize);
-        auto& inflatedCurrentLimit = *state->InflatedLimit;
-        if (inflatedCurrentLimit < inflatedChargedSize) {
+        if (*state->InflatedLimit < inflatedChargedSize) {
             dropFront();
             continue;
         }
-        inflatedCurrentLimit -= inflatedChargedSize;
+        auto* transfer = state->Transfer;
+        const auto wireSize = budget ? it->GetTransferSize().Wire : 0;
+        const auto memory = transfer ? it->GetTransferSize().Memory : 0;
+        const bool funded = !transfer || (transfer->Remaining >= memory && (!transfer->ExclusiveId || *transfer->ExclusiveId == it->Task.Id));
+        if (!funded && !transfer->Revalidate && budget != nextBudget) {
+            // Skipping a higher-priority head would invalidate the next group on replay.
+            nextBudget = nullptr;
+            dropFront();
+            continue;
+        }
+        if (budget && !budget->TryCharge(*it->Task.Message, wireSize)) {
+            budget->Full = true;
+            if (!nextBudget || budget == nextBudget || !budget->RecordCount) {
+                return budget->RecordCount > 0;
+            }
+
+            // Continue with the same heap front and only the credit left after the first group.
+            budget = nextBudget;
+            if (!budget->TryCharge(*it->Task.Message, wireSize)) {
+                return true;
+            }
+        }
+        *state->InflatedLimit -= inflatedChargedSize;
+        if (transfer) {
+            // Replay must compare the complete priority order before applying the memory limit.
+            if (!funded) {
+                if (budget == nextBudget) {
+                    return true;
+                }
+                transfer->Missing = true;
+            }
+            transfer->Remaining -= memory;
+            transfer->Next = std::next(it);
+            auto* offer = transfer->Offer;
+            if (budget == nextBudget) {
+                offer->set_carried_memory(offer->carried_memory() + memory);
+                offer->set_carried_inflated_bytes(offer->carried_inflated_bytes() + inflatedChargedSize);
+            } else {
+                transfer->AfterFirst = transfer->Next;
+                transfer->OfferedInflatedBytes -= inflatedChargedSize;
+                if (transfer->ExclusiveId) {
+                    offer->set_exclusive_task_id(it->Task.Id);
+                }
+            }
+        }
 
 #ifndef NDEBUG
         const auto messageKey = std::pair(it->Task.Message->MessageId, state->JobId);
@@ -610,10 +794,20 @@ bool SelectTasksToSend(
 
         batchTotalLimiter.Add(*it);
         if (batchTotalLimiter.IsFull()) {
+            if (budget) {
+                budget->Full = true;
+            }
             return true;
         }
 
         advanceFront();
+    }
+
+    if (nextBudget && budget == nextBudget) {
+        nextBudget->Full = nextBudget->RecordCount == nextBudget->RecordLimit ||
+            nextBudget->Used == nextBudget->Limit ||
+            nextBudget->DecodedBytes == nextBudget->Limit;
+        return true;
     }
 
     return false;

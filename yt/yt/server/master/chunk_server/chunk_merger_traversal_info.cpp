@@ -3,6 +3,7 @@
 #include <yt/yt/core/misc/serialize.h>
 
 #include <yt/yt/core/phoenix/type_def.h>
+#include <yt/yt/core/phoenix/yson_def.h>
 
 namespace NYT::NChunkServer {
 
@@ -32,6 +33,9 @@ void TChunkMergerTraversalInfo::RegisterMetadata(auto&& registrar)
 }
 
 PHOENIX_DEFINE_TYPE(TChunkMergerTraversalInfo);
+PHOENIX_DEFINE_YSON_DUMPABLE_TYPE_MIXIN(TChunkMergerTraversalInfo);
+
+////////////////////////////////////////////////////////////////////////////////
 
 void FormatValue(TStringBuilderBase* builder, const TChunkMergerTraversalStatistics& traversalStatistics, TStringBuf /*spec*/)
 {
@@ -48,6 +52,7 @@ void TChunkMergerInfo::RegisterMetadata(auto&& registrar)
 }
 
 PHOENIX_DEFINE_TYPE(TChunkMergerInfo);
+PHOENIX_DEFINE_YSON_DUMPABLE_TYPE_MIXIN(TChunkMergerInfo);
 
 ////////////////////////////////////////////////////////////////////////////////
 

@@ -12,7 +12,7 @@
 #include <yt/yt/flow/library/cpp/computation/stores/input_store.h>
 #include <yt/yt/flow/library/cpp/computation/transform_computation.h>
 
-#include <yt/yt/flow/library/cpp/misc/status_profiler.h>
+#include <yt/yt/flow/library/cpp/status_profiler/status_profiler.h>
 
 #include <yt/yt/client/hedging/unittests/mock/cache.h>
 
@@ -33,14 +33,14 @@ namespace {
 constexpr TStringBuf VisitorDrivenClass = "NYT::NFlow::TStaticTableKeyVisitorJoiner";
 constexpr TStringBuf LookupJoinerClass = "NYT::NFlow::TSimpleExternalStateJoiner";
 
-TKeyVisitorStreamSpecPtr MakeStream(std::optional<THashSet<std::string>> externalNames)
+TKeyVisitorStreamSpecPtr MakeStream(std::optional<THashSet<TStateName>> externalNames)
 {
     auto spec = New<TKeyVisitorStreamSpec>();
     spec->ExternalNames = std::move(externalNames);
     return spec;
 }
 
-TKeyVisitorStreamSpecPtr MakeWeakStream(THashSet<std::string> weakExternalNames)
+TKeyVisitorStreamSpecPtr MakeWeakStream(THashSet<TStateName> weakExternalNames)
 {
     auto spec = New<TKeyVisitorStreamSpec>();
     spec->WeakExternalNames = std::move(weakExternalNames);
@@ -56,7 +56,7 @@ TExternalStateJoinerSpecPtr MakeJoiner(TStringBuf className)
 
 TComputationSpecPtr MakeSpec(
     THashMap<TStreamId, TKeyVisitorStreamSpecPtr> streams,
-    THashMap<std::string, TExternalStateJoinerSpecPtr> joiners)
+    THashMap<TStateName, TExternalStateJoinerSpecPtr> joiners)
 {
     auto spec = New<TComputationSpec>();
     spec->KeyVisitorStreams = std::move(streams);
@@ -70,8 +70,8 @@ TEST(TKeyVisitorJoinerBindingsTest, RejectsSameJoinerInTwoStreams)
 {
     auto spec = MakeSpec(
         {
-            {TStreamId("s1"), MakeStream(THashSet<std::string>{"joiner"})},
-            {TStreamId("s2"), MakeStream(THashSet<std::string>{"joiner"})},
+            {TStreamId("s1"), MakeStream(THashSet<TStateName>{"joiner"})},
+            {TStreamId("s2"), MakeStream(THashSet<TStateName>{"joiner"})},
         },
         {{"joiner", MakeJoiner(VisitorDrivenClass)}});
     EXPECT_THROW(ValidateKeyVisitorJoinerBindings(*spec), std::exception);
@@ -80,7 +80,7 @@ TEST(TKeyVisitorJoinerBindingsTest, RejectsSameJoinerInTwoStreams)
 TEST(TKeyVisitorJoinerBindingsTest, AcceptsSingleStream)
 {
     auto spec = MakeSpec(
-        {{TStreamId("s1"), MakeStream(THashSet<std::string>{"joiner"})}},
+        {{TStreamId("s1"), MakeStream(THashSet<TStateName>{"joiner"})}},
         {{"joiner", MakeJoiner(VisitorDrivenClass)}});
     EXPECT_NO_THROW(ValidateKeyVisitorJoinerBindings(*spec));
 }
@@ -89,8 +89,8 @@ TEST(TKeyVisitorJoinerBindingsTest, AcceptsDifferentJoinersInDifferentStreams)
 {
     auto spec = MakeSpec(
         {
-            {TStreamId("s1"), MakeStream(THashSet<std::string>{"j1"})},
-            {TStreamId("s2"), MakeStream(THashSet<std::string>{"j2"})},
+            {TStreamId("s1"), MakeStream(THashSet<TStateName>{"j1"})},
+            {TStreamId("s2"), MakeStream(THashSet<TStateName>{"j2"})},
         },
         {
             {"j1", MakeJoiner(VisitorDrivenClass)},
@@ -103,8 +103,8 @@ TEST(TKeyVisitorJoinerBindingsTest, IgnoresNonVisitorDrivenJoiner)
 {
     auto spec = MakeSpec(
         {
-            {TStreamId("s1"), MakeStream(THashSet<std::string>{"lookup"})},
-            {TStreamId("s2"), MakeStream(THashSet<std::string>{"lookup"})},
+            {TStreamId("s1"), MakeStream(THashSet<TStateName>{"lookup"})},
+            {TStreamId("s2"), MakeStream(THashSet<TStateName>{"lookup"})},
         },
         {{"lookup", MakeJoiner(LookupJoinerClass)}});
     EXPECT_NO_THROW(ValidateKeyVisitorJoinerBindings(*spec));
@@ -114,8 +114,8 @@ TEST(TKeyVisitorJoinerBindingsTest, IgnoresNamesWithoutJoiner)
 {
     auto spec = MakeSpec(
         {
-            {TStreamId("s1"), MakeStream(THashSet<std::string>{"manager"})},
-            {TStreamId("s2"), MakeStream(THashSet<std::string>{"manager"})},
+            {TStreamId("s1"), MakeStream(THashSet<TStateName>{"manager"})},
+            {TStreamId("s2"), MakeStream(THashSet<TStateName>{"manager"})},
         },
         {});
     EXPECT_NO_THROW(ValidateKeyVisitorJoinerBindings(*spec));
@@ -125,8 +125,8 @@ TEST(TKeyVisitorJoinerBindingsTest, IgnoresUnregisteredJoinerClass)
 {
     auto spec = MakeSpec(
         {
-            {TStreamId("s1"), MakeStream(THashSet<std::string>{"joiner"})},
-            {TStreamId("s2"), MakeStream(THashSet<std::string>{"joiner"})},
+            {TStreamId("s1"), MakeStream(THashSet<TStateName>{"joiner"})},
+            {TStreamId("s2"), MakeStream(THashSet<TStateName>{"joiner"})},
         },
         {{"joiner", MakeJoiner("NYT::NFlow::TUnknownJoiner")}});
     EXPECT_NO_THROW(ValidateKeyVisitorJoinerBindings(*spec));
@@ -156,7 +156,7 @@ TEST(TKeyVisitorJoinerBindingsTest, RejectsWeakAndStrongBindingsOfOneJoinerInTwo
 {
     auto spec = MakeSpec(
         {
-            {TStreamId("s1"), MakeStream(THashSet<std::string>{"joiner"})},
+            {TStreamId("s1"), MakeStream(THashSet<TStateName>{"joiner"})},
             {TStreamId("s2"), MakeWeakStream({"joiner"})},
         },
         {{"joiner", MakeJoiner(VisitorDrivenClass)}});
@@ -236,7 +236,7 @@ protected:
 
     const TInstant JobStart_ = TInstant::Seconds(1'000'000);
     const TStreamId StreamId_{"output_stream"};
-    TBlockedTimeAccountant Accountant_{JobStart_};
+    TBlockedTimeAccountant Accountant_;
     TInstant Now_ = JobStart_;
 
     //! Drives the accountant the way CheckOutputLimits does: one call per epoch,
@@ -302,6 +302,37 @@ TEST_F(TBlockedTimeShareTest, FirstBlockedIntervalUsesKnownIdleHistory)
     RunEpochs(1, /*blocked*/ true);
     EXPECT_GT(Share(), 0.003);
     EXPECT_LT(Share(), 0.004);
+}
+
+TEST_F(TBlockedTimeShareTest, LateFirstObservationExcludesUnmeasuredTime)
+{
+    const auto window = TDuration::Seconds(60);
+    const TBlockedTimeAccountant::TBlockedLimit limit{OutputBufferBytesLimitType, StreamId_};
+    Accountant_.Account(JobStart_ + TDuration::Seconds(30), window, {});
+    Accountant_.Account(JobStart_ + TDuration::Seconds(45), window, {limit});
+    Accountant_.Account(JobStart_ + TDuration::Seconds(50), window, {});
+    // The first 30 seconds are unmeasured. The last 5 idle seconds outweigh their raw share.
+    EXPECT_NEAR(Share(), 0.68450, 1e-5);
+
+    Accountant_.Account(JobStart_ + window, window, {});
+    EXPECT_NEAR(Share(), 0.37754, 1e-5);
+}
+
+TEST_F(TBlockedTimeShareTest, NewLimitSharesIdleHistoryAcrossWindowChanges)
+{
+    const auto oldWindow = TDuration::Seconds(30);
+    const auto newWindow = TDuration::Seconds(60);
+    const TBlockedTimeAccountant::TBlockedLimit existing{OutputBufferBytesLimitType, StreamId_};
+    const TBlockedTimeAccountant::TBlockedLimit added{ControllerLimitType, StreamId_};
+
+    // The first observation registers a limit without charging any time.
+    Accountant_.Account(JobStart_ + Epoch, oldWindow, {existing});
+    Accountant_.Account(JobStart_ + TDuration::Seconds(50), oldWindow, {});
+    Accountant_.Account(JobStart_ + TDuration::Seconds(60), newWindow, {existing, added});
+
+    // Both limits were idle for 49 seconds under the old window and blocked for 10 under the new one.
+    EXPECT_NEAR(Share(), 0.29143, 1e-5);
+    EXPECT_DOUBLE_EQ(Share(ControllerLimitType), Share());
 }
 
 TEST_F(TBlockedTimeShareTest, ResumedBlockingUsesRecentIdleObservations)
@@ -463,6 +494,100 @@ TEST(TComputationTraverseTest, ReportTimeAdvancesOutputEventWatermark)
     EXPECT_EQ(output->EventWatermark, TSystemTimestamp(2));
 }
 
+TComputationSpecPtr MakeInputProgressTestSpec(std::string className)
+{
+    auto spec = New<TComputationSpec>();
+    spec->ComputationClassName = std::move(className);
+    spec->InputStreamIds.insert(TraverseInputStreamId);
+    spec->OutputStreamIds.insert(TraverseOutputStreamId);
+    spec->StreamsDependency[TraverseOutputStreamId] = {TraverseInputStreamId};
+    spec->GroupBySchema = NComputationTesting::GetTestKeySchema();
+    return spec;
+}
+
+class TBackoffTestComputation
+    : public TTransformComputation
+{
+public:
+    using TTransformComputation::TTransformComputation;
+
+private:
+    void UpdateInput(EStreamState state, TSystemTimestamp watermark)
+    {
+        if (GetContext()->ProgressMode == EProgressMode::InflightWindows) {
+            auto input = New<TStreamProgress>();
+            input->Epoch = GetSpecGeneration();
+            input->State = state;
+            input->SystemWatermark = watermark;
+            SetInputProgress({{TraverseInputStreamId, input}});
+        } else {
+            auto input = MakeCompletedStreamTraverseData(GetSpecGeneration(), /*systemWatermark*/ watermark, /*eventWatermark*/ watermark);
+            input->State = state;
+            SetInputTraverse({{TraverseInputStreamId, input}});
+        }
+    }
+
+    void DoExecute(
+        const IComputationRunContextPtr& context,
+        NTracing::TTraceContextGuard&& /*initTraceContextGuard*/) override
+    {
+        auto futureIterations = BIND([this, this_ = MakeStrong(this), context] {
+            {
+                auto iteration = StartRunIteration(context);
+                UpdateInput(EStreamState::Active, TSystemTimestamp(1));
+                EXPECT_FALSE(GetStateChangedFuture().IsSet());
+                UpdateInput(EStreamState::Drained, TSystemTimestamp(1));
+                EXPECT_TRUE(GetStateChangedFuture().IsSet());
+                FinishRunIteration();
+                WaitForBackoff(GetDynamicSpec(), /*outputLimitsCheckResult*/ {}, /*emptyInput*/ true);
+            }
+            {
+                auto iteration = StartRunIteration(context);
+                UpdateInput(EStreamState::Drained, TSystemTimestamp(2));
+                EXPECT_FALSE(GetStateChangedFuture().IsSet());
+                FinishRunIteration();
+
+                // The serialized invoker runs the reconfiguration only after the wait yields.
+                GetContext()->SerializedInvoker->Invoke(BIND(&TBackoffTestComputation::Reconfigure, this_, GetDynamicContext()));
+                WaitForBackoff(GetDynamicSpec(), /*outputLimitsCheckResult*/ {}, /*emptyInput*/ true);
+                EXPECT_TRUE(GetStateChangedFuture().IsSet());
+            }
+            {
+                auto iteration = StartRunIteration(context);
+                EXPECT_FALSE(GetStateChangedFuture().IsSet());
+                FinishRunIteration();
+
+                WaitForEpochBackoff(TDuration::MilliSeconds(1));
+                EXPECT_FALSE(GetStateChangedFuture().IsSet());
+
+                GetStateChangedFuture().Cancel(TError("Backoff timer aborted"));
+                EXPECT_THROW(WaitForEpochBackoff(TDuration::Minutes(1)), NConcurrency::TFiberCanceledException);
+            }
+        })
+            .AsyncVia(GetContext()->SerializedInvoker)
+            .Run();
+        NConcurrency::WaitFor(futureIterations.WithTimeout(TDuration::Seconds(5)))
+            .ThrowOnError();
+    }
+};
+
+YT_FLOW_DEFINE_COMPUTATION(TBackoffTestComputation);
+
+TEST(TComputationInputProgressTest, InputStateChangesSkipBackoffAndReconfigurationInterruptsIt)
+{
+    for (auto mode : {EProgressMode::Traverse, EProgressMode::InflightWindows}) {
+        auto spec = MakeInputProgressTestSpec(TypeName<TBackoffTestComputation>());
+
+        const auto error = NComputationTesting::RunComputation({.Spec = spec}, [mode] (auto context, auto dynamicContext) {
+            context->ProgressMode = mode;
+            dynamicContext->SpecGeneration = 1;
+            dynamicContext->DynamicComputationSpec->EmptyBatchBackoff = TDuration::Minutes(1);
+            return New<TBackoffTestComputation>(std::move(context), std::move(dynamicContext));
+        });
+        EXPECT_TRUE(error.IsOK()) << ToString(error);
+    }
+}
+
 class TWindowFinishTestComputation
     : public TTransformComputation
 {
@@ -511,12 +636,7 @@ YT_FLOW_DEFINE_COMPUTATION(TWindowFinishTestComputation);
 
 TEST(TComputationInputProgressTest, FinishesWithCurrentCompletedInputAndEmptyLocalInflights)
 {
-    auto spec = New<TComputationSpec>();
-    spec->ComputationClassName = TypeName<TWindowFinishTestComputation>();
-    spec->InputStreamIds.insert(TraverseInputStreamId);
-    spec->OutputStreamIds.insert(TraverseOutputStreamId);
-    spec->StreamsDependency[TraverseOutputStreamId] = {TraverseInputStreamId};
-    spec->GroupBySchema = NComputationTesting::GetTestKeySchema();
+    auto spec = MakeInputProgressTestSpec(TypeName<TWindowFinishTestComputation>());
 
     const auto error = NComputationTesting::RunComputation({.Spec = spec}, [] (auto context, auto dynamicContext) {
         context->ProgressMode = EProgressMode::InflightWindows;

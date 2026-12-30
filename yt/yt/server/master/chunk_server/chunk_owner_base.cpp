@@ -19,6 +19,7 @@
 #include <yt/yt/ytlib/chunk_client/helpers.h>
 
 #include <yt/yt/core/phoenix/type_def.h>
+#include <yt/yt/core/phoenix/yson_def.h>
 
 namespace NYT::NChunkServer {
 
@@ -46,7 +47,6 @@ constinit const auto Logger = ChunkServerLogger;
 TChunkOwnerBase::TBeginUploadContext::TBeginUploadContext(TBootstrap* bootstrap)
     : Bootstrap(bootstrap)
 { }
-
 
 ////////////////////////////////////////////////////////////////////////////////
 
@@ -162,8 +162,6 @@ void TChunkOwnerBase::RegisterMetadata(auto&& registrar)
         }
     });
 }
-
-PHOENIX_DEFINE_TYPE(TChunkOwnerBase);
 
 TChunkList* TChunkOwnerBase::GetChunkList() const
 {
@@ -507,6 +505,9 @@ TChunkMergerInfo* TChunkOwnerBase::MutableChunkMergerInfo()
     }
     return ChunkMergerInfo_.get();
 }
+
+PHOENIX_DEFINE_TYPE(TChunkOwnerBase);
+PHOENIX_DEFINE_YSON_DUMPABLE_TYPE_MIXIN(TChunkOwnerBase);
 
 ////////////////////////////////////////////////////////////////////////////////
 

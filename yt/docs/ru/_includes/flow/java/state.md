@@ -329,7 +329,7 @@ YSON-стейты регистрируются в спеке компьютей�
 
 Поле `external_state_manager_class_name` задаёт зарегистрированный класс external state manager — для типового сценария это `"NYT::NFlow::TSimpleExternalStateManager"`. Подробнее про доступные менеджеры см. в [C++ документации](../../../flow/cpp/state.md#external-state).
 
-Таблицу стейта необходимо создать заблаговременно{% if audience == "internal" %}, например с помощью [YtSync]({{yt-sync-docs}}/){% endif %}.
+Таблицу стейта необходимо создать заблаговременно{% if audience == "internal" %}, например с помощью [YtSync](../../../pando/index.md){% endif %}.
 
 ## См. также
 

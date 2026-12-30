@@ -38,7 +38,7 @@ The prefix is not added if the table name is an absolute path (starts with /).
 | String | — | Static |
 | String, the name of the prefix appended to all modules | "" | Static |
 
-Importing all UDFs from the specified library. For the pragma to work, the library must be attached to the query using the ![ico](../../../../_images/qt-ui-attach.png =30x30) icon. Please note that the library must be shared library (.so) and compiled for Linux x64.
+Importing all UDFs from the specified library. For the pragma to work, the library must be attached to the query using the ![ico](../../../../_images/qt-ui-attach.png){width=30 height=30} icon. Please note that the library must be shared library (.so) and compiled for Linux x64.
 
 When setting a prefix, it's appended before the names of all loaded modules, e.g. CustomPrefixIp::IsIPv4 instead of Ip::IsIPv4. Setting the prefix lets you use  different versions of the same UDF.
 
@@ -86,11 +86,15 @@ In this case, all the warnings are treated as errors, except for warnings `1101`
 
 | Value type | By default |
 | --- | --- |
-| Text | — |
+| Text | `"Hello, world! And best wishes from the YQL Team!"` |
 
-Issue the specified text as the query's Info message.
+Sets the text of an `Info` diagnostic message that YQL generates when parsing the query.
 
-Example: `PRAGMA Greetings("It's a good day!");`
+For example, you can specify your own message with `PRAGMA Greetings("It's a good day!");`. If you use `PRAGMA Greetings;` without an argument, YQL uses the default text.
+
+If the query succeeds, Query Tracker doesn't display this message. If the query fails, YQL may send the message to Query Tracker along with the error details.
+
+To display text in the result table, run `SELECT 'Hello, world!' AS greeting;`.
 
 ## WarningMsg {#warningmsg}
 
@@ -104,11 +108,19 @@ Example: `PRAGMA WarningMsg("Attention!");`
 
 ## DqEngine {#dqengine}
 
-| Value type | By default |
-| --- | --- |
-| disable/auto/force string | "auto" |
+Controls distributed query execution (DQ). The default mode depends on the YQL Agent configuration.
 
-When set to "auto", it enables a new compute engine. Computing is made, whenever possible, without creating map/reduce operations. The "force" value unconditionally routes computations to the new engine.
+{% note info %}
+
+To run queries using DQ, the cluster must have the DQ engine installed and configured.
+
+{% endnote %}
+
+* `"disable"` disables DQ.
+* `"auto"` uses DQ whenever possible to avoid starting MapReduce operations. The query can use {{product-name}} operations for other computations.
+* `"force"` requires DQ. If the query can't run in DQ, it fails.
+
+Starting with language version [2026.03](../../changelog/2026.03.md#robot-dq), QT Worker disables automatic DQ selection by default for accounts tagged `is_robot`. If Query Tracker uses QT Worker, specify `PRAGMA DqEngine = "auto";` to allow DQ for the query.
 
 ## SimpleColumns {#simplecolumns}
 
@@ -179,11 +191,11 @@ You can explicitly select the old behavior by specifying the pragma `DisableAnsi
 | --- | --- |
 | Flag | false |
 
-Aligns the implicit setting of a window frame with the standard if there is [ORDER BY](../select/order_by.md).
+`AnsiCurrentRow` and `DisableAnsiCurrentRow` control the implicit window frame when the window has an [`ORDER BY`](../select/order_by.md) clause. Neither pragma takes arguments.
 
-If `AnsiCurrentRow` is not set, the `(ORDER BY key)` window is equivalent to `(ORDER BY key ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW)`. The standard requires that such window behaves as `(ORDER BY key RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW)`.
+If `AnsiCurrentRow` is not set, the `(ORDER BY key)` window is equivalent to `(ORDER BY key ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW)`. With `AnsiCurrentRow`, the window behaves like `(ORDER BY key RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW)`.
 
-The difference is in `CURRENT ROW` interpretation. In `ROWS` mode, `CURRENT ROW` is interpreted literally: the current string in the partition.
+The difference is in `CURRENT ROW` interpretation. In `ROWS` mode, `CURRENT ROW` is interpreted literally: the current row in the partition.
 And in `RANGE` mode, the end of the `CURRENT ROW` frame means "the last row in the partition with the sorting key equal to the current row".
 
 ## OrderedColumns {#orderedcolumns}
@@ -213,6 +225,28 @@ Use Re2 UDF instead of Pcre for executing `REGEX`,`MATCH`,`RLIKE`, and SQL opera
 In the classical version, the result of integer division remains integer (by default). If disabled, the result is always Double.
 
 `ClassicDivision` is a [scoped](#pragmascope) setting.
+
+## TestBitStringSemantics {#testbitstringsemantics}
+
+This pragma controls how [TestBit](../../builtins/basic.md#testbit-strings) handles `String`, `Utf8`, and their optional types. It has no effect on integer arguments.
+
+#|
+|| **Argument** | **Default** ||
+|| `'legacy'`, `'new'`, or `'fail'` | `'legacy'` before version 2026.03, `'new'` starting with 2026.03 ||
+|#
+
+- `'legacy'` returns `Bool?` for all strings. A missing string yields `Just(false)`.
+- `'new'` returns `Bool` for non-optional strings and `Bool?` for optional strings. A missing string yields `NULL`.
+- `'fail'` triggers a type error for calls to `TestBit` with string arguments, including optional strings.
+
+All three modes are available in language versions 2026.02 and 2026.03. This is a [scoped pragma](#pragmascope).
+
+For example, you can test how version 2026.03 handles a missing string while still using version 2026.02.
+
+```yql
+PRAGMA TestBitStringSemantics = 'new';
+SELECT TestBit(Nothing(String?), 0); -- NULL
+```
 
 ## CheckedOps
 
@@ -310,3 +344,47 @@ Enables the cost-based optimizer for `JOIN` order. It reorders inputs to minimiz
 * `pg`: Optimizer based on PostgreSQL algorithms.
 
 This is a static pragma: its value is fixed before the query optimization stage.
+
+## ResultRowsLimit {#result-rows-limit}
+
+Limits the number of rows in each query result. For example, `PRAGMA ResultRowsLimit = "10";` returns at most ten rows per `SELECT` statement that produces a result.
+
+Specify a nonnegative integer. The default is `0`, which imposes no additional limit. Query Tracker limits still apply.
+
+## ResultSizeLimit {#result-size-limit}
+
+Limits the result size in bytes. Specify a nonnegative integer, for example, `PRAGMA ResultSizeLimit = "1024";`. The default is `0`, which imposes no additional limit.
+
+## BlockEngine {#block-engine}
+
+Controls block processing. For example, use `PRAGMA BlockEngine = "auto";` to allow block processing where supported.
+
+* `"disable"` disables block processing. This is the default unless the service configuration overrides it.
+* `"auto"` allows block processing for operations that support it.
+* `"force"` requires block processing.
+
+## JsonQueryReturnsJsonDocument {#json-query-returns-json-document}
+
+With `PRAGMA JsonQueryReturnsJsonDocument;`, [`JSON_QUERY`](../../builtins/json.md#json_query) returns `JsonDocument?`. The `DisableJsonQueryReturnsJsonDocument` pragma restores the previous return type, `Json?`. This return type is deprecated and triggers a warning.
+
+YQL disables this pragma by default. Cluster settings can override this default.
+
+## AnsiOptionalAs {#ansi-optional-as}
+
+Makes `AS` optional before aliases in `SELECT` and `GROUP BY`. For example, you can write `SELECT 1 AS value;` as `SELECT 1 value;`. To require `AS`, specify `PRAGMA DisableAnsiOptionalAs;`.
+
+YQL enables this pragma by default. Cluster settings can override this default.
+
+## WarnOnAnsiAliasShadowing {#warn-on-ansi-alias-shadowing}
+
+Enables a warning when an alias without `AS` matches an input column name. For example, if the table has columns `a` and `b`, `SELECT a b FROM t;` might indicate a missing comma.
+
+If you meant to rename `a` to `b`, write `SELECT a AS b FROM t;`. To disable the warning, specify `PRAGMA DisableWarnOnAnsiAliasShadowing;`.
+
+YQL enables this pragma by default. Cluster settings can override this default.
+
+## AnsiImplicitCrossJoin {#ansi-implicit-cross-join}
+
+Allows comma-separated sources in `FROM`. In this mode, `FROM a, b` produces the same Cartesian product as `FROM a CROSS JOIN b`. To disallow implicit joins, specify `PRAGMA DisableAnsiImplicitCrossJoin;`.
+
+YQL disables this pragma by default. Cluster settings can override this default.

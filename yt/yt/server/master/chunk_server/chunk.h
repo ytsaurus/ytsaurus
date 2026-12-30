@@ -27,6 +27,7 @@
 #include <library/cpp/yt/misc/property.h>
 
 #include <yt/yt/core/phoenix/type_decl.h>
+#include <yt/yt/core/phoenix/yson_decl.h>
 
 #include <optional>
 
@@ -43,6 +44,7 @@ struct TChunkExportData
     using TLoadContext = NCellMaster::TLoadContext;
 
     PHOENIX_DECLARE_TYPE(TChunkExportData, 0xfd1d25f4);
+    PHOENIX_DECLARE_YSON_DUMPABLE_MIXIN(TChunkExportData);
 };
 
 static_assert(sizeof(TChunkExportData) == 8, "sizeof(TChunkExportData) != 8");
@@ -496,6 +498,7 @@ private:
     static const TEmptyChunkReplicasData EmptyChunkReplicasData;
 
     PHOENIX_DECLARE_TYPE(TChunk, 0x9e5b93e2);
+    PHOENIX_DECLARE_YSON_DUMPABLE_POLYMORPHIC_MIXIN(TChunk);
 };
 
 DEFINE_MASTER_OBJECT_TYPE(TChunk)

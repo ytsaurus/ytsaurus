@@ -17,82 +17,32 @@ Any Flow [pipeline](../../../flow/concepts/glossary.md#pipeline) consists of thr
 
 ## Pipeline API {#pipeline-api}
 
-The Python SDK provides a unified approach to configure a companion: the `Pipeline` class. It lets you register [computations](../../../flow/concepts/glossary.md#stream-and-computation) and start the companion’s gRPC server:
+The `Pipeline` class registers [computations](../../../flow/concepts/glossary.md#stream-and-computation) and runs the Python companion. The [Word Count](../../../flow/python/examples/wordcount.md) example defines the handler and the entry point in one file.
 
-```python
-from yt.yt.flow.library.python.companion import Pipeline
+{% code '/yt/yt/flow/examples/python/word_count/__main__.py' lang='python' %}
 
-pipeline = Pipeline()
-pipeline.add("mapper", WordCountMapper())
-pipeline.run()
-```
-
-The `pipeline.add(computation_id, function)` method registers a processing function for the computation with the specified ID. The ID must match the `computation_id` in the pipeline’s [spec](../../../flow/concepts/glossary.md#spec-and-dynamic-spec).
+The decorator registers the function under `"mapper"`. This ID matches the computation key in the static [spec](../../../flow/concepts/glossary.md#spec-and-dynamic-spec). The handler gets a YSON dictionary for the message key and increments `count` in place. The SDK saves the modified dictionary at the end of the batch. The entry-point guard lets the [unit test](../../../flow/python/testing.md#word-count-harness) import the handler without starting the pipeline.
 
 ## Computation and SourceComputation {#computation-and-source}
 
-To create a [computation](../../../flow/concepts/glossary.md#stream-and-computation) in Python, choose the appropriate registration mode that matches the [C++ Computation type](../../../flow/concepts/companion.md#computation-types):
-
-- `pipeline.add(id, fn)` — for `TTransformCompanionComputation` and `TSwiftMapCompanionComputation`.
-- `pipeline.add(id, fn, source=True)` — for `TSwiftOrderedSourceCompanionComputation` and `TTransformOrderedSourceCompanionComputation`.
-
-```python
-# SourceComputation to read data from a source
-pipeline.add("reader", EventMapper(), source=True)
-
-# Computation to process data
-pipeline.add("mapper", WordCountMapper())
-```
-
-`pipeline.add()` has two required parameters:
-- **computation_id** — this is used to map requests between the [worker](../../../flow/concepts/glossary.md#worker) and the companion.
-- **fn** — a function with the logic for processing [messages](../../../flow/concepts/glossary.md#message). It can be an instance of `RowFunction`, `BatchFunction`, a regular function, or a class with the `on_message`/`on_messages` method.
-
-You filter messages in source computations by using the [distribute](../../../flow/python/distribute.md) flag when emitting a message from a Process Function.
+Register a transform or Swift map with `@pipeline.computation(id)`. For an ordered source, pass `source=True` to the decorator. Choose the corresponding worker-side class in the spec. See [SourceComputation](../../../flow/python/computation.md#sourcecomputation) for the classes and the [Shuffle](../../../flow/python/examples/shuffle.md) example for a source handler.
 
 ## Process Function {#process-function}
 
-There are two types of ProcessFunction:
-
-- `RowFunction` — receives [messages](../../../flow/concepts/glossary.md#message) and [timers](../../../flow/concepts/glossary.md#timer) one at a time and provides the `on_message` and `on_timer` methods.
-- `BatchFunction` — receives the entire batch of messages and timers and provides the `on_messages` and `on_timers` methods.
-
-For more details, see the [Computation (Python)](../../../flow/python/computation.md) section.
+Use a synchronous function to process one message at a time or a batch of messages. If you also handle timers, use a class with the corresponding message and timer callbacks. See [Process Function](../../../flow/python/computation.md#process-function) for both forms.
 
 ## Message filtering {#message-filtering}
 
-To filter a message in SourceComputation, emit it with `output.add_message(message, distribute=False)`. The message is not published further along the graph, but it is still accounted for when the watermark is evaluated.
-
-For more details, see the [distribute flag (Python)](../../../flow/python/distribute.md) section.
+In a source computation, set `distribute=False` in `output.emit(...)` to suppress downstream delivery while still accounting for the message in watermark calculation. See [The distribute flag](../../../flow/python/distribute.md).
 
 ## Node companion {#node-companion}
 
-The entry point to the Python companion is the `__main__.py` file. In it, you must configure the computations via `Pipeline` and call `pipeline.run()`. The `main` function from [WordCount](../../../flow/python/examples/wordcount.md) (in the file itself, it’s called from the standard `if __name__ == "__main__":`):
+The entry point calls `pipeline.run()`. Its behavior depends on how the process starts.
 
-{% code '/yt/yt/flow/examples/python/word_count/__main__.py' lang='python' lines='[BEGIN main]-[END main]' %}
+- From the host with neither `YT_FLOW_MODE` nor `YT_FLOW_COMPANION_CONFIG` set, it enriches the spec and passes control to `flow_server`. See [Launching the pipeline](#launch).
+- In a worker or controller job, `flow_server` sets both variables and `pipeline.run()` starts the companion's gRPC server.
 
-If your custom functions need additional resources (a Map, cache, etc.), `main` is a good place to create them.
-
-`pipeline.run()` has two modes, which are selected automatically based on the `YT_FLOW_COMPANION_CONFIG` environment variable:
-
-- The variable isn’t set — this is a host-based launch. `run()` enriches the pipeline’s spec (see [Launching the pipeline](#launch)) and passes control to `flow_server`.
-- The variable is set — `flow_server` has already launched the same binary in a Job as a companion. `run()` starts the companion’s gRPC server.
-
-The same binary thus both launches the pipeline and acts as a companion inside the Job — you don’t need to deploy the companion separately.
-
-You can also use the `@pipeline.computation` decorator for quick registration:
-
-```python
-pipeline = Pipeline()
-
-@pipeline.computation("mapper")
-def mapper(message, output, ctx):
-    word = message.payload["word"]
-    state = ctx.state("word-state", message)
-    data = state.get_or_default({"word": word, "count": 0})
-    data["count"] += 1
-    state.set(data)
-```
+The same binary launches the pipeline and serves as its companion in a job.
 
 ## Companion CPU parallelism {#companion-process-count}
 
@@ -129,10 +79,12 @@ The full `__main__.py` for the working pipeline [`python_vanilla_shuffle`]({{sou
 
 ## Launching the pipeline {#launch}
 
-You launch the built binary with the command:
+To launch your pipeline, provision its tables and queues on the cluster and prepare a config for that environment. For Word Count, the test fills in the cluster and pipeline settings and substitutes the queue and consumer paths in `examples/python/word_count/test/pipeline.yson`. A manual launch requires supplying those values and preparing the input queue and consumer.
+
+Use this command template with your own binary and config paths.
 
 ```bash
-./my_pipeline --config pipeline.yson --flow-bin <path/to/flow_server>
+./my_pipeline --config /path/to/pipeline.yson --flow-bin /path/to/flow_server
 ```
 
 Here’s what happens:
@@ -140,12 +92,14 @@ Here’s what happens:
 - The Python binary (it links `library/python/companion`) reads `pipeline.yson`, enriches the spec — it writes *itself* into it as a Python companion, which `flow_server` will deliver to the Job — and writes the expanded config.
 - Then it passes control to the specified `flow_server` via `execv` (`flow_server --config <expanded config>`).
 
-`flow_server` is not embedded in the Python binary. This keeps the pipeline lightweight and allows whoever runs the pipeline to select the `flow_server` version. If `--flow-bin` is not specified, the runner uses the path from the `YT_FLOW_BIN` environment variable. You can build both binaries with a single command:
+`flow_server` is not embedded in the Python binary. This keeps the pipeline lightweight and allows whoever runs the pipeline to select the `flow_server` version. If `--flow-bin` is not specified, the runner uses the path from the `YT_FLOW_BIN` environment variable. To build Word Count and `flow_server`, run this from the Arcadia root.
 
 ```bash
 cd yt/yt/flow
-ya make yandex/dev/pipelines/python_vanilla_shuffle bin/flow_server
+ya make examples/python/word_count bin/flow_server
 ```
+
+To run the [Word Count unit test](../../../flow/python/testing.md#word-count-harness), run `ya make -t unittests` from `yt/yt/flow/examples/python/word_count`. The test exercises the handler locally without a cluster.
 
 `flow_server` handles the entire launch: it validates the spec, creates a vanilla Operation if needed, **sets the pipeline’s spec** (`set-pipeline-specs`), and starts the pipeline. The Python side only *builds* and enriches the spec and never sets it directly.
 

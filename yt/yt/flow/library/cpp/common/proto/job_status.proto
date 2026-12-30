@@ -1,0 +1,190 @@
+package NYT.NFlow.NProto;
+
+option go_package = "go.ytsaurus.tech/yt/go/flow/proto/common";
+
+import "yt_proto/yt/core/misc/proto/error.proto";
+import "yt_proto/yt/core/misc/proto/guid.proto";
+import "yt_proto/yt/core/yson/proto/protobuf_interop.proto";
+
+message TJobStatus
+{
+    message TInflightPoint
+    {
+        message TBounds
+        {
+            optional uint32 stream_count = 1 [default = 1];
+            optional bool empty = 2;
+            optional bool suspended = 3;
+            optional uint64 min_system_timestamp = 4;
+            optional uint64 min_event_timestamp = 5;
+        }
+
+        optional int64 epoch = 1;
+        optional fixed64 commit_timestamp = 2;
+        optional uint64 idle_timestamp = 3;
+        optional uint64 unavailable_timestamp = 4;
+        repeated TBounds bounds = 5;
+        // Each bounds group consumes the next stream_count indexes in order.
+        repeated uint32 stream_indexes = 6 [packed = true];
+    }
+
+    message TInflightMetrics
+    {
+        optional int64 count = 1;
+        optional int64 byte_size = 2;
+        optional uint64 last_idle_timestamp = 3;
+        optional uint64 idle_duration = 4;
+        optional uint64 unavailable_timestamp = 5 [(NYT.NYson.NProto.field_name) = "unavailable_instant"];
+        optional double new_count_per_sec = 6;
+        optional double new_bytes_per_sec = 7;
+        optional int64 ready_count = 8;
+        optional int64 ready_byte_size = 9;
+        optional double offered_count_per_sec = 10;
+        optional double offered_bytes_per_sec = 11;
+        optional double processed_count_per_sec = 12;
+        optional double processed_bytes_per_sec = 13;
+        optional double read_rate_limit = 14;
+    }
+
+    message TNodePerformanceMetrics
+    {
+        optional double cpu_usage_current = 1;
+        optional double cpu_usage_30s = 2;
+        optional double cpu_usage_10m = 3;
+        optional int64 memory_usage_current = 4;
+        optional int64 memory_usage_30s = 5;
+        optional int64 memory_usage_10m = 6;
+        optional double messages_per_second_30s = 7;
+        optional double messages_per_second_10m = 8;
+        optional uint64 metrics_start_time = 9;
+        optional bool metrics_steady_pending = 10;
+        optional string flow_core_version = 11;
+        optional int64 pipeline_spec_version = 12;
+    }
+
+    message TProcessingObservation
+    {
+        optional int64 sequence = 1;
+        optional int64 spec_generation = 2;
+        optional uint64 captured_at = 3;
+        optional uint64 observation_duration = 4;
+        optional int64 nonempty_epoch_count = 5;
+        optional uint64 nonempty_epoch_duration = 6;
+        optional int64 processed_count = 7;
+        optional int64 processed_byte_size = 8;
+        optional uint64 processing_time = 9;
+        optional uint64 input_waiting_time = 10;
+        optional uint64 output_waiting_time = 11;
+        optional uint64 other_waiting_time = 12;
+    }
+
+    message TJobEntityLimitStatus
+    {
+        optional int64 limit = 1;
+        optional int64 used = 2;
+        optional int64 pending = 3;
+        optional int64 demand = 4;
+        optional double blocked_time_share = 5;
+    }
+
+    message TStream
+    {
+        enum EState
+        {
+            ACTIVE = 0 [(NYT.NYson.NProto.enum_value_name) = "active"];
+            DRAINED = 1 [(NYT.NYson.NProto.enum_value_name) = "drained"];
+            COMPLETED = 2 [(NYT.NYson.NProto.enum_value_name) = "completed"];
+        }
+
+        optional EState state = 2;
+        optional uint64 system_watermark = 3;
+        optional uint64 event_watermark = 4;
+        optional TInflightMetrics inflight_metrics = 5;
+        optional uint64 min_trigger_timestamp = 6;
+        // Only Traverse sends an epoch and a ready watermark per stream.
+        optional int64 epoch = 7 [default = -1];
+        optional uint64 ready_watermark = 8;
+        optional bool ready_watermark_unknown = 9;
+    }
+
+    // IDs are strictly increasing. The value at each position belongs to the ID at that position.
+    message TStreams
+    {
+        repeated string ids = 1;
+        repeated TStream values = 2;
+    }
+
+    message TTraverse
+    {
+        optional uint64 report_time = 1;
+        optional int64 iteration_cycle = 2;
+        optional TStreams streams = 3;
+    }
+
+    message TLimitGroup
+    {
+        map<string, TJobEntityLimitStatus> streams = 1;
+    }
+
+    message TInputStreamMetrics
+    {
+        message THeavyHitter
+        {
+            optional double frequency = 1;
+            optional bytes key = 2;
+        }
+
+        optional double messages_per_second = 1;
+        optional double bytes_per_second = 2;
+        repeated THeavyHitter heavy_hitters = 3;
+        repeated bytes pivots = 4;
+    }
+
+    message TInputMetrics
+    {
+        optional TInputStreamMetrics global = 1;
+        map<string, TInputStreamMetrics> streams = 2;
+    }
+
+    message TObservedKeys
+    {
+        message TEntry
+        {
+            optional bytes key = 1;
+            optional uint64 time = 2;
+        }
+        repeated TEntry entries = 1;
+    }
+
+    // Only the computation and connector implementations know these map schemas.
+    message TPartitionStatus
+    {
+        optional bytes computation_status = 1 [(NYT.NYson.NProto.yson_string) = true];
+        optional bytes active_source_status = 2 [(NYT.NYson.NProto.yson_string) = true];
+        map<string, bytes> sink_statuses = 3 [(NYT.NYson.NProto.yson_map) = true];
+    }
+
+    optional NYT.NProto.TGuid job_id = 1;
+    reserved 2; // Former YSON job_status.
+    // Bounds use stream_reports.ids unless the history needs a separate dictionary.
+    repeated string stream_ids = 3;
+    repeated TInflightPoint inflight_history = 4;
+    optional int64 epoch = 5;
+    optional bool is_finished = 6;
+    optional NYT.NProto.TError error = 7;
+    map<string, NYT.NProto.TError> retryable_errors = 8 [(NYT.NYson.NProto.yson_map) = true];
+    optional uint64 start_time = 9;
+    optional uint64 update_time = 10;
+    optional uint64 finish_time = 11;
+    optional uint64 inited_time = 12;
+    optional TTraverse traverse = 13 [(NYT.NYson.NProto.field_name) = "from_partition_traverse_data"];
+    optional TStreams stream_reports = 14;
+    optional TProcessingObservation processing_observation = 15;
+    optional TObservedKeys observed_keys = 16;
+    optional TNodePerformanceMetrics performance_metrics = 17;
+    optional TInputMetrics input_metrics = 18;
+    optional TPartitionStatus partition_status = 19;
+    map<string, double> epoch_part_times = 20 [(NYT.NYson.NProto.yson_map) = true];
+    map<string, TLimitGroup> input_limits = 21 [(NYT.NYson.NProto.yson_map) = true];
+    map<string, TLimitGroup> output_limits = 22 [(NYT.NYson.NProto.yson_map) = true];
+}

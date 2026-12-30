@@ -1,5 +1,7 @@
 #include "helpers.h"
 
+#include "filter_introspection.h"
+
 #include <yt/yt/client/table_client/row_base.h>
 
 #include <yt/yt/library/query/base/query_preparer.h>
@@ -120,6 +122,19 @@ TExpressionParsedSource::TExpressionParsedSource(std::string source)
     Expression = *expressionPtr;
     Merge(std::move(parsedSource->AstHead));
 }
+
+std::vector<NYPath::TYPath> TExpressionParsedSource::CollectReferencedPaths() const
+{
+    std::vector<NYPath::TYPath> paths;
+    ExtractFilterAttributeReferences(Expression, [&] (NYPath::TYPathBuf path) {
+        if (std::ranges::find(paths, path) == paths.end()) {
+            paths.emplace_back(path);
+        }
+    });
+    THROW_ERROR_EXCEPTION_IF(paths.empty(), "Expression %Qv has no attribute references", Source);
+    return paths;
+}
+
 ////////////////////////////////////////////////////////////////////////////////
 
 } // namespace NYT::NOrm::NQuery

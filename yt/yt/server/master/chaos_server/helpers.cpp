@@ -155,7 +155,7 @@ TFuture<TYsonString> GetReplicationCardAttribute(
                             const auto& replicaHistory = replica.History;
                             auto minTimestamp = GetReplicationProgressMinTimestamp(replica.ReplicationProgress);
                             bool replicaReachedLastOwnEra =
-                                (!replicaHistory.empty() && minTimestamp >= replicaHistory.back().Timestamp);
+                                !replicaHistory.empty() && minTimestamp >= replicaHistory.back().Timestamp;
                             fluent
                                 .Item(ToString(replicaId))
                                 .BeginMap()

@@ -360,6 +360,7 @@ target_sources(yt-flow-ydb-sdk PRIVATE
   ${PROJECT_SOURCE_DIR}/contrib/libs/ydb-cpp-sdk/src/client/impl/internal/value_helpers/helpers.cpp
   ${PROJECT_SOURCE_DIR}/contrib/libs/ydb-cpp-sdk/src/client/impl/observability/error_category/error_category.cpp
   ${PROJECT_SOURCE_DIR}/contrib/libs/ydb-cpp-sdk/src/client/impl/observability/metric_buffer.cpp
+  ${PROJECT_SOURCE_DIR}/contrib/libs/ydb-cpp-sdk/src/client/impl/observability/metric_exporter.cpp
   ${PROJECT_SOURCE_DIR}/contrib/libs/ydb-cpp-sdk/src/client/impl/observability/metrics.cpp
   ${PROJECT_SOURCE_DIR}/contrib/libs/ydb-cpp-sdk/src/client/impl/observability/observation.cpp
   ${PROJECT_SOURCE_DIR}/contrib/libs/ydb-cpp-sdk/src/client/impl/observability/span.cpp
@@ -406,10 +407,14 @@ target_sources(yt-flow-ydb-sdk PRIVATE
   ${PROJECT_SOURCE_DIR}/contrib/libs/ydb-cpp-sdk/src/client/topic/impl/proto_accessor.cpp
   ${PROJECT_SOURCE_DIR}/contrib/libs/ydb-cpp-sdk/src/client/topic/impl/read_session.cpp
   ${PROJECT_SOURCE_DIR}/contrib/libs/ydb-cpp-sdk/src/client/topic/impl/read_session_event.cpp
+  ${PROJECT_SOURCE_DIR}/contrib/libs/ydb-cpp-sdk/src/client/topic/impl/reader_buffer_metrics.cpp
+  ${PROJECT_SOURCE_DIR}/contrib/libs/ydb-cpp-sdk/src/client/topic/impl/reader_metrics.cpp
   ${PROJECT_SOURCE_DIR}/contrib/libs/ydb-cpp-sdk/src/client/topic/impl/topic.cpp
   ${PROJECT_SOURCE_DIR}/contrib/libs/ydb-cpp-sdk/src/client/topic/impl/topic_impl.cpp
+  ${PROJECT_SOURCE_DIR}/contrib/libs/ydb-cpp-sdk/src/client/topic/impl/topic_metrics_source.cpp
   ${PROJECT_SOURCE_DIR}/contrib/libs/ydb-cpp-sdk/src/client/topic/impl/transaction.cpp
   ${PROJECT_SOURCE_DIR}/contrib/libs/ydb-cpp-sdk/src/client/topic/impl/write_session_impl.cpp
+  ${PROJECT_SOURCE_DIR}/contrib/libs/ydb-cpp-sdk/src/client/topic/impl/writer_metrics.cpp
   ${PROJECT_SOURCE_DIR}/contrib/libs/ydb-cpp-sdk/src/client/topic/out.cpp
   ${PROJECT_SOURCE_DIR}/contrib/libs/ydb-cpp-sdk/src/client/trace/trace.cpp
   ${PROJECT_SOURCE_DIR}/contrib/libs/ydb-cpp-sdk/src/client/types/core_facility/simple_core_facility.cpp

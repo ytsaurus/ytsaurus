@@ -32,6 +32,8 @@ struct TInflightMetrics
     std::optional<i64> ReadyByteSize;
     std::optional<double> OfferedCountPerSec;
     std::optional<double> OfferedBytesPerSec;
+    //! Estimated maximum read rate in rows per second, when the stream has a read limit.
+    std::optional<double> ReadRateLimit;
     std::optional<double> ProcessedCountPerSec;
     std::optional<double> ProcessedBytesPerSec;
 
@@ -125,6 +127,12 @@ TStreamTraverseDataPtr MakeCompletedStreamTraverseData(
     i64 epoch,
     TSystemTimestamp systemWatermark,
     TSystemTimestamp eventWatermark);
+
+void InPlaceMergeStreamTraverseData(
+    const TStreamTraverseDataPtr& current,
+    const TStreamTraverseDataPtr& other,
+    EInflightMerge inflightMerge,
+    bool allowPartial);
 
 TStreamTraverseDataPtr MergeStreamTraverseData(
     const std::vector<TStreamTraverseDataPtr>& streams,
@@ -238,11 +246,6 @@ void ValidateComputationInflights(
     const THashMap<TStreamId, TInflightStreamTraverseDataPtr>& inflights,
     const TComputationSpecPtr& spec);
 
-void ValidateFromPartitionTraverseData(
-    const TFromPartitionTraverseDataPtr& traverseData,
-    const TComputationSpecPtr& /*spec*/,
-    const TExtendedComputationSpecPtr& extendedSpec);
-
 void ValidateToPartitionTraverseData(
     const TToPartitionTraverseDataPtr& traverseData,
     const TComputationSpecPtr& spec,
@@ -271,6 +274,13 @@ struct TPipelineTraverseData
 DEFINE_REFCOUNTED_TYPE(TPipelineTraverseData);
 
 ////////////////////////////////////////////////////////////////////////////////
+
+std::optional<TSystemTimestamp> GetSourceIdleTimestamp(
+    TSystemTimestamp reportTime,
+    std::optional<TDuration> idleDuration,
+    std::optional<TSystemTimestamp> lastIdleTimestamp,
+    const TWatermarkGeneratorSpecPtr& generator,
+    bool relaxed = false);
 
 std::optional<TSystemTimestamp> GetPartitionLastIdleTimestamp(
     const TNodeTraverseDataPtr& traverseData,

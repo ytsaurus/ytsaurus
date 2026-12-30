@@ -10,6 +10,8 @@
 
 #include <yt/yt/server/master/table_server/public.h>
 
+#include <yt/yt/core/actions/signal.h>
+
 #include <yt/yt/core/ytree/node.h>
 #include <yt/yt/core/ytree/system_attribute_provider.h>
 
@@ -63,6 +65,8 @@ struct ICypressNodeFactory
         NTableServer::TTableNode* clonedTrunkTable,
         bool isIndexTable) = 0;
     virtual void ValidateCloneIndices() = 0;
+
+    DECLARE_INTERFACE_SIGNAL(void(TCypressNode*, TCypressNode*), NodeCloned);
 };
 
 ////////////////////////////////////////////////////////////////////////////////

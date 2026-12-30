@@ -599,7 +599,7 @@ class TestBasicPassesMultiHosts(TestQueueAgentBase):
         },
     }
 
-    NUM_QUEUE_AGENTS_PRIMARY = 3
+    NUM_QUEUE_AGENTS_PRIMARY = 2
 
     @authors("panesher")
     def test_basic_pass_profiling_counts(self):

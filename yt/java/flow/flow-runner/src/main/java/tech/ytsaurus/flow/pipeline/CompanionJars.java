@@ -21,7 +21,7 @@ import tech.ytsaurus.ysontree.YTreeMapNode;
 import tech.ytsaurus.ysontree.YTreeNode;
 
 /**
- * Discovers the companion jars shipped next to the runner and ships them into the worker task's
+ * Discovers the companion jars shipped next to the runner and ships them into the companion host tasks'
  * {@code local_files}.
  */
 class CompanionJars {
@@ -29,12 +29,28 @@ class CompanionJars {
 
     private static final Logger log = LoggerFactory.getLogger(CompanionJars.class);
 
-    /** Ships every companion jar into {@code worker.local_files}. */
-    void ship(YTreeMapNode worker) {
-        YTreeMapNode localFiles = getOrCreateMap(worker, "local_files");
-        // Seed with the user's own entries so a discovered jar never overwrites them.
-        Set<String> usedNames = new HashSet<>(localFiles.asMap().keySet());
-        for (Path jar : discover()) {
+    /** Ships every companion jar into each host task's {@code local_files}. */
+    void ship(YTreeMapNode vanilla, List<YTreeMapNode> tasks) {
+        if (tasks.isEmpty()) {
+            return;
+        }
+
+        // Local files share vanilla/files across roles. Cypress files only occupy a task's sandbox.
+        Set<String> usedNames = new HashSet<>();
+        for (String role : List.of("controller", "worker")) {
+            vanilla.get(role).filter(YTreeNode::isMapNode)
+                    .flatMap(task -> task.mapNode().get("local_files"))
+                    .filter(YTreeNode::isMapNode)
+                    .ifPresent(files -> usedNames.addAll(files.asMap().keySet()));
+        }
+        for (YTreeMapNode task : tasks) {
+            task.get("cypress_files").filter(YTreeNode::isMapNode)
+                    .ifPresent(files -> usedNames.addAll(files.asMap().keySet()));
+        }
+
+        var destinations = tasks.stream().map(task -> getOrCreateMap(task, "local_files")).toList();
+        List<Path> jars = discover();
+        for (Path jar : jars) {
             String fileName = jar.getFileName().toString();
             String inJobName = Path.of(COMPANION_JARS_DIR, fileName).toString();
             // Distinct jars may share a file name (e.g. two subprojects both emitting proto.jar);
@@ -42,9 +58,11 @@ class CompanionJars {
             for (int index = 2; !usedNames.add(inJobName); index++) {
                 inJobName = Path.of(COMPANION_JARS_DIR, index + "-" + fileName).toString();
             }
-            localFiles.put(inJobName, YTree.stringNode(jar.toAbsolutePath().toString()));
+            for (YTreeMapNode destination : destinations) {
+                destination.put(inJobName, YTree.stringNode(jar.toAbsolutePath().toString()));
+            }
         }
-        log.info("Shipping {} companion jars under {}", localFiles.size(), COMPANION_JARS_DIR);
+        log.info("Shipping {} companion jars under {} to {} tasks", jars.size(), COMPANION_JARS_DIR, tasks.size());
     }
 
     /**

@@ -1,0 +1,20 @@
+#pragma once
+
+#include <library/cpp/yt/memory/ref_counted.h>
+
+namespace re2 {
+
+class RE2;
+class Regexp;
+
+} // namespace re2
+
+namespace NYT::NTrigrep::NMatcher {
+
+////////////////////////////////////////////////////////////////////////////////
+
+DECLARE_REFCOUNTED_STRUCT(IBlockMatcher)
+
+////////////////////////////////////////////////////////////////////////////////
+
+} // namespace NYT::NTrigrep::NMatcher

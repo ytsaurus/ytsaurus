@@ -766,6 +766,9 @@ public: \
     IMPLEMENT_METHOD(TCellIdToConsistentStateMap, GetMasterConsistentState, (
         const TGetMasterConsistentStateOptions& options),
         (options))
+    IMPLEMENT_METHOD(TSequoiaSnapshotCutoff, CaptureSequoiaSnapshotCutoff, (
+        const TCaptureSequoiaSnapshotCutoffOptions& options),
+        (options))
     IMPLEMENT_METHOD(void, ExitReadOnly, (
         NObjectClient::TCellId cellId,
         const TExitReadOnlyOptions& options),
@@ -906,6 +909,12 @@ public: \
         const std::vector<NChaosClient::TAlienCellDescriptorLite>& alienCellDescriptors,
         const TSyncAlienCellOptions& options),
         (alienCellDescriptors, options))
+
+    IMPLEMENT_METHOD(TSharedRef, ExecutePlugin, (
+        const NYPath::TYPath& path,
+        const NConcurrency::IAsyncZeroCopyInputStreamPtr& inputStream,
+        const TExecutePluginOptions& options),
+        (path, inputStream, options))
 
     IMPLEMENT_METHOD(std::vector<TSharedRef>, ReadHunks, (
         const std::vector<THunkDescriptor>& descriptors,
@@ -1693,6 +1702,7 @@ private:
     {
         std::string Address;
         NObjectClient::TObjectId PipelineObjectId;
+        std::optional<std::string> CertificatePem;
     };
 
     TPipelineLeaderDescriptor DiscoverPipelineControllerLeader(const NYPath::TYPath& pipelinePath);

@@ -191,13 +191,6 @@ std::vector<std::vector<TSharedRef>> EncodeErasureJournalRows(
     return encodedRowLists;
 }
 
-std::vector<TSharedRef> EncodeErasureJournalRow(
-    NErasure::ICodec* codec,
-    const TSharedRef& row)
-{
-    return EncodeErasureJournalRows(codec, {row})[0];
-}
-
 std::vector<TSharedRef> DecodeErasureJournalRows(
     NErasure::ICodec* codec,
     const std::vector<std::vector<TSharedRef>>& encodedRowLists,

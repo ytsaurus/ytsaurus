@@ -7,6 +7,7 @@
 #include <yt/yt/core/ytree/fluent.h>
 
 #include <yt/yt/core/phoenix/type_def.h>
+#include <yt/yt/core/phoenix/yson_def.h>
 
 namespace NYT::NChunkServer {
 
@@ -132,8 +133,6 @@ void TChunkTreeStatistics::RegisterMetadata(auto&& registrar)
     PHOENIX_REGISTER_FIELD(16, Rank);
 }
 
-PHOENIX_DEFINE_TYPE(TChunkTreeStatistics);
-
 bool TChunkTreeStatistics::operator==(const TChunkTreeStatistics& other) const
 {
     // NB: We do not compare HunkErasureDiskSpace field because it is unreliable
@@ -155,6 +154,10 @@ bool TChunkTreeStatistics::operator==(const TChunkTreeStatistics& other) const
         (DataWeight == -1 || other.DataWeight == -1 || DataWeight == other.DataWeight) &&
         (LogicalDataWeight == -1 || other.LogicalDataWeight == -1 || LogicalDataWeight == other.LogicalDataWeight);
 }
+
+PHOENIX_DEFINE_TYPE(TChunkTreeStatistics);
+
+////////////////////////////////////////////////////////////////////////////////
 
 void FormatValue(TStringBuilderBase* builder, const TChunkTreeStatistics& statistics, TStringBuf spec)
 {
@@ -232,8 +235,6 @@ void THunkChunkTreeStatistics::RegisterMetadata(auto&& registrar)
     });
 }
 
-PHOENIX_DEFINE_TYPE(THunkChunkTreeStatistics);
-
 bool THunkChunkTreeStatistics::operator==(const THunkChunkTreeStatistics& other) const
 {
     // NB: We do not compare ReferencedErasureDiskSpace field because it is unreliable
@@ -244,6 +245,10 @@ bool THunkChunkTreeStatistics::operator==(const THunkChunkTreeStatistics& other)
         ErasureDiskSpace == other.ErasureDiskSpace &&
         ChunkCount == other.ChunkCount;
 }
+
+PHOENIX_DEFINE_TYPE(THunkChunkTreeStatistics);
+
+////////////////////////////////////////////////////////////////////////////////
 
 void FormatValue(TStringBuilderBase* builder, const THunkChunkTreeStatistics& statistics, TStringBuf spec)
 {

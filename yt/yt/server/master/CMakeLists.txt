@@ -56,6 +56,7 @@ target_link_libraries(yt-server-master PUBLIC
   cpp-yt-phdr_cache
   yt-core-https
   yt-library-orchid
+  yt-library-plugin
   yt-library-server_program
   yt-library-monitoring
   library-tracing-jaeger
@@ -224,6 +225,7 @@ target_sources(yt-server-master PRIVATE
   ${PROJECT_SOURCE_DIR}/yt/yt/server/master/chunk_server/sequoia_chunk_refresher.cpp
   ${PROJECT_SOURCE_DIR}/yt/yt/server/master/chunk_server/sequoia_replicas_modifier.cpp
   ${PROJECT_SOURCE_DIR}/yt/yt/server/master/chunk_server/stored_chunk_replica.cpp
+  ${PROJECT_SOURCE_DIR}/yt/yt/server/master/chunk_server/used_medium_index_set.cpp
   ${PROJECT_SOURCE_DIR}/yt/yt/server/master/cypress_server/access_control_object_namespace_type_handler.cpp
   ${PROJECT_SOURCE_DIR}/yt/yt/server/master/cypress_server/access_control_object_namespace.cpp
   ${PROJECT_SOURCE_DIR}/yt/yt/server/master/cypress_server/access_control_object_proxy.cpp
@@ -349,6 +351,13 @@ target_sources(yt-server-master PRIVATE
   ${PROJECT_SOURCE_DIR}/yt/yt/server/master/object_server/type_handler.cpp
   ${PROJECT_SOURCE_DIR}/yt/yt/server/master/object_server/yson_intern_registry.cpp
   ${PROJECT_SOURCE_DIR}/yt/yt/server/master/orchid_server/cypress_integration.cpp
+  ${PROJECT_SOURCE_DIR}/yt/yt/server/master/plugin_server/config.cpp
+  ${PROJECT_SOURCE_DIR}/yt/yt/server/master/plugin_server/helpers.cpp
+  ${PROJECT_SOURCE_DIR}/yt/yt/server/master/plugin_server/plugin_manager.cpp
+  ${PROJECT_SOURCE_DIR}/yt/yt/server/master/plugin_server/plugin_node.cpp
+  ${PROJECT_SOURCE_DIR}/yt/yt/server/master/plugin_server/plugin_node_proxy.cpp
+  ${PROJECT_SOURCE_DIR}/yt/yt/server/master/plugin_server/plugin_node_type_handler.cpp
+  ${PROJECT_SOURCE_DIR}/yt/yt/server/master/plugin_server/plugin_ypath_service.cpp
   ${PROJECT_SOURCE_DIR}/yt/yt/server/master/scheduler_pool_server/config.cpp
   ${PROJECT_SOURCE_DIR}/yt/yt/server/master/scheduler_pool_server/cypress_integration.cpp
   ${PROJECT_SOURCE_DIR}/yt/yt/server/master/scheduler_pool_server/pool_resources.cpp
@@ -509,6 +518,7 @@ target_sources(yt-server-master PRIVATE
   ${PROJECT_BINARY_DIR}/yt/yt/server/master/maintenance_tracker_server/proto/maintenance_tracker.pb.h
   ${PROJECT_BINARY_DIR}/yt/yt/server/master/node_tracker_server/proto/node_tracker.pb.h
   ${PROJECT_BINARY_DIR}/yt/yt/server/master/object_server/proto/object_manager.pb.h
+  ${PROJECT_BINARY_DIR}/yt/yt/server/master/plugin_server/proto/plugin_manager.pb.h
   ${PROJECT_BINARY_DIR}/yt/yt/server/master/security_server/proto/security_manager.pb.h
   ${PROJECT_BINARY_DIR}/yt/yt/server/master/sequoia_server/proto/ground_update_queue_manager.pb.h
   ${PROJECT_BINARY_DIR}/yt/yt/server/master/transaction_server/proto/transaction_manager.pb.h
@@ -536,6 +546,7 @@ target_proto_messages(yt-server-master PRIVATE
   ${PROJECT_SOURCE_DIR}/yt/yt/server/master/maintenance_tracker_server/proto/maintenance_tracker.proto
   ${PROJECT_SOURCE_DIR}/yt/yt/server/master/node_tracker_server/proto/node_tracker.proto
   ${PROJECT_SOURCE_DIR}/yt/yt/server/master/object_server/proto/object_manager.proto
+  ${PROJECT_SOURCE_DIR}/yt/yt/server/master/plugin_server/proto/plugin_manager.proto
   ${PROJECT_SOURCE_DIR}/yt/yt/server/master/security_server/proto/security_manager.proto
   ${PROJECT_SOURCE_DIR}/yt/yt/server/master/sequoia_server/proto/ground_update_queue_manager.proto
   ${PROJECT_SOURCE_DIR}/yt/yt/server/master/transaction_server/proto/transaction_manager.proto

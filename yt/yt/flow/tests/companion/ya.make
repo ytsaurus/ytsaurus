@@ -19,7 +19,11 @@ RECURSE(
 IF (NOT OPENSOURCE)
     RECURSE(
         all_states
+        benchmark/cpp
+        benchmark/go
         jvm_options
+        resource/go
+        resource/go/pipeline
         retries
         types/go
         types/go/pipeline

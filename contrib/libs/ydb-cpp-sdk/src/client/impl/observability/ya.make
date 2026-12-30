@@ -2,6 +2,7 @@ LIBRARY()
 INCLUDE(${ARCADIA_ROOT}/contrib/libs/ydb-cpp-sdk/sdk_common.inc)
 SRCS(
     metric_buffer.cpp
+    metric_exporter.cpp
     metrics.cpp
     observation.cpp
     span.cpp

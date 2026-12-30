@@ -4,6 +4,8 @@
 
 #include <yt/yt/server/master/object_server/object.h>
 
+#include <yt/yt/core/phoenix/yson_decl.h>
+
 namespace NYT::NMaintenanceTrackerServer {
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -41,6 +43,7 @@ private:
 
     // NB: Save/Load do not persist TObject.
     PHOENIX_DECLARE_TYPE(TNontemplateMaintenanceTargetBase, 0x1b6009b9);
+    PHOENIX_DECLARE_YSON_DUMPABLE_MIXIN(TNontemplateMaintenanceTargetBase);
 };
 
 ////////////////////////////////////////////////////////////////////////////////

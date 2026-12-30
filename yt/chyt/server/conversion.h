@@ -5,9 +5,10 @@
 #include <yt/yt/client/table_client/public.h>
 
 #include <Storages/MergeTree/KeyCondition.h>
-#include <Core/NamesAndTypes.h>
+
 #include <Core/Block.h>
 #include <Core/Field.h>
+#include <Core/NamesAndTypes.h>
 
 namespace NYT::NClickHouseServer {
 
@@ -88,7 +89,7 @@ std::vector<int> GetColumnIndexToId(
 struct TBlockWithConversionSchema
 {
     const DB::Block& Block;
-    NTableClient::TTableSchemaPtr SchemaHint{nullptr};
+    NTableClient::TTableSchemaPtr SchemaHint{};
 };
 
 TSharedRange<NTableClient::TUnversionedRow> ToRowRange(

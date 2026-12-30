@@ -22,6 +22,7 @@ add_library(library-cpp-worker INTERFACE)
 target_link_libraries(library-cpp-worker INTERFACE
   contrib-libs-cxxsupp
   yutil
+  library-cpp-status_profiler
   cpp-worker-no_engine
   library-query-engine
 )

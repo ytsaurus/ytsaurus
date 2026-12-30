@@ -96,7 +96,7 @@ For a passthrough source, don’t use Go. Instead, specify `NYT::NFlow::TSwiftPa
 
 ### Interaction with Worker {#companion-info}
 
-When initializing, the [worker](../../flow/concepts/glossary.md#worker) requests from the Go companion the list of registered computations together with their type (`Source` or `Transform`). The list is fixed when the gRPC server starts: a computation added to the `Pipeline` after the start is no longer visible to the worker.
+When initializing, the [worker](../../flow/concepts/glossary.md#worker) requests from the Go companion the list of registered computations together with their type (`Source` or `Transform`). The list is fixed when the companion server starts: a computation added to the `Pipeline` after the start is no longer visible to the worker.
 
 After that, the worker addresses the computation by its `id` and sends batches of inputs. The worker reports the streams a source supplies messages to not once per job but on every request, so `rt.StreamSpecs()` and `rt.MessageBuilder(...)` in a source always describe the current request.
 
@@ -119,7 +119,7 @@ Every handler receives four arguments:
 | `msg` / `timer` / `visit` | The input being processed, together with the [key](../../flow/concepts/glossary.md#key) it is grouped by |
 | `out flow.OutputCollector` | Collecting output messages and setting [timers](../../flow/concepts/glossary.md#timer) |
 
-An error returned by a handler stops the processing of the rest of the batch: the worker retries the whole request, so a partial response would cause already processed inputs to be counted twice. The companion returns the `INTERNAL` gRPC error to the worker with the original text and by default writes it to `stderr`; the logger can be replaced with the `flow.WithLogger` option (see [Node companion](getting-started.md#node-companion)).
+An error returned by a handler stops the processing of the rest of the batch: the worker retries the whole request, so a partial response would cause already processed inputs to be counted twice. The companion returns an RPC error (`INTERNAL` for gRPC) to the worker with the original text and by default writes it to `stderr`; the logger can be replaced with the `flow.WithLogger` option (see [Node companion](getting-started.md#node-companion)).
 
 ### RowFunction {#row-function}
 
@@ -151,6 +151,8 @@ pipeline.AddStreams(
     flow.NewYSONStream[doubledMessage]("x2_numbers"),
 )
 ```
+
+Every derived column is optional, and Go strings become the YT type `string`. If a stream needs required columns — for example, the spec is ported from C++ and a group-by column is declared with `required = %true` — register the stream via `flow.NewStream` with an explicit schema, or describe the schema directly in `pipeline.yson` without registering the stream in Go. Otherwise the deploy fails with an error like `Column "..." has inconsistent types in original and group-by schemas`: the derived optional column conflicts with the group-by schema.
 
 In the handler, the input is decoded into a structure, and the output is created and encoded without working with `Payload` and `MessageBuilder` directly:
 
@@ -358,6 +360,7 @@ close(results)
 | Method | Description |
 | --- | --- |
 | `rt.MessageBuilder(streamID)` | Create a `MessageBuilder` for the given output [stream](../../flow/concepts/glossary.md#stream-and-computation) |
+| `rt.GetResource(alias)` | A [companion resource](#companion-resources) by alias or ID |
 | `rt.Parameters()` | Computation parameters from the static spec |
 | `rt.DynamicParameters()` | Computation parameters from the dynamic spec |
 | `rt.KeySchema()` | The schema of the [key](../../flow/concepts/glossary.md#key) the batch is grouped by |
@@ -487,7 +490,7 @@ out.AddMessage(keyedMessage, flow.AddMessageOptions{
 - `flow.PayloadHashMessageIDSuffix()` uses a 128-bit CityHash of the canonical payload wire representation. Equal payloads with the same parent and stream get the same message ID; a hash collision is theoretically possible.
 - `flow.UserDefinedMessageIDSuffix(value)` rejects an empty value. The caller is responsible for keeping the value stable and unique among distinct logical messages with the same parent and stream.
 
-Payload hashes and user-defined suffixes are supported only by Swift computations. They make message identity independent of emission order, but don’t remove the [Swift determinism requirement](../../flow/concepts/swift.md#determinism): the same message ID must still denote the same logical output.
+Only Swift computations support payload hashes and user-defined suffixes. These suffixes can preserve message identity when the emission order changes. Check the [replay guarantees](../../flow/concepts/swift.md#determinism) before choosing a suffix. To process at least one of several alternative outputs, explicitly set `input_deduplication = input_messages` on the downstream transform.
 
 The `StreamID` field of `flow.TimerRequest` selects the timer stream; an empty value means the pipeline’s only timer stream.
 
@@ -533,14 +536,42 @@ To start a Go companion, declare the `CompanionManager` resource in the static s
 };
 ```
 
-The `resource_class_name` parameter points to the resource class that will start the companion.
-For a Go companion, `resource_class_name` must always be `NYT::NFlow::NCompanion::TCompanionManager`.
+Use `parameters.process_batch_timeout` to set the [batch timeout](../concepts/companion.md#timeouts) independently of `parameters.timeout` for control requests.
+
+To start a Go companion, set the manager’s `resource_class_name` to `NYT::NFlow::NCompanion::TCompanionManager`.
 
 The companion process is described by the `entrypoint` parameter (`executable`, `args`, `env`); the worker starts the companion itself and monitors its lifecycle. When [starting a pipeline from a host](getting-started.md#launch) through `pipeline.Run()`, you don’t need to fill in `entrypoint` manually: the Go binary writes `entrypoint = {"executable" = "./go_companion"}` itself, and `flow_server` delivers the binary to the job under that name.
 
 The `companion_process_count` parameter is accepted and validated by a Go companion but sets nothing: pre-forking is needed by Python because of the GIL, whereas a Go companion serves requests concurrently with goroutines. For details, see [Companion parallelism](getting-started.md#companion-process-count).
 
 For more on specs, see the [Spec, DynamicSpec, and Config](../../flow/concepts/spec.md) section.
+
+## Companion resources {#companion-resources}
+
+If several jobs need the same dictionary or connection pool, host it in the Go companion process. Jobs in that process share the instance, so it must support concurrent access from multiple goroutines.
+
+1. Implement `flow.Resource` with the method `Load(context.Context, *flow.ResourceContext) error`. The context provides the resource ID (`ResourceID`), static and dynamic parameters (`Parameters` and `DynamicParameters`), and dependencies by local alias (`Dependencies`).
+1. Before calling `pipeline.Run()`, register the type with `flow.AddResource[Dictionary](pipeline)`. The SDK creates instances with `new(Dictionary)`. The implementation name combines the package path and type name, for example, `main.Dictionary`. To set the name and factory explicitly, call `pipeline.AddResource("Dictionary", func() flow.Resource { return &Dictionary{} })`. The factory must return a fresh instance on every call. An earlier batch may still use the previous instance, and the SDK unloads it independently.
+1. [Wire the resource into the spec](../concepts/companion.md#companion-resources). Set `parameters.companion_resource_class` to the registered name. Go companions run only on workers. In each computation’s `required_resource_ids`, set `worker = %true` and `controller = %false` for the Go resource, its manager, and any resource that depends on either of them directly or indirectly. Flags in `dependencies` do not prevent the controller from loading a dependency.
+1. In the handler, look up the resource by its alias in `required_resource_ids`, for example, `dict, err := flow.UseResource[*Dictionary](rt, "dict")`. If you omit the alias, use the resource ID. Check the error: the type might not match, and you can detect an unavailable resource with `errors.Is(err, flow.ErrResourceNotAvailable)`. Look up the resource again for every batch.
+
+In `ResourceContext`, `IncarnationID` identifies the resource proxy on the worker. `IncarnationGeneration` orders incarnations of this resource within the worker’s resource manager. After recovery, a new object in the companion can have the same values.
+
+Use `rctx.Lifetime` from `*flow.ResourceContext` for background work. Each resource instance has its own `context.Context`. It stays active after the RPC ends and across successful calls to `Reconfigure`. After recovery, the new instance gets a fresh context even if the incarnation ID and generation stay the same.
+
+The SDK cancels the context when it unloads or replaces the instance, when `Load` or `Reconfigure` fails, or during graceful shutdown of the companion server. Cancellation propagates to all resources that depend on the instance directly or indirectly.
+
+Pass `rctx.Lifetime` to operations that support cancellation or use `<-rctx.Lifetime.Done()` in a `select`. A long-running `Load` can also stop on this signal. Give `Load` its own timeout: when a dependency updates successfully in place, the SDK waits for the current `Load` to finish before reloading with the new reference.
+
+When stopping or restarting a companion, the worker can terminate the process with `SIGKILL`. The resource might never receive the cancellation signal, and the SDK might never call `Unload`. If the resource holds an external lock, make sure the lock can be released even if the process dies, for example by setting an expiration time.
+
+If the worker supplies a target revision, `TargetRevision` contains its `RevisionID` and an optional `Spec` of type `yson.RawValue`. Otherwise, `TargetRevision` is `nil`. The worker can change the spec when preparing the revision. If your resource uses revisions, apply the target before `Load` or `Reconfigure` returns successfully.
+
+To update the dynamic parameters or revision in place, implement `Reconfigure(context.Context, *flow.ResourceContext) error`. Without this method, such updates leave the object unchanged. When a dependency reference changes, the SDK creates a new instance of the dependent resource and calls `Load`. Batches already in progress can access the object during `Reconfigure`, so synchronize access to mutable data.
+
+To release external resources, implement `Unload()`. The SDK calls it after the last holder releases a retired instance and also when `Load` fails. If cancellation occurs while the factory is running, the SDK can call `Unload` without calling `Load`. Cleanup must work both without a saved `ResourceContext` and after partial initialization.
+
+See the [dependency chain example]({{source-root}}/yt/yt/flow/tests/companion/resource/go/pipeline/main.go) and [its spec]({{source-root}}/yt/yt/flow/tests/companion/resource/go/pipeline/pipeline.yson). In computation tests, pass ready-to-use instances by alias in `flowtest.Options.Resources`.
 
 ## See also
 

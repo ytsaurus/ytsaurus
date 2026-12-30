@@ -22,9 +22,9 @@ TProcessFunctionGraphTestHarness& TProcessFunctionGraphTestHarness::RegisterStre
 }
 
 template <class TState>
-TState TProcessFunctionGraphTestHarness::ReadNodeState(TStringBuf nodeId, TStringBuf name, const TKey& key)
+TState TProcessFunctionGraphTestHarness::ReadNodeState(TStringBuf nodeId, const TStateName& name, const TKey& key)
 {
-    return Environment_.ReadKeyState<TState>(Format("functions/%v/%v", nodeId, name), key);
+    return Environment_.ReadKeyState<TState>(TStateName(Format("functions/%v/%v", nodeId, name)), key);
 }
 
 ////////////////////////////////////////////////////////////////////////////////

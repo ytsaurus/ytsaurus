@@ -286,6 +286,9 @@ public:
         }
 
         auto* node = context->GetNode();
+        auto nodeHolder = TEphemeralObjectPtr<TNode>(node);
+        auto nodeRegistrationRevision = node->GetRegistrationRevision();
+
         const auto& resourceUsage = context->GetNodeResourceUsage();
         const auto& resourceLimits = context->GetNodeResourceLimits();
 
@@ -348,6 +351,11 @@ public:
 
         const auto& chunkReplicaFetcher = Bootstrap_->GetChunkManager()->GetChunkReplicaFetcher();
         auto replicas = chunkReplicaFetcher->GetChunkReplicas(chunksToFetchReplicas, /*includeUnapproved*/ true);
+
+        // Replica fetching may switch context, allowing the node to be unregistered or removed.
+        if (!node->CheckDataNodeIsAliveAndUnchanged(nodeRegistrationRevision)) {
+            return;
+        }
 
         for (const auto& scheduleJobContext : scheduleJobContexts) {
             if (resourceUsage.seal_slots() >= resourceLimits.seal_slots()) {

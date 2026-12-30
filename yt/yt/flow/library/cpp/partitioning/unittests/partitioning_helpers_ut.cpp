@@ -7,6 +7,8 @@
 
 namespace NYT::NFlow {
 
+using NYT::ToProto;
+
 using namespace NLogging;
 using namespace NYTree;
 using namespace NYson;
@@ -92,13 +94,12 @@ public:
     void FillCompletedStreams(const TPartitionPtr& partition, const THashSet<TStreamId>& completedStreams)
     {
         auto status = New<TPartitionJobStatus>();
-        status->LastTraverseData = New<TFromPartitionTraverseData>();
-        status->LastTraverseData->Node = New<TNodeTraverseData>();
+        auto job = New<TJobStatus>();
+        auto* streams = job->mutable_traverse()->mutable_streams();
         for (const auto& streamId : completedStreams) {
-            auto stream = New<TStreamTraverseData>();
-            stream->State = EStreamState::Completed;
-            status->LastTraverseData->Node->Streams[streamId] = std::move(stream);
+            GetOrCreateJobStream(streams, streamId.Underlying()).set_state(TJobStatus::TStream::COMPLETED);
         }
+        status->LastTraverseData = TTraverseSnapshot(std::move(job));
         FlowView->Feedback->PartitionJobStatuses[partition->PartitionId] = std::move(status);
     }
 
@@ -174,8 +175,8 @@ TEST_F(TBlockedStreamComputerTest, WindowCompletionOnlyUnblocksTheCurrentJobAndE
     auto status = New<TPartitionJobStatus>();
     status->CurrentJobId = partition->CurrentJobId;
     status->CurrentJobStatus = New<TJobStatus>();
-    status->CurrentJobStatus->JobId = *partition->CurrentJobId;
-    status->CurrentJobStatus->Epoch = FlowView->State->ExecutionSpec->GetEpoch();
+    ToProto(status->CurrentJobStatus->mutable_job_id(), *partition->CurrentJobId);
+    status->CurrentJobStatus->set_epoch(FlowView->State->ExecutionSpec->GetEpoch());
     status->LastCompletedOutputStreamIds.insert(StreamA);
     FlowView->Feedback->PartitionJobStatuses[partition->PartitionId] = status;
 
@@ -184,9 +185,9 @@ TEST_F(TBlockedStreamComputerTest, WindowCompletionOnlyUnblocksTheCurrentJobAndE
         return GetBlockedStreams(computer, MakeUintKey(10));
     };
     EXPECT_THAT(blocked(), ::testing::ElementsAre(StreamB));
-    --status->CurrentJobStatus->Epoch;
+    status->CurrentJobStatus->set_epoch(status->CurrentJobStatus->epoch() - 1);
     EXPECT_THAT(blocked(), ::testing::ElementsAre(StreamA, StreamB));
-    ++status->CurrentJobStatus->Epoch;
+    status->CurrentJobStatus->set_epoch(status->CurrentJobStatus->epoch() + 1);
     partition->CurrentJobId = TJobId(TGuid::Create());
     EXPECT_THAT(blocked(), ::testing::ElementsAre(StreamA, StreamB));
 }

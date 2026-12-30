@@ -12,6 +12,7 @@
 #include <yt/yt/flow/library/cpp/misc/counter.h>
 #include <yt/yt/flow/library/cpp/misc/lexicographically_serialize.h>
 #include <yt/yt/flow/library/cpp/misc/ordered_memory.h>
+#include <yt/yt/flow/library/cpp/status_profiler/public.h>
 
 #include <yt/yt/core/yson/string.h>
 
@@ -20,7 +21,6 @@
 
 #include <library/cpp/yt/system/spin_lock.h>
 
-#include <functional>
 #include <list>
 #include <map>
 
@@ -91,8 +91,6 @@ struct TOrderedSourcePartitionState
     TIntrusivePtr<TOrderedMemory<TOffset, TStateReadSettings>> ReadSettingsMemory;
 
     void EnsureInvariants() const;
-
-    void NormalizeOffsets(const std::function<TOffset(const TOffset&)>& normalizeOffset);
 
     REGISTER_YSON_STRUCT(TOrderedSourcePartitionState);
 
@@ -202,11 +200,21 @@ protected:
     // To implement.
 
     virtual TOffset GetNextOffset(const TOffset& offset) const = 0;
-    virtual TOffset NormalizeOffset(const TOffset& offset) const;
     virtual std::string ConvertOffsetToLexicographicallyComparableString(const TOffset& offset) const = 0;
     virtual bool AreOffsetsConsecutive() const = 0;
     virtual bool CanCommittedOffsetExceedNextReadOffset() const = 0;
     virtual i64 DoGetEstimatedRowsAtOffset(TOffset offset) = 0;
+
+    //! Optional connector state for replay. Publications can arrive out of offset order.
+    virtual void DoInitReplayState(const IInitContextPtr& /*initContext*/)
+    { }
+
+    virtual void DoMarkPublished(const TOffset& /*offset*/)
+    { }
+
+    //! Drop the persisted prefix before the epoch state is saved.
+    virtual void DoSyncReplayState(const TOffset& /*persistedOffsetExclusive*/)
+    { }
 
     virtual void DoInit()
     { }

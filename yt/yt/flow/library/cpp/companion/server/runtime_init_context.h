@@ -23,7 +23,7 @@ public:
         NYTree::IMapNodePtr parametersNode,
         NYTree::TYsonStructPtr parametersObject = {},
         THashMap<TResourceId, IResourcePtr> resources = {},
-        std::string prefix = {},
+        TStateName prefix = {},
         NProfiling::TProfiler profiler = {},
         TCompanionServerContextPtr serverContext = {},
         TComputationId computationId = {},
@@ -38,7 +38,7 @@ public:
     IInitContextPtr AsKey(TKey key) const override;
 
     IRuntimeInitContextPtr WithPrefix(TStringBuf prefix) const override;
-    const std::string& GetPrefix() const override;
+    const TStateName& GetPrefix() const override;
 
     NYTree::IMapNodePtr GetParametersNode() const override;
     NYTree::TYsonStructPtr GetParametersObject() const override;
@@ -61,8 +61,8 @@ public:
     TPartitionId GetPartitionId() const override;
 
 protected:
-    IExternalStateManagerPtr GetExternalStateManagerOrThrow(const std::string& name) const override;
-    IExternalStateJoinerPtr GetExternalStateJoinerOrThrow(const std::string& name) const override;
+    IExternalStateManagerPtr GetExternalStateManagerOrThrow(const TStateName& name) const override;
+    IExternalStateJoinerPtr GetExternalStateJoinerOrThrow(const TStateName& name) const override;
 
 private:
     const TCompanionStateStorePtr StateStore_;
@@ -71,7 +71,7 @@ private:
     const NYTree::TYsonStructPtr ParametersObject_;
     //! Companion resources keyed by required-resource alias.
     const THashMap<TResourceId, IResourcePtr> Resources_;
-    const std::string Prefix_;
+    const TStateName Prefix_;
     const NProfiling::TProfiler Profiler_;
     //! Process-wide facilities of the hosting companion; null only when a test
     //! constructs the context directly.

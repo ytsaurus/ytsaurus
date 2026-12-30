@@ -18,6 +18,8 @@
 
 namespace NYql::NYtflow {
 
+using TComputationCounters = THashMap<std::pair<TString, TStringBuf>, ui32>;
+
 struct TRequestedCredentials
 {
     TString YdbToken;
@@ -41,12 +43,13 @@ struct TBuildPipelineSpecContext: public NPrepare::TContext
 {
     using TStreamKey = std::pair<const TExprNode*, ui32>;
 
-    THashMap<TStringBuf, ui32>& ComputationCounters;
+    TComputationCounters& ComputationCounters;
     const NKikimr::NMiniKQL::IFunctionRegistry* FunctionRegistry;
     const TUserDataTable& UserDataBlocks;
     THashMap<TString, TString> SecureParams;
     bool EnableComputationPatternResources;
     const TString OptLLVM;
+    const TString LambdaFileNameSuffix;
     TVector<TFile> Files;
     THashMap<TString, ui32> StreamCounters;
     // Intermediate streams use (operation, output index); persistent streams use (source/sink, 0).
@@ -55,7 +58,7 @@ struct TBuildPipelineSpecContext: public NPrepare::TContext
 public:
     TBuildPipelineSpecContext(
         NPrepare::TContext& prepareCtx,
-        THashMap<TStringBuf, ui32>& computationCounters,
+        TComputationCounters& computationCounters,
         const NKikimr::NMiniKQL::IFunctionRegistry* functionRegistry,
         const TUserDataTable& userDataBlocks,
         const THashMap<TString, TString>& secureParams);
@@ -85,6 +88,12 @@ void AddComputationPatternResource(
     TBuildPipelineSpecContext& ctx);
 
 void AddHoppingComputationPatternResources(
+    const TString& computationName,
+    NYT::NFlow::TComputationSpecPtr computationSpec,
+    NYT::NFlow::TPipelineSpecPtr pipelineSpec,
+    TBuildPipelineSpecContext& ctx);
+
+void AddStatefulAggregateComputationPatternResources(
     const TString& computationName,
     NYT::NFlow::TComputationSpecPtr computationSpec,
     NYT::NFlow::TPipelineSpecPtr pipelineSpec,

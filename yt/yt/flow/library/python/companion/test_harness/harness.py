@@ -2,7 +2,7 @@
 
 import uuid
 from contextlib import contextmanager
-from typing import Any, Dict, List, Optional, Set
+from typing import Any, Dict, List, Mapping, Optional, Set
 
 from ..computation import Computation, SourceComputation, _classify_callable
 from ..context import RequestContext, _is_proto_message_class
@@ -17,13 +17,16 @@ from ..row import (
     Visit,
     EMPTY_SCHEMA,
 )
-from ..state import ExternalState, ProtoExternalState, State, StateFormat, StatesHolder
+from ..state import ExternalState, ProtoExternalState, State, StateFormat, StateTimestamp, StatesHolder
 from ..stream import RawStream, StreamIdsMapping, StreamSpecs
 from .response import ProcessResponse
 
+# Swift-map hosting parameter permitting multi-parent output groups.
+ALLOW_BATCHING_PARAMETER = "allow_batching_with_relaxed_guarantees"
+
 
 def _patch_binary_values(payload: Payload, fields: dict):
-    """Ensure non-UTF-8 bytes survive Payload.__getitem__ access.
+    """Preserve legacy binary indexing for keyword-based test messages.
 
     ``Payload.__getitem__`` auto-decodes ``bytes`` to ``str`` for STRING
     columns.  This crashes for raw protobuf data that isn't valid UTF-8.
@@ -49,20 +52,21 @@ def _patch_binary_values(payload: Payload, fields: dict):
 class ComputationHarness:
     """Test harness for Flow pipeline business logic.
 
-    Mirrors Java's ``TestComputationHarness`` but uses Pythonic conventions:
-    keyword arguments, context managers, pytest fixtures.
+    ``external_state_timestamps`` and ``joined_external_state_timestamps`` bind state names
+    to timestamp columns. For protobuf states, supply the mapped field number as well.
 
     Example::
 
         harness = ComputationHarness(
-            WordCountMapper(),
+            word_count,
             streams={"words": schema(word="string")},
             key_schema=schema(word="string"),
             internal_states={"word-state"},
         )
+        key = harness.build_key(word="hello")
         msg = harness.build_message("words", key=key, word="hello")
-        with harness.processing([msg]) as r:
-            assert r.internal_state("word-state", key)[b"count"] == 1
+        result = harness.process([msg])
+        assert result.internal_state("word-state", key)["count"] == 1
     """
 
     def __init__(
@@ -77,11 +81,20 @@ class ComputationHarness:
         joined_external_states: Optional[Dict[str, TableSchema]] = None,
         proto_external_states: Optional[Dict[str, type]] = None,
         joined_proto_external_states: Optional[Dict[str, type]] = None,
+        external_state_timestamps: Optional[Dict[str, StateTimestamp]] = None,
+        joined_external_state_timestamps: Optional[Dict[str, StateTimestamp]] = None,
         parameters: Optional[Dict[str, Any]] = None,
         resources: Optional[Dict[str, Any]] = None,
         source: bool = False,
+        mode: Optional[str] = None,
+        swift_map: bool = False,
         computation_id: str = "test",
     ):
+        """Use ``mode="row"`` or ``mode="batch"`` to select how the handler receives inputs.
+
+        With ``swift_map=True``, inputs must be messages and timers cannot be set.
+        Each output group needs a parent. Set ``allow_batching_with_relaxed_guarantees`` to allow multiple parents.
+        """
         self._computation_id = computation_id
         self._key_schema = key_schema or EMPTY_SCHEMA
         self._internal_state_names = internal_states or set()
@@ -89,10 +102,19 @@ class ComputationHarness:
         self._joined_external_state_schemas = joined_external_states or {}
         self._proto_external_states = proto_external_states or {}
         self._joined_proto_external_states = joined_proto_external_states or {}
-        for schemas, messages in (
-            (self._external_state_schemas, self._proto_external_states),
-            (self._joined_external_state_schemas, self._joined_proto_external_states),
+        self._external_state_timestamps = external_state_timestamps or {}
+        self._joined_external_state_timestamps = joined_external_state_timestamps or {}
+        for schemas, messages, timestamps in (
+            (self._external_state_schemas, self._proto_external_states, self._external_state_timestamps),
+            (
+                self._joined_external_state_schemas,
+                self._joined_proto_external_states,
+                self._joined_external_state_timestamps,
+            ),
         ):
+            unknown = timestamps.keys() - schemas.keys() - messages.keys()
+            if unknown:
+                raise ValueError(f"Timestamp configured for unknown external states: {sorted(unknown)}")
             if schemas.keys() & messages.keys():
                 raise ValueError("An external state cannot have both row and proto formats")
             for name, proto_class in messages.items():
@@ -102,13 +124,14 @@ class ComputationHarness:
         # Companion-hosted resources by the alias the computation looks them up
         # under; stubs are fine, nothing here drives the resource lifecycle.
         self._resources = resources or {}
-        self._source = source
         # None omits input_stream_ids, so min_input_watermark uses every watermark supplied.
         if input_streams is not None:
             unknown = [stream_id for stream_id in input_streams if stream_id not in streams]
             if unknown:
                 raise ValueError(f"Input streams {unknown} are not in streams")
         self._input_streams = input_streams
+        self._swift_map = swift_map
+        self._allow_batching = self._parameters.get(ALLOW_BATCHING_PARAMETER) is True
 
         # Build stream infrastructure.
         self._stream_schemas = streams
@@ -120,7 +143,7 @@ class ComputationHarness:
         self._stream_specs = StreamSpecs(mapping, stream_list)
 
         # Build the computation.
-        proc_fn, fn_type = _classify_callable(function)
+        proc_fn, fn_type = _classify_callable(function, mode=mode)
         if source:
             self._computation = SourceComputation(computation_id, proc_fn, fn_type)
         else:
@@ -135,16 +158,30 @@ class ComputationHarness:
             builder.set(name, value)
         return builder.finish()
 
-    def build_message(self, stream_id: str, *, key=None, event_timestamp=0, **fields) -> ExtendedMessage:
-        """Build an ExtendedMessage for the given stream."""
+    def build_message(
+        self, stream_id: str, *payload_fields: Mapping[str, Any], key=None, event_timestamp=0, **fields
+    ) -> ExtendedMessage:
+        """Build an input message from one positional mapping or from keyword fields.
+
+        A positional mapping uses the stream's wire types, including bytes for binary values.
+        Read such values with ``message.payload.get_raw(name)``. Keyword fields preserve the
+        historical harness behavior for non-UTF-8 strings.
+        """
+        if len(payload_fields) > 1 or (payload_fields and fields):
+            raise TypeError("Pass either one positional payload mapping or keyword fields")
         stream_schema = self._stream_schemas.get(stream_id)
         if stream_schema is None:
             raise ValueError(f"Unknown stream: {stream_id}")
         builder = PayloadBuilder(stream_schema)
-        for name, value in fields.items():
+        values = payload_fields[0] if payload_fields else fields
+        for name, value in values.items():
             builder.set(name, value)
         payload = builder.finish()
-        _patch_binary_values(payload, fields)
+        if payload_fields:
+            stream = self._stream_specs.get_stream(stream_id)
+            payload = stream.from_proto(stream.to_proto(payload))
+        else:
+            _patch_binary_values(payload, fields)
         spec_id = self._stream_specs.get_stream_spec_id(stream_id)
         return ExtendedMessage(
             message_id=str(uuid.uuid4()),
@@ -176,8 +213,7 @@ class ComputationHarness:
 
     # -- Processing --
 
-    @contextmanager
-    def processing(
+    def process(
         self,
         messages=None,
         timers=None,
@@ -188,8 +224,8 @@ class ComputationHarness:
         internal_states=None,
         external_states=None,
         joined_external_states=None,
-    ):
-        """Execute a processing step and yield the response for assertions.
+    ) -> ProcessResponse:
+        """Execute a processing step and return the response for assertions.
 
         Args:
             messages: Input messages (list of ExtendedMessage).
@@ -207,7 +243,7 @@ class ComputationHarness:
                 ``{state_name: {key_payload: value}}`` where value is
                 ExternalState, Payload, ProtoExternalState or a declared protobuf message.
 
-        Yields:
+        Returns:
             ProcessResponse for assertions.
         """
         response_ctx, joined_holders = self._do_process(
@@ -220,7 +256,32 @@ class ComputationHarness:
             external_states=external_states or {},
             joined_external_states=joined_external_states or {},
         )
-        yield ProcessResponse(response_ctx, joined_holders)
+        return ProcessResponse(response_ctx, joined_holders)
+
+    @contextmanager
+    def processing(
+        self,
+        messages=None,
+        timers=None,
+        *,
+        visits=None,
+        watermarks=None,
+        system_watermarks=None,
+        internal_states=None,
+        external_states=None,
+        joined_external_states=None,
+    ):
+        """Yield the result of :meth:`process` for context manager callers."""
+        yield self.process(
+            messages,
+            timers,
+            visits=visits,
+            watermarks=watermarks,
+            system_watermarks=system_watermarks,
+            internal_states=internal_states,
+            external_states=external_states,
+            joined_external_states=joined_external_states,
+        )
 
     # -- Internal --
 
@@ -235,6 +296,12 @@ class ComputationHarness:
         external_states: Dict[str, Dict[Payload, Any]],
         joined_external_states: Dict[str, Dict[Payload, Any]],
     ):
+        if self._swift_map and (timers or visits):
+            raise ValueError(
+                "swift map hosting delivers only messages to the computation, "
+                f"got {len(timers)} timers and {len(visits)} visits"
+            )
+
         # Build static_spec for Job.
         static_params = dict(self._parameters)
         if self._internal_state_names:
@@ -268,36 +335,37 @@ class ComputationHarness:
                 holder.load(key_payload.row, state_obj)
             int_holders[state_name] = holder
 
-        # Build external StatesHolders and pre-populate.
         ext_holders: Dict[str, StatesHolder] = {}
-        for state_name, state_schema in self._external_state_schemas.items():
-            holder = StatesHolder(state_name, self._key_schema, state_schema)
-            pre = external_states.get(state_name, {})
-            for key_payload, value in pre.items():
-                state_obj = self._coerce_external_state(value)
-                holder.load(key_payload.row, state_obj)
-            ext_holders[state_name] = holder
-
-        # Build read-only joined external StatesHolders and pre-populate via load().
         joined_holders: Dict[str, StatesHolder] = {}
-        for state_name, state_schema in self._joined_external_state_schemas.items():
-            holder = StatesHolder(state_name, self._key_schema, state_schema)
-            pre = joined_external_states.get(state_name, {})
-            for key_payload, value in pre.items():
-                state_obj = self._coerce_external_state(value)
-                holder.load(key_payload.row, state_obj)
-            joined_holders[state_name] = holder
-
-        for proto_messages, preload, holders in (
-            (self._proto_external_states, external_states, ext_holders),
-            (self._joined_proto_external_states, joined_external_states, joined_holders),
+        for schemas, proto_messages, timestamps, preload, holders in (
+            (
+                self._external_state_schemas,
+                self._proto_external_states,
+                self._external_state_timestamps,
+                external_states,
+                ext_holders,
+            ),
+            (
+                self._joined_external_state_schemas,
+                self._joined_proto_external_states,
+                self._joined_external_state_timestamps,
+                joined_external_states,
+                joined_holders,
+            ),
         ):
+            for name, state_schema in schemas.items():
+                holder = StatesHolder(name, self._key_schema, state_schema, timestamp=timestamps.get(name))
+                for key, value in preload.get(name, {}).items():
+                    holder.load(key.row, self._coerce_external_state(value))
+                holders[name] = holder
+
             for name, proto_class in proto_messages.items():
                 holder = StatesHolder(
                     name,
                     self._key_schema,
                     state_format=StateFormat.PROTO,
                     proto_type=proto_class.DESCRIPTOR.full_name,
+                    timestamp=timestamps.get(name),
                 )
                 for key, value in preload.get(name, {}).items():
                     holder.load(key.row, self._coerce_proto_external_state(value, proto_class))
@@ -331,12 +399,29 @@ class ComputationHarness:
         # Pick up the values changed in place, as the response path does before serializing.
         for holder in response_ctx.internal_states.values():
             holder.collect_modified()
+        if self._swift_map:
+            self._check_swift_map_results(response_ctx.transform_results)
         return response_ctx, joined_holders
+
+    def _check_swift_map_results(self, transform_results):
+        """Mirror the worker-side lineage rules of swift-map hosting."""
+        for result in transform_results:
+            if result.timers:
+                raise ValueError("timers are not supported in a swift map computation")
+            if not any(result.distribute):
+                continue
+            if len(result.parent_ids) > 1 and not self._allow_batching:
+                raise ValueError(
+                    f"output group merges {len(result.parent_ids)} parents; a swift map job rejects "
+                    'such output with "Message should have exactly one parent message (not timer)" '
+                    f'unless the computation parameter "{ALLOW_BATCHING_PARAMETER}" is set to true'
+                )
 
     @staticmethod
     def _coerce_internal_state(value) -> State:
         if isinstance(value, State):
-            return value
+            # A request loads its own entry from the prior response's wire bytes.
+            return State(reset=value.reset, state=value.state)
         if isinstance(value, bytes):
             return State(reset=False, state=value)
         if isinstance(value, dict):

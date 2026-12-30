@@ -615,15 +615,11 @@ void FillStreamStateMessage(
             for (const auto& partitionDesc : GetOrDefault(intermediateDescriptions, computationId)) {
                 if (partitionDesc.PartitionJobStatus && partitionDesc.PartitionJobStatus->CurrentJobStatus) {
                     const auto& jobStatus = partitionDesc.PartitionJobStatus->CurrentJobStatus;
-                    auto isActive = [&] (const auto& streams) {
-                        const auto* stream = streams.FindPtr(streamId);
-                        return stream && *stream && (*stream)->State == EStreamState::Active;
-                    };
-                    const auto& traverse = jobStatus->FromPartitionTraverseData;
-                    const bool active = pipelineSpec->ExperimentalProgressMode == EProgressMode::InflightWindows
-                        ? isActive(jobStatus->StreamReports)
-                        : traverse && traverse->Node && isActive(traverse->Node->Streams);
-                    if (active) {
+                    const auto& streams = pipelineSpec->ExperimentalProgressMode == EProgressMode::InflightWindows
+                        ? jobStatus->stream_reports()
+                        : jobStatus->traverse().streams();
+                    const auto* stream = FindJobStream(streams, streamId.Underlying());
+                    if (stream && stream->state() == TJobStatus::TStream::ACTIVE) {
                         info.ExamplePartition = partitionDesc.Partition->PartitionId;
                         break;
                     }
@@ -714,6 +710,16 @@ TPipelineDescription DescribePipeline(const TDescribePipelineArguments& argument
 
     TParsedPipelineParameters parsedParameters;
     ValidateSpecs(pipelineSpec, pipelineDynamicSpec, pipeline.Messages, &parsedParameters);
+
+    if (auto partitionId = flowView->EphemeralState->PartitionMissingTraverseData) {
+        auto& partitions = executionSpec->Layout->Partitions;
+        if (auto it = partitions.find(partitionId); it != partitions.end()) {
+            auto& message = pipeline.Messages.emplace_back();
+            message.Level = ELogLevel::Warning;
+            const auto& computationId = it->second->ComputationId;
+            message.Text = Format("Progress blocked by missing traverse data from partition %v of computation %v", partitionId, computationId);
+        }
+    }
 
     {
         auto& message = pipeline.Messages.emplace_back();
@@ -841,7 +847,7 @@ TPipelineDescription DescribePipeline(const TDescribePipelineArguments& argument
             compDesc->UnstablePartitionCount++;
         } else {
             const auto& currentJobStatus = (*jobStatus)->CurrentJobStatus;
-            if (currentJobStatus->InitedTime && now - *currentJobStatus->InitedTime < unstableThreshold) {
+            if (currentJobStatus->has_inited_time() && now - TInstant::MicroSeconds(currentJobStatus->inited_time()) < unstableThreshold) {
                 // Job recently started — warming up, unstable.
                 compDesc->UnstablePartitionCount++;
             }

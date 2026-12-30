@@ -12,6 +12,7 @@
 #include <yt/yt/core/ytree/yson_struct.h>
 
 #include <yt/yt/flow/library/cpp/file_storage/public.h>
+#include <yt/yt/flow/library/cpp/status_profiler/public.h>
 #include <yt/yt/library/profiling/sensor.h>
 
 namespace NYT::NFlow {

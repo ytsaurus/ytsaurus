@@ -58,6 +58,10 @@ struct TDynamicSecurityManagerConfig
     bool EnableDetailedMasterMemoryProfiling;
     bool EnableDelayedMembershipClosureRecomputation;
     bool EnableAccessLog;
+
+    //! Logs nodes below the subtree root during copy and move operations.
+    bool EnableRecursiveCopyAccessLog;
+
     TDuration MembershipClosureRecomputePeriod;
     bool EnableMasterMemoryUsageValidation;
     bool EnableMasterMemoryUsageAccountOvercommitValidation;
@@ -99,6 +103,9 @@ struct TDynamicSecurityManagerConfig
     // Increase clusterwide read/write limits to default for every user.
     // Don’t turn it on unless you know what you’re doing.
     bool SyncClusterwideAndDefaultLimits;
+
+    // COMPAT(kvk1920)
+    bool FixObjectTypeInAuthorizationError;
 
     REGISTER_YSON_STRUCT(TDynamicSecurityManagerConfig);
 

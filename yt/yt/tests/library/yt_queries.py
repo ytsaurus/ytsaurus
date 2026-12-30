@@ -31,18 +31,18 @@ class Query:
         previous_state = None
 
         while True:
-            query = self.get(attributes=["state", "error"], verbose=False)
+            query = self.get(attributes=["state", "issues"], verbose=False)
             state = query["state"]
             if ensure_state_order:
                 self._validate_state_order(previous_state, state)
             if counter % 10 == 0 or state in ("failed", "aborted", "completed") or state != previous_state:
                 print_debug(f"Query {self.id}: {state}")
-            if state in ("failed", "aborted"):
+            if state == "failed":
                 if raise_on_unsuccess:
-                    raise YtError.from_dict(query["error"])
+                    raise YtError.from_dict(query["issues"])
                 else:
                     return
-            elif state == "completed":
+            elif state in ("completed", "aborted"):
                 return
             time.sleep(self._poll_frequency)
             counter += 1
@@ -53,6 +53,9 @@ class Query:
 
     def get_error(self):
         return YtError.from_dict(self.get(attributes=["error"])["error"])
+
+    def get_issues(self):
+        return YtError.from_dict(self.get(attributes=["issues"])["issues"])
 
     @staticmethod
     def _validate_state_order(previous_state, state):

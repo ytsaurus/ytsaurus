@@ -1,10 +1,10 @@
-from yt_queue_agent_test_base import TestQueueAgentBase, ReplicatedObjectBase
+from yt_queue_agent_test_base import BaseTestQueueApi, ReplicatedObjectBase
 
 from yt_commands import (
     authors, create, create_queue_producer_session, get, insert_rows, remove,
     remove_queue_producer_session, select_rows, wait_for_tablet_state,
     push_queue_producer, raises_yt_error, start_transaction, commit_transaction,
-    sorted_dicts, sync_create_cells, get_driver)
+    sorted_dicts)
 
 from yt_type_helpers import normalize_schema, make_schema
 
@@ -21,7 +21,7 @@ import builtins
 ##################################################################
 
 
-class TestCreateQueueProducer(TestQueueAgentBase):
+class TestCreateQueueProducer(BaseTestQueueApi):
     ENABLE_MULTIDAEMON = True
 
     @authors("apachee")
@@ -42,7 +42,7 @@ class TestCreateQueueProducer(TestQueueAgentBase):
         wait_for_tablet_state("//tmp/p", "mounted")
 
 
-class TestCreateRemoveForQueueProducerSessions(TestQueueAgentBase):
+class TestCreateRemoveForQueueProducerSessions(BaseTestQueueApi):
     ENABLE_MULTIDAEMON = True
 
     @authors("apachee")
@@ -217,7 +217,7 @@ class TestCreateRemoveForQueueProducerSessions(TestQueueAgentBase):
         assert session["epoch"] == 2
 
 
-class TestProducerApi(TestQueueAgentBase):
+class TestProducerApi(BaseTestQueueApi):
     ENABLE_MULTIDAEMON = True
 
     def _check_session(self, producer_path, session_id, sequence_number, epoch, user_meta=None):
@@ -539,7 +539,7 @@ class TestProducerApi(TestQueueAgentBase):
         assert len(select_rows("* from [//tmp/q] where is_null(data)")) == 2
 
 
-class TestProducerApiReplicatedTable(TestQueueAgentBase, ReplicatedObjectBase):
+class TestProducerApiReplicatedTable(BaseTestQueueApi, ReplicatedObjectBase):
     ENABLE_MULTIDAEMON = True
     NUM_REMOTE_CLUSTERS = 1
 
@@ -548,19 +548,6 @@ class TestProducerApiReplicatedTable(TestQueueAgentBase, ReplicatedObjectBase):
         {"name": "$cumulative_data_weight", "type": "int64"},
         {"name": "data", "type": "string"},
     ]
-
-    def _get_drivers(self, clusters=None):
-        if clusters is None:
-            clusters = self.get_cluster_names()
-        return [get_driver(cluster=cluster) for cluster in clusters]
-
-    def _create_tablet_cells(self):
-        for driver in self._get_drivers():
-            sync_create_cells(1, driver=driver)
-
-    def setup_method(self, method):
-        super(TestProducerApiReplicatedTable, self).setup_method(method)
-        self._create_tablet_cells()
 
     @staticmethod
     def _create_replicated_queue(path, replica_modes, **kwargs):

@@ -16,6 +16,7 @@
 #include <yt/yt/client/tablet_client/index_info.h>
 
 #include <yt/yt/core/phoenix/type_decl.h>
+#include <yt/yt/core/phoenix/yson_decl.h>
 
 #include <library/cpp/yt/memory/ref_counted.h>
 
@@ -37,6 +38,7 @@ struct TStatisticsUpdateRequest
     using TLoadContext = NCellMaster::TLoadContext;
 
     PHOENIX_DECLARE_TYPE(TStatisticsUpdateRequest, 0x91953ffa);
+    PHOENIX_DECLARE_YSON_DUMPABLE_MIXIN(TStatisticsUpdateRequest);
 };
 
 ////////////////////////////////////////////////////////////////////////////////

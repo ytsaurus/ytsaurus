@@ -33,6 +33,7 @@
 #include <yt/yt/core/misc/serialize.h>
 
 #include <yt/yt/core/phoenix/type_def.h>
+#include <yt/yt/core/phoenix/yson_def.h>
 
 #include <yt/yt/core/ytree/ephemeral_node_factory.h>
 #include <yt/yt/core/ytree/fluent.h>
@@ -178,8 +179,11 @@ public:
     void SetReachable(TCypressNode* node) override
     {
         const auto& Logger = CypressServerLogger;
-        YT_TLOG_ALERT_IF(node->GetReachable(), "Node is already reachable")
-            .With("NodeId", node->GetVersionedId());
+        if (node->GetReachable()) [[unlikely]] {
+            YT_TLOG_ALERT("Node is already reachable")
+                .With("NodeId", node->GetVersionedId());
+            return;
+        }
 
         node->SetReachable(true);
 
@@ -194,8 +198,11 @@ public:
     void SetUnreachable(TCypressNode* node) override
     {
         const auto& Logger = CypressServerLogger;
-        YT_TLOG_ALERT_IF(!node->GetReachable(), "Node is already unreachable")
-            .With("NodeId", node->GetVersionedId());
+        if (!node->GetReachable()) [[unlikely]] {
+            YT_TLOG_ALERT("Node is already unreachable")
+                .With("NodeId", node->GetVersionedId());
+            return;
+        }
 
         node->SetReachable(false);
 
@@ -555,12 +562,9 @@ public:
     }
 
 private:
-    PHOENIX_DECLARE_POLYMORPHIC_TEMPLATE_TYPE(TScalarNode, 0xe26ad9d5)
-    {
-        registrar.template BaseType<TCypressNode>();
+    PHOENIX_DECLARE_POLYMORPHIC_TEMPLATE_TYPE(TScalarNode, 0xe26ad9d5);
 
-        PHOENIX_REGISTER_FIELD(1, Value_);
-    }
+    PHOENIX_DECLARE_YSON_DUMPABLE_POLYMORPHIC_TEMPLATE_MIXIN(TScalarNode);
 };
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -807,6 +811,7 @@ protected:
 
 private:
     PHOENIX_DECLARE_POLYMORPHIC_TEMPLATE_TYPE(TMapNodeImpl, 0x09718979);
+    PHOENIX_DECLARE_YSON_DUMPABLE_POLYMORPHIC_TEMPLATE_MIXIN(TMapNodeImpl);
 };
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -895,14 +900,6 @@ protected:
         TImpl* originatingNode,
         TImpl* branchedNode) override;
 
-    void DoClone(
-        TImpl* sourceNode,
-        TImpl* clonedTrunkNode,
-        NYTree::IAttributeDictionary* inheritedAttributes,
-        ICypressNodeFactory* factory,
-        ENodeCloneMode mode,
-        NSecurityServer::TAccount* account) override;
-
     bool HasBranchedChangesImpl(
         TImpl* originatingNode,
         TImpl* branchedNode) override;
@@ -916,6 +913,9 @@ protected:
 };
 
 using TSequoiaMapNodeTypeHandler = TSequoiaMapNodeTypeHandlerImpl<TSequoiaMapNode>;
+
+template <class TNonOwnedChild>
+void Serialize(const TMapNodeChildren<TNonOwnedChild>& children, NYson::IYsonConsumer* consumer);
 
 ////////////////////////////////////////////////////////////////////////////////
 

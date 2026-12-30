@@ -39,8 +39,23 @@ COMMAND_INIT = 0
 COMMAND_UNLOAD = 1
 
 
+@dataclass(frozen=True)
+class ResourceRevision:
+    """Target prepared by the resource proxy. The optional spec can be any YSON value."""
+
+    revision_id: int
+    spec: Any = None
+
+
 class ResourceContext:
-    """Everything a resource sees at load and reconfigure time."""
+    """Everything a resource sees at load and reconfigure time.
+
+    The incarnation ID identifies the resource proxy on the worker or controller.
+    The generation orders incarnations of this resource within the local resource
+    manager. Recovery can create a new companion object with the same ID and generation.
+    Resources using revisions must apply a non-None target_revision before
+    returning successfully from load or reconfigure.
+    """
 
     def __init__(
         self,
@@ -50,6 +65,10 @@ class ResourceContext:
         dependencies: Dict[str, "FlowResource"],
         http_client: Optional["HttpClient"] = None,
         https_client: Optional["HttpClient"] = None,
+        *,
+        incarnation_id: str = "",
+        incarnation_generation: int = 0,
+        target_revision: Optional[ResourceRevision] = None,
     ):
         self.resource_id = resource_id
         self.parameters = parameters
@@ -57,12 +76,15 @@ class ResourceContext:
         self.dependencies = dependencies
         self.http_client = http_client
         self.https_client = https_client
+        self.incarnation_id = incarnation_id
+        self.incarnation_generation = incarnation_generation
+        self.target_revision = target_revision
 
 
 class FlowResource:
     """Base class for companion-hosted resources.
 
-    The worker drives the lifecycle; a resource is shared by every job that
+    The proxy drives the lifecycle; a resource is shared by every job that
     requires it, so it must tolerate concurrent use.
     """
 
@@ -70,7 +92,7 @@ class FlowResource:
         """Builds the instance from the spec parameters and the dependencies."""
 
     def reconfigure(self, context: ResourceContext) -> None:
-        """Applies an updated dynamic spec to the live instance.
+        """Applies the dynamic spec and target revision to the live instance.
 
         The default keeps the instance as is; read the refreshed values from
         the context passed here.
@@ -147,7 +169,8 @@ class _InitArg:
     incarnation_generation: int
     configuration_generation: int
     dependencies: List[CompanionResourceInstanceReference]
-    resource_revision: Any
+    target_revision: Optional[ResourceRevision]
+    serialized_revision: bytes
 
 
 def _parse_argument(argument: Optional[bytes]) -> Any:
@@ -173,16 +196,45 @@ def _parse_incarnation_id(parsed: Dict[Any, Any]) -> str:
     return incarnation_id
 
 
+def _parse_incarnation_generation(parsed: Dict[Any, Any]) -> int:
+    generation = _map_get(parsed, "incarnation_generation", 0)
+    if (
+        not isinstance(generation, int)
+        or isinstance(generation, (bool, yson.YsonBoolean))
+        or not 0 <= generation < 2**64
+    ):
+        raise ValueError("Incarnation generation must fit in an unsigned 64-bit integer")
+    return int(generation)
+
+
+def _parse_revision(revision: Any) -> Optional[ResourceRevision]:
+    if revision is None or isinstance(revision, yson.YsonEntity):
+        return None
+    if not isinstance(revision, dict):
+        raise ValueError("Resource revision must be a YSON map")
+    revision_id = _map_get(revision, "revision_id", 0)
+    if (
+        not isinstance(revision_id, int)
+        or isinstance(revision_id, (bool, yson.YsonBoolean))
+        or not -(2**63) <= revision_id < 2**63
+    ):
+        raise ValueError("Resource revision_id must fit in a signed 64-bit integer")
+    return ResourceRevision(revision_id=int(revision_id), spec=_map_get(revision, "spec"))
+
+
 def _parse_init_arg(argument: Optional[bytes]) -> _InitArg:
     parsed = _parse_argument(argument)
+    revision = _map_get(parsed, "resource_revision")
     return _InitArg(
         spec=_map_get(parsed, "spec"),
         dynamic_spec=_map_get(parsed, "dynamic_spec"),
         incarnation_id=_parse_incarnation_id(parsed),
-        incarnation_generation=int(_map_get(parsed, "incarnation_generation", 0)),
+        incarnation_generation=_parse_incarnation_generation(parsed),
         configuration_generation=int(_map_get(parsed, "configuration_generation", 0)),
         dependencies=[_parse_reference(node) for node in _map_get(parsed, "dependencies", [])],
-        resource_revision=_map_get(parsed, "resource_revision"),
+        target_revision=_parse_revision(revision),
+        # Conflict checks cover the entire revision, including fields not exposed to hooks.
+        serialized_revision=yson.dumps(revision) if revision is not None else b"",
     )
 
 
@@ -223,7 +275,7 @@ def _canonical_specs(arg: _InitArg) -> _AppliedSpecs:
     return _AppliedSpecs(
         spec=yson.dumps(arg.spec),
         dynamic_spec=yson.dumps(arg.dynamic_spec),
-        resource_revision=yson.dumps(arg.resource_revision) if arg.resource_revision is not None else b"",
+        resource_revision=arg.serialized_revision,
     )
 
 
@@ -270,18 +322,16 @@ class _ResourceHandle:
         self._resource_id = resource_id
         # Held for this instance's lifetime, so a dependency outlives everything
         # built from it.
-        self._dependency_handles = dependency_handles or []
+        self.dependency_handles = dependency_handles or []
         self._lock = threading.Lock()
         self._references = 1
         self._unloaded = False
 
-    def try_acquire(self) -> bool:
-        """Takes a reference; fails once the instance has been dropped."""
+    def retain(self) -> None:
+        """Takes a reference while the store still owns the publication."""
         with self._lock:
-            if self._references == 0:
-                return False
+            assert self._references > 0
             self._references += 1
-            return True
 
     def release(self) -> None:
         """Drops a reference, running the unload hook on the last one."""
@@ -290,7 +340,7 @@ class _ResourceHandle:
             if self._references > 0 or self._unloaded:
                 return
             self._unloaded = True
-            dependency_handles, self._dependency_handles = self._dependency_handles, []
+            dependency_handles, self.dependency_handles = self.dependency_handles, []
         # Outside the lock: the hook is user code and may block. The finally
         # keeps the dependencies from being stranded by whatever it raises.
         try:
@@ -339,12 +389,7 @@ class ResourceLease:
 _VERDICT_PUBLISHED = "published"
 _VERDICT_RETIRED = "retired"
 _VERDICT_CLOSED = "closed"
-
-# What applying an unload amounted to.
-_UNLOAD_RECORDED = "recorded"
-_UNLOAD_TOMBSTONED = "tombstoned"
-_UNLOAD_NOOP = "noop"
-_UNLOAD_RETIRED = "retired"
+_VERDICT_REBUILD = "rebuild"
 
 # Slow paths the init classification resolves to when it reaches no final outcome.
 _INIT_DONE = "done"
@@ -378,7 +423,7 @@ class _InitDecision:
 class _Entry:
     """Per-resource-id store entry.
 
-    Every field is guarded by ``published_lock``; ``lifecycle_lock`` only
+    Every field is guarded by the store's shared ``published_lock``; ``lifecycle_lock`` only
     admits one init at a time and guards no data. Fields change only inside
     the transition methods below, each of which makes its decision and every
     write that decision implies in one ``published_lock`` critical section:
@@ -388,84 +433,53 @@ class _Entry:
     caller to release once outside.
     """
 
+    published_lock: threading.Lock
     lifecycle_lock: threading.Lock = field(default_factory=threading.Lock)
-    published_lock: threading.Lock = field(default_factory=threading.Lock)
     state: str = _STATE_REGISTERED
     handle: Optional[_ResourceHandle] = None
     incarnation_id: str = ""
-    incarnation_generation: int = 0
+    incarnation_generation: Optional[int] = None
+    # An early unload fences new admissions without displacing the current incarnation.
+    highest_generation: int = -1
     configuration_generation: int = 0
-    has_incarnation: bool = False
-    retired: bool = False
     applied_specs: Optional[_AppliedSpecs] = None
     dependency_references: List[CompanionResourceInstanceReference] = field(default_factory=list)
     context: Optional[ResourceContext] = None
-    # Incarnation an admitted init is installing right now. An unload naming it
-    # is a retirement of something not yet published, so the identity must span
-    # the whole admitted init — in any gap that unload would look like a
-    # mismatch and be dropped.
-    in_flight_incarnation_id: Optional[str] = None
-    # Retirements for incarnations that were not published yet; the publish
-    # gates refuse them instead of hosting an instance nobody would retire.
-    retired_incarnation_ids: Set[str] = field(default_factory=set)
 
-    def try_admit(self, incarnation_id: str) -> bool:
-        """Admits one init and announces which incarnation it installs, as one
-        transition: admitted-but-anonymous would drop a concurrent unload of
-        that incarnation as a mismatch. Taking ``lifecycle_lock`` inside
-        ``published_lock`` inverts the usual order, which is safe only because
-        the inner acquire never blocks.
-        """
-        with self.published_lock:
-            if not self.lifecycle_lock.acquire(blocking=False):
-                return False
-            self.in_flight_incarnation_id = incarnation_id
-            return True
+    def _is_current_locked(self, incarnation_id: str, generation: int) -> bool:
+        return self.incarnation_id == incarnation_id and self.incarnation_generation == generation
 
-    def conclude_init(self) -> None:
+    def classify_init(
+        self,
+        resource_id: str,
+        arg: _InitArg,
+        incoming_specs: _AppliedSpecs,
+        missing_dependencies: Callable[[List["_Entry"]], List[str]],
+    ) -> _InitDecision:
         with self.published_lock:
-            self.in_flight_incarnation_id = None
-            self.lifecycle_lock.release()
-
-    def classify_init(self, resource_id: str, arg: _InitArg, incoming_specs: _AppliedSpecs) -> _InitDecision:
-        # NB: Incarnation generations are monotone only within one companion
-        # process lifetime: the store is in-memory and the worker-side
-        # generation counter resets on worker restart. This is sound because
-        # the companion process is always worker-managed, so a restarted
-        # worker always talks to a freshly spawned companion with an empty
-        # store.
-        with self.published_lock:
-            if self.has_incarnation and (
-                arg.incarnation_generation < self.incarnation_generation
-                or (
-                    arg.incarnation_generation == self.incarnation_generation
-                    and arg.incarnation_id != self.incarnation_id
-                )
-                or (arg.incarnation_id == self.incarnation_id and self.retired)
-            ):
-                return _InitDecision(
-                    _INIT_DONE,
-                    outcome=CommandOutcome(
-                        status=RES_STALE_RESOURCE_INCARNATION,
-                        error_message=(
-                            f"Resource {resource_id!r} incarnation {arg.incarnation_id} is stale; "
-                            f"current incarnation is {self.incarnation_id}"
+            if not self._is_current_locked(arg.incarnation_id, arg.incarnation_generation):
+                if arg.incarnation_generation <= self.highest_generation:
+                    return _InitDecision(
+                        _INIT_DONE,
+                        outcome=CommandOutcome(
+                            status=RES_STALE_RESOURCE_INCARNATION,
+                            error_message=(
+                                f"Resource {resource_id!r} incarnation {arg.incarnation_id} "
+                                f"at generation {arg.incarnation_generation} is stale"
+                            ),
                         ),
-                    ),
-                )
-
-            if not self.has_incarnation or arg.incarnation_generation > self.incarnation_generation:
+                    )
+                self.highest_generation = arg.incarnation_generation
                 detached = self._detach_locked()
                 self.state = _STATE_REGISTERED
                 self.incarnation_id = arg.incarnation_id
                 self.incarnation_generation = arg.incarnation_generation
                 self.configuration_generation = 0
-                self.has_incarnation = True
-                self.retired = False
                 return _InitDecision(_INIT_ADVANCE, detached=detached, dropped=self._reset_applied_locked())
 
+            ready = self.state == _STATE_INITIALIZED and not missing_dependencies([self])
             if arg.configuration_generation < self.configuration_generation:
-                if self.state == _STATE_INITIALIZED:
+                if ready:
                     return _InitDecision(_INIT_DONE, outcome=CommandOutcome())
                 return _InitDecision(
                     _INIT_DONE,
@@ -489,8 +503,6 @@ class _Entry:
                         ),
                     ),
                 )
-
-            dependency_references_changed = arg.dependencies != self.dependency_references
 
             if arg.configuration_generation == self.configuration_generation:
                 # Conflicts are detectable only against successfully applied
@@ -521,43 +533,22 @@ class _Entry:
                                 ),
                             ),
                         )
-                if self.state == _STATE_INITIALIZED and not dependency_references_changed:
-                    return _InitDecision(_INIT_DONE, outcome=CommandOutcome())
+
+            if not ready or arg.dependencies != self.dependency_references:
                 return _InitDecision(_INIT_CLEAN)
 
-            if dependency_references_changed or self.state != _STATE_INITIALIZED:
-                return _InitDecision(_INIT_CLEAN)
-
+            if arg.configuration_generation == self.configuration_generation:
+                return _InitDecision(_INIT_DONE, outcome=CommandOutcome())
             return _InitDecision(_INIT_RECONFIGURE)
 
-    def apply_unload(self, incarnation_id: str) -> Tuple[str, List["_ResourceHandle"], List[Any]]:
-        """Applies a retirement in one step, whatever else is running: records
-        it for the init installing that incarnation, tombstones an entry that
-        never had one, ignores a mismatch, or detaches the live instance.
-        """
+    def apply_unload(self, incarnation_id: str, generation: int) -> Tuple[List[_ResourceHandle], List[Any]]:
         with self.published_lock:
-            if self.in_flight_incarnation_id == incarnation_id and (
-                not self.has_incarnation or self.incarnation_id != incarnation_id
-            ):
-                # Retiring what an init is installing right now: it is not
-                # published yet, so the record is what its publish gate will
-                # refuse on.
-                self.retired_incarnation_ids.add(incarnation_id)
-                return _UNLOAD_RECORDED, [], []
-            if not self.has_incarnation:
-                self.state = _STATE_REGISTERED
-                self.incarnation_id = incarnation_id
-                self.has_incarnation = True
-                self.retired = True
-                return _UNLOAD_TOMBSTONED, [], self._reset_applied_locked()
-            if self.retired or incarnation_id != self.incarnation_id:
-                # Mismatching or already retired: a no-op, and recording it
-                # would fence a future successor of that incarnation.
-                return _UNLOAD_NOOP, [], []
+            self.highest_generation = max(self.highest_generation, generation)
+            if not self._is_current_locked(incarnation_id, generation):
+                return [], []
+            self.incarnation_generation = None
             self.state = _STATE_REGISTERED
-            detached = self._detach_locked()
-            self.retired = True
-            return _UNLOAD_RETIRED, detached, self._reset_applied_locked()
+            return self._detach_locked(), self._reset_applied_locked()
 
     def begin_clean_init(self) -> Tuple[List["_ResourceHandle"], List[Any]]:
         """Detaches the served instance before its replacement is built. The
@@ -581,7 +572,7 @@ class _Entry:
         incoming_specs: _AppliedSpecs,
         context: ResourceContext,
         store_closed: Callable[[], bool],
-    ) -> Tuple[str, List[Any]]:
+    ) -> str:
         """Commits a built instance together with the metadata it was built
         from, or refuses without installing either. The closed store is checked
         first: the drain retires every entry, and a stopping store is the more
@@ -591,35 +582,34 @@ class _Entry:
             # Checked under the same lock the drain takes, so either the drain
             # sees this handle or this command sees the closed store.
             if store_closed():
-                return _VERDICT_CLOSED, []
-            if arg.incarnation_id in self.retired_incarnation_ids or (
-                self.retired and self.has_incarnation and self.incarnation_id == arg.incarnation_id
-            ):
-                self.retired_incarnation_ids.discard(arg.incarnation_id)
-                self.retired = True
-                self.state = _STATE_REGISTERED
-                return _VERDICT_RETIRED, self._reset_applied_locked()
+                return _VERDICT_CLOSED
+            if not self._is_current_locked(arg.incarnation_id, arg.incarnation_generation):
+                return _VERDICT_RETIRED
             self.applied_specs = incoming_specs
             self.dependency_references = list(arg.dependencies)
             self.context = context
             self.handle = handle
             self.configuration_generation = arg.configuration_generation
             self.state = _STATE_INITIALIZED
-            return _VERDICT_PUBLISHED, []
+            return _VERDICT_PUBLISHED
 
     def begin_reconfigure(
-        self, store_closed: Callable[[], bool]
+        self, store_closed: Callable[[], bool], missing_dependencies: Callable[[List["_Entry"]], List[str]]
     ) -> Tuple[str, Optional["_ResourceHandle"], Optional[ResourceContext]]:
         """Takes a reference on the served instance and bars new acquisitions
         while the hook mutates it, so no batch starts against half-applied
         parameters (mirrors the C++ EState::Reconfiguring fence).
         """
         with self.published_lock:
+            if store_closed():
+                return _VERDICT_CLOSED, None, None
             handle = self.handle
-            if handle is None or not handle.try_acquire():
-                # Only an unload or the drain takes the instance away between
-                # the classification and here, and they are different answers.
-                return (_VERDICT_CLOSED if store_closed() else _VERDICT_RETIRED), None, None
+            if handle is None:
+                return _VERDICT_RETIRED, None, None
+            # A dependency may have been replaced since classify_init released the lock.
+            if missing_dependencies([self]):
+                return _VERDICT_REBUILD, None, None
+            handle.retain()
             self.state = _STATE_RECONFIGURING
             return _VERDICT_PUBLISHED, handle, self.context
 
@@ -640,7 +630,7 @@ class _Entry:
         incoming_specs: _AppliedSpecs,
         context: ResourceContext,
         store_closed: Callable[[], bool],
-    ) -> Tuple[str, List["_ResourceHandle"], List[Any]]:
+    ) -> str:
         """Publishes the reconfigured generation together with the metadata the
         hook applied, or refuses without restoring either: an entry whose
         instance went away while the hook ran keeps nothing of it.
@@ -651,25 +641,17 @@ class _Entry:
             # entry's handle is still intact — committing then would report OK
             # for a generation already unreachable. The drain owns the detach.
             if store_closed():
-                return _VERDICT_CLOSED, [], []
+                return _VERDICT_CLOSED
             if self.handle is not handle:
                 # The instance went away while the hook ran — and the store is
                 # open, so only a retirement takes it away. Republishing would
                 # mark the entry initialized over something already released.
-                return _VERDICT_RETIRED, [], []
-            if self.retired or arg.incarnation_id in self.retired_incarnation_ids:
-                # Retired while the hook ran: republishing would host it with
-                # nobody left to retire it.
-                self.retired_incarnation_ids.discard(arg.incarnation_id)
-                detached = self._detach_locked()
-                self.retired = True
-                self.state = _STATE_REGISTERED
-                return _VERDICT_RETIRED, detached, self._reset_applied_locked()
+                return _VERDICT_RETIRED
             self.applied_specs = incoming_specs
             self.context = context
             self.configuration_generation = arg.configuration_generation
             self.state = _STATE_INITIALIZED
-            return _VERDICT_PUBLISHED, [], []
+            return _VERDICT_PUBLISHED
 
     def drain(self) -> List["_ResourceHandle"]:
         """Retires whatever is published when the store shuts down. Only the
@@ -679,7 +661,7 @@ class _Entry:
         with self.published_lock:
             detached = self._detach_locked()
             self.state = _STATE_REGISTERED
-            self.retired = True
+            self.incarnation_generation = None
             return detached
 
     def _detach_locked(self) -> List["_ResourceHandle"]:
@@ -715,6 +697,8 @@ class ResourceStore:
 
     def __init__(self, resource_factories: Dict[str, Callable[[], FlowResource]]):
         self._resource_factories = dict(resource_factories)
+        # All entries share this lock so a graph is checked and retained against one
+        # set of publications. Lifecycle hooks and final releases run outside it.
         self._lock = threading.Lock()
         self._entries: Dict[str, _Entry] = {}
         # Bars late commands: handlers may still be running when the store is
@@ -737,14 +721,9 @@ class ResourceStore:
         if entry is None:
             return CommandOutcome(status=RES_ERROR, error_message=_STORE_SHUT_DOWN)
         if command == COMMAND_UNLOAD:
-            # Unload is never admitted, and needs no admission: it runs no user code and is
-            # one atomic transition. Making it contend is what once made retirement
-            # deferrable — and therefore droppable — so it now always takes effect,
-            # whatever else is running.
+            # UNLOAD may overtake an INIT, including one still parsing its argument.
             return self._do_unload(resource_id, entry, argument)
 
-        # Parsed before admission, so the identity the admission announces spans the whole
-        # admitted init.
         try:
             arg = _parse_init_arg(argument)
             incoming_specs = _canonical_specs(arg)
@@ -756,7 +735,7 @@ class ResourceStore:
         # admission spans user hooks, so parking here would let one slow load plus a few
         # contenders occupy every worker and stall unrelated calls. Python cannot suspend
         # without holding its thread, so a command that cannot get in returns immediately.
-        if not entry.try_admit(arg.incarnation_id):
+        if not entry.lifecycle_lock.acquire(blocking=False):
             return CommandOutcome(
                 status=RES_RESOURCE_NOT_INITIALIZED,
                 error_message="Another command for this companion resource is still running",
@@ -764,26 +743,61 @@ class ResourceStore:
         try:
             return self._do_init(resource_id, entry, arg, incoming_specs)
         finally:
-            entry.conclude_init()
+            entry.lifecycle_lock.release()
 
-    def _find_handle(self, reference: CompanionResourceInstanceReference) -> Optional[_ResourceHandle]:
-        """Returns the handle of the initialized instance matching the
-        reference exactly, or None. Cheap and non-blocking; safe on the batch
-        hot path.
-        """
+    def _find_entry_locked(self, reference: CompanionResourceInstanceReference) -> Optional[_Entry]:
+        entry = self._entries.get(reference.resource_id)
+        if (
+            entry is None
+            or entry.state != _STATE_INITIALIZED
+            or entry.incarnation_id != reference.incarnation_id
+            or entry.configuration_generation != reference.configuration_generation
+        ):
+            return None
+        return entry
+
+    def _missing_dependencies_locked(self, pending: List[_Entry]) -> List[str]:
+        # INIT and partial acquisitions can name just the root. Check every reachable
+        # edge, including replacements behind an unchanged wire reference.
+        checked: Set[_ResourceHandle] = set()
+        missing = []
+        while pending:
+            entry = pending.pop()
+            handle = entry.handle
+            assert handle is not None
+            if handle in checked:
+                continue
+            checked.add(handle)
+            for reference, expected in zip(entry.dependency_references, handle.dependency_handles):
+                dependency = self._find_entry_locked(reference)
+                if dependency is None or dependency.handle is not expected:
+                    missing.append(reference.resource_id)
+                else:
+                    pending.append(dependency)
+        return missing
+
+    def _acquire_handles(
+        self, references: List[CompanionResourceInstanceReference]
+    ) -> Tuple[List[_ResourceHandle], List[str]]:
         with self._lock:
-            entry = self._entries.get(reference.resource_id)
-        if entry is None:
-            return None
-        with entry.published_lock:
-            if (
-                entry.state == _STATE_INITIALIZED
-                and entry.has_incarnation
-                and entry.incarnation_id == reference.incarnation_id
-                and entry.configuration_generation == reference.configuration_generation
-            ):
-                return entry.handle
-            return None
+            handles = []
+            pending = []
+            missing = []
+            for reference in references:
+                entry = self._find_entry_locked(reference)
+                if entry is None:
+                    missing.append(reference.resource_id)
+                    continue
+                assert entry.handle is not None
+                handles.append(entry.handle)
+                pending.append(entry)
+            missing.extend(self._missing_dependencies_locked(pending))
+            if missing:
+                return [], missing
+            # Validate before retaining anything so failures need no rollback.
+            for handle in handles:
+                handle.retain()
+            return handles, missing
 
     def acquire(self, references: List[CompanionResourceInstanceReference]) -> Optional[ResourceLease]:
         """Resolves the aliased references to their exact initialized instances
@@ -792,14 +806,15 @@ class ResourceStore:
         Returns None when any reference (aliased or not) no longer matches its
         initialized instance — an in-band retryable condition.
         """
+        if not references:
+            return ResourceLease({}, [])
+        # Keep the caller's iteration outside the publication lock and preserve alias order.
+        references = list(references)
+        handles, missing = self._acquire_handles(references)
+        if missing:
+            return None
         resources: Dict[str, FlowResource] = {}
-        handles: List[_ResourceHandle] = []
-        for reference in references:
-            handle = self._find_handle(reference)
-            if handle is None or not handle.try_acquire():
-                _release_all(handles)
-                return None
-            handles.append(handle)
+        for reference, handle in zip(references, handles):
             if reference.alias is not None:
                 resources[reference.alias] = handle.resource
         return ResourceLease(resources, handles)
@@ -841,7 +856,7 @@ class ResourceStore:
                 return None
             entry = self._entries.get(resource_id)
             if entry is None:
-                entry = _Entry()
+                entry = _Entry(published_lock=self._lock)
                 self._entries[resource_id] = entry
             return entry
 
@@ -853,7 +868,7 @@ class ResourceStore:
         incoming_specs: _AppliedSpecs,
     ) -> CommandOutcome:
         try:
-            decision = entry.classify_init(resource_id, arg, incoming_specs)
+            decision = entry.classify_init(resource_id, arg, incoming_specs, self._missing_dependencies_locked)
             _drop_outside_lock(decision.dropped)
             _release_all(decision.detached)
             if decision.outcome is not None:
@@ -877,11 +892,13 @@ class ResourceStore:
 
     def _do_unload(self, resource_id: str, entry: _Entry, argument: Optional[bytes]) -> CommandOutcome:
         try:
-            incarnation_id = _parse_incarnation_id(_parse_argument(argument))
+            parsed = _parse_argument(argument)
+            incarnation_id = _parse_incarnation_id(parsed)
+            generation = _parse_incarnation_generation(parsed)
         except Exception as e:
             return CommandOutcome(status=RES_ERROR, error_message=_error_message(e))
 
-        _action, detached, dropped = entry.apply_unload(incarnation_id)
+        detached, dropped = entry.apply_unload(incarnation_id, generation)
         _drop_outside_lock(dropped)
         if detached:
             log.info(
@@ -893,6 +910,25 @@ class ResourceStore:
         # batches that already hold the instance.
         _release_all(detached)
         return CommandOutcome()
+
+    def _make_context(
+        self,
+        resource_id: str,
+        arg: _InitArg,
+        parameters: Dict[str, Any],
+        dependencies: Dict[str, FlowResource],
+    ) -> ResourceContext:
+        return ResourceContext(
+            resource_id=resource_id,
+            parameters=parameters,
+            dynamic_parameters=_extract_parameters(arg.dynamic_spec),
+            dependencies=dependencies,
+            http_client=self._http_clients.http,
+            https_client=self._http_clients.https,
+            incarnation_id=arg.incarnation_id,
+            incarnation_generation=arg.incarnation_generation,
+            target_revision=arg.target_revision,
+        )
 
     def _initialize_clean_instance(
         self,
@@ -919,19 +955,8 @@ class ResourceStore:
         # Hold a reference on every dependency for as long as the instance
         # built from it lives, so a retired dependency is torn down only after
         # its dependents are.
-        dependencies: Dict[str, FlowResource] = {}
-        dependency_handles: List[_ResourceHandle] = []
-        missing_dependency_ids: List[str] = []
-        for reference in arg.dependencies:
-            handle = self._find_handle(reference)
-            if handle is None or not handle.try_acquire():
-                missing_dependency_ids.append(reference.resource_id)
-                continue
-            dependency_handles.append(handle)
-            alias = reference.alias if reference.alias is not None else reference.resource_id
-            dependencies[alias] = handle.resource
+        dependency_handles, missing_dependency_ids = self._acquire_handles(arg.dependencies)
         if missing_dependency_ids:
-            _release_all(dependency_handles)
             return CommandOutcome(
                 status=RES_RESOURCE_NOT_INITIALIZED,
                 error_message=(
@@ -939,15 +964,12 @@ class ResourceStore:
                     f"for resource {resource_id!r}"
                 ),
             )
+        dependencies: Dict[str, FlowResource] = {}
+        for reference, handle in zip(arg.dependencies, dependency_handles):
+            alias = reference.alias if reference.alias is not None else reference.resource_id
+            dependencies[alias] = handle.resource
 
-        context = ResourceContext(
-            resource_id=resource_id,
-            parameters=_extract_parameters(arg.spec),
-            dynamic_parameters=_extract_parameters(arg.dynamic_spec),
-            dependencies=dependencies,
-            http_client=self._http_clients.http,
-            https_client=self._http_clients.https,
-        )
+        context = self._make_context(resource_id, arg, _extract_parameters(arg.spec), dependencies)
         resource: Optional[FlowResource] = None
         built = False
         try:
@@ -979,8 +1001,7 @@ class ResourceStore:
         handle = _ResourceHandle(resource, resource_id, dependency_handles)
         # Publish or refuse in the one section that unload also takes: a retirement is
         # therefore either visible at the gate, or applied to the handle published there.
-        verdict, dropped = entry.publish(handle, arg, incoming_specs, context, lambda: self._closed)
-        _drop_outside_lock(dropped)
+        verdict = entry.publish(handle, arg, incoming_specs, context, lambda: self._closed)
         if verdict == _VERDICT_RETIRED:
             handle.release()
             log.info(
@@ -1010,20 +1031,17 @@ class ResourceStore:
         arg: _InitArg,
         incoming_specs: _AppliedSpecs,
     ) -> CommandOutcome:
-        verdict, handle, previous_context = entry.begin_reconfigure(lambda: self._closed)
+        verdict, handle, previous_context = entry.begin_reconfigure(
+            lambda: self._closed, self._missing_dependencies_locked
+        )
+        if verdict == _VERDICT_REBUILD:
+            return self._initialize_clean_instance(resource_id, entry, arg, incoming_specs)
         if handle is None:
             if verdict == _VERDICT_CLOSED:
                 return CommandOutcome(status=RES_ERROR, error_message=_STORE_SHUT_DOWN)
             return CommandOutcome(status=RES_STALE_RESOURCE_INCARNATION, error_message="Resource was unloaded")
         assert previous_context is not None
-        context = ResourceContext(
-            resource_id=resource_id,
-            parameters=previous_context.parameters,
-            dynamic_parameters=_extract_parameters(arg.dynamic_spec),
-            dependencies=previous_context.dependencies,
-            http_client=self._http_clients.http,
-            https_client=self._http_clients.https,
-        )
+        context = self._make_context(resource_id, arg, previous_context.parameters, previous_context.dependencies)
         try:
             handle.resource.reconfigure(context)
         except Exception as e:
@@ -1039,18 +1057,11 @@ class ResourceStore:
         finally:
             handle.release()
 
-        # SDK-hosted resources do not track revisions, so by contract the
-        # switch to the delivered dynamic spec is instant and the incoming
-        # generation is published right away (cf. TResourceStore's
-        # revision-gated commit for revision-tracking C++ resources).
-        verdict, detached, dropped = entry.commit_reconfigure(
-            handle, arg, incoming_specs, context, lambda: self._closed
-        )
-        _drop_outside_lock(dropped)
+        # A successful reconfigure applies the target synchronously.
+        verdict = entry.commit_reconfigure(handle, arg, incoming_specs, context, lambda: self._closed)
         if verdict == _VERDICT_CLOSED:
             return CommandOutcome(status=RES_ERROR, error_message=_STORE_SHUT_DOWN)
         if verdict == _VERDICT_RETIRED:
-            _release_all(detached)
             return CommandOutcome(status=RES_STALE_RESOURCE_INCARNATION, error_message="Resource was unloaded")
         log.info(
             "Companion resource reconfigured: (ResourceId: %s, ConfigurationGeneration: %s)",

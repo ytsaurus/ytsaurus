@@ -39,6 +39,9 @@ SlotLocationDisabled = 1109
 NotEnoughDiskSpace = 1112
 VolumeSizeLimitExceeded = 1124
 JobProxyUnavailable = 1127
+DockerImagePullingFailed = 1132
+UserJobWithoutLayers = 1152
+InvalidRootVolumeConfiguration = 1153
 UserJobProducedCoreFiles = 1206
 TransactionLockConflict = 1700
 TabletNotMounted = 1702
@@ -85,6 +88,7 @@ NoOnlineNodeToScheduleJob = 4410
 ControllerMemoryLimitExceeded = 4416
 InvalidTransactionState = 11003
 ParticipantFailedToPrepare = 11004
+SomeParticipantsAreDown = 11005
 ChaosCoordinatorsAreNotAvailable = 11016
 ContainerDoesNotExist = 12004
 

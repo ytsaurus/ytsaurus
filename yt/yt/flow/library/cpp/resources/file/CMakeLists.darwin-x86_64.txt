@@ -33,6 +33,7 @@ target_link_libraries(cpp-resources-file PUBLIC
   library-cpp-resources
   yt-client-cache
   library-cpp-file_storage
+  library-cpp-status_profiler
   cpp-yt-memory
   cpp-yt-threading
 )

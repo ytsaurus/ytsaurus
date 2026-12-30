@@ -1,5 +1,7 @@
 YQL_LIBRARY()
 
+GENERATE_ENUM_SERIALIZATION(yql_ytflow_pipeline_create_mode.h)
+
 PEERDIR(
     library/cpp/random_provider
     library/cpp/string_utils/parse_size
@@ -16,6 +18,7 @@ PEERDIR(
     yql/essentials/providers/common/proto
     yql/essentials/providers/common/provider
     yql/essentials/providers/common/transform
+    yql/essentials/providers/result/expr_nodes
     yql/essentials/utils
 
     yt/yql/providers/yt/lib/yt_token_resolver
@@ -27,6 +30,7 @@ PEERDIR(
 )
 
 SRCS(
+    yql_ytflow_aggregate.cpp
     yql_ytflow_configuration.cpp
     yql_ytflow_constants.cpp
     yql_ytflow_datasink.cpp
@@ -36,12 +40,16 @@ SRCS(
     yql_ytflow_datasource_constraints.cpp
     yql_ytflow_datasource_exec.cpp
     yql_ytflow_datasource_type_ann.cpp
+    yql_ytflow_epoch.cpp
     yql_ytflow_logical_optimize.cpp
+    yql_ytflow_operation_optimization.cpp
     yql_ytflow_physical_optimize.cpp
     yql_ytflow_physical_finalizing.cpp
     yql_ytflow_provider.cpp
     yql_ytflow_recapture.cpp
     yql_ytflow_join_utils.cpp
+    yql_ytflow_lambda_utils.cpp
+    yql_ytflow_session_aggregate.cpp
     yql_ytflow_swift_map.cpp
     yql_ytflow_utils.cpp
 )

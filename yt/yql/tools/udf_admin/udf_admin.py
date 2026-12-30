@@ -325,7 +325,7 @@ def prune_udf_registry(
 
 
 def run(args: argparse.Namespace) -> None:
-    client = yt.YtClient(proxy=args.cluster, token=os.environ.get('YT_TOKEN'))
+    client = yt.YtClient(proxy=args.proxy or args.cluster, token=os.environ.get('YT_TOKEN'))
 
     udfs_root = f'{args.root.rstrip('/')}/udfs'
 
@@ -370,7 +370,8 @@ def main() -> None:
     subparsers = parser.add_subparsers(dest='command', required=True)
 
     common_parser = argparse.ArgumentParser(add_help=False)
-    common_parser.add_argument('--cluster', required=True, help='YQL agent cluster')
+    common_parser.add_argument('--cluster', required=True, help='YQL agent cluster name')
+    common_parser.add_argument('--proxy', help='YT proxy address (defaults to cluster name)')
     common_parser.add_argument('--root', default='//sys/yql_agent', help='YQL agent root path')
 
     upload_parser = subparsers.add_parser(

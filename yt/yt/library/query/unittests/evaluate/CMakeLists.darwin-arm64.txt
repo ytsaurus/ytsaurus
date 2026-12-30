@@ -30,6 +30,7 @@ target_link_libraries(query-unittests-evaluate PUBLIC
   yutil
   yt-yt-build
   yt-core-test_framework
+  library-query-base
   library-query-distributed
   library-query-engine
   library-query-engine_api

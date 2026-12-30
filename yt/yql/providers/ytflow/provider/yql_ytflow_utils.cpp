@@ -1,9 +1,13 @@
 #include "yql_ytflow_utils.h"
+#include "yql_ytflow_constants.h"
+
+#include <yql/essentials/ast/yql_ast.h>
 
 #include <yql/essentials/core/expr_nodes/yql_expr_nodes.h>
 #include <yql/essentials/core/expr_nodes_gen/yql_expr_nodes_gen.h>
 #include <yql/essentials/core/yql_expr_csee.h>
 #include <yql/essentials/core/yql_expr_type_annotation.h>
+#include <yql/essentials/providers/result/expr_nodes/yql_res_expr_nodes.h>
 
 #include <yt/yql/providers/ytflow/expr_nodes/yql_ytflow_expr_nodes.h>
 #include <yt/yql/providers/ytflow/integration/interface/yql_ytflow_integration.h>
@@ -20,6 +24,8 @@
 #include <util/string/join.h>
 
 #include <google/protobuf/any.pb.h>
+
+#include <iterator>
 
 
 namespace NYql {
@@ -57,6 +63,20 @@ TMaybe<TVector<TYtflowConsumer>> GetConsumersUnorderedImpl(
 
         const auto output = TYtflowOutput(parent);
         for (const auto* consumer : parents->second) {
+            if (auto result = TMaybeNode<TResWriteBase>(consumer);
+                result && result.Cast().Data().Raw() == parent)
+            {
+                consumers.emplace_back(consumer, output);
+                continue;
+            }
+
+            if (auto sink = TMaybeNode<TYtflowResultSink>(consumer);
+                sink && sink.Cast().Output().Raw() == parent)
+            {
+                consumers.emplace_back(consumer, output);
+                continue;
+            }
+
             if (TYtflowPersistentSink::Match(consumer)) {
                 consumers.emplace_back(consumer, output);
                 continue;
@@ -79,6 +99,29 @@ TMaybe<TVector<TYtflowConsumer>> GetConsumersUnorderedImpl(
 }
 
 } // anonymous namespace
+
+TExprNode::TPtr BuildExprFromSExprFactory(
+    TStringBuf factorySExpr,
+    TExprNode::TListType dependencies,
+    TPositionHandle pos,
+    TExprContext& ctx,
+    TTypeAnnotationContext& types)
+{
+    auto factoryAst = ParseAst(factorySExpr);
+    YQL_ENSURE(factoryAst.IsOk());
+
+    TExprNode::TPtr factory;
+    YQL_ENSURE(CompileExpr(*factoryAst.Root, factory, ctx, nullptr, nullptr));
+
+    dependencies.insert(dependencies.begin(), std::move(factory));
+    auto factoryApply = ctx.NewCallable(pos, "Apply", std::move(dependencies));
+
+    TExprNode::TPtr result;
+    ctx.Step.Repeat(TExprStep::ExpandApplyForLambdas);
+    YQL_ENSURE(ExpandApplyNoRepeat(factoryApply, result, ctx, types) == IGraphTransformer::TStatus::Ok);
+
+    return result;
+}
 
 IDataProvider* GetDataProvider(
     const TExprNode& node,
@@ -386,6 +429,78 @@ TExprNode::TPtr BuildOperationSource(
     syncList.emplace(world, syncList.size());
 
     return source;
+}
+
+TAggregateCombineOutput BuildAggregateCombineOutput(
+    TPositionHandle pos,
+    const TVector<TCoAtom>& keys,
+    const TStructExprType& rowType,
+    const TTypeAnnotationNode& savedStateType,
+    TExprContext& ctx)
+{
+    auto keyArgument = ctx.NewArgument(pos, "key");
+    auto savedStateArgument = ctx.NewArgument(pos, "savedState");
+
+    TVector<TExprBase> outputItems;
+    TVector<const TTypeAnnotationNode*> keyTypes;
+    TVector<const TItemExprType*> itemTypes;
+
+    for (ssize_t index = 0; index < std::ssize(keys); ++index) {
+        const auto& key = keys[index];
+        const auto* keyType = rowType.FindItemType(key);
+        YQL_ENSURE(keyType);
+
+        TExprBase value(keyArgument);
+        if (keys.size() > 1) {
+            value = Build<TCoNth>(ctx, pos)
+                .Tuple(keyArgument)
+                .Index()
+                    .Value(index)
+                    .Build()
+                .Done();
+        }
+
+        outputItems.push_back(Build<TCoNameValueTuple>(ctx, pos)
+            .Name(key)
+            .Value(value)
+            .Done());
+
+        keyTypes.push_back(keyType);
+        itemTypes.push_back(ctx.MakeType<TItemExprType>(key, keyType));
+    }
+
+    outputItems.push_back(Build<TCoNameValueTuple>(ctx, pos)
+        .Name()
+            .Value(YTFLOW_COMBINED_STATE_FIELD)
+            .Build()
+        .Value(savedStateArgument)
+        .Done());
+
+    auto lambda = Build<TCoLambda>(ctx, pos)
+        .Args({keyArgument, savedStateArgument})
+        .Body<TCoAsStruct>()
+            .Add(outputItems)
+            .Build()
+        .Done().Ptr();
+
+    itemTypes.push_back(ctx.MakeType<TItemExprType>(
+        YTFLOW_COMBINED_STATE_FIELD,
+        &savedStateType));
+
+    const TTypeAnnotationNode* keyType;
+    if (keyTypes.empty()) {
+        keyType = ctx.MakeType<TDataExprType>(EDataSlot::Uint32);
+    } else if (keyTypes.size() == 1) {
+        keyType = keyTypes.front();
+    } else {
+        keyType = ctx.MakeType<TTupleExprType>(keyTypes);
+    }
+
+    return TAggregateCombineOutput{
+        std::move(lambda),
+        keyType,
+        ctx.MakeType<TStructExprType>(itemTypes),
+    };
 }
 
 const TStructExprType* FilterMembers(

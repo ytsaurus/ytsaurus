@@ -15,6 +15,7 @@
 #include <yt/yt/server/lib/hive/public.h>
 
 #include <yt/yt/core/phoenix/type_decl.h>
+#include <yt/yt/core/phoenix/yson_decl.h>
 
 namespace NYT::NTabletServer {
 
@@ -58,6 +59,7 @@ private:
     using TLoadContext = NCellMaster::TLoadContext;
 
     PHOENIX_DECLARE_TYPE(TTabletServant, 0x2856d5e0);
+    PHOENIX_DECLARE_YSON_DUMPABLE_MIXIN(TTabletServant);
 };
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -166,6 +168,7 @@ private:
     NHiveServer::TAvenueEndpointId NodeAvenueEndpointId_;
 
     PHOENIX_DECLARE_VIRTUAL_TYPE(TTabletBase, 0x7ff6308c);
+    PHOENIX_DECLARE_YSON_DUMPABLE_POLYMORPHIC_MIXIN(TTabletBase);
 };
 
 DEFINE_MASTER_OBJECT_TYPE(TTabletBase)

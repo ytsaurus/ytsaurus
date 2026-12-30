@@ -1,16 +1,14 @@
 #include "read_from_yt_step.h"
 
-#include <stack>
-
 #include <Analyzer/QueryNode.h>
-#include <Analyzer/TableNode.h>
 #include <Analyzer/TableFunctionNode.h>
+#include <Analyzer/TableNode.h>
 #include <Analyzer/Utils.h>
 
 #include <Columns/ColumnSet.h>
 
-#include <Interpreters/ExpressionActions.h>
 #include <Interpreters/DatabaseCatalog.h>
+#include <Interpreters/ExpressionActions.h>
 #include <Interpreters/PredicateRewriteVisitor.h>
 
 #include <QueryPipeline/QueryPipelineBuilder.h>
@@ -27,13 +25,17 @@
 #include <Parsers/ASTSetQuery.h>
 #include <Parsers/ASTTablesInSelectQuery.h>
 
-#include <Processors/Chunk.h>
 #include <Processors/Executors/PullingPipelineExecutor.h>
+
 #include <Processors/QueryPlan/QueryPlan.h>
+
+#include <Processors/Chunk.h>
 
 #include <Functions/FunctionsMiscellaneous.h>
 
 #include <IO/Operators.h>
+
+#include <stack>
 
 namespace DB::Setting {
 

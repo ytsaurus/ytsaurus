@@ -11,9 +11,8 @@ Treat the source as finite: transition the stream to the completed state after r
 || `queue_path` | **Type**: `NYT::NYPath::TRichYPath`
 **Required parameter**
 Path to the queue including the cluster. ||
-|| `consumer_path` | **Type**: `NYT::NYPath::TRichYPath`
-**Required parameter**
-Path to the queue consumer with the cluster specified. ||
+|| `consumer_path` | **Type**: `std::optional<NYT::NYPath::TRichYPath>`
+Cluster-qualified path to a registered queue consumer. The source updates the consumer’s per-partition offsets, so a new Flow pipeline using the same consumer can resume from them. A vital registration can hold back automatic trimming. Without this path, the worker reads the queue directly using its own read permission. Direct reads do not hold back trimming or save consumer offsets for a replacement pipeline. Restoring the same Flow checkpoint resumes each partition at its saved position while the rows are retained. If the position is missing or has fallen behind trimming, reading starts at that partition’s first retained row. ||
 || `try_parse_flow_queue_meta` | **Type**: `bool`
 **Default value**: `true`
 Whether to retrieve and parse meta from the queue (the meta contains watermarks provided by the writer to the queue). ||

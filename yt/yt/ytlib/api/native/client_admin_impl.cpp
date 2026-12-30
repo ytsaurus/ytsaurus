@@ -1,4 +1,5 @@
 #include "client_impl.h"
+
 #include "config.h"
 #include "connection.h"
 #include "helpers.h"
@@ -15,6 +16,7 @@
 #include <yt/yt/ytlib/chunk_client/data_node_service_proxy.h>
 #include <yt/yt/ytlib/chunk_client/helpers.h>
 
+#include <yt/yt/ytlib/cell_master_client/cell_directory.h>
 #include <yt/yt/ytlib/cell_master_client/cell_master_service_proxy.h>
 
 #include <yt/yt/ytlib/controller_agent/controller_agent_service_proxy.h>
@@ -49,10 +51,17 @@
 
 #include <yt/yt/client/security_client/public.h>
 
-#include <yt/yt/core/rpc/helpers.h>
+#include <yt/yt/client/transaction_client/timestamp_provider.h>
 
 #include <yt/yt/core/concurrency/delayed_executor.h>
 #include <yt/yt/core/concurrency/scheduler.h>
+
+#include <yt/yt/core/misc/protobuf_helpers.h>
+
+#include <yt/yt/core/rpc/helpers.h>
+
+#include <algorithm>
+#include <vector>
 
 namespace NYT::NApi::NNative {
 
@@ -228,7 +237,7 @@ TCellIdToConsistentStateMap TClient::DoGetMasterConsistentState(
         EmplaceOrCrash(channels, cellId, cellDirectory->GetChannelByCellIdOrThrow(cellId));
     }
 
-    std::optional<ui64> causalTime;
+    std::optional<NHydra::TCausalTime> causalTime;
     std::queue<TGetMasterConsistentStateRequest> requestQueue;
     auto enqueueRequest = [&] (TCellId cellId) {
         checkDeadline();
@@ -238,16 +247,25 @@ TCellIdToConsistentStateMap TClient::DoGetMasterConsistentState(
         THiveServiceProxy proxy(channels[cellId]);
         auto request = proxy.GetConsistentState();
         if (causalTime) {
-            request->set_causal_time(*causalTime);
+            request->set_causal_time(causalTime->Underlying());
         }
         requestQueue.push({request->Invoke().WithDeadline(deadline), cellId});
+    };
+
+    auto enqueueSecondaryRequests = [&] {
+        for (auto cellId : secondaryCellIds) {
+            enqueueRequest(cellId);
+        }
     };
 
     auto resetState = [&] {
         cellIdToConsistentState.clear();
         requestQueue = {};
-        causalTime.reset();
+        causalTime = options.CausalTime;
         enqueueRequest(primaryCellId);
+        if (causalTime) {
+            enqueueSecondaryRequests();
+        }
     };
 
     resetState();
@@ -271,13 +289,17 @@ TCellIdToConsistentStateMap TClient::DoGetMasterConsistentState(
                 .SegmentId = response->segment_id(),
             });
             if (!causalTime) {
-                causalTime = response->causal_time();
-                for (auto secondaryCellId : secondaryCellIds) {
-                    enqueueRequest(secondaryCellId);
-                }
+                causalTime = NHydra::TCausalTime(response->causal_time());
+                enqueueSecondaryRequests();
             }
             continue;
         }
+
+        // A caller-supplied cutoff identifies a specific capture. Never replace it on retry.
+        if (options.CausalTime) {
+            THROW_ERROR(responseOrError);
+        }
+
         auto errorCode = responseOrError.GetCode();
         if (errorCode != NHydra::EErrorCode::CausalTimeNotReached &&
             errorCode != NHydra::EErrorCode::CausalTimeNotFound)
@@ -300,6 +322,72 @@ TCellIdToConsistentStateMap TClient::DoGetMasterConsistentState(
     }
 
     return cellIdToConsistentState;
+}
+
+TSequoiaSnapshotCutoff TClient::DoCaptureSequoiaSnapshotCutoff(
+    const TCaptureSequoiaSnapshotCutoffOptions& options)
+{
+    ValidatePermissionsWithAcn(
+        EAccessControlObject::BuildMasterSnapshot,
+        EPermission::Use);
+
+    using TProxy = TCellMasterServiceProxy;
+
+    static const auto DefaultTimeout = TDuration::Seconds(30);
+    auto deadline = TInstant::Now() + options.Timeout.value_or(DefaultTimeout);
+    const auto& directory = Connection_->GetMasterCellDirectory();
+    auto cellTags = directory->GetSecondaryMasterCellTags();
+    cellTags.push_back(directory->GetPrimaryMasterCellTag());
+
+    std::vector<TProxy> proxies;
+    proxies.reserve(cellTags.size());
+    for (auto cellTag : cellTags) {
+        proxies.emplace_back(directory->GetNonRetryingMasterChannelOrThrow(EMasterChannelKind::Leader, cellTag));
+    }
+
+    auto invoke = [deadline, captureId = TGuid::Create()] (const auto& request) {
+        auto timeout = deadline - TInstant::Now();
+        if (!timeout) {
+            THROW_ERROR_EXCEPTION(NYT::EErrorCode::Timeout, "Sequoia capture deadline expired");
+        }
+        ToProto(request->mutable_capture_id(), captureId);
+        request->SetTimeout(timeout);
+        // Select a single peer even if the master channel has hedging configured.
+        request->Header().MutableExtension(NRpc::NProto::TBalancingExt::balancing_ext)->set_enable_stickiness(true);
+        return request->Invoke();
+    };
+
+    std::vector<TFuture<TProxy::TRspBeginSequoiaSnapshotCapturePtr>> markerFutures;
+    markerFutures.reserve(proxies.size());
+    for (const auto& proxy : proxies) {
+        markerFutures.push_back(invoke(proxy.BeginSequoiaSnapshotCapture()));
+    }
+    auto markers = WaitFor(AllSucceeded(std::move(markerFutures)).WithDeadline(deadline))
+        .ValueOrThrow();
+    auto masterCausalTime = TCausalTime(0);
+    for (const auto& marker : markers) {
+        masterCausalTime = std::max(masterCausalTime, TCausalTime(marker->causal_time()));
+    }
+
+    // The native connection and master coordinators must use the same commit clock.
+    auto timestamp = Connection_->GetTimestampProvider()->GenerateTimestamps(1)
+        .WithDeadline(deadline)
+        .ToImmediatelyCancelable();
+    auto groundTimestamp = WaitFor(timestamp).ValueOrThrow();
+
+    std::vector<TFuture<void>> completionFutures;
+    completionFutures.reserve(proxies.size());
+    for (const auto& proxy : proxies) {
+        auto request = proxy.CompleteSequoiaSnapshotCapture();
+        request->set_causal_time(masterCausalTime.Underlying());
+        completionFutures.push_back(invoke(request).AsVoid());
+    }
+    WaitFor(AllSucceeded(std::move(completionFutures)).WithDeadline(deadline)).ThrowOnError();
+
+    return {
+        .MasterCausalTime = masterCausalTime,
+        .GroundTimestamp = groundTimestamp,
+    };
 }
 
 void TClient::DoExitReadOnly(

@@ -1,6 +1,5 @@
 #include "computation.h"
 
-#include <yt/yt/flow/library/cpp/common/payload.h>
 #include <yt/yt/flow/library/cpp/common/process_function.h>
 #include <yt/yt/flow/library/cpp/common/registry.h>
 #include <yt/yt/flow/library/cpp/common/runtime_init_context.h>
@@ -111,9 +110,7 @@ public:
         const IRuntimeContextPtr& /*context*/) override
     {
         auto referenceState = ReferenceStateClient_.GetState(message->Key);
-        TPayloadBuilder builder(referenceState->Schema);
-        builder.Set(std::string("reference"), "value");
-        referenceState->Payload = builder.Finish();
+        referenceState->SetColumnValue("value", "reference");
 
         ++CountStateClient_.GetState(message->Key)->MessageCount;
     }

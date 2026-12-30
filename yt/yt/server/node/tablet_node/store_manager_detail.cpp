@@ -234,8 +234,7 @@ void TStoreManagerBase::DiscardAllStores()
     // COMPAT(akozhikhov).
     if (GetCurrentMutationEffectiveReign() >= ETabletReign::DiscardHunkChunksOnOverwrite) {
         for (auto policy : TEnumTraits<EDictionaryCompressionPolicy>::GetDomainValues()) {
-            Tablet_->AttachCompressionDictionary(policy, NullChunkId);
-            Tablet_->SetCompressionDictionaryRebuildBackoffTime(policy, TInstant::Zero());
+            Tablet_->ResetCompressionDictionary(policy);
         }
 
         std::vector<THunkChunkPtr> hunkChunksToRemove;
@@ -552,11 +551,21 @@ void TStoreManagerBase::Mount(
 void TStoreManagerBase::Remount(const TTableSettings& settings)
 {
     auto oldMountConfig = Tablet_->GetSettings().MountConfig;
+    auto oldCompressionLevel = Tablet_->GetSettings().HunkReaderConfig->CompressionLevel;
 
     Tablet_->SetSettings(settings);
 
     if (oldMountConfig->DynamicStoreAutoFlushPeriod != settings.MountConfig->DynamicStoreAutoFlushPeriod) {
         ResetLastPeriodicRotationTime();
+    }
+
+    // COMPAT(akozhikhov).
+    if (settings.HunkReaderConfig->CompressionLevel != oldCompressionLevel &&
+        GetCurrentMutationEffectiveReign() >= ETabletReign::ResetCompressionDictionariesOnLevelChange)
+    {
+        for (auto policy : TEnumTraits<EDictionaryCompressionPolicy>::GetDomainValues()) {
+            Tablet_->ResetCompressionDictionary(policy);
+        }
     }
 
     InvalidateCachedChunkReaders();

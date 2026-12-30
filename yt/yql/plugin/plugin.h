@@ -77,6 +77,9 @@ struct TQueryResult
 
     //! YSON representation of a YT error.
     std::optional<TString> YsonError;
+
+    //! YSON representation of a YT error containing all query issues, including all warnings.
+    std::optional<TString> YsonIssues;
 };
 
 struct TClustersResult
@@ -127,6 +130,8 @@ struct TUserContext
 
     bool IsExternal() const;
     bool IsRobot() const;
+    bool IsAgent() const;
+    std::optional<TString> GetAgentOwner() const;
 };
 
 //! This interface encapsulates YT <-> YQL integration.

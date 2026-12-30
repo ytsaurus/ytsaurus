@@ -24,8 +24,8 @@
 #include <yt/yt/flow/library/cpp/common/time_provider.h>
 #include <yt/yt/flow/library/cpp/common/trigger_condition.h>
 
-#include <yt/yt/flow/library/cpp/misc/status_profiler.h>
 #include <yt/yt/flow/library/cpp/partitioning/partitioning_coordinator.h>
+#include <yt/yt/flow/library/cpp/status_profiler/status_profiler.h>
 
 #include <yt/yt/flow/library/cpp/client/public.h>
 
@@ -449,17 +449,32 @@ public:
                 continue;
             }
             const auto& report = flowView->Feedback->GetFreshCurrentJobStatus(partitionId, minUpdateTime);
-            if (!report || !report->PartitionStatus || report->IsFinished || !report->Error.IsOK() ||
-                report->JobId != *partition->CurrentJobId || !execution->Layout->Jobs.contains(report->JobId))
+            if (!report || !report->has_partition_status() || report->is_finished() || report->error().code() != 0 ||
+                NYT::FromProto<TJobId>(report->job_id()) != *partition->CurrentJobId || !execution->Layout->Jobs.contains(*partition->CurrentJobId))
             {
                 continue;
             }
-            if (report->Epoch == epoch) {
-                computationStatuses[partition->ComputationId].emplace_back(partition, report->PartitionStatus);
+
+            const auto& data = report->partition_status();
+            auto status = New<TComputationPartitionStatus>();
+            if (report->epoch() == epoch) {
+                if (data.has_computation_status()) {
+                    status->ComputationStatus = TryParsePartitionStatus(data.computation_status(), "computation_status", partitionId);
+                }
+                if (data.has_active_source_status()) {
+                    if (auto node = TryParsePartitionStatus(data.active_source_status(), "active_source_status", partitionId)) {
+                        status->ActiveSourceStatus = std::move(node);
+                    }
+                }
+                computationStatuses[partition->ComputationId].emplace_back(partition, status);
             }
-            if (partition->SourceKey) {
-                for (const auto& [sinkId, payload] : report->PartitionStatus->SinkStatuses) {
-                    sinkStatuses[partition->ComputationId][sinkId].emplace(*partition->SourceKey, TSinkPartitionStatus{.Status = payload});
+            for (const auto& [sinkIdString, bytes] : data.sink_statuses()) {
+                if (auto payload = TryParsePartitionStatus(bytes, sinkIdString, partitionId)) {
+                    TSinkId sinkId(sinkIdString);
+                    status->SinkStatuses.emplace(sinkId, payload);
+                    if (partition->SourceKey) {
+                        sinkStatuses[partition->ComputationId][sinkId].emplace(*partition->SourceKey, TSinkPartitionStatus{.Status = std::move(payload)});
+                    }
                 }
             }
         }
@@ -479,18 +494,16 @@ public:
     {
         auto timer = NProfiling::TEventTimerGuard(AggregateProgressTime_);
         ReadAlignmentEventWatermarks_.clear();
+        flowView->EphemeralState->PartitionMissingTraverseData = {};
         if (Spec_->ExperimentalProgressMode == EProgressMode::Traverse) {
             flowView->State->Progress.Reset();
             AggregatePartitionTraverses(flowView);
             return;
         }
 
-        const auto previousInputWatermark = flowView->State->Progress
-            ? flowView->State->Progress->InputSystemWatermark
-            : flowView->State->TraverseData->InputSystemWatermark;
         const auto& execution = flowView->State->ExecutionSpec;
         const bool replay = PendingProgressFacts_ && PendingProgressFacts_->Epoch == execution->GetEpoch();
-        auto observations = CollectWindowObservations(flowView, PartitioningCoordinator_.Get(), jobReports);
+        auto observations = CollectWindowObservations(flowView, PartitioningCoordinator_.Get(), jobReports, Context_->Invoker);
         if (replay) {
             // Keep fresh local bounds for drain. GC and suppression require the sampled reports.
             for (const auto& [computationId, fresh] : observations.Computations) {
@@ -504,8 +517,7 @@ public:
         if (!WindowProgressTracker_) {
             WindowProgressTracker_ = std::make_unique<TWindowProgressTracker>(*Spec_, *execution->ExtendedPipelineSpec->GetValue());
         }
-        // On a persistence retry, keep the observation's original cluster time. Fresh
-        // statuses still constrain drain and GC in #FinalizeWindowStatus().
+        // A persistence retry keeps the original observation time but checks drain against fresh reports.
         if (!PendingProgressFacts_ || PendingProgressFacts_->Epoch != execution->GetEpoch()) {
             const auto clock = WaitFor(Context_->TimeProvider->GenerateGlobalUniqueSeqNo())
                 .ValueOrThrow();
@@ -521,33 +533,14 @@ public:
             incoming,
             PendingProgressFacts_->Computations,
             PendingProgressFacts_->ObservedAt);
+        WindowProgressTracker_->ConfirmStreamStates(observations, &result);
         WindowProgressProcessTime_.Record(processTimer.GetElapsedTime());
 
-        auto& previous = flowView->State->Progress;
+        const auto& previous = flowView->State->Progress;
         if (!previous && committedState) {
             RestoreConsumerWatermarks(*committedState, &result);
         }
-        auto progress = New<TPipelineStatus>();
-        progress->Epoch = execution->GetEpoch();
-        progress->InputSystemWatermark = result.InputSystemWatermark;
-        for (const auto& [computationId, streams] : result.Streams) {
-            const auto& spec = GetOrCrash(Spec_->Computations, computationId);
-            for (const auto& [localId, status] : streams) {
-                const bool input = spec->InputStreamIds.contains(localId);
-                const auto key = input ? localId : MakeGlobalStreamId(computationId, localId, spec);
-                if (previous) {
-                    const auto* oldStatuses = input ? previous->ConsumerInputs.FindPtr(computationId) : &previous->Streams;
-                    if (const auto* old = oldStatuses ? oldStatuses->FindPtr(key) : nullptr) {
-                        status->InflightMetrics = (*old)->InflightMetrics;
-                        status->MinTriggerTimestamp = (*old)->MinTriggerTimestamp;
-                    }
-                }
-                auto& statuses = input ? progress->ConsumerInputs[computationId] : progress->Streams;
-                statuses.emplace(key, status);
-            }
-        }
-        previous = std::move(progress);
-        FinalizeWindowStatus(flowView, observations, previousInputWatermark);
+        FinalizeWindowStatus(flowView, observations, result, previous, Context_->Invoker);
 
         for (const auto& [computationId, reports] : observations.PartitionReports) {
             const auto& spec = GetOrCrash(Spec_->Computations, computationId);
@@ -618,9 +611,12 @@ public:
             } else if (partition->State == EPartitionState::Executing || partition->State == EPartitionState::Completing || partition->State == EPartitionState::Interrupting) {
                 auto partitionJobStatusIt = currentPartitionJobStatuses.find(partitionId);
                 if (partitionJobStatusIt == currentPartitionJobStatuses.end() || !partitionJobStatusIt->second->LastTraverseData) {
-                    YT_TLOG_WARNING("Not all partitions has traverse data")
+                    flowView->EphemeralState->PartitionMissingTraverseData = partitionId;
+
+                    YT_TLOG_WARNING("Pipeline progress is waiting for partition traverse data")
                         .With("PartitionId", partitionId)
                         .With("ComputationId", partition->ComputationId);
+
                     return;
                 }
                 groupedPartitions[partition->ComputationId].push_back(partitionId);
@@ -651,11 +647,15 @@ public:
 
         YT_TLOG_INFO("Aggregating traverse data");
 
-        THashMap<TComputationId, THashMap<TPartitionId, TNodeTraverseDataPtr>> groupedTraverses;
+        THashMap<TComputationId, THashMap<TPartitionId, TTraverseSnapshot>> groupedTraverses;
         for (const auto& [computationId, controller] : ComputationControllers_) {
             groupedTraverses[computationId] = {}; // Sometimes some source computations may not have partitions.
         }
         for (const auto& [computationId, partitions] : groupedPartitions) {
+            const auto& computation = GetOrCrash(extendedSpec->Computations, computationId);
+            std::vector<TStreamId> streamIds(computation->AllStreamIds.begin(), computation->AllStreamIds.end());
+            Sort(streamIds);
+            TTraverseSnapshot completed;
             for (const auto& partitionId : partitions) {
                 try {
                     auto partition = GetOrCrash(layout->Partitions, partitionId);
@@ -663,22 +663,29 @@ public:
                         return ConvertToYsonString(partition, NYson::EYsonFormat::Text).ToString();
                     });
                     if (partition->State == EPartitionState::Completed) {
-                        auto nodeTraverse = MakeCompletedPartitionTraverseData(
-                            flowView->State->Epoch,
-                            flowView->State->CurrentTimestamp,
-                            GetOrCrash(extendedSpec->Computations, computationId));
-                        ValidateFromPartitionTraverseData(
-                            nodeTraverse,
-                            GetOrCrash(spec->Computations, computationId),
-                            GetOrCrash(extendedSpec->Computations, computationId));
-                        groupedTraverses[computationId][partitionId] = nodeTraverse->Node;
-                    } else if (partition->State == EPartitionState::Executing || partition->State == EPartitionState::Completing || partition->State == EPartitionState::Interrupting) {
-                        auto& partitionJobStatus = GetOrCrash(currentPartitionJobStatuses, partitionId);
-                        ValidateFromPartitionTraverseData(
-                            partitionJobStatus->LastTraverseData,
-                            GetOrCrash(spec->Computations, computationId),
-                            GetOrCrash(extendedSpec->Computations, computationId));
-                        groupedTraverses[computationId][partitionId] = partitionJobStatus->LastTraverseData->Node;
+                        if (!completed) {
+                            auto data = MakeCompletedPartitionTraverseData(
+                                flowView->State->Epoch,
+                                flowView->State->CurrentTimestamp,
+                                computation);
+                            completed = TTraverseSnapshot::FromNode(*data->Node);
+                        }
+                        groupedTraverses[computationId][partitionId] = completed;
+                    } else {
+                        const auto& snapshot = GetOrCrash(currentPartitionJobStatuses, partitionId)->LastTraverseData;
+                        const auto& streams = snapshot->streams();
+                        const bool validStreamCount = streams.ids_size() == std::ssize(streamIds) && streams.values_size() == streams.ids_size();
+
+                        THROW_ERROR_EXCEPTION_UNLESS(validStreamCount, "Unexpected number of streams in partition traverse data");
+
+                        for (int index = 0; index < streams.ids_size(); ++index) {
+                            // clang-format off
+                            THROW_ERROR_EXCEPTION_UNLESS(streamIds[index] == streams.ids(index), "Expected stream %Qv in partition traverse data, got %Qv",
+                                streamIds[index],
+                                streams.ids(index));
+                            // clang-format on
+                        }
+                        groupedTraverses[computationId][partitionId] = snapshot;
                     }
                 } catch (const std::exception& ex) {
                     THROW_ERROR_EXCEPTION(ex)
@@ -1005,15 +1012,17 @@ public:
 
         for (const auto& [partitionId, partitionJobStatus] : flowView->Feedback->PartitionJobStatuses) {
             auto& currentJobStatus = partitionJobStatus->CurrentJobStatus;
-            if (!currentJobStatus || !currentJobStatus->IsFinished) {
+            if (!currentJobStatus || !currentJobStatus->is_finished()) {
                 continue;
             }
 
+            auto jobId = NYT::FromProto<TJobId>(currentJobStatus->job_id());
+            auto error = NYT::FromProto<TError>(currentJobStatus->error());
             // Graceful-shutdown finish: try to move the partition to the pending target
             // worker. If no target is set or the target has gone, fall through — the old
             // job is then dropped by RemoveFailedJobs below and the balancer reschedules.
-            if (currentJobStatus->Error.FindMatching(NFlow::EErrorCode::GracefulShutdown)) {
-                auto jobPtr = layout->Jobs.FindPtr(currentJobStatus->JobId);
+            if (error.FindMatching(NFlow::EErrorCode::GracefulShutdown)) {
+                auto jobPtr = layout->Jobs.FindPtr(jobId);
                 if (!jobPtr) {
                     continue;
                 }
@@ -1045,12 +1054,12 @@ public:
                 }
 
                 YT_TLOG_INFO("Graceful rebalance: recreating job on target worker")
-                    .With("JobId", currentJobStatus->JobId)
+                    .With("JobId", jobId)
                     .With("PartitionId", partition->PartitionId)
                     .With("ComputationId", partition->ComputationId)
                     .With("TargetWorkerAddress", targetWorkerIt->second->RpcAddress);
 
-                NBalancer::RemoveJobKeepingMetrics(flowView, currentJobStatus->JobId, EJobFinishReason::Rebalanced);
+                NBalancer::RemoveJobKeepingMetrics(flowView, jobId, EJobFinishReason::Rebalanced);
 
                 auto newJob = New<TJob>();
                 newJob->JobId = TJobId(TGuid::Create());
@@ -1063,13 +1072,13 @@ public:
                 continue;
             }
 
-            if (!currentJobStatus->Error.IsOK()) {
+            if (!error.IsOK()) {
                 // Other errors are handled by RemoveFailedJobs below.
                 continue;
             }
 
             ++foundOk;
-            if (auto jobPtr = layout->Jobs.FindPtr(currentJobStatus->JobId)) {
+            if (auto jobPtr = layout->Jobs.FindPtr(jobId)) {
                 const auto& job = *jobPtr;
                 if (auto partitionPtr = layout->Partitions.FindPtr(job->PartitionId)) {
                     const auto& partition = *partitionPtr;
@@ -1087,10 +1096,10 @@ public:
                             .With("partition_state", partition->State);
                     }
                     YT_TLOG_EVENT(PublicControllerLogger, NLogging::ELogLevel::Info, "Job completed")
-                        .With("JobId", currentJobStatus->JobId)
+                        .With("JobId", jobId)
                         .With("PartitionId", partitionId)
                         .With("ComputationId", partition->ComputationId);
-                    layout->UpdatePartition(job->PartitionId, newState, currentJobStatus->Epoch, currentJobStatus->UpdateTime);
+                    layout->UpdatePartition(job->PartitionId, newState, currentJobStatus->epoch(), TInstant::MicroSeconds(currentJobStatus->update_time()));
                 }
             }
         }
@@ -1110,36 +1119,38 @@ public:
 
         for (const auto& [partitionId, partitionJobStatus] : flowView->Feedback->PartitionJobStatuses) {
             auto& currentJobStatus = partitionJobStatus->CurrentJobStatus;
-            if (!currentJobStatus || !currentJobStatus->IsFinished || !layout->Jobs.contains(currentJobStatus->JobId)) {
+            if (!currentJobStatus || !currentJobStatus->is_finished()) {
                 continue;
             }
-            if (currentJobStatus->Error.FindMatching(EErrorCode::PartitionKeyLimitExceeded)) {
+            auto jobId = NYT::FromProto<TJobId>(currentJobStatus->job_id());
+            auto error = NYT::FromProto<TError>(currentJobStatus->error());
+            if (!layout->Jobs.contains(jobId) || error.FindMatching(EErrorCode::PartitionKeyLimitExceeded)) {
                 continue;
             }
-            if (!currentJobStatus->Error.IsOK()) {
-                if (currentJobStatus->Error.FindMatching(NFlow::EErrorCode::GracefulShutdown)) {
+            if (!error.IsOK()) {
+                if (error.FindMatching(NFlow::EErrorCode::GracefulShutdown)) {
                     // A graceful-shutdown finish that CheckCompletedPartitions did not re-create
                     // (e.g. the move target is gone, or the pending target was already cleared).
                     // This is not a failure: drop the finished job so the balancer reschedules it,
                     // without logging an error, counting a failure or applying the failure backoff.
                     YT_TLOG_INFO("Removing gracefully finished job")
-                        .With("JobId", currentJobStatus->JobId)
+                        .With("JobId", jobId)
                         .With("PartitionId", partitionId)
                         .With("ComputationId", GetOrCrash(layout->Partitions, partitionId)->ComputationId);
-                    NBalancer::RemoveJobKeepingMetrics(flowView, currentJobStatus->JobId, EJobFinishReason::Rebalanced);
+                    NBalancer::RemoveJobKeepingMetrics(flowView, jobId, EJobFinishReason::Rebalanced);
                     continue;
                 }
                 foundError += 1;
                 YT_TLOG_EVENT(PublicControllerLogger, NLogging::ELogLevel::Error, "Job failed")
-                    .With("JobId", currentJobStatus->JobId)
+                    .With("JobId", jobId)
                     .With("PartitionId", partitionId)
                     .With("ComputationId", GetOrCrash(layout->Partitions, partitionId)->ComputationId)
-                    .With(currentJobStatus->Error);
-                NBalancer::RemoveJobKeepingMetrics(flowView, currentJobStatus->JobId, EJobFinishReason::Failed);
+                    .With(error);
+                NBalancer::RemoveJobKeepingMetrics(flowView, jobId, EJobFinishReason::Failed);
 
                 auto partitionState = flowView->EphemeralState->GetPartitionState(partitionId);
                 partitionState->PreviousJobFailInstant = partitionJobStatus->CurrentJobStatusUpdateTime;
-                partitionState->PreviousJobFailError = currentJobStatus->Error;
+                partitionState->PreviousJobFailError = error;
             }
         }
 
@@ -1314,10 +1325,10 @@ public:
                     ephemeralPartitionState = New<TPartitionEphemeralState>();
                 }
                 const auto& status = partitionJobStatusIt->second;
-                if (status->CurrentJobStatus && status->CurrentJobStatus->Error.IsOK() &&
+                if (status->CurrentJobStatus && status->CurrentJobStatus->error().code() == 0 &&
                     (Spec_->ExperimentalProgressMode == EProgressMode::InflightWindows
-                            ? !status->CurrentJobStatus->StreamReports.empty()
-                            : static_cast<bool>(status->CurrentJobStatus->FromPartitionTraverseData)))
+                            ? !status->CurrentJobStatus->stream_reports().ids().empty()
+                            : status->CurrentJobStatus->has_traverse()))
                 {
                     ephemeralPartitionState->LastOkTime = status->CurrentJobStatusUpdateTime;
                 }
@@ -1612,6 +1623,11 @@ public:
         return ComputationControllers_;
     }
 
+    IResourceManagerPtr FindResourceManager(TVersion specVersion) const override
+    {
+        return Context_->SpecVersion == specVersion ? ResourceManager_ : nullptr;
+    }
+
     TJobManagerStatePtr GetState() override
     {
         for (const auto& [computationId, controller] : ComputationControllers_) {
@@ -1761,6 +1777,11 @@ private:
             .WithRequiredTag("pipeline_cluster", *Context_->PipelinePath.GetCluster());
     }
 };
+
+IResourceManagerPtr IJobManager::FindResourceManager(TVersion /*specVersion*/) const
+{
+    return nullptr;
+}
 
 IJobManagerPtr CreateJobManager(TJobManagerContextPtr context, TPipelineSpecPtr spec, TDynamicPipelineSpecPtr dynamicSpec, TJobManagerStatePtr initialState, IPipelineAuthenticatorPtr pipelineAuthenticator)
 {

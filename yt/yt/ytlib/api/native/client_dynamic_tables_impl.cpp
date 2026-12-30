@@ -618,8 +618,10 @@ private:
                     *it->second,
                     *tableInfo->Schemas[ETableSchemaKind::Primary],
                     SchemaUpdateEnabledFeatures,
-                    true,
-                    false);
+                    /*isTableDynamic*/ true,
+                    /*isTableEmpty*/ false,
+                    /*allowAlterKeyColumnToAny*/ false,
+                    /*allowResetMaxInlineHunkSize*/ true);
             } catch (const std::exception& ex) {
                 auto error = TError(NTabletClient::EErrorCode::TableSchemaIncompatible, "Schema validation failed during replica fallback")
                     .With(std::string(UpstreamReplicaIdAttributeName), tableInfo->UpstreamReplicaId)
@@ -1193,6 +1195,7 @@ TLookupRowsResult<IRowset> TClient::DoLookupRowsOnce(
             /*isTableDynamic*/ true,
             /*isTableEmpty*/ false,
             /*allowAlterKeyColumnToAny*/ false,
+            /*allowResetMaxInlineHunkSize*/ true,
             {.AllowTimestampColumns = isTimestampedLookup});
     }
 
@@ -1779,6 +1782,12 @@ TDuration TClient::CheckPermissionsForQuery(
         });
     };
 
+    auto addHierarchicalJoinTables = [&] (const std::vector<TConstHierarchicalJoinClausePtr>& joins) {
+        for (const auto& join : joins) {
+            addTableForPermissionCheck(join->ForeignObjectId, join->ForeignTableSchema);
+        }
+    };
+
     std::function<void(const TPlanFragment&)> grabTablesFromQueryForPermissionCheck = [&] (const TPlanFragment& fragment) {
         if (fragment.SubqueryFragment) {
             grabTablesFromQueryForPermissionCheck(*fragment.SubqueryFragment);
@@ -1794,6 +1803,9 @@ TDuration TClient::CheckPermissionsForQuery(
                 addTableForPermissionCheck(joinClause->ForeignObjectId, joinClause->Schema);
             }
         }
+        addHierarchicalJoinTables(fragment.Query->HierarchicalJoinsInWhereClause);
+        addHierarchicalJoinTables(fragment.Query->HierarchicalJoinsBeforeGroupBy);
+        addHierarchicalJoinTables(fragment.Query->HierarchicalJoinsAfterGroupBy);
     };
 
     grabTablesFromQueryForPermissionCheck(fragment);
@@ -2522,7 +2534,7 @@ std::vector<TLegacyOwningKey> TClient::PickUniformPivotKeys(
 
     auto schema = ConvertTo<TTableSchemaPtr>(TYsonString(rspOrError.Value()->value()));
 
-    return NQueryClient::ComputeUniformPivotKeys(*schema, tabletCount);
+    return ComputeUniformPivotKeys(*schema, tabletCount);
 }
 
 void TClient::DoReshardTableWithPivotKeys(
@@ -3024,8 +3036,10 @@ TPullQueueResult TClient::DoPullQueueImplOnce(
             *options.FallbackTableSchema,
             *tableInfo->Schemas[ETableSchemaKind::Primary],
             SchemaUpdateEnabledFeatures,
-            true,
-            false);
+            /*isTableDynamic*/ true,
+            /*isTableEmpty*/ false,
+            /*allowAlterKeyColumnToAny*/ false,
+            /*allowResetMaxInlineHunkSize*/ true);
     }
 
     // The non-native API via SelectRows redirects requests to fallback-replicas on its own.
@@ -3957,8 +3971,10 @@ TPullRowsResult TClient::DoPullRows(
             *tableInfo->Schemas[ETableSchemaKind::Primary],
             *options.TableSchema,
             SchemaUpdateEnabledFeatures,
-            true,
-            false);
+            /*isTableDynamic*/ true,
+            /*isTableEmpty*/ false,
+            /*allowAlterKeyColumnToAny*/ false,
+            /*allowResetMaxInlineHunkSize*/ true);
     }
 
     auto& segments = options.ReplicationProgress.Segments;

@@ -5,7 +5,6 @@
 
 #include <yt/yt/flow/library/cpp/common/message.h>
 #include <yt/yt/flow/library/cpp/common/output_collector.h>
-#include <yt/yt/flow/library/cpp/common/payload.h>
 
 #include <library/cpp/json/json_reader.h>
 
@@ -48,12 +47,7 @@ void TReducer::ProcessMessage(
 {
     auto state = StateClient_.GetState(message->Key);
     i64 count = state->GetColumnValue<std::optional<i64>>("count").value_or(0);
-
-    count += 1;
-
-    TPayloadBuilder builder(state->Schema);
-    builder.Set(count, "count");
-    state->Payload = builder.Finish();
+    state->SetColumnValue("count", count + 1);
 }
 
 // [END example_shuffle_reducer]

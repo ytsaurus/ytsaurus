@@ -35,6 +35,7 @@ struct TDynamicJobSpec
 {
     TDynamicComputationSpecPtr DynamicComputationSpec;
     TDynamicPartitionSpecPtr DynamicComputationPartitionSpec;
+    TDynamicFailureHandlerSpecPtr FailureHandler;
 
     //! Pipeline throttler specs visible to user computations.
     THashMap<TThrottlerId, TDynamicThrottlerSpecPtr> Throttlers;

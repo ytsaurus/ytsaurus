@@ -20,8 +20,12 @@ using namespace NConcurrency;
 
 ////////////////////////////////////////////////////////////////////////////////
 
-TAdaptiveThrottlerController::TAdaptiveThrottlerController(IInvokerPtr invoker, std::function<TDuration()> clock)
+TAdaptiveThrottlerController::TAdaptiveThrottlerController(
+    IInvokerPtr invoker,
+    NProfiling::TProfiler profiler,
+    std::function<TDuration()> clock)
     : Invoker_(std::move(invoker))
+    , Profiler_(std::move(profiler))
     , Clock_(std::move(clock))
 { }
 
@@ -43,7 +47,13 @@ void TAdaptiveThrottlerController::Reconfigure(const THashMap<TThrottlerId, TDyn
         }
     }
     for (const auto& [id, spec] : specs) {
-        Throttlers_[id].Spec = spec;
+        auto [it, inserted] = Throttlers_.try_emplace(id);
+        auto& throttler = it->second;
+        if (inserted) {
+            throttler.LimitGauge = Profiler_.WithRequiredTag("throttler_id", id).Gauge("/limit");
+        }
+        throttler.Spec = spec;
+        throttler.LimitGauge.Update(spec->GetEffectiveLimit().value_or(-1));
     }
 }
 
@@ -128,9 +138,15 @@ TErrorOr<TRateExchangeResponse> TAdaptiveThrottlerController::Request(TRateExcha
     }
     worker.Deadline = deadline;
     worker.Sequence = request.Sequence;
-    if (request.Samples.empty()) {
+    auto limit = spec.GetEffectiveLimit();
+    if (!limit || request.Samples.empty()) {
         worker.Partitions.clear();
         worker.Reply = {.LeaseTimeout = leaseTimeout};
+        if (!limit) {
+            worker.Reply.Rate.reset();
+            // Keep the configured classes for worker-side admission accounting.
+            worker.Reply.ClassWeights = spec.BuildClassWeights();
+        }
         return worker.Reply;
     }
     for (auto it = worker.Partitions.begin(); it != worker.Partitions.end();) {
@@ -148,7 +164,7 @@ TErrorOr<TRateExchangeResponse> TAdaptiveThrottlerController::Request(TRateExcha
 
     TRateExchangeResponse reply;
     reply.LeaseTimeout = leaseTimeout;
-    long double available = spec.GetEffectiveLimit().value();
+    long double available = *limit;
     std::vector<const TPartitionProgress*> partitions;
     for (const auto& [_, partition] : worker.Partitions) {
         partitions.push_back(&partition);
@@ -157,7 +173,7 @@ TErrorOr<TRateExchangeResponse> TAdaptiveThrottlerController::Request(TRateExcha
         if (&other == &worker) {
             continue;
         }
-        available -= other.Reply.Rate;
+        available -= other.Reply.Rate.value_or(0);
         for (auto& [id, partition] : other.Partitions) {
             partition.ExpireObservations(now);
             partitions.push_back(&partition);
@@ -166,6 +182,7 @@ TErrorOr<TRateExchangeResponse> TAdaptiveThrottlerController::Request(TRateExcha
 
     const auto classWeights = spec.BuildClassWeights();
     const auto rates = AllocatePartitionRates(spec, classWeights, partitions);
+    double targetRate = 0;
     THashMap<TQuotaClassId, int> clientCounts;
     for (ssize_t partitionIndex = 0; partitionIndex < std::ssize(worker.Partitions); ++partitionIndex) {
         const auto* partition = partitions[partitionIndex];
@@ -176,7 +193,7 @@ TErrorOr<TRateExchangeResponse> TAdaptiveThrottlerController::Request(TRateExcha
         const auto& classId = classWeights.contains(sample.ClassId) ? sample.ClassId : DefaultQuotaClassId;
         reply.ClassWeights[classId] += rates[partitionIndex];
         ++clientCounts[classId];
-        reply.Rate += rates[partitionIndex];
+        targetRate += rates[partitionIndex];
         reply.ClientWeights[sample.ClientId] = rates[partitionIndex];
     }
     for (auto& [id, weight] : reply.ClientWeights) {
@@ -185,11 +202,11 @@ TErrorOr<TRateExchangeResponse> TAdaptiveThrottlerController::Request(TRateExcha
         // Keep the average local weight at one when absolute rates change.
         weight = weight / reply.ClassWeights.at(resolved) * clientCounts.at(resolved);
     }
-    const auto base = GetOrDefault(reply.ClassWeights, DefaultQuotaClassId, reply.Rate);
+    const auto base = GetOrDefault(reply.ClassWeights, DefaultQuotaClassId, targetRate);
     for (auto& [_, weight] : reply.ClassWeights) {
         weight = std::clamp(weight / base, std::numeric_limits<double>::min(), std::numeric_limits<double>::max());
     }
-    reply.Rate = std::clamp(static_cast<double>(available), 0.0, reply.Rate);
+    reply.Rate = std::clamp(static_cast<double>(available), 0.0, targetRate);
     worker.Reply = std::move(reply);
     return worker.Reply;
 }

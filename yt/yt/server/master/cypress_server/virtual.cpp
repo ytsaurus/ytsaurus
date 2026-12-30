@@ -44,6 +44,9 @@
 
 #include <yt/yt/core/concurrency/scheduler.h>
 
+#include <yt/yt/core/phoenix/type_def.h>
+#include <yt/yt/core/phoenix/yson_def.h>
+
 #include <library/cpp/iterator/zip.h>
 
 namespace NYT::NCypressServer {
@@ -982,7 +985,19 @@ public:
     {
         return ENodeType::Entity;
     }
+
+private:
+    PHOENIX_DECLARE_POLYMORPHIC_TYPE(TVirtualNode, 0x58b4db0b);
+    PHOENIX_DECLARE_YSON_DUMPABLE_POLYMORPHIC_MIXIN(TVirtualNode);
 };
+
+void TVirtualNode::RegisterMetadata(auto&& registrar)
+{
+    registrar.template BaseType<TCypressNode>();
+}
+
+PHOENIX_DEFINE_TYPE(TVirtualNode);
+PHOENIX_DEFINE_YSON_DUMPABLE_TYPE_MIXIN(TVirtualNode);
 
 ////////////////////////////////////////////////////////////////////////////////
 
@@ -1016,7 +1031,6 @@ private:
 
     const EVirtualNodeOptions Options_;
     const TYPathServiceProducer Producer_;
-
 
     static EPermission PermissionFromRequest(const IYPathServiceContextPtr& context)
     {
@@ -1076,7 +1090,6 @@ private:
                 return TResolveResultThere{std::move(service), "/" + path};
         }
     }
-
 
     void ListSystemAttributes(std::vector<TAttributeDescriptor>* descriptors) override
     {
@@ -1174,7 +1187,6 @@ private:
     const TYPathServiceProducer Producer_;
     const EObjectType ObjectType_;
     const EVirtualNodeOptions Options_;
-
 
     ICypressNodeProxyPtr DoGetProxy(
         TVirtualNode* trunkNode,

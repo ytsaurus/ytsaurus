@@ -31,6 +31,7 @@ public:
 
 private:
     PHOENIX_DECLARE_TYPE(TAccessControlObjectNamespace, 0x892ffb80);
+    PHOENIX_DECLARE_YSON_DUMPABLE_POLYMORPHIC_MIXIN(TAccessControlObjectNamespace);
 };
 
 DEFINE_MASTER_OBJECT_TYPE(TAccessControlObjectNamespace)

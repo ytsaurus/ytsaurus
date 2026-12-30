@@ -1,6 +1,7 @@
 #include "process_function_test_harness.h"
 
 #include <yt/yt/flow/library/cpp/process_function/host/computation_runtime_context.h>
+#include <yt/yt/flow/library/cpp/process_function/host/private.h>
 
 #include <yt/yt/core/misc/finally.h>
 
@@ -85,6 +86,7 @@ void TProcessFunctionTestHarness::RunEpoch(const IInputContextPtr& input)
     Env_.SetResultHandlerContext(Context_);
     // The results go first, as in the worker; the root timer is the parent of what the handler adds.
     for (const auto& task : completedTasks) {
+        auto traceGuard = NFlow::NDetail::CreateUserCodeTraceContextGuard();
         task->Processor->ResultHandler(task, Output_->SetParents({}, {task->RootTimer}, {}));
     }
     {
@@ -98,6 +100,7 @@ void TProcessFunctionTestHarness::RunEpoch(const IInputContextPtr& input)
                 context->SetOutputSystemTimestampProvider({});
             }
         });
+        auto traceGuard = NFlow::NDetail::CreateUserCodeTraceContextGuard();
         Batch_->Process(input, Output_->SetParents(input->GetMessages(), input->GetTimers(), input->GetVisits()), Context_);
     }
 
@@ -153,6 +156,7 @@ std::vector<TUntypedCompletedAsyncTaskPtr> TProcessFunctionTestHarness::RunTasks
     for (const auto& request : requests) {
         TFuture<TYsonMessagePtr> future;
         try {
+            auto traceGuard = NFlow::NDetail::CreateUserCodeTraceContextGuard();
             future = request.Processor->Start(request.Task);
         } catch (const std::exception& ex) {
             future = MakeFuture<TYsonMessagePtr>(TError(ex));

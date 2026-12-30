@@ -25,9 +25,9 @@
 
 ## Создание Computation {#computation}
 
-В Python компьютейшен создаётся через `Pipeline.add()` и регистрируется в `PipelineContext` автоматически. Пример из [WordCount](../../../flow/python/examples/wordcount.md):
+Добавьте `@pipeline.computation("mapper")` над обработчиком, чтобы зарегистрировать его. Декоратор возвращает исходный обработчик, который можно импортировать в юнит-тест. Ниже показан обработчик из примера [Word Count](../../../flow/python/examples/wordcount.md).
 
-{% code '/yt/yt/flow/examples/python/word_count/__main__.py' lang='python' lines='[BEGIN main]-[END main]' %}
+{% code '/yt/yt/flow/examples/python/word_count/__main__.py' lang='python' %}
 
 {% note warning %}
 
@@ -62,7 +62,7 @@
 
 `SourceComputation` — вершина в графе [пайплайна](../../../flow/concepts/glossary.md#pipeline), осуществляющая чтение данных из внешних источников. На стороне воркера ей соответствует [TSwiftOrderedSourceComputation](../../../flow/concepts/computation.md#tswiftorderedsourcecomputation) или [TTransformOrderedSourceComputation](../../../flow/concepts/computation.md#ttransformorderedsourcecomputation).
 
-В Python `SourceComputation` создаётся через передачу `source=True` в `Pipeline.add()`. Фильтрация [сообщений](../../../flow/concepts/glossary.md#message) выполняется внутри Process Function через флаг [distribute](../../../flow/python/distribute.md).
+Передайте `source=True` в `@pipeline.computation(...)` или `pipeline.add(...)`, чтобы зарегистрировать `SourceComputation`. Этот параметр выбирает адаптер источника независимо от режима обработки сообщений. Для фильтрации в обработчике используйте флаг [distribute](../../../flow/python/distribute.md).
 
 В статической спеке для детерминированной обработки без пользовательского стейта указывают `TSwiftOrderedSourceCompanionComputation`. Если SourceComputation использует внутренний стейт или недетерминированную логику, указывают `TTransformOrderedSourceCompanionComputation`: воркер материализует выход и фиксирует его вместе со стейтом и смещением источника. Ключ внутреннего стейта в таком компьютейшене — ключ партиции источника.
 
@@ -75,9 +75,7 @@
 
 ### Создание SourceComputation
 
-```python
-pipeline.add("reader", MyParsingFunction(), source=True)
-```
+{% code '/yt/yt/flow/examples/python/shuffle/__main__.py#shuffle_reader' lang='python' %}
 
 Для passthrough Source не используйте Python — укажите в спеке `NYT::NFlow::TSwiftPassthroughOrderedSourceComputation` в `computation_class_name` и оставьте компьютейшен незарегистрированным в Python-компаньоне. Подробнее — [Passthrough Computation](../../../flow/concepts/computation.md#passthrough).
 
@@ -87,13 +85,14 @@ pipeline.add("reader", MyParsingFunction(), source=True)
 
 ## Process Function {#process-function}
 
-Бизнес-логика обработки данных реализуется через Process Function. Для реализации необходимо выбрать один из двух базовых классов: [RowFunction]({{source-root}}/yt/yt/flow/library/python/companion/computation.py) или [BatchFunction]({{source-root}}/yt/yt/flow/library/python/companion/computation.py).
+Синхронная функция может обрабатывать сообщения по одному или батчами. Задайте режим в декораторе или в `pipeline.add(...)`.
 
-{% note info %}
+- В режиме `mode="row"` SDK вызывает `handler(message, output, ctx)` для каждого входного сообщения.
+- В режиме `mode="batch"` SDK вызывает `handler(events, output, ctx)` со списком входных сообщений.
 
-Использование `RowFunction` или `BatchFunction` — исключительно вопрос бизнес-логики. `RowFunction` не добавляет накладных расходов на обработку данных относительно использования `BatchFunction` благодаря тому, что Flow внутри себя осуществляет передачу данных батчами.
+Если зарегистрировать обычную функцию без `mode`, SDK выберет пакетный режим при имени первого параметра `messages`. При других именах SDK выберет построчный режим. Укажите режим явно, если батч передаётся в параметре `events`.
 
-{% endnote %}
+Чтобы обрабатывать таймеры вместе с сообщениями, используйте класс с соответствующими методами. Можно унаследоваться от [RowFunction или BatchFunction]({{source-root}}/yt/yt/flow/library/python/companion/computation.py). В обоих режимах воркер передаёт данные батчами.
 
 ### RowFunction {#row-function}
 
@@ -135,23 +134,22 @@ class X2Mapper(RowFunction):
 
 {% note warning %}
 
-Батч соответствует одному запросу воркера и может содержать сообщения с **разными [ключами](../../../flow/concepts/glossary.md#key)** (см. [Companion](../../../flow/concepts/companion.md#schema)). По умолчанию родителями каждого выходного сообщения становятся все сообщения батча.
+Батч соответствует одному запросу воркера и может содержать сообщения с **разными [ключами](../../../flow/concepts/glossary.md#key)**. По умолчанию SDK передаёт все события батча как кандидатов в родители. Воркер определяет фактических родителей с учётом зависимостей выходного стрима (`streams_dependency`).
 
-`output.set_parent_ids(ids)` заменяет этот дефолт: метод принимает `message_id` (строку или список строк) входных сообщений текущего батча и возвращает новый коллектор — родителями всего вывода, добавленного через него, станут именно эти сообщения. Родители — это id сообщений, с ключами они не связаны; указывайте `message_id` тех входных сообщений, из которых фактически получен данный вывод. Когда вызов обязателен (см. [Когда задавать lineage явно](../../../flow/concepts/lineage.md#explicit-lineage)):
+Используйте `output.for_parents(group)`, чтобы создать коллектор для результатов, полученных из указанных входных событий. Если у вас есть идентификаторы, передайте строку `message_id` или список идентификаторов из текущего батча в `output.set_parent_ids(ids)`. В `RowFunction` SDK автоматически выбирает текущее входное сообщение.
 
-- **Swift**: обязателен при батче из более чем одного сообщения — у каждого выходного сообщения должен быть ровно один родитель (`out = output.set_parent_ids(message.message_id)`), иначе обработка завершится ошибкой. Несколько родителей допустимы только при [`allow_batching_with_relaxed_guarantees`](../../../flow/concepts/guarantees.md#swift-allow-batching-with-relaxed-guarantees).
-- **Transform**: необязателен, но с дефолтом «весь батч» event timestamp каждого выходного сообщения равен минимальному по всему батчу.
-- В `RowFunction` вызывать `set_parent_ids` не нужно: родителем SDK автоматически назначает текущее входное сообщение.
+- **Transform**. Event timestamp по умолчанию равен минимуму среди фактических родителей. Выбор родителей влияет на [lineage](../../../flow/concepts/lineage.md#explicit-lineage), даже если вы задали event timestamp явно.
+- **Swift Map**. По умолчанию для каждого отправляемого результата требуется ровно одно фактическое родительское сообщение. Несколько фактических родителей допустимы только при [`allow_batching_with_relaxed_guarantees`](../../../flow/concepts/guarantees.md#swift-allow-batching-with-relaxed-guarantees). Чтобы явно выбрать одно входное сообщение, используйте `output.for_parents([message])`. Swift Map пропускает вывод с `distribute=False`. Проверки SDK по-прежнему действуют.
 
-Если нужна обработка по ключам (в Transform или в Swift с `allow_batching_with_relaxed_guarantees`), сгруппируйте батч в пользовательском коде и задайте родителей каждой группы:
+Для обработки по ключам в Transform или в Swift Map с ослабленными гарантиями батчинга сгруппируйте батч по ключу и задайте родителей каждой группы.
 
 ```python
 def on_messages(self, messages, output, ctx):
     groups = {}
     for message in messages:
         groups.setdefault(message.key["user_id"], []).append(message)
-    for key, group in groups.items():
-        out = output.set_parent_ids([m.message_id for m in group])
+    for group in groups.values():
+        out = output.for_parents(group)
         ...  # Обработка группы, вывод через out.
 ```
 
@@ -160,6 +158,12 @@ def on_messages(self, messages, output, ctx):
 {% endnote %}
 
 #### Пример batch-функции
+
+Обработчик Batch Compaction группирует `events` по ключу. Вызов `output.for_parents(group).emit(...)` привязывает результат только к входным сообщениям этой группы, сохраняя их порядок. В примере используется Swift с ослабленными гарантиями батчинга.
+
+{% code '/yt/yt/flow/examples/python/batch_compaction/__main__.py' lang='python' lines='[BEGIN event_compactor]-[END event_compactor]' %}
+
+Пакетный обработчик также можно оформить классом и переиспользовать builder сообщений.
 
 ```python
 from yt.yt.flow.library.python.companion.computation import BatchFunction
@@ -185,33 +189,7 @@ class X2BatchMapper(BatchFunction):
 
 ## Регистрация в Pipeline {#pipeline-registration}
 
-Все компьютейшены регистрируются через `Pipeline.add()`. Внутри `Pipeline` использует `PipelineContext` для хранения и управления зарегистрированными объектами.
-
-```python
-from yt.yt.flow.library.python.companion import Pipeline
-
-pipeline = Pipeline()
-
-# Transform-компьютейшен
-pipeline.add("computation_id", my_function)
-
-# Source-компьютейшен
-pipeline.add("reader", my_function, source=True)
-```
-
-Также доступен декоратор `@pipeline.computation`:
-
-```python
-pipeline = Pipeline()
-
-@pipeline.computation("mapper")
-def mapper(message, output, ctx):
-    word = message.payload["word"]
-    state = ctx.state("word-state", message)
-    data = state.get_or_default({"word": word, "count": 0})
-    data["count"] += 1
-    state.set(data)
-```
+Декоратор `@pipeline.computation(id, ...)` регистрирует обработчик в месте его определения. Используйте `pipeline.add(id, handler, ...)` для программной регистрации, например при обходе списка идентификаторов и обработчиков в [Retryable Async Request](../../../flow/python/examples/retryable_async_request.md). Оба варианта принимают одинаковые параметры регистрации. Можно передать функцию, класс с методами обработки сообщений или экземпляр класса. Если передать класс, SDK создаст экземпляр без аргументов.
 
 {% note warning %}
 
@@ -281,11 +259,20 @@ stream_system_wm = ctx.system_watermark("stream_id")
 
 `OutputCollector` используется для отправки результатов обработки:
 
+Чтобы отправить словарь с именами и значениями колонок, вызовите `output.emit(stream_id, mapping, ...)`. SDK построит сообщение по схеме выходного стрима. Параметр `distribute` управляет публикацией дальше по графу и по умолчанию равен `True`. В Swift параметр `message_id_suffix` задаёт суффикс идентификатора сообщения. По умолчанию используется порядковый номер. Например, в [Shuffle](../../../flow/python/examples/shuffle.md) вызов `output.emit()` публикует поля разобранного события.
+
+Если целое число выходит за диапазон колонки `int64` или `uint64`, вызов `output.emit()` выдаёт ошибку `OverflowError` с именем колонки до добавления сообщения в выходной стрим.
+
+Воркер устанавливает итоговый system timestamp независимо от аргумента `system_timestamp`. В Transform используется таймстемп эпохи. Swift Map наследует system timestamp единственного родителя, а при нескольких родителях берёт максимальный system timestamp среди них.
+
+Воркер использует ненулевой `event_timestamp` из `emit()`. Если аргумент пропущен или равен нулю, воркер берёт минимальный event timestamp среди родителей выходного сообщения. Если в `event_timestamp_assigner` указана колонка, таймстемп вычисляется по её значению и заменяет результат.
+
 | Метод | Описание |
 | --- | --- |
 | `output.add_message(message)` | Добавить выходное сообщение (объект `Message`, полученный через `builder.finish()`) |
 | `output.add_message(message, options)` | Добавить сообщение с `AddMessageOptions`, задающим публикацию и суффикс message id для Swift |
 | `output.add_timer(trigger_timestamp, event_timestamp, stream_id)` | Добавить [таймер](../../../flow/concepts/glossary.md#timer) с указанным временем срабатывания |
+| `output.for_parents(events)` | Создать `OutputCollector` для указанных входных событий |
 | `output.set_parent_ids(parent_ids)` | Задать parent ID для отслеживания [lineage](../../../flow/concepts/lineage.md) сообщений. Возвращает новый `OutputCollector` |
 
 В Swift-компьютейшене `MessageIdSuffix.payload_hash()` или `MessageIdSuffix.user_defined(value)` позволяет отвязать идентичность сообщения от порядка эмита:
@@ -297,7 +284,7 @@ output.add_message(
 )
 ```
 
-Options по умолчанию используют порядковый номер сообщения. Хеш payload и пользовательский суффикс поддерживаются только Swift-компьютейшенами.
+Когда выбирать суффикс и какие ограничения у него есть, описано в разделе [Требование детерминированности](../../../flow/concepts/swift.md#determinism).
 
 Пример создания выходного сообщения и таймера:
 
@@ -343,6 +330,8 @@ def on_message(self, message, output, ctx):
     "dependencies" = {};
 };
 ```
+
+Задайте `parameters.process_batch_timeout`, чтобы настроить [таймаут батча](../../../flow/concepts/companion.md#timeouts) независимо от таймаута служебных запросов `parameters.timeout`.
 
 Параметр `resource_class_name` указывает на класс ресурса, который будет осуществлять запуск компаньона.
 В случае Python-компаньона `resource_class_name` всегда должен быть `NYT::NFlow::NCompanion::TCompanionManager`.

@@ -7,10 +7,10 @@ Source: [yt/yt/flow/library/cpp/companion/client/config.h]({{source-root}}/yt/yt
 || **Parameter** | **Description** ||
 || `port` | **Type**: `int`
 **Default value**: `0`
-The RPC port for gRPC companions and C++ companions using TCP. For a vanilla launch the port is filled in automatically: `10082` while the worker task runs on fixed ports (`port_count` is unset or `0`), or the value of `YT_PORT_2` when at least three ports are allocated. ||
+The RPC port a worker or controller uses for a gRPC companion or a C++ companion over TCP. A C++ companion using a Unix domain socket needs no RPC port. A vanilla task on fixed ports defaults to `10082`. With allocated ports, Flow uses `YT_PORT_2` when the task requests at least three ports. ||
 || `monitoring_port` | **Type**: `int`
 **Default value**: `0`
-The port that exposes companion metrics and profiling. The default `0` disables this endpoint. For a vanilla launch it is filled in automatically: `10083` while the worker task runs on fixed ports (`port_count` is unset or `0`), or the value of `YT_PORT_3` when at least four ports are allocated. ||
+The port that exposes metrics and profiling in companion SDKs that provide them. The default `0` disables the endpoint. A vanilla task on fixed ports defaults to `10083`. With allocated ports, Flow uses `YT_PORT_3` when the task requests at least four ports. ||
 || `companion_process_count` | **Type**: `int`
 **Default value**: `0`
  ||

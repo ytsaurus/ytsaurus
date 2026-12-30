@@ -26,6 +26,8 @@
 
 #include <yt/yt/core/concurrency/async_barrier.h>
 
+#include <yt/yt/core/phoenix/yson_decl.h>
+
 #include <library/cpp/yt/memory/ref_tracked.h>
 
 #include <library/cpp/yt/misc/property.h>
@@ -75,6 +77,7 @@ private:
     using TLoadContext = NCellMaster::TLoadContext;
 
     PHOENIX_DECLARE_TYPE(TBranchedNodeSet, 0x469c83c4);
+    PHOENIX_DECLARE_YSON_DUMPABLE_MIXIN(TBranchedNodeSet);
 };
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -117,6 +120,7 @@ private:
     using TLoadContext = NCellMaster::TLoadContext;
 
     PHOENIX_DECLARE_TYPE(TBulkInsertState, 0x9fdf22de);
+    PHOENIX_DECLARE_YSON_DUMPABLE_MIXIN(TBulkInsertState);
 };
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -165,6 +169,7 @@ public:
         using TLoadContext = NCellMaster::TLoadContext;
 
         PHOENIX_DECLARE_TYPE(TExportEntry, 0x3a264183);
+        PHOENIX_DECLARE_YSON_DUMPABLE_MIXIN(TExportEntry);
     };
 
     DEFINE_BYREF_RW_PROPERTY(std::vector<TExportEntry>, ExportedObjects);
@@ -287,6 +292,7 @@ private:
     using TLoadContext = NCellMaster::TLoadContext;
 
     PHOENIX_DECLARE_TYPE(TTransaction, 0x42802f5b);
+    PHOENIX_DECLARE_YSON_DUMPABLE_POLYMORPHIC_MIXIN(TTransaction);
 };
 
 DEFINE_MASTER_OBJECT_TYPE(TTransaction)

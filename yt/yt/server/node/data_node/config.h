@@ -341,8 +341,6 @@ struct TLayerLocationConfig
     //! (If not initialized then indicates to occupy all available space on drive).
     std::optional<i64> Quota;
 
-    bool LocationIsAbsolute;
-
     bool ResidesOnTmpfs;
 
     //! Number of concurrent layer imports served by this location's dedicated Porto
@@ -1063,6 +1061,7 @@ struct TDataNodeConfig
     i64 MaxInFlightReadDataSize;
 
     //! If |true| then blocks read so far are returned when the read session fails.
+    //! If no block has data, the session error is returned instead.
     bool ReturnBlocksIfSessionFails;
 
     //! If |true| then read session will be failed if it is not completed before deadline.

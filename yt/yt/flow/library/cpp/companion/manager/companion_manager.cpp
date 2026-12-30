@@ -4,14 +4,19 @@
 #include "companion_process_manager.h"
 
 #include <yt/yt/flow/library/cpp/companion/client/companion_client_detail.h>
+#include <yt/yt/flow/library/cpp/companion/client/companion_model.h>
 #include <yt/yt/flow/library/cpp/companion/client/companion_singleton_state.h>
 #include <yt/yt/flow/library/cpp/companion/client/config.h>
 #include <yt/yt/flow/library/cpp/companion/client/private.h>
 
-#include <yt/yt/flow/library/cpp/misc/status_profiler.h>
+#include <yt/yt/flow/library/cpp/status_profiler/status_profiler.h>
+
+#include <yt/yt/core/actions/cancelable_context.h>
 
 #include <yt/yt/core/concurrency/context_switch.h>
 #include <yt/yt/core/concurrency/periodic_executor.h>
+
+#include <yt/yt/core/rpc/public.h>
 
 #include <library/cpp/yt/memory/leaky_singleton.h>
 
@@ -100,6 +105,9 @@ void TCompanionManagerParameters::Register(TRegistrar registrar)
         .DontSerializeDefault();
     registrar.Parameter("timeout", &TThis::Timeout)
         .Default(TDuration::Seconds(10));
+    registrar.Parameter("process_batch_timeout", &TThis::ProcessBatchTimeout)
+        .Default(TDuration::Minutes(10))
+        .GreaterThan(TDuration::Zero());
     registrar.Parameter("backoff", &TThis::Backoff)
         .Default(TExponentialBackoffOptions{
             .InvocationCount = 30,
@@ -167,11 +175,13 @@ ICompanionClientPtr TCompanionManager::CreateCompanionClient(
     IStatusProfilerPtr statusProfiler,
     NProfiling::TProfiler profiler)
 {
+    const auto& parameters = GetParameters();
     return New<TCompanionClient>(
         *CompanionConfig_,
         CompanionAddress_,
-        GetParameters()->Timeout,
-        GetParameters()->Backoff,
+        parameters->Timeout,
+        parameters->ProcessBatchTimeout,
+        parameters->Backoff,
         statusProfiler,
         std::move(profiler));
 }
@@ -203,6 +213,7 @@ TFuture<void> TCompanionManager::Load(const THashMap<TResourceId, IResourcePtr>&
         }
     }
     ProcessManager_ = CreateProcessManager();
+    SubscribeSessionFinished(BIND(&TCompanionManager::OnSessionFinished, MakeWeak(this)));
     LoadFuture_ = BIND([this, weakThis = MakeWeak(this)] () {
         if (auto strongThis = weakThis.Lock()) {
             JobReconciliationExecutor_ = New<NConcurrency::TPeriodicExecutor>(
@@ -302,14 +313,81 @@ void TCompanionManager::UnsubscribeSessionFinished(const TCallback<void(const st
     ProcessManager_->UnsubscribeSessionFinished(callback);
 }
 
+void TCompanionManager::TThrottlerAttempt::Cancel() const
+{
+    if (Cancellation) {
+        Cancellation->Cancel(TError(NYT::EErrorCode::Canceled, "Companion batch attempt ended"));
+    }
+}
+
+TCompanionThrottlerAttempt TCompanionManager::OpenThrottlerAttempt(
+    const TJobId& jobId,
+    const ICompanionClientPtr& client,
+    const NDistributedThrottler::IJobThrottlerFactoryPtr& factory,
+    TInstant deadline)
+{
+    TThrottlerAttempt attempt{
+        .SessionExit = ProcessManager_->GetProcessExitFuture(),
+        .Cancellation = New<TCancelableContext>(),
+    };
+    TCompanionThrottlerAttempt result{
+        .Factory = factory,
+        .Deadline = deadline,
+        .SessionExit = attempt.SessionExit,
+        .Cancellation = attempt.Cancellation,
+        .Close = BIND_NO_PROPAGATE([this, this_ = MakeStrong(this), jobId, cancellation = attempt.Cancellation] {
+            TThrottlerAttempt ended;
+            {
+                auto guard = Guard(LiveJobsLock_);
+                auto it = LiveJobs_.find(jobId);
+                if (it != LiveJobs_.end() && it->second.Attempt.Cancellation == cancellation) {
+                    ended = std::move(it->second.Attempt);
+                }
+            }
+            ended.Cancel();
+        }),
+    };
+
+    auto guard = Guard(LiveJobsLock_);
+    auto it = LiveJobs_.find(jobId);
+    const bool live = it != LiveJobs_.end() && !it->second.Removing && it->second.Client == client;
+    THROW_ERROR_EXCEPTION_UNLESS(live, "Companion job is no longer live");
+    THROW_ERROR_EXCEPTION_UNLESS(attempt.SessionExit && !attempt.SessionExit.IsSet(), NRpc::EErrorCode::Unavailable, "Companion session is not running");
+    THROW_ERROR_EXCEPTION_IF(it->second.Attempt.Cancellation, "Companion job already has an active batch attempt");
+    it->second.Attempt = std::move(attempt);
+    return result;
+}
+
+void TCompanionManager::OnSessionFinished(const std::string& /*sessionId*/)
+{
+    // Exit futures identify incarnations even if a restart overtook the signal.
+    std::vector<TThrottlerAttempt> ended;
+    {
+        auto guard = Guard(LiveJobsLock_);
+        for (auto& [jobId, job] : LiveJobs_) {
+            if (job.Attempt.Cancellation && job.Attempt.SessionExit.IsSet()) {
+                ended.push_back(std::move(job.Attempt));
+            }
+        }
+    }
+    for (const auto& attempt : ended) {
+        attempt.Cancel();
+    }
+}
+
 void TCompanionManager::RegisterLiveJob(const TJobId& jobId, ICompanionClientPtr client)
 {
-    auto guard = Guard(LiveJobsLock_);
-    LiveJobs_[jobId] = TLiveJob{.Client = std::move(client)};
+    TLiveJob previous;
+    {
+        auto guard = Guard(LiveJobsLock_);
+        previous = std::exchange(LiveJobs_[jobId], TLiveJob{.Client = std::move(client)});
+    }
+    previous.Attempt.Cancel();
 }
 
 void TCompanionManager::UnregisterLiveJob(const TJobId& jobId, const ICompanionClientPtr& client)
 {
+    TThrottlerAttempt attempt;
     {
         auto guard = Guard(LiveJobsLock_);
         auto it = LiveJobs_.find(jobId);
@@ -324,7 +402,9 @@ void TCompanionManager::UnregisterLiveJob(const TJobId& jobId, const ICompanionC
         // reconcile pass must be able to query it until the companion
         // provably no longer holds the job.
         it->second.Removing = true;
+        attempt = std::move(it->second.Attempt);
     }
+    attempt.Cancel();
     // One prompt attempt so state is released right away; a lost removal is
     // repaired by the reconcile pass. The client is captured weakly: a strong
     // capture would cycle through a never-resolving future's subscriber list

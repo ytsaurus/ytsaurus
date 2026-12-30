@@ -99,9 +99,30 @@ SELECT
     DateTime::GetDayOfWeekName($tm) as WeekDay; -- "Wednesday"
 ```
 
+## Init and Init64 {#init}
+
+These functions build an internal date and time representation from individual components. Use `DateTime::Init` for basic date types and `DateTime::Init64` for extended types. Both functions were added in language version [2026.03](../../changelog/2026.03.md#datetime-module).
+
+```yql
+DateTime::Init([ Year:Uint16?, Month:Uint8?, Day:Uint8?, Hour:Uint8?, Minute:Uint8?, Second:Uint8?, Microsecond:Uint32?, Timezone:String? ]) -> Resource<TM>?
+DateTime::Init64([ Year:Int32?, Month:Uint8?, Day:Uint8?, Hour:Uint8?, Minute:Uint8?, Second:Uint8?, Microsecond:Uint32?, Timezone:String? ]) -> Resource<TM64>?
+```
+
+By default, both functions return January 1, 1970, at 00:00:00.000000 GMT. If you omit a component or pass `NULL`, that component retains its default value.
+
+Pass the time zone name only as the named argument `Timezone`. If the function doesn't recognize the name, it uses GMT.
+
+If the date or time is invalid, the function returns `NULL`.
+
+```yql
+SELECT
+    DateTime::MakeTimestamp(DateTime::Init(2024 AS Year, 2 AS Month, 29 AS Day)), -- 2024-02-29T00:00:00.000000Z
+    DateTime::MakeDate32(DateTime::Init64(2023 AS Year, 2 AS Month, 29 AS Day)); -- NULL
+```
+
 ## Update {#update}
 
-Updating one or more components in the internal representation. Returns either an updated copy or NULL, if an update produces an invalid date or other inconsistencies.
+Updates one or more components in the internal representation. Pass the time zone name only as the named argument `Timezone`. The function returns an updated copy. If the resulting date or time is invalid, it returns `NULL`.
 
 #### List of functions
 

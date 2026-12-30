@@ -1,3 +1,5 @@
+#include <yt/cpp/mapreduce/interface/raw_io_interface/io.h>
+
 #include <yt/yql/providers/yt/fmr/utils/yql_yt_raw_table_queue.h>
 
 namespace NYql::NFmr {

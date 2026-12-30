@@ -10,7 +10,7 @@
 
 ## Internal State {#internal-state}
 
-Простейший способ хранить стейт внутри `Computation`. Данные автоматически подгружаются в начале [эпохи](../../../flow/concepts/glossary.md#epoch) и записываются при коммите. Не требует самостоятельного создания таблиц — Flow управляет ими автоматически.
+Internal State позволяет хранить стейт внутри `Computation`. По умолчанию в начале [эпохи](../../../flow/concepts/glossary.md#epoch) Flow загружает стейт для ключей входящих сообщений, таймеров и визитов. Flow управляет таблицами и записывает изменения при коммите.
 
 ### Использование
 
@@ -83,6 +83,12 @@ private:
 };
 ```
 
+### Ручная предзагрузка по ключам {#internal-state-preload}
+
+Если стейт нужен только для части ключей, отключите автоматическую предзагрузку для отдельного клиента `TMutableStateKeyClient`: передайте `{.AutoPreload = false}` в `InitClient`. Эта настройка доступна в process function на C++, которая выполняется в процессе воркера.
+
+В каждой эпохе передайте нужные ключи в `PreloadKeyStates`. Дождитесь успешного завершения каждого вызова `PreloadKeyStates`, прежде чем читать стейт по этим ключам или запускать следующую предзагрузку на том же клиенте. В пределах эпохи повторные вызовы загружают только недостающие ключи. Если ключ не загружен в текущей эпохе, `GetState` выбросит исключение.
+
 ### Сжатие
 
 Internal State поддерживает сжатие данных. Оно настраивается в [DynamicSpec](../../../flow/concepts/spec.md) для каждого стейта по отдельности — в секции `state_manager` компьютейшена, в `overrides/<имя_стейта>/format`:
@@ -100,7 +106,7 @@ Internal State поддерживает сжатие данных. Оно нас
 
 ## External State {#external-state}
 
-External State — стейт, хранимый в пользовательской динамической таблице {{product-name}}. В отличие от Internal State, таблицы создаются и управляются пользователем{% if audience == "internal" %} (например, через [YtSync]({{yt-sync-docs}}/)){% endif %}.
+External State — стейт, хранимый в пользовательской динамической таблице {{product-name}}. В отличие от Internal State, таблицы создаются и управляются пользователем{% if audience == "internal" %} (например, через [YtSync](../../../pando/index.md)){% endif %}.
 
 External state manager объявляется в спеке `Computation` под уникальным именем в секции `external_state_managers` и подключается к `Computation` через типизированный клиент `TMutableStateKeyClient<TState>`. Имена в спеке должны начинаться с `/` (например, `"/state"`) и совпадают с именем, передаваемым в `InitExternalStateClient`. Реализация ищется в реестре по `external_state_manager_class_name`.
 
@@ -131,9 +137,7 @@ public:
     {
         auto state = StateClient_.GetState(message->Key);
         i64 count = state->GetColumnValue<std::optional<i64>>("count").value_or(0);
-        TPayloadBuilder builder(state->Schema);
-        builder.Set(count + 1, "count");
-        state->Payload = builder.Finish();
+        state->SetColumnValue("count", count + 1);
     }
 
 private:
@@ -185,7 +189,15 @@ for (const auto& visit : input->GetVisits()) {
 
 ### TSimpleExternalStateManager
 
-`TSimpleExternalStateManager` — стандартная реализация external state manager'а. Работает с одной динамической таблицей, ключи которой совпадают с `group_by_schema`. `GetState` отдаёт аксессор поверх `TSimpleExternalState` с полями `Payload` и `Schema`; колонки достаются и записываются через `GetColumn[Value]<T>` / `TPayloadBuilder` по имени или индексу. Кэширование стейтов происходит автоматически через общий [StateCache](#state-cache).
+`TSimpleExternalStateManager` работает с одной динамической таблицей, ключи которой совпадают с `group_by_schema`. Метод `GetState` возвращает аксессор к `TSimpleExternalState`. Flow автоматически кэширует стейты в общем [StateCache](#state-cache).
+
+Вызов `state->SetColumnValue("count", count + 1)` увеличивает счётчик на единицу и сохраняет значения остальных колонок. Если у вас уже есть `TUnversionedValue`, передайте его в `state->SetColumn("count", value)`. Колонку можно указать по имени или индексу в `state->GetSchema()`. Методы `GetColumnValue<T>` и `GetColumn` сразу возвращают новое значение.
+
+Чтобы заменить строку целиком, соберите её с помощью `TPayloadBuilder` и вызовите `state->SetPayload(builder.Finish())`. Вызов отменяет отложенные изменения колонок. Колонки, которые вы пропустили при сборке, получают значение `null`. Чтобы очистить весь стейт, вызовите `state->Clear()`.
+
+Чтобы прочитать всю строку после изменения отдельных колонок, вызовите `state->ConstructPayload()`. Метод применяет отложенные изменения и возвращает ссылку на обновлённую строку. До следующего изменения повторные вызовы возвращают ту же строку без пересборки. При сохранении стейта Flow вызывает этот метод автоматически.
+
+Для доступа только на чтение используйте `state->GetPayload()`. Метод возвращает ссылку на готовую строку. Если есть отложенные изменения колонок, он выбрасывает исключение.
 
 Регистрировать `TSimpleExternalStateManager` в `register.cpp` не нужно: он уже зарегистрирован в самой библиотеке Flow.
 
@@ -295,7 +307,7 @@ private:
 
 ### TSimpleExternalStateJoiner {#simple-external-state-joiner}
 
-`TSimpleExternalStateJoiner` — стандартная реализация джойнера внешнего стейта. По интерфейсу он аналогичен `TSimpleExternalStateManager` и читает строки одной динамической таблицы. Схема ключа таблицы должна соответствовать `join_on/key_schema_override`, если задано переопределение, или `group_by_schema` компьютейшена в остальных случаях. `GetState` возвращает аксессор для чтения `TSimpleExternalState`, который содержит `TPayload` и схему неключевых колонок таблицы. Для чтения колонок по имени или индексу используйте `GetColumn[Value]<T>`.
+`TSimpleExternalStateJoiner` — стандартная реализация джойнера внешнего стейта. По интерфейсу он аналогичен `TSimpleExternalStateManager` и читает строки одной динамической таблицы. Схема ключа таблицы должна соответствовать `join_on/key_schema_override`, если задано переопределение, или `group_by_schema` компьютейшена в остальных случаях. `GetState` возвращает аксессор для чтения `TSimpleExternalState`. Метод `GetSchema()` возвращает схему неключевых колонок, а `GetPayload()` — всю строку. Чтобы прочитать колонку по имени или индексу, используйте `GetColumn` или `GetColumnValue<T>`.
 
 Регистрировать `TSimpleExternalStateJoiner` в `register.cpp` не нужно: он уже зарегистрирован в самой библиотеке Flow.
 

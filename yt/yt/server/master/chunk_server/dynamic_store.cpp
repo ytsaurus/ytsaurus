@@ -7,6 +7,7 @@
 #include <yt/yt/server/master/tablet_server/tablet.h>
 
 #include <yt/yt/core/phoenix/type_def.h>
+#include <yt/yt/core/phoenix/yson_def.h>
 
 namespace NYT::NChunkServer {
 
@@ -43,8 +44,6 @@ void TDynamicStore::RegisterMetadata(auto&& registrar)
     PHOENIX_REGISTER_FIELD(4, Flushed_);
     PHOENIX_REGISTER_FIELD(5, TableRowIndex_);
 }
-
-PHOENIX_DEFINE_TYPE(TDynamicStore);
 
 void TDynamicStore::AddParent(TChunkTree* parent)
 {
@@ -117,6 +116,9 @@ bool TDynamicStore::IsAbandoned() const
 {
     return Tablet_ == nullptr && !Flushed_;
 }
+
+PHOENIX_DEFINE_TYPE(TDynamicStore);
+PHOENIX_DEFINE_YSON_DUMPABLE_TYPE_MIXIN(TDynamicStore);
 
 ////////////////////////////////////////////////////////////////////////////////
 

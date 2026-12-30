@@ -110,6 +110,7 @@
 #include <yt/yt/core/misc/protobuf_helpers.h>
 
 #include <yt/yt/core/phoenix/type_def.h>
+#include <yt/yt/core/phoenix/yson_def.h>
 
 #include <yt/yt/core/rpc/response_keeper.h>
 #include <yt/yt/core/rpc/authentication_identity.h>
@@ -748,7 +749,6 @@ public:
             EmptyAttributes());
     }
 
-
     TTransaction* StartTransaction(
         ETransactionType transactionType,
         TTransaction* parent,
@@ -878,7 +878,7 @@ public:
             auto parentType = TypeFromId(parent->GetId());
 
             if (IsSystemTransactionType(transactionObjectType) && !IsSystemTransactionType(parentType)) {
-                THROW_ERROR_EXCEPTION("Cannot create a system transaction nested inside of non-system parent")
+                THROW_ERROR_EXCEPTION("Cannot nest a system transaction under a non-system transaction")
                     .With("ParentId", parent->GetId())
                     .With("ParentType", parentType)
                     .With("RequestedChildType", transactionObjectType)
@@ -886,7 +886,7 @@ public:
             }
 
             if (!IsSystemTransactionType(transactionObjectType) && IsSystemTransactionType(parentType)) {
-                THROW_ERROR_EXCEPTION("Cannot create a non-system transaction nested inside of system parent")
+                THROW_ERROR_EXCEPTION("Cannot nest a non-system transaction under a system transaction")
                     .With("ParentId", parent->GetId())
                     .With("ParentType", parentType)
                     .With("RequestedChildType", transactionObjectType)
@@ -1791,6 +1791,25 @@ public:
     }
 
     // ITransactionManager implementation.
+    bool ParticipatesInCoordinatorCommitBarrier(
+        TTransactionId transactionId,
+        const TCellIdToStrongOrderingTagList& strongOrderingTags) const override
+    {
+        auto type = TypeFromId(transactionId);
+        if (type != EObjectType::AtomicTabletTransaction) {
+            // The controller uses ordered system transactions to merge mirrored Cypress branches into trunk.
+            return type == EObjectType::SystemTransaction && !strongOrderingTags.empty();
+        }
+
+        // Cypress commits can be untagged. Replica actions add no other tags at prepare.
+        bool replicaOnly = !strongOrderingTags.empty() &&
+            std::ranges::all_of(strongOrderingTags, [] (const auto& entry) {
+                const auto& tags = entry.second;
+                return tags.size() == 1 && tags.front() == NApi::NNative::SequoiaReplicasOrderingTag;
+            });
+        return !replicaOnly;
+    }
+
     TFuture<void> GetReadyToPrepareTransactionCommit(
         const std::vector<TTransactionId>& prerequisiteTransactionIds,
         const std::vector<TCellId>& cellIdsToSyncWith) override
@@ -2308,7 +2327,7 @@ public:
 
         TFuture<TSharedRefArray> responseFuture;
         // Fast path.
-        if (readyEvent.IsSet() && readyEvent.GetOrCrash().IsOK()) {
+        if (readyEvent.IsSetOK()) {
             responseFuture = DoCommitTransaction(
                 transactionId,
                 prerequisiteTransactionIds,
@@ -2380,7 +2399,7 @@ public:
 
         TFuture<TSharedRefArray> responseFuture;
         // Fast path.
-        if (readyEvent.IsSet() && readyEvent.GetOrCrash().IsOK()) {
+        if (readyEvent.IsSetOK()) {
             responseFuture = DoCommitTransaction(
                 transactionId,
                 prerequisiteTransactionIds,
@@ -2715,12 +2734,11 @@ private:
         using TSaveContext = NCellMaster::TSaveContext;
         using TLoadContext = NCellMaster::TLoadContext;
 
-        PHOENIX_DECLARE_TYPE(TTimestampHolder, 0x743671ec)
-        {
-            PHOENIX_REGISTER_FIELD(1, Timestamp);
-            PHOENIX_REGISTER_FIELD(2, RefCount);
-        }
+        PHOENIX_DECLARE_TYPE(TTimestampHolder, 0x743671ec);
+        PHOENIX_DECLARE_YSON_DUMPABLE_MIXIN(TTimestampHolder);
     };
+
+    friend void Serialize(const TTimestampHolder& value, NYson::IYsonConsumer* consumer);
 
     using TCtxCommitCypressTransaction = NRpc::TTypedServiceContext<
         NProto::TReqCommitCypressTransaction,
@@ -5109,7 +5127,14 @@ DEFINE_ENTITY_MAP_ACCESSORS(TTransactionManager, Transaction, TTransaction, Tran
 
 ////////////////////////////////////////////////////////////////////////////////
 
+void TTransactionManager::TTimestampHolder::RegisterMetadata(auto&& registrar)
+{
+    PHOENIX_REGISTER_FIELD(1, Timestamp);
+    PHOENIX_REGISTER_FIELD(2, RefCount);
+}
+
 PHOENIX_DEFINE_TYPE(TTransactionManager::TTimestampHolder);
+PHOENIX_DEFINE_YSON_DUMPABLE_TYPE_MIXIN(TTransactionManager::TTimestampHolder);
 
 ////////////////////////////////////////////////////////////////////////////////
 

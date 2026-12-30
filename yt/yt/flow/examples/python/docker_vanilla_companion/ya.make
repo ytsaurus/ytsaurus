@@ -5,10 +5,8 @@ UNION()
 # published, which PY_SRCS would not do.
 FILES(
     README.md
-    __init__.py
     __main__.py
     pipeline.yson
-    text_mapper.py
 )
 
 END()

@@ -19,6 +19,7 @@
 #include <yt/yt/core/http/public.h>
 
 #include <yt/yt/flow/library/cpp/file_storage/public.h>
+#include <yt/yt/flow/library/cpp/status_profiler/public.h>
 
 namespace NYT::NFlow::NWorker {
 
@@ -65,7 +66,7 @@ struct IJobTracker
     //! reporting the failure to the controller until the jobs are removed from the layout.
     virtual void CancelAllJobs(TError error) = 0;
 
-    virtual TFuture<std::vector<TJobStatusPtr>> GetStatuses() = 0;
+    virtual TFuture<std::vector<TWorkerJobStatusPtr>> GetStatuses(const TProtobufArenaPtr& arena = nullptr) = 0;
 
     virtual void FillRuntimeStatus(const TWorkerStatusPtr& status) = 0;
 

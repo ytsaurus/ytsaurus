@@ -173,6 +173,11 @@ message TTaskData {
         SPYT = 10;
     }
 
+    enum ETaskProducer {
+        YQLSERVICE = 0;
+        QT = 1;
+    }
+
     optional string Id = 1;
     optional ESyntax Syntax = 2;
     optional string Program = 3;
@@ -210,6 +215,11 @@ message TTaskData {
     optional string Runner = 32;
     optional string Host = 33;
     optional bool StrictConfigValidation = 34 [default = false];
+
+    optional ETaskProducer TaskProducer = 35 [default = YQLSERVICE];
+
+    optional bool UserIsAgent = 36;
+    optional string AgentOwner = 37;
 }
 
 message TTaskError {
@@ -287,4 +297,6 @@ message TTaskResult {
     optional string Costs = 10;
     optional bool KeepRunning = 11 [default = false];
     optional bool RequiresPruning = 12 [default = false];
+    // QT revision covered by the progress snapshot, independent of Revision.
+    optional uint64 ProgressRevision = 13;
 }

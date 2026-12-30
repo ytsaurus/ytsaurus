@@ -12,7 +12,7 @@ import zipfile
 import pytest
 import yatest.common
 
-from build.scripts.canonicalize_java_abi_jar import canonicalize
+from build.scripts.canonicalize_java_abi_jar import canonicalize, pack_stripped
 
 
 MAPSTRUCT_VERSION = "1.5.5.Final"
@@ -518,8 +518,7 @@ def test_actual_stripped_pack_with_adversarial_trees(tools, tmp_path):
             os.utime(path, (1500000000 + variant * 100000,) * 2)
         before = _tree_state(tree)
         stripped = tmp_path / "stripped-{}.jar".format(variant)
-        _run([str(pathlib.Path(tools["javac"]).with_name("jar")), "cfM", str(stripped), "-C", str(tree), "."])
-        _normalize(stripped)
+        pack_stripped(stripped, tree, tmp_path / "no-java", tmp_path / "no-kotlin")
         assert _tree_state(tree) == before
         interface = tmp_path / "abi-{}.jar".format(variant)
         _run(
@@ -600,13 +599,12 @@ def test_mixed_kotlin_inline_sam_across_two_interfaces(tools, tmp_path, monkeypa
                 ]
                 + list(map(str, java_sources))
             )
-        _run_script(monkeypatch, "build/conf/copy_kotlin_inline_sam_classes.py", classes, abi)
         java_before = _tree_state(java_classes)
-        _run_script(monkeypatch, "build/scripts/fs_tools.py", "link_or_copy_all_files", java_classes, abi)
+        abi_before = _tree_state(abi)
         stripped, full, interface = root / "stripped.jar", root / "full.jar", root / "interface.jar"
         jar = str(pathlib.Path(tools["javac"]).with_name("jar"))
-        _run([jar, "cfM", str(stripped), "-C", str(abi), "."])
-        _normalize(stripped)
+        pack_stripped(stripped, abi, java_classes, classes)
+        assert abi_before == _tree_state(abi)
         assert java_before == _tree_state(java_classes)
         # Full Kotlin classes merge only AFTER the stripped jar is packed.
         _run_script(monkeypatch, "build/scripts/fs_tools.py", "link_or_copy_all_files", classes, java_classes)

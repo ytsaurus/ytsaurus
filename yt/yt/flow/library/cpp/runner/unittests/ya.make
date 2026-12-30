@@ -12,6 +12,7 @@ SRCS(
     root_clients_cache_ut.cpp
     job_proxy_client_ut.cpp
     vanilla_launcher_ut.cpp
+    tvm_config_ut.cpp
 )
 
 IF (OPENSOURCE)

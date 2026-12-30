@@ -13,13 +13,26 @@
 
 #include <yt/yt/core/actions/callback.h>
 
+#include <yt/yt/core/misc/public.h>
+
 #include <library/cpp/yt/memory/ref_counted.h>
 
 #include <library/cpp/yt/misc/enum.h>
 #include <library/cpp/yt/misc/guid.h>
 #include <library/cpp/yt/misc/strong_typedef.h>
 
+#include <memory>
 #include <variant>
+
+namespace google::protobuf {
+
+////////////////////////////////////////////////////////////////////////////////
+
+class Arena;
+
+////////////////////////////////////////////////////////////////////////////////
+
+} // namespace google::protobuf
 
 namespace NYT::NFlow {
 namespace NDistributedThrottler {
@@ -48,11 +61,14 @@ struct TKeyRange;
 YT_FLOW_DEFINE_IDENTIFIER_TYPEDEF(TMessageId);
 YT_DEFINE_STRONG_TYPEDEF(TPayload, TCompactUnversionedOwningRow);
 YT_DEFINE_STRONG_TYPEDEF(TPartitionId, TGuid);
+//! Identity of a message producer that survives its job: a partition, or a source key of a computation.
+YT_DEFINE_STRONG_TYPEDEF(TSourceId, TGuid);
 YT_DEFINE_STRONG_TYPEDEF(TWorkerGroupId, std::string);
 YT_DEFINE_STRONG_TYPEDEF(TPartitionData, std::string);
 YT_DEFINE_STRONG_TYPEDEF(TWatermarkAlignmentGroup, std::string);
 
 YT_FLOW_DEFINE_IDENTIFIER_TYPEDEF(TStreamId);
+YT_FLOW_DEFINE_IDENTIFIER_TYPEDEF(TStateName);
 YT_FLOW_DEFINE_IDENTIFIER_TYPEDEF(TResourceId);
 YT_DEFINE_STRONG_TYPEDEF(TFileProviderId, std::string);
 YT_DEFINE_STRONG_TYPEDEF(TFileSnapshotId, i64);
@@ -190,15 +206,11 @@ DEFINE_ENUM(ETimeType,
     ((CurrentTime)    (2))
 );
 
-DEFINE_ENUM(EKeyVisitorMatchMode,
-    ((Any) (0))
-    ((All) (1))
-);
-
 DEFINE_ENUM(ETimestampFormat,
     ((Seconds)      (0))
     ((MilliSeconds) (1))
     ((Iso8601)      (2))
+    ((Microseconds) (3))
 );
 
 DEFINE_ENUM(EJobFinishReason,
@@ -217,6 +229,18 @@ DEFINE_ENUM(ETimerStoreBackend,
     ((InMemory)    (0))
     // Timers live in pages of a dynamic table; only the pages needed for firing are resident.
     ((Paged)       (1))
+);
+
+//! How a computation deduplicates its input messages.
+DEFINE_ENUM(EInputDeduplication,
+    // A row per processed message in the input_messages table.
+    ((InputMessages)    (0))
+    // input_messages decides; frontier deduplication runs alongside and counts disagreements.
+    ((FrontierShadow)   (1))
+    // Per-source frontiers decide on eligible streams; input_messages serves the others.
+    ((Frontier)         (2))
+    // Read frozen frontiers and record new messages in input_messages.
+    ((FrontierFallback) (3))
 );
 
 DEFINE_ENUM(EDistributionOrdering,
@@ -262,7 +286,22 @@ DECLARE_REFCOUNTED_STRUCT(TNodePerformanceMetrics);
 DECLARE_REFCOUNTED_STRUCT(TAggregatedNodePerformanceMetrics);
 DECLARE_REFCOUNTED_STRUCT(TNodeInputMetrics);
 DECLARE_REFCOUNTED_STRUCT(TAggregatedNodeInputMetrics);
-DECLARE_REFCOUNTED_STRUCT(TJobStatus);
+
+namespace NProto {
+
+////////////////////////////////////////////////////////////////////////////////
+
+class TJobStatus;
+
+////////////////////////////////////////////////////////////////////////////////
+
+} // namespace NProto
+
+using TProtobufArenaPtr = std::shared_ptr<google::protobuf::Arena>;
+using TWorkerJobStatusPtr = std::shared_ptr<NProto::TJobStatus>;
+
+using TJobStatus = TRefCountedProto<NProto::TJobStatus>;
+using TJobStatusPtr = TIntrusivePtr<TJobStatus>;
 DECLARE_REFCOUNTED_STRUCT(TMessageDistributorStatus);
 DECLARE_REFCOUNTED_STRUCT(TWorkerResourceStatus);
 DECLARE_REFCOUNTED_STRUCT(TWorkerStatistics);
@@ -294,7 +333,6 @@ DECLARE_REFCOUNTED_STRUCT(TSourceSpec);
 DECLARE_REFCOUNTED_STRUCT(TSinkSpec);
 DECLARE_REFCOUNTED_STRUCT(TTimerCondition);
 DECLARE_REFCOUNTED_STRUCT(TTimerSpec);
-DECLARE_REFCOUNTED_STRUCT(TKeyVisitorTimeFilterSpec);
 DECLARE_REFCOUNTED_STRUCT(TKeyVisitorStreamSpec);
 DECLARE_REFCOUNTED_STRUCT(TDynamicKeyVisitorStreamSpec);
 DECLARE_REFCOUNTED_STRUCT(TInputOrderingSpec);
@@ -369,6 +407,7 @@ DECLARE_REFCOUNTED_STRUCT(TStateCacheConfig);
 DECLARE_REFCOUNTED_STRUCT(TDynamicStateCacheSpec);
 DECLARE_REFCOUNTED_STRUCT(TThroughputSpec);
 DECLARE_REFCOUNTED_STRUCT(TDynamicPartitioningCoordinatorSpec);
+DECLARE_REFCOUNTED_STRUCT(TDynamicFailureHandlerSpec);
 DECLARE_REFCOUNTED_STRUCT(TDynamicPipelineSpec);
 
 using TVersionedPipelineSpec = TVersionedValue<TPipelineSpecPtr>;
@@ -428,6 +467,11 @@ DEFINE_ENUM(EEpochPartKind,
     ((Waiting)          (1))
     ((WaitingForInput)  (2))
     ((WaitingForOutput) (3))
+);
+
+DEFINE_ENUM(EMessageTraceSampling,
+    ((RespectParent) (0))
+    ((Force)         (1))
 );
 
 DECLARE_REFCOUNTED_STRUCT(IProcessFunctionBase);

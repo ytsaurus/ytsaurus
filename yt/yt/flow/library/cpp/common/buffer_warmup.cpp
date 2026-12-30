@@ -49,9 +49,7 @@ bool WarmupSpeedsDiffer(const THashMap<TStreamId, double>& oldSpeeds, const THas
 bool WarmupDiffers(const TPartitionBufferWarmup& oldWarmup, const TPartitionBufferWarmup& newWarmup)
 {
     return WarmupSpeedsDiffer(oldWarmup.InputSpeeds, newWarmup.InputSpeeds) ||
-        WarmupSpeedsDiffer(oldWarmup.OutputSpeeds, newWarmup.OutputSpeeds) ||
-        std::abs(newWarmup.EpochCycleSeconds - oldWarmup.EpochCycleSeconds) >
-        DriftThreshold * std::max({oldWarmup.EpochCycleSeconds, newWarmup.EpochCycleSeconds, 1.0});
+        WarmupSpeedsDiffer(oldWarmup.OutputSpeeds, newWarmup.OutputSpeeds);
 }
 
 ////////////////////////////////////////////////////////////////////////////////

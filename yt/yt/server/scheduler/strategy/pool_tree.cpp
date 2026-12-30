@@ -498,6 +498,19 @@ public:
         return Config_->NodeTagFilter;
     }
 
+    bool IsKnownSchedulingModule(const std::string& module) const override
+    {
+        YT_ASSERT_INVOKERS_AFFINITY(FeasibleInvokers_);
+
+        switch (Config_->PolicyKind) {
+            case EPolicyKind::Classic:
+                return Config_->SchedulingSegments->GetModules().contains(module);
+            case EPolicyKind::Gpu:
+                return Config_->GpuSchedulingPolicy->ModuleConfigs.contains(module);
+        }
+        YT_ABORT();
+    }
+
     // NB: This function is public for scheduler simulator.
     TFuture<std::pair<IPoolTreePtr, TError>> OnFairShareUpdateAt(TInstant now) override
     {
@@ -2086,6 +2099,7 @@ private:
                             .IntegralPoolCapacitySaturationPeriod = config->IntegralGuarantees->PoolCapacitySaturationPeriod,
                             .IntegralSmoothPeriod = config->IntegralGuarantees->SmoothPeriod,
                             .EnableStepFunctionForGangOperations = config->EnableStepFunctionForGangOperations,
+                            .EnableDiscreteFairShareRedistribution = config->EnableDiscreteFairShareRedistribution,
                             .EnableFifoChildrenReorderingForGuaranteeUtilization =
                                 config->EnableFifoChildrenReorderingForGuaranteeUtilization,
                             .EnableImprovedFairShareByFitFactorComputation = config->EnableImprovedFairShareByFitFactorComputation,
@@ -3808,6 +3822,9 @@ private:
             // COMPAT(eshcherbin, YT-24083): Deprecate old *_ratio and *_share terms.
             .ITEM_VALUE_IF_SUITABLE_FOR_FILTER(filter, "fair_share_ratio", MaxComponent(attributes.FairShare.Total))
             .ITEM_VALUE_IF_SUITABLE_FOR_FILTER(filter, "detailed_fair_share", attributes.FairShare)
+            .DoIf(treeSnapshot->TreeConfig()->EnableDiscreteFairShareRedistribution, [&] (TFluentMap fluent) {
+                fluent.ITEM_VALUE_IF_SUITABLE_FOR_FILTER(filter, "continuous_fair_share", attributes.ContinuousFairShare);
+            })
             .ITEM_DO_IF_SUITABLE_FOR_FILTER(
                 filter,
                 "detailed_dominant_fair_share",

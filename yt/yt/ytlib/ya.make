@@ -11,6 +11,7 @@ SRCS(
     api/connection.cpp
     api/internal_proxy/config.cpp
     api/internal_proxy/export_queue.cpp
+    api/internal_proxy/internal_api_service_proxy.cpp
     api/native/backup_session.cpp
     api/native/bundle_controller_client_impl.cpp
     api/native/cell_commit_session.cpp
@@ -350,6 +351,7 @@ SRCS(
     journal_client/helpers.cpp
     journal_client/journal_chunk_writer.cpp
     journal_client/journal_hunk_chunk_writer.cpp
+    journal_client/journal_hunk_record.cpp
     journal_client/public.cpp
 
     journal_client/proto/format.proto
@@ -417,10 +419,13 @@ SRCS(
     queue_client/dynamic_state.cpp
     queue_client/helpers.cpp
     queue_client/path.cpp
+    queue_client/protobuf_helpers.cpp
     queue_client/queue_producer_init.cpp
     queue_client/registration_manager.cpp
     queue_client/registration_manager_base.cpp
     queue_client/registration_manager_new.cpp
+
+    queue_client/proto/queue_export.proto
 
     replicated_table_tracker_client/proto/replicated_table_tracker_client.proto
 
@@ -454,6 +459,7 @@ SRCS(
     security_client/proto/user_ypath.proto
 
     sequoia_client/client.cpp
+    sequoia_client/client_cache.cpp
     sequoia_client/connection.cpp
     sequoia_client/helpers.cpp
     sequoia_client/ground_channel_wrapper.cpp
@@ -463,6 +469,7 @@ SRCS(
     sequoia_client/table_descriptor.cpp
     sequoia_client/transaction.cpp
     sequoia_client/transaction_options.cpp
+    sequoia_client/weak_client.cpp
     sequoia_client/write_set.cpp
     sequoia_client/ypath_detail.cpp
 
@@ -550,6 +557,7 @@ SRCS(
     table_client/sorting_reader.cpp
     table_client/table_columnar_statistics_cache.cpp
     table_client/table_read_spec.cpp
+    table_client/table_row_range_index.cpp
     table_client/timing_reader.cpp
     table_client/versioned_block_reader.cpp
     table_client/versioned_block_writer.cpp
@@ -865,6 +873,7 @@ PEERDIR(
     yt/yt/library/min_hash_digest
     yt/yt/library/numeric
     yt/yt/library/quantile_digest
+    yt/yt/library/re2
     yt/yt/library/tvm/service
     yt/yt/library/xor_filter
     yt/yt/client
@@ -872,6 +881,7 @@ PEERDIR(
     yt/yt/client/logging
     yt/yt/library/formats
     yt/yt/library/orchid
+    yt/yt/library/plugin
     yt/yt/library/profiling/solomon
     yt/yt/library/program
     yt/yt/library/s3

@@ -642,6 +642,14 @@ class TestSchedulerVanillaCommands(YTEnvSetup):
 
         op.track()
 
+    @authors("yuryalekseev")
+    def test_empty_environment_variable_name(self):
+        run_test_vanilla(
+            'test "$MARKER" = ok',
+            task_patch={"environment": {"": "", "MARKER": "ok"}},
+            track=True,
+        )
+
     @authors("gritukan")
     def test_yt_job_cookie_in_env(self):
         create("table", "//tmp/stderr")
@@ -758,6 +766,37 @@ class TestSchedulerVanillaCommands(YTEnvSetup):
                     },
                 }
             )
+
+    @authors("coteeq")
+    @pytest.mark.parametrize("job_state", ["running", "completed"])
+    def test_job_proxy_memory_reserve_statistics(self, job_state):
+        job_count = 2
+        op = run_test_vanilla(with_breakpoint("BREAKPOINT"), job_count=job_count)
+        wait_breakpoint(op, job_count=job_count)
+        wait(lambda: exists(op.get_path() + "/@progress/job_statistics_v2"))
+
+        if job_state == "completed":
+            release_breakpoint()
+            op.track()
+
+        if job_state == "running":
+            wait(lambda: extract_statistic_v2(
+                op.get_statistics(),
+                key="user_job.memory_limit",
+                job_state=job_state,
+                job_type="task",
+                summary_type="count") == job_count)
+
+        wait(lambda: extract_statistic_v2(
+            op.get_statistics(),
+            key="job_proxy.memory_reserve",
+            job_state=job_state,
+            job_type="task",
+            summary_type="count") == job_count)
+
+        if job_state == "running":
+            release_breakpoint()
+            op.track()
 
     @authors("coteeq")
     def test_job_proxy_memory(self):
@@ -1023,6 +1062,24 @@ class TestVanillaOperationRevival(YTEnvSetup):
             },
         },
     }
+
+    @authors("dann239")
+    def test_interrupt_revived_job(self):
+        op = run_test_vanilla(
+            with_breakpoint("trap 'exit 0' SIGTERM; BREAKPOINT"),
+            task_patch={"interruption_signal": "SIGTERM", "signal_root_process_only": True},
+        )
+        job_id, = wait_breakpoint(op)
+        op.wait_for_fresh_snapshot()
+
+        with Restarter(self.Env, CONTROLLER_AGENTS_SERVICE):
+            pass
+
+        op.wait_for_job_revival_finished()
+        op.wait_for_state("running")
+        assert job_id in op.get_running_jobs()
+        interrupt_job(job_id)
+        op.track()
 
     @authors("pogorelov")
     def test_simple_revive(self):

@@ -13,9 +13,28 @@ iteration validates every output row against the source, outside timing.
 The benchmark preserves dataset values. JSON uses type annotations to preserve
 unsigned integers inside composite values. JSON parsing reconstructs unordered
 maps, while Arrow parsing preserves IPC field order. All output formats use the
-production multi-writer's row normalization and validation. The output-only
+production multi-writer's normalization and validation. The output-only
 schema-ordering wrapper is no longer needed; dataset preparation still uses it
 because its source chunk is written directly by a single-chunk writer.
+
+## Columnar Arrow input
+
+`ArrowColumnar` uses
+`<use_columnar_batch=%true;enable_integral_type_conversion=%false>arrow`.
+It converts referenced dictionary entries directly into batch-owned buffers.
+
+Columnar parsing requires a strict schema without computed or hunk columns.
+Disable consumer type conversions and `enable_complex_types`; nested values must
+arrive as opaque YSON.
+
+The multi-writer reorders column descriptors into chunk-schema order and uses
+producer-computed row weights to select block ranges. When weights are absent,
+it computes them from the column buffers. The writer validates the layout and
+values before encoding; only selected samples are materialized as rows. Row
+digests are not supported on this path.
+
+The chunk format is unchanged. Different flush boundaries can change output bytes
+and block counts without changing the rows.
 
 ## Offline multi-chunk helper
 
@@ -26,10 +45,11 @@ unused trailing sessions. The sequence overload of `ValidateOutput` checks check
 and keeps one expected-row cursor across chunks.
 
 The helper uses scan encoding, 256 KiB blocks, one compression worker, no compression
-or erasure, and disables computed columns, Skynet sharing, and digests. Its default
-desired chunk size is 256 MiB (the production non-erasure 2x size rule still applies).
-Other production thresholds remain active, including the 100 GiB desired chunk weight
-and 30 MiB maximum metadata size.
+or erasure, and disables computed columns, Skynet sharing, and digests. Sortedness
+is checked, and uniqueness is enforced when the supplied schema has unique keys.
+Its default desired chunk size is 256 MiB (the production non-erasure 2x size rule
+still applies). Other default thresholds remain active, including the 100 GiB
+desired chunk weight and 30 MiB maximum metadata size.
 
 Initial session construction remains outside manual timing. Parsing, validation,
 encoding, consumer flush, mid-stream rotations, and final close
@@ -61,7 +81,7 @@ benchmarks/row_io/import_table/import_table \
 
 ya make -r benchmarks/row_io
 ROW_IO_DATASET=/tmp/row_io_data benchmarks/row_io/row_io \
-    --benchmark_filter='^Arrow/' --benchmark_min_time=10x
+    --benchmark_filter='^Arrow(Columnar)?/' --benchmark_min_time=10x
 ```
 
 Add `--clamp-integers` to the importer to clamp int64 to [-2^53, 2^53] and uint64

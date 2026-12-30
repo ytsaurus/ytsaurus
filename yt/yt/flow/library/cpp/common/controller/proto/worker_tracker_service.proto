@@ -2,6 +2,7 @@ package NYT.NFlow.NController.NProto;
 
 import "yt_proto/yt/core/misc/proto/guid.proto";
 import "yt_proto/yt/core/yson/proto/protobuf_interop.proto";
+import "yt/flow/library/cpp/common/proto/job_status.proto";
 import "yt/flow/library/cpp/misc/proto/node_info.proto";
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -35,13 +36,7 @@ message TReqHeartbeat
 
     optional bytes execution_spec_versions = 4 [(NYT.NYson.NProto.yson_string) = true];
 
-    message TRunningJob
-    {
-        required NYT.NProto.TGuid job_id = 1;
-        required bytes job_status = 2 [(NYT.NYson.NProto.yson_string) = true];
-    }
-
-    repeated TRunningJob running_jobs = 5;
+    repeated NYT.NFlow.NProto.TJobStatus running_jobs = 5;
 
     optional bytes worker_status = 6 [(NYT.NYson.NProto.yson_string) = true];
 }

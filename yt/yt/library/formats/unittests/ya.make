@@ -35,6 +35,7 @@ PEERDIR(
     yt/yt/core
     yt/yt/client
     yt/yt/client/formats
+    yt/yt/library/arrow_metadata
     yt/yt/library/formats
     yt/yt/library/named_value
     yt/yt/tests/cpp/library

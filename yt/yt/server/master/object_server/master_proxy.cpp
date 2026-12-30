@@ -7,6 +7,7 @@
 #include <yt/yt/server/master/cell_master/bootstrap.h>
 #include <yt/yt/server/master/cell_master/config.h>
 #include <yt/yt/server/master/cell_master/config_manager.h>
+#include <yt/yt/server/master/cell_master/hydra_facade.h>
 
 #include <yt/yt/server/master/chunk_server/chunk_manager.h>
 #include <yt/yt/server/master/chunk_server/config.h>
@@ -34,6 +35,8 @@
 
 #include <yt/yt/server/master/table_server/table_manager.h>
 
+#include <yt/yt/server/lib/hydra/hydra_manager.h>
+
 #include <yt/yt/ytlib/api/native/config.h>
 
 #include <yt/yt/ytlib/cell_master_client/protobuf_helpers.h>
@@ -46,6 +49,8 @@
 
 #include <yt/yt/ytlib/tablet_client/helpers.h>
 
+#include <yt/yt/client/api/public.h>
+
 #include <yt/yt/core/rpc/message.h>
 
 #include <yt/yt/core/tracing/trace_context.h>
@@ -53,6 +58,7 @@
 #include <yt/yt/core/yson/protobuf_helpers.h>
 
 #include <yt/yt/core/ytree/helpers.h>
+#include <yt/yt/core/ytree/ephemeral_node_factory.h>
 
 #include <library/cpp/iterator/zip.h>
 
@@ -216,6 +222,7 @@ private:
         auto populateTimestampProviderNodeAddresses = request->populate_timestamp_provider_node_addresses();
         auto populateFeatures = request->populate_features();
         auto populateUserDirectory = request->populate_user_directory();
+        auto populateProxyDirectory = request->populate_proxy_directory();
 
         context->AnnotateRequest()
             .With("PopulateNodeDirectory", populateNodeDirectory)
@@ -226,6 +233,24 @@ private:
             .With("PopulateTimestampProviderNodeAddresses", populateTimestampProviderNodeAddresses)
             .With("PopulateFeatures", populateFeatures)
             .With("PopulateUserDirectory", populateUserDirectory);
+
+        if (populateProxyDirectory) {
+            const auto& rootService = Bootstrap_->GetObjectManager()->GetRootService();
+            auto directory = GetEphemeralNodeFactory()->CreateMap();
+            const TAttributeFilter filter({
+                "role",
+                "banned",
+                "addresses",
+                "balancers",
+                "ban_message",
+            });
+            directory->AddChild("http", ConvertToNode(SyncYPathGet(rootService, NApi::HttpProxiesPath, filter)));
+            directory->AddChild("rpc", ConvertToNode(SyncYPathGet(rootService, NApi::RpcProxiesPath, filter)));
+            directory->AddChild("grpc", ConvertToNode(SyncYPathGet(rootService, NApi::GrpcProxiesPath, filter)));
+            response->set_proxy_directory(ToProto(ConvertToYsonString(directory)));
+            response->set_proxy_directory_version(
+                Bootstrap_->GetHydraFacade()->GetHydraManager()->GetAutomatonVersion().GetLogicalRevision().Underlying());
+        }
 
         if (populateNodeDirectory) {
             TNodeDirectoryBuilder builder(response->mutable_node_directory());

@@ -11,6 +11,7 @@
 #include <yt/yt/ytlib/tablet_client/config.h>
 
 #include <yt/yt/core/phoenix/type_def.h>
+#include <yt/yt/core/phoenix/yson_def.h>
 
 namespace NYT::NTabletServer {
 
@@ -48,10 +49,6 @@ void TTabletCell::RegisterMetadata(auto&& registrar)
     PHOENIX_REGISTER_FIELD(2, GossipStatistics_);
 }
 
-PHOENIX_DEFINE_TYPE(TTabletCell);
-
-PHOENIX_DEFINE_TEMPLATE_TYPE(NCellMaster::TGossipValue, (TTabletCellStatistics));
-
 TTabletCellBundleRawPtr TTabletCell::GetTabletCellBundle() const
 {
     const auto& cellBundle = CellBundle();
@@ -79,6 +76,13 @@ TCellDescriptor TTabletCell::GetDescriptor() const
     }
     return descriptor;
 }
+
+PHOENIX_DEFINE_TYPE(TTabletCell);
+PHOENIX_DEFINE_YSON_DUMPABLE_TYPE_MIXIN(TTabletCell);
+
+////////////////////////////////////////////////////////////////////////////////
+
+PHOENIX_DEFINE_TEMPLATE_TYPE(NCellMaster::TGossipValue, (TTabletCellStatistics));
 
 ////////////////////////////////////////////////////////////////////////////////
 

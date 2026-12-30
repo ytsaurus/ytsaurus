@@ -6,7 +6,7 @@ import tech.ytsaurus.flow.row.Payload;
 /**
  * {@link StateAccessor} for an external state.
  */
-public class ExternalStateAccessor implements StateAccessor<Payload> {
+public class ExternalStateAccessor extends TimestampedStateAccessor<Payload> {
     final StatesHolder statesHolder;
     private final Payload key;
 
@@ -45,6 +45,22 @@ public class ExternalStateAccessor implements StateAccessor<Payload> {
     public Payload getOrDefault() {
         Payload value = get();
         return value != null ? value : statesHolder.emptyStatePayload();
+    }
+
+    /**
+     * Reads the configured timestamp in Unix seconds, or zero for an absent value.
+     */
+    @Override
+    public long getTimestamp() {
+        return statesHolder.requireTimestamp().read(getOrDefault());
+    }
+
+    /**
+     * Writes Unix seconds to the configured column. Zero clears only that column.
+     */
+    @Override
+    public void setTimestamp(long seconds) {
+        set(statesHolder.requireTimestamp().write(getOrDefault(), seconds));
     }
 
     /**

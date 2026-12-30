@@ -794,6 +794,7 @@ TClusterMeta TClient::DoGetClusterMeta(
     masterReq->set_populate_timestamp_provider_node_addresses(options.PopulateTimestampProviderAddresses);
     masterReq->set_populate_features(options.PopulateFeatures);
     masterReq->set_populate_user_directory(options.PopulateUserDirectory);
+    masterReq->set_populate_proxy_directory(options.PopulateProxyDirectory);
     SetCachingHeader(masterReq, options);
     batchReq->AddRequest(masterReq, "cluster_meta");
 
@@ -843,6 +844,10 @@ TClusterMeta TClient::DoGetClusterMeta(
     if (options.PopulateUserDirectory) {
         meta.UserDirectory = std::make_shared<NObjectClient::NProto::TUserDirectory>();
         meta.UserDirectory->Swap(masterRsp->mutable_user_directory());
+    }
+    if (options.PopulateProxyDirectory) {
+        meta.ProxyDirectory = ConvertTo<IMapNodePtr>(TYsonStringBuf(masterRsp->proxy_directory()));
+        meta.ProxyDirectoryVersion = masterRsp->proxy_directory_version();
     }
     return meta;
 }

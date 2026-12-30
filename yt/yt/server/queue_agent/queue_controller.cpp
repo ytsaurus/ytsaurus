@@ -226,8 +226,8 @@ private:
 
         for (int index = 0; index < std::ssize(tabletInfos); ++index) {
             const auto& partitionSnapshot = partitionSnapshots[tabletIndexes[index]];
-            auto previousPartitionSnapshot = (index < std::ssize(PreviousQueueSnapshot_->PartitionSnapshots))
-                ? PreviousQueueSnapshot_->PartitionSnapshots[index]
+            auto previousPartitionSnapshot = (tabletIndexes[index] < std::ssize(PreviousQueueSnapshot_->PartitionSnapshots))
+                ? PreviousQueueSnapshot_->PartitionSnapshots[tabletIndexes[index]]
                 : nullptr;
             const auto& tabletInfo = tabletInfos[index];
             partitionSnapshot->UpperRowIndex = tabletInfo.TotalRowCount;
@@ -256,9 +256,10 @@ private:
             CollectCumulativeDataWeights();
         }
 
+        auto aggregationTime = TInstant::Now();
         for (int index = 0; index < std::ssize(tabletInfos); ++index) {
             const auto& partitionSnapshot = partitionSnapshots[tabletIndexes[index]];
-            QueueSnapshot_->WriteRate += partitionSnapshot->WriteRate;
+            QueueSnapshot_->WriteRate.Merge(partitionSnapshot->WriteRate, aggregationTime);
         }
 
         QueueSnapshot_->Registrations = Registrations_;

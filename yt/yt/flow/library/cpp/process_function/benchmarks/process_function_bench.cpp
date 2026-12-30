@@ -1,5 +1,7 @@
 #include <yt/yt/flow/library/cpp/process_function/testing/process_function_benchmark.h>
 
+#include <yt/yt/flow/library/cpp/process_function/host/private.h>
+
 #include <yt/yt/flow/library/cpp/common/process_function.h>
 #include <yt/yt/flow/library/cpp/common/registry.h>
 #include <yt/yt/flow/library/cpp/common/runtime_context.h>
@@ -210,6 +212,21 @@ void BM_ProcessKey(benchmark::State& state, const std::function<IKeyedBatchProce
     BenchmarkProcessKey(state, function, input, context);
 }
 
+//! The runtime creates one disabled context per batch, even when its epoch is sampled.
+void BM_UserCodeBatch(benchmark::State& state, int count)
+{
+    auto context = MakeWordContext();
+    auto function = WrapAsBatch(New<TSplitFunction>());
+    auto input = MakeBenchmarkInput(MakeTextMessages(count));
+    auto epoch = NTracing::TTraceContext::NewRoot("Epoch");
+    epoch->SetSampled(true);
+    NTracing::TCurrentTraceContextGuard epochGuard(epoch);
+    NTesting::NDetail::RunBenchmark(state, count, [&] (const IOutputCollectorPtr& output) {
+        auto guard = NFlow::NDetail::CreateUserCodeTraceContextGuard();
+        function->Process(input, output, context);
+    });
+}
+
 ////////////////////////////////////////////////////////////////////////////////
 
 // clang-format off
@@ -219,6 +236,10 @@ BENCHMARK_CAPTURE(BM_ProcessTimer, timer, [] { return New<TTimerFunction>(); }, 
 BENCHMARK_CAPTURE(BM_ProcessVisit, visit, [] { return New<TVisitFunction>(); }, MessageCount)->Threads(1)->Threads(4);
 BENCHMARK_CAPTURE(BM_Process, batch_split, [] { return New<TBatchSplitFunction>(); }, MessageCount)->Threads(1)->Threads(4);
 BENCHMARK_CAPTURE(BM_ProcessKey, keyed_split, [] { return New<TKeyedSplitFunction>(); }, MessageCount)->Threads(1)->Threads(4);
+
+BENCHMARK_CAPTURE(BM_UserCodeBatch, one, 1)->Threads(1);
+BENCHMARK_CAPTURE(BM_UserCodeBatch, thousand, 1000)->Threads(1);
+BENCHMARK_CAPTURE(BM_UserCodeBatch, ten_thousand, 10000)->Threads(1);
 
 // Capturing a different input size registers another named case with no extra boilerplate.
 BENCHMARK_CAPTURE(BM_ProcessMessage, split_1k, [] { return New<TSplitFunction>(); }, 1000)->Threads(1);

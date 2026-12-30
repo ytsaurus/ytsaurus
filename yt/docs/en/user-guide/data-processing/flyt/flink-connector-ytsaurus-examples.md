@@ -1,0 +1,1 @@
+{% include [Examples](../../../_includes/user-guide/data-processing/flyt/flink-connector-ytsaurus-examples.md) %}

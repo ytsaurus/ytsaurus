@@ -5,6 +5,7 @@
 #include <yt/yt/library/nbd/chunk/config.h>
 
 #include <yt/yt/core/test_framework/framework.h>
+#include <yt/yt/core/test_framework/test_memory_tracker.h>
 
 #include <yt/yt/core/concurrency/action_queue.h>
 
@@ -124,7 +125,13 @@ public:
         for (const auto& sub : subrequests) {
             RecordWrite(sub.Offset, sub.Data, options.Flush);
         }
-        return MakeFuture<TWriteResponse>(TWriteResponse{});
+        return WriteBatchResult_;
+    }
+
+    void SetWriteBatchResult(TFuture<TWriteResponse> result)
+    {
+        auto guard = Guard(Lock_);
+        WriteBatchResult_ = std::move(result);
     }
 
     void SetFailing(bool failing)
@@ -189,6 +196,7 @@ public:
 private:
     mutable YT_DECLARE_SPIN_LOCK(TSpinLock, Lock_);
     TSharedMutableRef Storage_;
+    TFuture<TWriteResponse> WriteBatchResult_ = MakeFuture<TWriteResponse>(TWriteResponse{});
     bool Failing_ = false;
     int ReadCallCount_ = 0;
     int WriteCallCount_ = 0;
@@ -286,9 +294,9 @@ protected:
         }
     }
 
-    void CreateCache()
+    void CreateCache(IMemoryUsageTrackerPtr memoryUsageTracker = nullptr)
     {
-        Cache_ = New<TPageCache>(Config_, Backend_, Queue_->GetInvoker(), Logger);
+        Cache_ = New<TPageCache>(Config_, Backend_, Queue_->GetInvoker(), std::move(memoryUsageTracker), Logger);
         WaitForSync(Cache_->Initialize());
     }
 
@@ -318,6 +326,51 @@ protected:
 };
 
 ////////////////////////////////////////////////////////////////////////////////
+
+TEST_F(TPageCacheTest, TracksPagesAcrossDevicesAndRetainedReadBuffers)
+{
+    auto tracker = New<TTestNodeMemoryTracker>(DeviceSize);
+    CreateCache(tracker);
+    auto otherCache = New<TPageCache>(Config_, New<TMockChunkHandler>(DeviceSize), Queue_->GetInvoker(), tracker, Logger);
+    WaitForSync(otherCache->Initialize());
+    WaitForSync(otherCache->Write(/*offset*/ 1, MakeData(/*length*/ 1, /*fill*/ 0xAB), /*options*/ {}));
+    EXPECT_EQ(tracker->GetUsed(), PageSize);
+
+    // Keep an unaligned read result alive while its page is evicted.
+    constexpr i64 ReadSize = 17;
+    auto result = Read(/*offset*/ 1, ReadSize);
+    EXPECT_EQ(tracker->GetUsed(), 2 * PageSize + ReadSize);
+    Read(PageSize, Capacity);
+    EXPECT_EQ(tracker->GetUsed(), PageSize + Capacity + ReadSize);
+
+    WaitForSync(Cache_->Finalize());
+    Cache_.Reset();
+    EXPECT_TRUE(WaitUntil([&] { return tracker->GetUsed() == PageSize + ReadSize; }));
+    WaitForSync(otherCache->Finalize());
+    otherCache.Reset();
+    EXPECT_TRUE(WaitUntil([&] { return tracker->GetUsed() == ReadSize; }));
+    result.Reset();
+    EXPECT_EQ(tracker->GetUsed(), 0);
+}
+
+TEST_F(TPageCacheTest, TracksBuffersDuringAsyncWriteback)
+{
+    auto tracker = New<TTestNodeMemoryTracker>(DeviceSize);
+    CreateCache(tracker);
+    Write(/*offset*/ 0, MakeData(2 * PageSize, /*fill*/ 0xAB));
+    EXPECT_EQ(tracker->GetUsed(), 2 * PageSize);
+
+    auto writeBatch = NewPromise<TWriteResponse>();
+    Backend_->SetWriteBatchResult(writeBatch.ToFuture());
+    auto flush = Cache_->Flush(/*options*/ {});
+    EXPECT_TRUE(WaitUntil([&] { return Backend_->GetWriteBatchCallCount() > 0; }));
+
+    // Two resident pages, two snapshots, and one merged two-page write.
+    EXPECT_EQ(tracker->GetUsed(), 6 * PageSize);
+    writeBatch.Set(TWriteResponse{});
+    WaitForSync(flush);
+    EXPECT_EQ(tracker->GetUsed(), 2 * PageSize);
+}
 
 // Write then read returns the written bytes (read-your-writes consistency).
 TEST_F(TPageCacheTest, WriteThenReadReturnsWrittenData)
@@ -629,13 +682,15 @@ TEST_F(TPageCacheTest, FinalizeFlushesDirtyData)
 // A backend write failure during writeback propagates through Flush.
 TEST_F(TPageCacheTest, BackendWriteFailurePropagatesThroughFlush)
 {
-    CreateCache();
+    auto tracker = New<TTestNodeMemoryTracker>(DeviceSize);
+    CreateCache(tracker);
 
     Write(0, MakeData(PageSize, 0x01));
     Backend_->SetFailing(true);
 
     auto result = WaitFor(Cache_->Flush({}));
     EXPECT_FALSE(result.IsOK());
+    EXPECT_EQ(tracker->GetUsed(), PageSize);
 
     // Restore the backend so TearDown's Finalize can succeed.
     Backend_->SetFailing(false);

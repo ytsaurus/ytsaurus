@@ -8,11 +8,15 @@
 
 #include <yt/yt/core/ytree/helpers.h>
 
-#include <Columns/ColumnVector.h>
 #include <Columns/ColumnNullable.h>
+#include <Columns/ColumnVector.h>
+
 #include <Core/Settings.h>
+
 #include <Functions/IFunction.h>
+
 #include <Storages/MergeTree/MergeTreeSelectProcessor.h>
+
 #include <Interpreters/ActionsDAG.h>
 #include <Interpreters/ExpressionActions.h>
 #include <Interpreters/ExpressionActionsSettings.h>
@@ -288,7 +292,9 @@ DB::Block DeriveHeaderBlockFromReadPlan(const TReadPlanWithFilterPtr& readPlan, 
 
 bool SuitableForDistinctReadOptimization(const TReadPlanWithFilterPtr& readPlan, const TConversionSettingsPtr& settings)
 {
-    return DeriveHeaderBlockFromReadPlan(readPlan, settings).columns() == 1;
+    // PREWHERE needs one value per input row, but the last step would read only distinct values.
+    return DeriveHeaderBlockFromReadPlan(readPlan, settings).columns() == 1 &&
+        !readPlan->Steps.back().FilterInfo;
 }
 
 ////////////////////////////////////////////////////////////////////////////////

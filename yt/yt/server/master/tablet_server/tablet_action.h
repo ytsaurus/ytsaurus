@@ -95,6 +95,7 @@ private:
     std::optional<std::vector<TTabletId>> SavedTabletIds_;
 
     PHOENIX_DECLARE_TYPE(TTabletAction, 0x7235deab);
+    PHOENIX_DECLARE_YSON_DUMPABLE_POLYMORPHIC_MIXIN(TTabletAction);
 };
 
 DEFINE_MASTER_OBJECT_TYPE(TTabletAction)

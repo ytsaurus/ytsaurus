@@ -18,6 +18,18 @@ void TPersistedStateManagerConfig::Register(TRegistrar registrar)
         .Default(10000);
     registrar.Parameter("max_writes_per_transaction", &TThis::MaxWritesPerTransaction)
         .Default(10000);
+    registrar.Parameter("additional_system_watermark_tables", &TThis::AdditionalSystemWatermarkTables)
+        .Default();
+
+    registrar.Postprocessor([] (TThis* config) {
+        for (const auto& [path, column] : config->AdditionalSystemWatermarkTables) {
+            if (!path.StartsWith("//") || NYPath::IsPathPointingToAttributes(path) || column.empty()) {
+                THROW_ERROR_EXCEPTION("Expected an absolute table path and a nonempty watermark column")
+                    .With("path", path)
+                    .With("column", column);
+            }
+        }
+    });
 }
 
 ////////////////////////////////////////////////////////////////////////////////

@@ -11,6 +11,7 @@
 #include <yt/yql/providers/dq/global_worker_manager/coordination_helper.h>
 
 #include <yt/yql/providers/dq/runtime/file_cache.h>
+#include <yt/yql/providers/dq/runtime/pipe_factory_options.h>
 #include <yt/yql/providers/dq/runtime/porto.h>
 #include <yt/yql/providers/dq/runtime/task_runner_invoker_factory.h>
 
@@ -184,7 +185,7 @@ namespace NYql::NDq::NWorker {
                 ? backendConfig.GetWorkerCapacity()
                 : 1;
 
-        NYql::NTaskRunnerProxy::TPipeFactoryOptions pfOptions;
+        auto pfOptions = NDq::MakePipeFactoryOptions(backendConfig);
         pfOptions.ExecPath = GetExecPath();
         pfOptions.FileCache = fileCache;
 

@@ -21,7 +21,7 @@
 #include <yt/yt/flow/library/cpp/connectors/common/ordered_source_base.h>
 
 #include <yt/yt/flow/library/cpp/misc/prefetch.h>
-#include <yt/yt/flow/library/cpp/misc/status_profiler.h>
+#include <yt/yt/flow/library/cpp/status_profiler/status_profiler.h>
 
 #include <contrib/libs/pdqsort/pdqsort.h>
 
@@ -115,7 +115,7 @@ void ValidateSwiftStableBatchSourceSpecSpecifics(const TComputationSpec& spec)
 
 ////////////////////////////////////////////////////////////////////////////////
 
-void TSwiftStableBatchSourceComputation::ValidateSpec(const TComputationSpec& spec)
+void TSwiftStableBatchSourceComputation::ValidateSpec(const TComputationSpec& spec, const TSpecValidationContext& /*context*/)
 {
     ValidateOrderedSourceSpec(spec, "TSwiftStableBatchSourceComputation");
     ValidateSwiftStableBatchSourceSpecSpecifics(spec);
@@ -276,13 +276,15 @@ void TSwiftStableBatchSourceComputation::DoExecute(const IComputationRunContextP
                 TTraceContextGuard traceGuard(Tracer_->CreateEpochPartTraceContext("Input.WatermarkAlignment", EEpochPartKind::Waiting));
                 YT_TLOG_INFO("Watermark unaligned epoch")
                     .With("PartitionReadWatermark", partitionReadWatermark);
-                TDelayedExecutor::WaitForDuration(dynamicSpec->EmptyBatchBackoff);
+
+                WaitForEpochBackoff(dynamicSpec->EmptyBatchBackoff);
             } else if (!windowCheck) {
                 TTraceContextGuard traceGuard(Tracer_->CreateEpochPartTraceContext("Input.ReadWindow", EEpochPartKind::Waiting));
                 YT_TLOG_INFO("Read window by alignment timestamp is too long")
                     .With("Window", OrderedSource_->GetAlignmentTimestampWindow())
                     .With("MaxWindow", GetDynamicParameters()->MaxReadWindow);
-                TDelayedExecutor::WaitForDuration(dynamicSpec->EmptyBatchBackoff);
+
+                WaitForEpochBackoff(dynamicSpec->EmptyBatchBackoff);
             } else {
                 WaitForBackoff(dynamicSpec, outputLimitsCheckResult, /*emptyInput*/ true);
             }

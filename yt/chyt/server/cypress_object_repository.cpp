@@ -19,18 +19,18 @@
 
 #include <library/cpp/yt/string/enum.h>
 
-#include <util/generic/hash.h>
-
-#include <DBPoco/Util/LayeredConfiguration.h>
-#include <DBPoco/Util/XMLConfiguration.h>
-
 #include <Databases/DatabasesCommon.h>
 
 #include <Interpreters/ExternalDictionariesLoader.h>
 
 #include <Parsers/ASTCreateQuery.h>
-#include <Parsers/ParserCreateQuery.h>
 #include <Parsers/parseQuery.h>
+#include <Parsers/ParserCreateQuery.h>
+
+#include <DBPoco/Util/LayeredConfiguration.h>
+#include <DBPoco/Util/XMLConfiguration.h>
+
+#include <util/generic/hash.h>
 
 namespace NYT::NClickHouseServer {
 
@@ -58,6 +58,10 @@ struct TPersistedMaterializedViewConfiguration
     TYPath TargetPath;
     std::string Creator;
     TObjectId SourceObjectId;
+    bool TargetDynamic;
+
+    std::string BrokerSourceIdentity;
+    std::optional<std::string> BrokerTopicId;
 
     REGISTER_YSON_STRUCT(TPersistedMaterializedViewConfiguration);
 
@@ -69,6 +73,15 @@ struct TPersistedMaterializedViewConfiguration
         registrar.Parameter("target_path", &TThis::TargetPath);
         registrar.Parameter("creator", &TThis::Creator);
         registrar.Parameter("source_object_id", &TThis::SourceObjectId);
+        registrar.Parameter("target_dynamic", &TThis::TargetDynamic)
+            .Default(false)
+            .DontSerializeDefault();
+        registrar.Parameter("broker_source_identity", &TThis::BrokerSourceIdentity)
+            .Default()
+            .DontSerializeDefault();
+        registrar.Parameter("broker_topic_id", &TThis::BrokerTopicId)
+            .Default()
+            .DontSerializeDefault();
     }
 };
 
@@ -112,7 +125,7 @@ DB::ASTPtr ParseCreateStatement(const std::string& statement)
         /*skip_insignificant*/ true);
 
     if (!ast) {
-        THROW_ERROR_EXCEPTION("Error while parsing clique object statement: %v", errorMessage);
+        THROW_ERROR_EXCEPTION("Error while parsing clique object statement: %Qv", errorMessage);
     }
 
     return ast;
@@ -192,6 +205,9 @@ struct TCypressObjectRepository::TObjectSnapshot
             .ObjectId = entry.ObjectId,
             .SourceObjectId = config->SourceObjectId,
             .Revision = entry.Revision,
+            .TargetDynamic = config->TargetDynamic,
+            .BrokerSourceIdentity = config->BrokerSourceIdentity,
+            .BrokerTopicId = config->BrokerTopicId,
         };
     }
 
@@ -199,6 +215,7 @@ struct TCypressObjectRepository::TObjectSnapshot
     {
         return {
             .CreateQuery = entry.TableCreateQuery ? entry.TableCreateQuery->clone() : ParseCreateStatement(entry.Value),
+            .ObjectId = entry.ObjectId,
             .Revision = entry.Revision,
         };
     }
@@ -288,6 +305,7 @@ TCypressObjectRepository::TObjectSnapshotPtr TCypressObjectRepository::BuildSnap
                     entry.TableCreateQuery = it->second.TableCreateQuery;
                 }
             }
+
             if (!entry.TableCreateQuery) {
                 try {
                     entry.TableCreateQuery = ParseCreateStatement(entry.Value);
@@ -397,6 +415,7 @@ std::optional<TCypressObjectRepository::TPersistedTable> TCypressObjectRepositor
             return TObjectSnapshot::BuildPersistedTable(it->second);
         }
     }
+
     return std::nullopt;
 }
 
@@ -416,6 +435,7 @@ std::vector<TCypressObjectRepository::TPersistedTable> TCypressObjectRepository:
             }
         }
     }
+
     return tables;
 }
 
@@ -451,15 +471,18 @@ void TCypressObjectRepository::WriteDictionary(
 
 void TCypressObjectRepository::WriteMaterializedView(
     const DB::ContextPtr& context,
-    const DB::StorageID& storageId,
-    const TMaterializedViewConfiguration& config)
+    const DB::StoragePtr& table,
+    const DB::ASTPtr& query)
 {
     const auto* queryContext = GetQueryContext(context);
     const auto* host = queryContext->Host;
     host->ValidateCliquePermission(context->getClientInfo().initial_user, EPermission::Manage);
     const auto client = host->GetSqlObjectsClient();
 
+    auto storageId = table->getStorageID();
     auto objectName = GetObjectName(storageId);
+    auto coordinator = host->GetMaterializedViewCoordinator();
+    auto config = BuildMaterializedViewConfiguration(context, table, query);
 
     auto persistedConfig = New<TPersistedMaterializedViewConfiguration>();
     persistedConfig->CreateStatement = config.CreateStatement;
@@ -468,6 +491,9 @@ void TCypressObjectRepository::WriteMaterializedView(
     persistedConfig->TargetPath = config.TargetPath;
     persistedConfig->Creator = config.Creator;
     persistedConfig->SourceObjectId = config.SourceObjectId;
+    persistedConfig->TargetDynamic = config.TargetDynamic;
+    persistedConfig->BrokerSourceIdentity = config.BrokerSourceIdentity;
+    persistedConfig->BrokerTopicId = config.BrokerSnapshot.TopicId;
 
     TCreateNodeOptions options;
     options.Attributes = CreateEphemeralAttributes();
@@ -486,7 +512,7 @@ void TCypressObjectRepository::WriteMaterializedView(
                 .With(resultOrError);
         }
 
-        host->GetMaterializedViewCoordinator()->InitializeProgress(
+        coordinator->InitializeView(
             queryContext->Client(),
             transaction,
             resultOrError.Value(),
@@ -522,7 +548,6 @@ void TCypressObjectRepository::WritePersistedTable(
     create.setTable(storageId.table_name);
     TCreateNodeOptions options;
     options.IgnoreExisting = create.if_not_exists;
-    options.IgnoreTypeMismatch = create.if_not_exists;
     DB::cleanupObjectDefinitionFromTemporaryFlags(create);
 
     options.Attributes = CreateEphemeralAttributes();
@@ -533,7 +558,9 @@ void TCypressObjectRepository::WritePersistedTable(
         EObjectType::Document,
         options));
     if (!resultOrError.IsOK()) {
-        THROW_ERROR_EXCEPTION("Error while writing table %Qv", storageId.getFullTableName())
+        THROW_ERROR_EXCEPTION(
+            "Error while writing table %Qv",
+            storageId.getFullTableName())
             .With(resultOrError);
     }
 

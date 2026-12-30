@@ -13,7 +13,8 @@ namespace NYT::NFlow::NTables {
 ////////////////////////////////////////////////////////////////////////////////
 
 DECLARE_REFCOUNTED_STRUCT(TInternalState);
-DECLARE_REFCOUNTED_CLASS(TFailedMessages);
+DECLARE_REFCOUNTED_CLASS(TFailedMessagesStore);
+DECLARE_REFCOUNTED_CLASS(TRepairedMessagesStore);
 DECLARE_REFCOUNTED_STRUCT(TContext);
 
 DECLARE_REFCOUNTED_STRUCT(IPartitionStates);
@@ -29,6 +30,7 @@ DECLARE_REFCOUNTED_CLASS(TTimerPages);
 DECLARE_REFCOUNTED_STRUCT(IInputMessages);
 DECLARE_REFCOUNTED_CLASS(TInputMessages);
 DECLARE_REFCOUNTED_CLASS(TCompactInputMessages);
+DECLARE_REFCOUNTED_STRUCT(IFrontierDeduplicationTable);
 
 DECLARE_REFCOUNTED_STRUCT(ICompactPartitionOutputMessages);
 DECLARE_REFCOUNTED_STRUCT(ICompactOutputMessages);

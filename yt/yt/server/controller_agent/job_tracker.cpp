@@ -1896,7 +1896,7 @@ void TJobTracker::DoProcessJobInfosInHeartbeat(
                     response->add_jobs_to_abort(),
                     TJobToAbort{
                         .JobId = jobId,
-                        .AbortReason = EAbortReason::Unknown,
+                        .AbortReason = EAbortReason::JobNotKnown,
                     });
                 ReportUnknownJobInArchive(jobId, operationId, nodeInfo->NodeAddress);
             } else {

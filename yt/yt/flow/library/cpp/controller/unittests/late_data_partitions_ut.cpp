@@ -107,28 +107,37 @@ protected:
         return nodes;
     }
 
-    std::vector<TNodeTraverseDataPtr> ApplyRule(
+    std::vector<TTraverseSnapshot> ApplyRule(
         const std::vector<TNodeTraverseDataPtr>& nodes,
         const TComputationSpecPtr& spec) const
     {
         TSourceWatermarkPolicyResult policy;
         return ApplyEventWatermarkComputeRule(
-            {{TStreamId("source_stream"), {{"default", nodes}}}},
+            {{TStreamId("source_stream"), {{"default", MakeSnapshots(nodes)}}}},
             spec,
             &policy);
     }
 
     i32 CountNodesWithWatermark(
-        const std::vector<TNodeTraverseDataPtr>& nodes,
+        const std::vector<TTraverseSnapshot>& nodes,
         TSystemTimestamp watermark) const
     {
         i32 count = 0;
         for (const auto& node : nodes) {
-            if (node->Streams["output_stream"]->EventWatermark == watermark) {
+            if (node.GetStream("output_stream").event_watermark() == watermark.Underlying()) {
                 count++;
             }
         }
         return count;
+    }
+
+    static std::vector<TTraverseSnapshot> MakeSnapshots(const std::vector<TNodeTraverseDataPtr>& nodes)
+    {
+        std::vector<TTraverseSnapshot> snapshots;
+        for (const auto& node : nodes) {
+            snapshots.push_back(TTraverseSnapshot::FromNode(*node));
+        }
+        return snapshots;
     }
 };
 
@@ -219,8 +228,8 @@ TEST_F(TLateDataPartitionsTestBase, MultipleSourcesAreProcessedIndependently)
     TSourceWatermarkPolicyResult policy;
     auto result = ApplyEventWatermarkComputeRule(
         {
-            {TStreamId("first"), {{"default", firstSourceNodes}}},
-            {TStreamId("second"), {{"default", secondSourceNodes}}},
+            {TStreamId("first"), {{"default", MakeSnapshots(firstSourceNodes)}}},
+            {TStreamId("second"), {{"default", MakeSnapshots(secondSourceNodes)}}},
         },
         spec,
         &policy);

@@ -1297,7 +1297,23 @@ ZstdBufferWithSegmentsCollection* decompress_from_framesources(ZstdDecompressor*
 			goto finally;
 		}
 
-		ZSTD_copyDCtx(workerStates[i].dctx, decompressor->dctx);
+		/* ZSTD_copyDCtx() was removed in zstd 1.6.0: apply the parameters
+		   ensure_dctx() sets on decompressor->dctx explicitly. */
+		if (decompressor->maxWindowSize) {
+			zresult = ZSTD_DCtx_setMaxWindowSize(workerStates[i].dctx, decompressor->maxWindowSize);
+			if (ZSTD_isError(zresult)) {
+				PyErr_Format(ZstdError, "unable to set max window size: %s",
+					ZSTD_getErrorName(zresult));
+				goto finally;
+			}
+		}
+
+		zresult = ZSTD_DCtx_setFormat(workerStates[i].dctx, decompressor->format);
+		if (ZSTD_isError(zresult)) {
+			PyErr_Format(ZstdError, "unable to set decoding format: %s",
+				ZSTD_getErrorName(zresult));
+			goto finally;
+		}
 
 		if (decompressor->dict) {
 			zresult = ZSTD_DCtx_refDDict(workerStates[i].dctx, decompressor->dict->ddict);

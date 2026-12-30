@@ -26,6 +26,8 @@ void TDynamicJobSpec::Register(TRegistrar registrar)
 {
     registrar.Parameter("dynamic_computation_spec", &TThis::DynamicComputationSpec);
     registrar.Parameter("dynamic_computation_partition_spec", &TThis::DynamicComputationPartitionSpec);
+    registrar.Parameter("failure_handler", &TThis::FailureHandler)
+        .DefaultNew();
 }
 
 ////////////////////////////////////////////////////////////////////////////////

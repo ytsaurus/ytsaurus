@@ -268,7 +268,7 @@ TEST(TSwiftMapSelection, PreservesExistingSettingsWhenSelectingImplementation)
     auto settings = AddSetting(
         *operation->Child(TYtflowMapBase::idx_Settings),
         operation->Pos(),
-        TString(INJECT_INPUT_MESSAGE_ID_SETTING),
+        TString(SHUFFLE_BY_MESSAGE_ID_SETTING),
         nullptr,
         ctx);
     operation = ctx.ChangeChild(
@@ -281,7 +281,7 @@ TEST(TSwiftMapSelection, PreservesExistingSettingsWhenSelectingImplementation)
     ASSERT_TRUE(HasExtendSetting(*operation));
     ASSERT_TRUE(HasSetting(
         *operation->Child(TYtflowMapBase::idx_Settings),
-        INJECT_INPUT_MESSAGE_ID_SETTING));
+        SHUFFLE_BY_MESSAGE_ID_SETTING));
 }
 
 TEST(TSwiftMapSelection, DoesNotChangeOtherOperations)

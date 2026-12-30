@@ -16,15 +16,31 @@ using namespace NChunkClient;
 
 ////////////////////////////////////////////////////////////////////////////////
 
-void TPerformanceCountersEma::UpdateEma()
+void TPerformanceCountersEma::UpdateEma(TInstant currentTimestamp)
 {
-    Ema.Update(Counter.load(std::memory_order::relaxed));
+    Ema.Update(Counter.load(std::memory_order::relaxed) + RestoredCount, currentTimestamp);
 }
 
-void TPerformanceCountersEma::Merge(const TEmaCounter<i64>& other)
+void TPerformanceCountersEma::RestoreHistory(const TEmaCounter<i64>& other, TInstant currentTimestamp)
 {
-    Counter.fetch_add(other.Count, std::memory_order::relaxed);
-    Ema.Merge(other);
+    if (!other.LastTimestamp) {
+        return;
+    }
+
+    YT_VERIFY(*other.LastTimestamp <= currentTimestamp);
+
+    currentTimestamp = std::max(currentTimestamp, Ema.LastTimestamp.value_or(currentTimestamp));
+
+    UpdateEma(currentTimestamp);
+    auto immediateRate = Ema.ImmediateRate;
+    auto lastUpdateInterval = Ema.LastUpdateInterval;
+
+    Ema.Merge(other, currentTimestamp);
+    RestoredCount += other.Count;
+
+    // Restoring history does not change the interval of live observations.
+    Ema.ImmediateRate = immediateRate;
+    Ema.LastUpdateInterval = lastUpdateInterval;
 }
 
 void TChunkReaderPerformanceCounters::IncrementHunkDataWeight(

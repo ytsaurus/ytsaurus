@@ -11,7 +11,7 @@
 || `table_request` | **Тип**: `NYT::TIntrusivePtr<`[NYT::NFlow::TDynamicTableRequestSpec](./all_yson_structs#NYT_NFlow_TDynamicTableRequestSpec)`>`
 **Значение по умолчанию**: `{}`
  ||
-|| `format_overrides` | **Тип**: `THashMap<std::string, NYT::TIntrusivePtr<`[NYT::NFlow::TDynamicStateFormatSpec](./all_yson_structs#NYT_NFlow_TDynamicStateFormatSpec)`>>`
+|| `format_overrides` | **Тип**: `THashMap<`[NYT::NFlow::TStateName](./all_yson_structs#NYT_NFlow_TStateName)`, NYT::TIntrusivePtr<`[NYT::NFlow::TDynamicStateFormatSpec](./all_yson_structs#NYT_NFlow_TDynamicStateFormatSpec)`>>`
 **Значение по умолчанию**: `{}`
  ||
 |#

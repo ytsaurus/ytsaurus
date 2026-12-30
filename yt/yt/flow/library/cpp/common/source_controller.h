@@ -7,6 +7,8 @@
 #include "source.h"
 #include "stream_inflight.h"
 
+#include <yt/yt/flow/library/cpp/status_profiler/public.h>
+
 #include <yt/yt/client/api/public.h>
 
 #include <yt/yt/core/ypath/public.h>
@@ -44,6 +46,8 @@ struct TSourceObservation
     THashMap<TKey, std::string> Groups;
     THashSet<TKey> WaitingForOtherPartitions;
     TErrorOr<std::optional<TFutureStreamInflight>> FutureInflight = std::optional<TFutureStreamInflight>{};
+    //! Each timestamp records when the source last confirmed that the group was unavailable.
+    THashMap<std::string, TSystemTimestamp> UnavailableGroups;
 };
 
 using TGetSourceGroupProfiler = TCallback<IStatusProfilerPtr(const std::string& group)>;

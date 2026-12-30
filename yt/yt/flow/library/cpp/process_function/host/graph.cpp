@@ -13,7 +13,7 @@
 #include <yt/yt/flow/library/cpp/common/stream_spec_storage.h>
 
 #include <yt/yt/flow/library/cpp/misc/retryable_client.h>
-#include <yt/yt/flow/library/cpp/misc/status_profiler.h>
+#include <yt/yt/flow/library/cpp/status_profiler/status_profiler.h>
 
 #include <yt/yt/core/misc/finally.h>
 
@@ -89,6 +89,13 @@ public:
         return Underlying_->CreateMutableStateKeyProvider(std::move(ctor));
     }
 
+    TFuture<IMutableStateKeyProviderPtr> CreateMutableStateKeyProviderWithOptions(
+        std::function<IStateHolderPtr()> ctor,
+        TMutableStateKeyClientOptions options) const override
+    {
+        return Underlying_->CreateMutableStateKeyProviderWithOptions(std::move(ctor), options);
+    }
+
     TFuture<IJoinedStateKeyProviderPtr> CreateJoinedStateKeyProvider(std::function<IStateHolderPtr()> /*ctor*/) const override
     {
         return MakeFuture<IJoinedStateKeyProviderPtr>(
@@ -114,7 +121,7 @@ public:
             ProfilerPrefix_);
     }
 
-    const std::string& GetPrefix() const override
+    const TStateName& GetPrefix() const override
     {
         return Underlying_->GetPrefix();
     }
@@ -171,12 +178,12 @@ protected:
             .With("async_processor", descriptor->Name);
     }
 
-    IExternalStateManagerPtr GetExternalStateManagerOrThrow(const std::string& /*name*/) const override
+    IExternalStateManagerPtr GetExternalStateManagerOrThrow(const TStateName& /*name*/) const override
     {
         THROW_ERROR_EXCEPTION("External state managers are not supported inside a process function graph");
     }
 
-    IExternalStateJoinerPtr GetExternalStateJoinerOrThrow(const std::string& name) const override
+    IExternalStateJoinerPtr GetExternalStateJoinerOrThrow(const TStateName& name) const override
     {
         return ForwardExternalStateJoiner(Underlying_, name);
     }

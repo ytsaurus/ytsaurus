@@ -25,6 +25,7 @@ target_link_libraries(library-cpp-multiplexer PUBLIC
   library-cpp-common
   library-cpp-misc
   library-cpp-process_function
+  library-cpp-status_profiler
   yt-yt-client
   yt-client-cache
   yt-yt-core

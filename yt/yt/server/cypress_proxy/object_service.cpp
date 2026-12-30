@@ -39,7 +39,7 @@
 
 #include <yt/yt/ytlib/object_client/proto/object_ypath.pb.h>
 
-#include <yt/yt/ytlib/sequoia_client/connection.h>
+#include <yt/yt/ytlib/sequoia_client/client_cache.h>
 #include <yt/yt/ytlib/sequoia_client/prerequisite_revision.h>
 #include <yt/yt/ytlib/sequoia_client/transaction_service_proxy.h>
 
@@ -211,16 +211,18 @@ private:
             THashMap<TThrottlerId, std::optional<double>> newTotalLimits;
             for (const auto& [name, descriptor] : userDirectory->GetNameOrAliasToUserDescriptor()) {
                 auto readKey = GetRequestQueueNameForKey({name, EUserWorkloadType::Read});
+                auto readThrottlerId = GetDistributedWeightThrottlerId(readKey);
                 std::optional<double> limit = descriptor->ReadRequestRateLimit
                     ? std::optional(static_cast<double>(*descriptor->ReadRequestRateLimit))
                     : std::nullopt;
-                EmplaceOrCrash(newTotalLimits, std::move(readKey), limit);
+                EmplaceOrCrash(newTotalLimits, std::move(readThrottlerId), limit);
 
                 auto writeKey = GetRequestQueueNameForKey({name, EUserWorkloadType::Write});
+                auto writeThrottlerId = GetDistributedWeightThrottlerId(writeKey);
                 limit = descriptor->WriteRequestRateLimit
                     ? std::optional(static_cast<double>(*descriptor->WriteRequestRateLimit))
                     : std::nullopt;
-                EmplaceOrCrash(newTotalLimits, std::move(writeKey), limit);
+                EmplaceOrCrash(newTotalLimits, std::move(writeThrottlerId), limit);
             }
 
             Owner_->ThrottlerFactory_->UpdateTotalLimits(newTotalLimits);
@@ -1111,7 +1113,7 @@ private:
                 auto error = CheckPrerequisitesAfterRequestInvocation(
                     header,
                     session,
-                    Owner_->Bootstrap_->GetOrCreateSequoiaClient(AuthenticationIdentity_),
+                    Owner_->Bootstrap_->GetSequoiaClientCache()->Get(AuthenticationIdentity_),
                     originalTargetPath,
                     prerequisiteRevisions,
                     prerequisiteTransactionIds);
@@ -1133,22 +1135,20 @@ private:
         masterConnector->ValidateRegistration();
 
         bool hasSequoiaFallbackRequests = false;
-        int relevantSubrequestCount = 0;
-        auto isSubrequestRelevant = [] (const TSubrequest& subrequest) {
-            return subrequest.Target == ERequestTarget::Undetermined ||
-                subrequest.Target == ERequestTarget::Sequoia;
-        };
+        std::vector<int> subrequestIndices;
+        subrequestIndices.reserve(Subrequests_.size());
         for (const auto& subrequest : Subrequests_) {
-            if (isSubrequestRelevant(subrequest)) {
-                ++relevantSubrequestCount;
+            if (subrequest.Target == ERequestTarget::Undetermined ||
+                subrequest.Target == ERequestTarget::Sequoia)
+            {
+                subrequestIndices.push_back(subrequest.Index);
             }
             if (subrequest.IsSequoiaFallback) {
                 hasSequoiaFallbackRequests = true;
             }
         }
 
-        if (relevantSubrequestCount == 0) {
-            // No Sequoia requests are present.
+        if (subrequestIndices.empty()) {
             return;
         }
 
@@ -1156,12 +1156,8 @@ private:
 
         const auto& invoker = Owner_->GetDefaultInvoker();
         std::vector<TFuture<std::optional<TSharedRefArray>>> asyncSubresponses;
-        asyncSubresponses.reserve(relevantSubrequestCount);
-        for (int subrequestIndex = 0; subrequestIndex < std::ssize(Subrequests_); ++subrequestIndex) {
-            if (!isSubrequestRelevant(Subrequests_[subrequestIndex])) {
-                continue;
-            }
-
+        asyncSubresponses.reserve(subrequestIndices.size());
+        for (int subrequestIndex : subrequestIndices) {
             auto future = BIND([subrequestIndex, this, this_ = MakeStrong(this)] {
                 YT_TLOG_DEBUG("Executing subrequest in Sequoia")
                     .With("SubrequestIndex", subrequestIndex);
@@ -1177,28 +1173,23 @@ private:
         auto subresponses = WaitFor(AllSet(std::move(asyncSubresponses)))
             .ValueOrThrow();
 
-        YT_VERIFY(std::ssize(subresponses) == relevantSubrequestCount);
+        YT_VERIFY(subresponses.size() == subrequestIndices.size());
 
-        for (auto subrequestIndex = 0, subresponseIndex = 0; subrequestIndex < std::ssize(Subrequests_); ++subrequestIndex) {
+        for (const auto& [subrequestIndex, subresponseOrError] : Zip(subrequestIndices, subresponses)) {
             auto& subrequest = Subrequests_[subrequestIndex];
-
-            if (!isSubrequestRelevant(subrequest)) {
+            if (subrequest.Target == ERequestTarget::Master) {
                 continue;
             }
 
             subrequest.Target = ERequestTarget::None;
 
-            if (const auto& subresponseOrError = subresponses[subresponseIndex]; subresponseOrError.IsOK()) {
-                if (auto& subresponse = subresponseOrError.Value()) {
-                    ReplyOnSubrequest(subrequestIndex, *subresponse);
-                }
+            if (subresponseOrError.IsOK()) {
+                ReplyOnSubrequest(subrequestIndex, subresponseOrError.Value().value());
             } else {
                 YT_TLOG_DEBUG("Subrequest offloading failed")
                     .With("SubrequestIndex", subrequestIndex);
                 ReplyOnSubrequest(subrequestIndex, subresponseOrError);
             }
-
-            ++subresponseIndex;
         }
     }
 

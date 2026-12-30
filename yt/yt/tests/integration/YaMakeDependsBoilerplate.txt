@@ -11,6 +11,11 @@ DEPENDS(
     yt/yt/tests/integration/fake_blackbox
 )
 
+#misc
+DEPENDS(
+    yt/yt/tests/integration/test_plugin_server
+)
+
 IF (NOT OPENSOURCE)
     INCLUDE(YaMakeDependsNonOpensource.txt)
 ENDIF()

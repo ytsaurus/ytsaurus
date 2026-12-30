@@ -13,6 +13,7 @@
 #include <yt/yt/server/master/security_server/account.h>
 
 #include <yt/yt/core/phoenix/type_def.h>
+#include <yt/yt/core/phoenix/yson_def.h>
 
 namespace NYT::NTableServer {
 
@@ -68,8 +69,6 @@ void TMasterTableSchema::RegisterMetadata(auto&& registrar)
     PHOENIX_REGISTER_FIELD(2, CellTagToExportCount_);
     PHOENIX_REGISTER_FIELD(3, ReferencingAccounts_);
 }
-
-PHOENIX_DEFINE_TYPE(TMasterTableSchema);
 
 const TCompactTableSchemaPtr& TMasterTableSchema::AsCompactTableSchema(bool crashOnZombie) const
 {
@@ -217,6 +216,9 @@ void TMasterTableSchema::UnexportRef(TCellTag cellTag, int decreaseBy)
 
     CellTagToExportCount_.erase(it);
 }
+
+PHOENIX_DEFINE_TYPE(TMasterTableSchema);
+PHOENIX_DEFINE_YSON_DUMPABLE_TYPE_MIXIN(TMasterTableSchema);
 
 ////////////////////////////////////////////////////////////////////////////////
 

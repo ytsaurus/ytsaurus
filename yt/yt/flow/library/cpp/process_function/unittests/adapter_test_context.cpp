@@ -4,7 +4,7 @@
 
 #include <yt/yt/flow/library/cpp/distributed_throttler/factory.h>
 
-#include <yt/yt/flow/library/cpp/misc/status_profiler.h>
+#include <yt/yt/flow/library/cpp/status_profiler/status_profiler.h>
 
 #include <yt/yt/flow/library/cpp/common/partition_buffer_state.h>
 

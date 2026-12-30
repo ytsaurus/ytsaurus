@@ -15,11 +15,9 @@ The manager and joiner point to the same dynamic state table. Their keys must ma
 
 ## Load and join {#implementation}
 
-The loader uses `ctx.external_state(...)` and persists the normalized value. The enricher uses `ctx.joined_external_state(...)`; when `normalized_name` is absent, it emits nothing.
+The loader uses `ctx.external_state(...)` and persists the normalized value. The enricher uses `ctx.joined_external_state(...)`. When `normalized_name` is absent, it emits nothing.
 
-{% code '/yt/yt/flow/examples/python/static_table_join/__main__.py' lang='python' lines='[BEGIN reference_loader]-[END reference_loader]' %}
-
-{% code '/yt/yt/flow/examples/python/static_table_join/__main__.py' lang='python' lines='[BEGIN enricher]-[END enricher]' %}
+{% code '/yt/yt/flow/examples/python/static_table_join/__main__.py' lang='python' %}
 
 ## See also
 

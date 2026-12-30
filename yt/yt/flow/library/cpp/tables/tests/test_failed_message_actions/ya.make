@@ -9,6 +9,7 @@ PEERDIR(
     yt/yt/client/cache
     yt/yt/flow/library/cpp/common
     yt/yt/flow/library/cpp/pipeline_tables
+    yt/yt/flow/library/cpp/status_profiler
     yt/yt/flow/library/cpp/tables
     yt/yt/flow/library/cpp/tables/tests/lib
     yt/yt/library/query/base

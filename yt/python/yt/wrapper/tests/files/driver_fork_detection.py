@@ -23,7 +23,6 @@ def main():
 
     pid = os.fork()
     if pid == 0:
-        # Forked child: any driver usage must raise.
         try:
             driver.get_command_descriptors()
             os._exit(1)
@@ -32,10 +31,8 @@ def main():
 
     assert os.waitpid(pid, 0)[1] == 0
 
-    # The parent is not affected by the fork.
     driver.get_command_descriptors()
 
-    # A freshly started process (fork+exec) is not affected either.
     subprocess.check_call([sys.executable, sys.argv[0], "fresh-child"])
 
 

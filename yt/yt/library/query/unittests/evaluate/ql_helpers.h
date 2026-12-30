@@ -101,7 +101,7 @@ void ProfileForBothExecutionBackends(
     const TConstBaseQueryPtr& query,
     llvm::FoldingSetNodeID* id,
     TCGVariables* variables,
-    TJoinProfilerRegistry joinProfilerRegistry = TJoinProfilerRegistry({}, {}, nullptr, {}));
+    const TJoinProfilerRegistryPtr& joinProfilerRegistry = CreateNullJoinProfilerRegistry());
 
 void ProfileForBothExecutionBackends(
     const TConstExpressionPtr& expr,

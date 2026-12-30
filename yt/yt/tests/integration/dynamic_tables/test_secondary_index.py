@@ -14,6 +14,12 @@ from yt_commands import (
 
 from yt_sequoia_helpers import not_implemented_in_sequoia
 
+from yt_type_helpers import (
+    make_column,
+    make_sorted_column,
+    optional_type,
+)
+
 from yt.test_helpers import assert_items_equal
 
 from yt_chaos_test_base import ChaosTestBase
@@ -478,6 +484,24 @@ class TestSecondaryIndexMaster(TestSecondaryIndexBase):
             self._create_secondary_index()
 
     @authors("sabdenovch")
+    def test_projection_injective_correspondence(self):
+        schema = [
+            make_sorted_column("key", "int64"),
+            make_column("value", optional_type("int64"), aggregate="sum"),
+        ]
+        self._create_table("//tmp/table", schema)
+        self._create_table("//tmp/secondary", schema)
+
+        with raises_yt_error("cannot have.*injective"):
+            self._create_secondary_index(
+                kind="projection",
+                table_to_index_correspondence="injective")
+
+        index_id, _ = self._create_secondary_index(kind="projection")
+        with raises_yt_error("cannot have.*injective"):
+            set(f"#{index_id}/@table_to_index_correspondence", "injective")
+
+    @authors("sabdenovch")
     def test_predicate_and_locks(self):
         schema = deepcopy(PRIMARY_SCHEMA + [{"name": "predicatedValue", "type": "int64", "lock": "someLock"}])
         table_id = self._create_table("//tmp/table", schema)
@@ -604,6 +628,52 @@ class TestSecondaryIndexMaster(TestSecondaryIndexBase):
         with raises_yt_error("Cannot move table"):
             move("//tmp/table", "//tmp/fable", tx=tx)
         abort_transaction(tx)
+
+    @authors("aleksandra-zh")
+    @pytest.mark.parametrize("force", [False, True])
+    @not_implemented_in_sequoia
+    def test_failed_move_preserves_source_and_destination(self, force):
+        if self.NUM_REMOTE_CLUSTERS:
+            pytest.skip("Replicated tables are not movable")
+
+        create_user("index_user")
+        set("//tmp/@acl", [make_ace("allow", "index_user", ["read", "write", "remove"])])
+        self._create_map_node("//tmp/source")
+        source_id = get("//tmp/source/@id")
+        table_id, index_table_id, index_id, _ = self._create_basic_tables(
+            table_path="//tmp/source/table",
+            index_path="//tmp/source/index")
+        secondary_indices = get("//tmp/source/table/@secondary_indices")
+        if force:
+            destination_id = create("document", "//tmp/destination")
+            set("//tmp/destination", {"preserved": True})
+
+        set("//sys/schemas/secondary_index/@acl", [make_ace("deny", "index_user", "create")])
+        with raises_yt_error("Access denied"):
+            move("//tmp/source", "//tmp/destination", force=force, authenticated_user="index_user")
+
+        assert get("//tmp/source/@id") == source_id
+        assert get("//tmp/source/table/@id") == table_id
+        assert get("//tmp/source/index/@id") == index_table_id
+        assert get("//tmp/source/table/@secondary_indices") == secondary_indices
+        assert get("//tmp/source/index/@index_to/index_id") == index_id
+        assert get(f"#{index_id}/@table_id") == table_id
+        assert get(f"#{index_id}/@index_table_id") == index_table_id
+        if force:
+            assert get("//tmp/destination/@id") == destination_id
+            assert get("//tmp/destination") == {"preserved": True}
+        else:
+            assert not exists("//tmp/destination")
+
+        # Grant only the permission checked by ValidateCloneIndices and retry.
+        set("//sys/schemas/secondary_index/@acl", [make_ace("allow", "index_user", "create")])
+        move("//tmp/source", "//tmp/destination", force=force, authenticated_user="index_user")
+        assert not exists("//tmp/source")
+        assert not exists(f"#{index_id}")
+        new_index_id = get("//tmp/destination/index/@index_to/index_id")
+        assert list(get("//tmp/destination/table/@secondary_indices")) == [new_index_id]
+        assert get(f"#{new_index_id}/@table_id") == get("//tmp/destination/table/@id")
+        assert get(f"#{new_index_id}/@index_table_id") == get("//tmp/destination/index/@id")
 
     @authors("sabdenovch")
     def test_evaluated(self):
@@ -1597,6 +1667,53 @@ class TestSecondaryIndexModifications(TestSecondaryIndexBase):
             {"key1": 1, "key2": 2}
         ])
         self._expect_from_index([])
+
+    @authors("sabdenovch")
+    def test_projection_modifications(self):
+        table_schema = [
+            make_sorted_column("keyA", "int64"),
+            make_sorted_column("keyB", "string"),
+            make_column("value", optional_type("int64"), aggregate="sum"),
+            make_column("peak", optional_type("int64"), aggregate="max"),
+            make_column("note", optional_type("string")),
+        ]
+        index_schema = [
+            make_sorted_column("keyB", "string"),
+            make_sorted_column("shard", optional_type("int64")),
+            make_column("value", optional_type("int64"), aggregate="sum"),
+            make_column("peak", optional_type("int64"), aggregate="max"),
+        ]
+        self._create_basic_tables(
+            table_schema=table_schema,
+            index_schema=index_schema,
+            kind="projection",
+            evaluated_columns_schema=[
+                make_column("shard", optional_type("int64"), expression="keyA % 2"),
+            ],
+            mount=True)
+
+        self._insert_rows([
+            {"keyA": 1, "keyB": "x", "value": 2, "peak": 7, "note": "plain"},
+            {"keyA": 3, "keyB": "x", "value": 5, "peak": 4},
+            {"keyA": 2, "keyB": "x", "value": 1, "peak": 9},
+        ], aggregate=True)
+        self._expect_from_index([
+            {"keyB": "x", "shard": 0, "value": 1, "peak": 9},
+            {"keyB": "x", "shard": 1, "value": 7, "peak": 7},
+        ])
+
+        self._insert_rows([
+            {"keyA": 1, "keyB": "x", "value": -3},
+        ], aggregate=True, update=True)
+        self._expect_from_index([
+            {"keyB": "x", "shard": 0, "value": 1, "peak": 9},
+            {"keyB": "x", "shard": 1, "value": 4, "peak": 7},
+        ])
+
+        with raises_yt_error("accepts only aggregate deltas"):
+            self._insert_rows([{"keyA": 5, "keyB": "x", "value": 10}])
+        with raises_yt_error("Cannot delete rows from a table with projection index"):
+            self._delete_rows([{"keyA": 1, "keyB": "x"}])
 
 
 ##################################################################

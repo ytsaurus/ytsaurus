@@ -5,6 +5,7 @@
 #include <yql/essentials/core/expr_nodes/yql_expr_nodes.h>
 #include <yql/essentials/core/yql_expr_optimize.h>
 #include <yql/essentials/core/yql_graph_transformer.h>
+#include <yql/essentials/providers/result/expr_nodes/yql_res_expr_nodes.h>
 #include <yql/essentials/utils/log/log.h>
 
 #include <yt/yql/providers/ytflow/expr_nodes/yql_ytflow_expr_nodes.h>
@@ -146,7 +147,6 @@ public:
         // remaps for root publish nodes:
         // top level publish -> sync over top level publish + all nested publish nodes
         TNodeOnNodeOwnedMap topLevelRemaps;
-        ui32 newPublishNodeCount = 0;
 
         TNodeSet visitedPublishNodes;
         auto& typesCtx = *State_->Types;
@@ -160,7 +160,11 @@ public:
             VisitExprByFirst(publishNode, [&nestedPublishNodes](
                 const TExprNode::TPtr& node
             ) {
-                if (TMaybeNode<TCoCommit>(node)) {
+                // Keep separate deployments visible until the physical plan is validated.
+                // A commit with a result data sink does not create a separate deployment.
+                if (auto commit = TMaybeNode<TCoCommit>(node);
+                    commit && !commit.DataSink().Maybe<TResultDataSink>())
+                {
                     return false;
                 }
 
@@ -200,21 +204,18 @@ public:
                 auto* ytflowIntegration = GetYtflowIntegration(*providerWrite, typesCtx);
                 YQL_ENSURE(ytflowIntegration);
 
-                auto writeWorld = ytflowIntegration->GetWriteWorld(*providerWrite, ctx);
-                TExprNode::TPtr newWriteWorld;
+                TExprNode::TPtr newProviderWrite;
 
                 auto remapStatus = RemapExpr(
-                    writeWorld, newWriteWorld, remaps, ctx, nestedOptimizeSettings);
+                    providerWrite, newProviderWrite, remaps, ctx, nestedOptimizeSettings);
 
                 if (remapStatus != TStatus::Ok) {
                     YQL_ENSURE(remapStatus == TStatus::Error);
                     return remapStatus;
                 }
 
-                remaps.emplace(nestedPublishNode.Get(), newWriteWorld);
-
-                auto newProviderWrite = ytflowIntegration->UpdateWriteWorld(
-                    providerWrite, newWriteWorld, ctx);
+                remaps.emplace(nestedPublishNode.Get(),
+                    ytflowIntegration->GetWriteWorld(*newProviderWrite, ctx));
 
                 auto newWriteWrap = ctx.ChangeChild(
                     maybeWriteWrap.Cast().Ref(),
@@ -231,7 +232,6 @@ public:
                 visitedPublishNodes.emplace(nestedPublishNode.Get());
             }
 
-            newPublishNodeCount += newNestedPublishNodes.size();
             topLevelRemaps[publishNode.Get()] = Build<TCoSync>(ctx, publishNode->Pos())
                 .Add(std::move(newNestedPublishNodes))
                 .Done().Ptr();
@@ -241,7 +241,7 @@ public:
             return TStatus::Ok;
         }
 
-        YQL_ENSURE(newPublishNodeCount == publishNodes.size());
+        YQL_ENSURE(visitedPublishNodes.size() == publishNodes.size());
 
         auto optimizeSettings = TOptimizeExprSettings(&typesCtx);
 

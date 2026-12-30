@@ -14,7 +14,7 @@ TSwiftMapCompanionComputation::TSwiftMapCompanionComputation(
     : TCompanionComputationBaseAdapter<TSwiftMapComputation>(std::move(context), std::move(dynamicContext))
 { }
 
-void TSwiftMapCompanionComputation::ValidateSpec(const TComputationSpec& spec)
+void TSwiftMapCompanionComputation::ValidateSpec(const TComputationSpec& spec, const TSpecValidationContext& /*context*/)
 {
     THROW_ERROR_EXCEPTION_UNLESS(spec.TimerStreams.empty(),
         "TSwiftMapCompanionComputation does not support \"timer_streams\"");
@@ -74,7 +74,12 @@ void TSwiftMapCompanionComputation::DoProcess(IInputContextPtr input, IOutputCol
         THROW_ERROR_EXCEPTION_UNLESS(group.Timers.empty(), "Timers are not supported in swift map computation");
         std::vector<TInputMessageConstPtr> groupParents;
         for (const auto& parentId : group.ParentIds) {
-            groupParents.push_back(GetOrCrash(messageMap, parentId));
+            auto it = messageMap.find(parentId);
+
+            THROW_ERROR_EXCEPTION_UNLESS(it != messageMap.end(), "Parent message %v not found", parentId)
+                .With("parent_id", parentId);
+
+            groupParents.push_back(it->second);
         }
         auto groupOutput = output->SetParents(groupParents, {}, {});
         for (int index = 0; index < std::ssize(group.Messages); ++index) {

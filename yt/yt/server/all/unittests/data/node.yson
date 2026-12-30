@@ -113,7 +113,6 @@
             "layer_locations" = [
                 {
                     "low_watermark" = 1;
-                    "location_is_absolute" = %false;
                     "path" = "/home/levysotsky/.ya/build/build_root/tten/000048/yt/java/ytclient/src/test-medium/test-results/src-test-medium/testing_out_stuff/yt_wd/61e915e7-4ff4-48a2-90f6-13efc647b00c/runtime_data/node/0/layers";
                 };
             ];

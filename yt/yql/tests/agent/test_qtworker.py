@@ -364,6 +364,11 @@ class TestMetricsWithQtWorker(test_simple.TestMetrics):
 
 
 @authors("mpereskokova")
+class TestIssuesWithQtWorker(test_simple.TestIssues):
+    YQL_QTWORKER = True
+
+
+@authors("mpereskokova")
 @pytest.mark.skip(reason="TODO@mpereskokova")
 class TestLibsWithQtWorker(test_simple.TestLibs):
     YQL_QTWORKER = True
@@ -680,6 +685,5 @@ class TestTaskDataFlavors(test_simple.TestQueriesYqlSimpleBase):
 
     @authors("mpereskokova")
     def test_unknown_flavor(self, query_tracker, yql_agent):
-        with raises_yt_error("No task data builder registered for flavor 'unknown-flavor'") as err:
+        with raises_yt_error("No gateways config is present for flavor 'unknown-flavor'"):
             self._run_simple_query("select 1", settings={"yql_flavor": "unknown-flavor"})
-        assert err[0].contains_text("default")

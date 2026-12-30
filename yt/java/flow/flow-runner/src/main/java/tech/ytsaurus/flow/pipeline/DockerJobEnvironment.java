@@ -31,7 +31,8 @@ final class DockerJobEnvironment extends AbstractJobEnvironment {
     }
 
     @Override
-    protected String doResolveJdkBinPath(@Nullable String handWrittenBinPath, @Nullable String envBinPath) {
+    protected String doResolveJdkBinPath(
+            @Nullable String handWrittenBinPath, @Nullable String envBinPath, YTreeMapNode task) {
         if (handWrittenBinPath != null) {
             return handWrittenBinPath;
         }

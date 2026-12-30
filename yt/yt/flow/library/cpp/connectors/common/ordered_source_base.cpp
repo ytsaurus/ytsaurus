@@ -3,7 +3,7 @@
 #include <yt/yt/flow/library/cpp/common/registry.h>
 #include <yt/yt/flow/library/cpp/common/time_provider.h>
 #include <yt/yt/flow/library/cpp/misc/lexicographically_serialize.h>
-#include <yt/yt/flow/library/cpp/misc/status_profiler.h>
+#include <yt/yt/flow/library/cpp/status_profiler/status_profiler.h>
 
 #include <yt/yt/client/transaction_client/helpers.h>
 
@@ -135,19 +135,6 @@ void TOrderedSourcePartitionState::EnsureInvariants() const
         LastNotIdleInstant);
 }
 
-void TOrderedSourcePartitionState::NormalizeOffsets(
-    const std::function<TOffset(const TOffset&)>& normalizeOffset)
-{
-    CommittedOffsetExclusive = normalizeOffset(CommittedOffsetExclusive);
-    PersistedOffsetExclusive = normalizeOffset(PersistedOffsetExclusive);
-    PublishedOffsetExclusive = normalizeOffset(PublishedOffsetExclusive);
-    MaxOffsetExclusive = normalizeOffset(MaxOffsetExclusive);
-
-    // OffsetMemory keys remain version-specific. Switching formats with nonempty memory is readable,
-    // but a completed drain is required to preserve replay sequence numbers and exactly-once semantics.
-    EnsureInvariants();
-}
-
 void TOrderedSourcePartitionState::Register(TRegistrar registrar)
 {
     registrar.Parameter("committed_offset_exclusive_v2", &TThis::CommittedOffsetExclusive)
@@ -270,10 +257,7 @@ void TOrderedSourceBase::Init(IInitContextPtr initContext)
     YT_VERIFY(GetCurrentInvoker() == GetContext()->SerializedInvoker);
 
     initContext->InitClient<TOrderedSourcePartitionState>(State_, "v0");
-
-    State_->NormalizeOffsets([this] (const TOffset& offset) {
-        return NormalizeOffset(offset);
-    });
+    DoInitReplayState(initContext);
 
     NextReadOffset_ = State_->PersistedOffsetExclusive;
     ReadEventWatermark_ = State_->PersistedEventWatermark;
@@ -308,6 +292,7 @@ void TOrderedSourceBase::Sync()
     YT_VERIFY(GetCurrentInvoker() == GetContext()->SerializedInvoker);
     CleanUpInflightOffsets();
     FlushDelayedPartitionInfoUpdates();
+    DoSyncReplayState(State_->PersistedOffsetExclusive);
 
     if (State_->OffsetMemory->empty()) {
         State_->AlignmentTimestampMemory->clear();
@@ -388,11 +373,6 @@ TOffset TOrderedSourceBase::GetKnownMaxOffsetExclusive() const
     return State_->MaxOffsetExclusive;
 }
 
-TOffset TOrderedSourceBase::NormalizeOffset(const TOffset& offset) const
-{
-    return offset;
-}
-
 void TOrderedSourceBase::FlushDelayedPartitionInfoUpdates()
 {
     YT_VERIFY(GetCurrentInvoker() == GetContext()->SerializedInvoker);
@@ -459,6 +439,7 @@ void TOrderedSourceBase::MarkPublished(const TSourceMessageBatchCookie& cookie)
 
     const auto& cookieData = std::any_cast<const TMessageCookieData&>(cookie.Underlying());
     YT_VERIFY(cookieData.OffsetInfoIt->State == EMessageState::New);
+    DoMarkPublished(cookieData.OffsetInfoIt->Offset);
     cookieData.OffsetInfoIt->State = EMessageState::Published;
     TryIncrease(State_->PublishedOffsetExclusive, cookieData.OffsetInfoIt->NextOffset);
 }

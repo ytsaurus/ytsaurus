@@ -39,6 +39,7 @@ target_link_libraries(unittester-discovery-server PUBLIC
   cpp-testing-gtest_main
   server-lib-discovery_server
   discovery_server-unittests-mock
+  server-lib-misc
   yt-ytlib-distributed_throttler
   yt-core-test_framework
 )
@@ -62,6 +63,7 @@ target_link_options(unittester-discovery-server PRIVATE
 target_sources(unittester-discovery-server PRIVATE
   ${PROJECT_SOURCE_DIR}/yt/yt/server/lib/discovery_server/unittests/discovery_service_ut.cpp
   ${PROJECT_SOURCE_DIR}/yt/yt/server/lib/discovery_server/unittests/distributed_throttler_ut.cpp
+  ${PROJECT_SOURCE_DIR}/yt/yt/server/lib/discovery_server/unittests/group_tree_ut.cpp
 )
 
 

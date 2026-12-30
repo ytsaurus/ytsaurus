@@ -2,6 +2,8 @@
 
 #include <yt/yt/flow/library/cpp/companion/server/config.h>
 
+#include <yt/yt/flow/library/cpp/misc/node_info.h>
+
 #include <yt/yt/flow/library/cpp/companion/server/unittest/env_guard.h>
 
 #include <yt/yt/core/http/config.h>
@@ -34,6 +36,18 @@ TEST_F(TCompanionEnvConfigTest, ParsesFullConfig)
     EXPECT_EQ(config->HttpPollerThreads, 1);
 }
 
+TEST_F(TCompanionEnvConfigTest, ParsesNodeCpuBudget)
+{
+    SetEnv("YT_FLOW_MODE", "Worker");
+    SetEnv(
+        "YT_FLOW_COMPANION_CONFIG",
+        R"({transport="yt_rpc";port=12345;node_info={vcpu_factor=1.5;vcpu_limit=6000}})");
+
+    auto config = LoadCompanionExecutionConfigFromEnv();
+    ASSERT_TRUE(config->NodeInfo);
+    EXPECT_EQ(config->NodeInfo->GetCpuCount(), 4);
+}
+
 TEST_F(TCompanionEnvConfigTest, ParsesHttpSettings)
 {
     SetEnv("YT_FLOW_MODE", "Worker");
@@ -55,13 +69,20 @@ TEST_F(TCompanionEnvConfigTest, MissingModeThrows)
         "YT_FLOW_MODE");
 }
 
-TEST_F(TCompanionEnvConfigTest, NonWorkerModeThrows)
+TEST_F(TCompanionEnvConfigTest, ControllerModeAllowed)
 {
     SetEnv("YT_FLOW_MODE", "Controller");
+    SetEnv("YT_FLOW_COMPANION_CONFIG", R"({transport="yt_rpc";unix_domain_socket_path="/tmp/companion.sock"})");
+    EXPECT_EQ(LoadCompanionExecutionConfigFromEnv()->UnixDomainSocketPath, "/tmp/companion.sock");
+}
+
+TEST_F(TCompanionEnvConfigTest, InvalidModeThrows)
+{
+    SetEnv("YT_FLOW_MODE", "Runner");
     SetEnv("YT_FLOW_COMPANION_CONFIG", "{port=12345}");
     EXPECT_THROW_WITH_SUBSTRING(
         LoadCompanionExecutionConfigFromEnv(),
-        "non-worker mode");
+        "expected Worker or Controller");
 }
 
 TEST_F(TCompanionEnvConfigTest, MissingConfigThrows)

@@ -683,13 +683,6 @@ extend google.protobuf.FileOptions
     // If true, treats default value and field absence as equal.
     optional bool compare_absent_value_as_default = 30056;
 
-    // Adds the |tags| field to TAccessControlEntry. Edition flag: defaults on at edition 7+; an
-    // installation below edition 7 (or pinning it |= false|) keeps the field dropped.
-    optional bool enable_acl_entry_tags = 30066 [(edition_flag) = {
-        at_edition: 7
-        description: "Add the tags field to access control entries."
-    }];
-
     // Enables the |multi_consumer| system table and native multi-consumer support.
     // When enabled, ORM generates the |multi_consumer| table and allows
     // registering/advancing/reading queue progress via a single shared consumer table.
@@ -868,6 +861,19 @@ message TReferenceOption
         DP_ALLOW = 3;
     }
 
+    // Mirrors NObjects::EConstraintMode. Parent key hints remain active in all modes.
+    // Validate new links and recheck existing links when a parent key component changes.
+    enum EConstraintMode
+    {
+        CM_DISABLE = 0;
+        CM_REPORT = 1;
+        CM_ENFORCE = 2;
+        // Enforce writes and trust parent keys on reads. Before enabling this mode,
+        // enforce on all writers and validate existing links. Switching modes does
+        // not recheck stored links.
+        CM_TRUST = 3;
+    }
+
     enum EReferenceMode
     {
         RM_DISABLED = 0;
@@ -893,6 +899,11 @@ message TReferenceOption
     // Paths within this object that comprise the key of the reference. All asterisks are required.
     // Codegen will figure out key storage or fail. Cannot be used with the |key_storage| options.
     repeated string key_paths = 10;
+
+    // Optional scalar paths on the owner, in foreign parent key order. Already available
+    // values are used as lookup hints for every referenced object.
+    repeated string parent_key_paths = 20;
+    optional EConstraintMode parent_key_validation_mode = 21;
 
     oneof key_storage
     {
@@ -948,6 +959,11 @@ message TReferencesOption
         // Proto or columnar inline storage is automatically deduced.
         // Effectively, part of the |key_storage| oneof.
         repeated string key_paths = 11;
+
+        // Optional scalar paths on the owner, in foreign parent key order. Already available
+        // values are used as lookup hints for every referenced object.
+        repeated string parent_key_paths = 27;
+        optional TReferenceOption.EConstraintMode parent_key_validation_mode = 28;
 
         oneof key_storage
         {
@@ -1030,6 +1046,9 @@ message TProtobufStorageRawAliasOptions
     optional int32 number = 2;
     // Standard protobuf deprecation marker for the public raw alias field.
     optional bool deprecated = 3;
+    // Whether the alias is omitted when its parent is read; overrides the owner's opaque option.
+    // Unset: the alias inherits the owner's visibility.
+    optional bool opaque = 4;
 }
 
 enum EMessageStorageFormat
@@ -1039,7 +1058,7 @@ enum EMessageStorageFormat
     MSF_KEEP_STORED = 2;
 }
 
-// Next field 31069.
+// Next field 31070.
 extend google.protobuf.FieldOptions
 {
     optional bool column = 31001;
@@ -1121,6 +1140,10 @@ extend google.protobuf.FieldOptions
     // The field is evaluated at server-side.
     // Respective implementation of TAttributeSchema handlers must be provided.
     optional bool computed = 31020;
+
+    // ORM QL expression over stored attributes of the same object for a computed scalar.
+    // Supplies both the query expression and the object-based value getter.
+    optional string computed_expression = 31069;
 
     // The field must be provided in CreateObject request.
     optional bool mandatory = 31021;
@@ -1214,8 +1237,10 @@ extend google.protobuf.FieldOptions
     // Single-field form of |raw_protobuf|: the storage column is not visible in the client proto.
     optional bool protobuf_storage = 31066;
 
-    // Expose a bytes (or repeated bytes) alias of a protobuf_storage field.
+    // Expose a bytes (or repeated bytes) alias of a protobuf_storage field; each alias element
+    // is one serialized message. The alias may have any name: it always uses the owner's column.
     // The alias shares its owner's storage and uses the owner's write mode.
+    // Not supported in messages that are not generated, e.g. from inplace packages.
     optional TProtobufStorageRawAliasOptions protobuf_storage_raw_alias = 31067;
 
     // Write format for singular/repeated message columns of type Any, at codegen edition 12+.

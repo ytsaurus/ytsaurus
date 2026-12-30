@@ -367,6 +367,11 @@ TYqlRowset BuildRowsetFromYson(
             rowCountLimit);
     }
 
+    if (!write.Type || !write.Data) {
+        THROW_ERROR_EXCEPTION("Cannot convert YQL result %v to a YT rowset without Type and Data or a table reference",
+            resultIndex);
+    }
+
     TTypeBuilder typeBuilder;
     NYql::NResult::ParseType(*write.Type, typeBuilder);
     auto typeResult = typeBuilder.PullResult();
@@ -411,7 +416,10 @@ void TruncateRawResult(TWireYqlRowset* rowset)
 {
     auto resultNode = NodeFromYsonString(rowset->RawResult.AsStringBuf());
     for (auto& write : resultNode["Write"].AsList()) {
-        rowset->RawResultIncomplete |= write.AsMap().erase("Data") != 0;
+        if (write.AsMap().erase("Data") != 0) {
+            write["Truncated"] = true;
+            rowset->RawResultIncomplete = true;
+        }
     }
     rowset->RawResult = TYsonString(NodeToYsonString(resultNode, ::NYson::EYsonFormat::Binary));
 }

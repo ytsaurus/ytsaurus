@@ -11,23 +11,28 @@
 #include <yt/yt/client/table_client/unversioned_row.h>
 
 #include <yt/yt/library/clickhouse_functions/unescaped_yson.h>
+
 #include <yt/yt/library/tz_types/tz_types.h>
 
 #include <Columns/ColumnDecimal.h>
-#include <Columns/ColumnNullable.h>
-#include <Columns/ColumnVector.h>
-#include <Columns/ColumnString.h>
-#include <Columns/ColumnNothing.h>
-#include <Columns/ColumnsDateTime.h>
 #include <Columns/ColumnLowCardinality.h>
+#include <Columns/ColumnNothing.h>
+#include <Columns/ColumnNullable.h>
+#include <Columns/ColumnsDateTime.h>
+#include <Columns/ColumnString.h>
 #include <Columns/ColumnUnique.h>
-#include <DataTypes/DataTypesNumber.h>
+#include <Columns/ColumnVector.h>
+
 #include <DataTypes/DataTypeLowCardinality.h>
+#include <DataTypes/DataTypesNumber.h>
 #include <DataTypes/DataTypeString.h>
+
+#include <functional>
 
 namespace NYT::NClickHouseServer {
 
 using namespace NTableClient;
+using namespace NTzTypes;
 using namespace NYson;
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -377,6 +382,7 @@ void VisitRleDictionaryRuns(
     TConsumer consume)
 {
     YT_VERIFY(startIndex <= endIndex);
+
     auto runIndex = TranslateRleStartIndex(rleIndexes, startIndex);
     for (auto index = startIndex; index < endIndex; ++runIndex) {
         auto runEnd = runIndex + 1 < std::ssize(rleIndexes)
@@ -660,12 +666,26 @@ DB::ColumnString::MutablePtr ConvertStringLikeYTColumnToCHColumnImpl(
     return chColumn;
 }
 
-template <ESimpleLogicalValueType LogicalType, class TColumn, class... Args>
-DB::MutableColumnPtr ConvertTzYTColumnToCHColumnImpl(
+template <bool isPlainType, ESimpleLogicalValueType LogicalType, class TColumn, class... Args>
+auto ConvertTzYTColumnToCHColumnImpl(
     const IUnversionedColumnarRowBatch::TColumn& ytColumn,
     TRange<DB::UInt8> filterHint,
     Args&&... args)
 {
+    if (ytColumn.Type &&
+        ytColumn.Type->GetMetatype() == ELogicalMetatype::Simple &&
+        ytColumn.Type->AsSimpleTypeRef().GetElement() == ESimpleLogicalValueType::Null)
+    {
+        auto chPlainColumn = TColumn::create(0, std::forward<Args>(args)...);
+        chPlainColumn->insertManyDefaults(ytColumn.ValueCount);
+        if constexpr (isPlainType) {
+            return chPlainColumn;
+        } else {
+            auto chTzColumn = DB::ColumnVector<DB::UInt16>::create(ytColumn.ValueCount, 0);
+            return std::pair<DB::MutableColumnPtr, DB::MutableColumnPtr>(std::move(chPlainColumn), std::move(chTzColumn));
+        }
+    }
+
     auto [ytValueColumn, rleIndexes, dictionaryIndexes] = AnalyzeColumnEncoding(ytColumn);
 
     YT_TLOG_TRACE("Converting tz column")
@@ -686,44 +706,124 @@ DB::MutableColumnPtr ConvertTzYTColumnToCHColumnImpl(
     YT_VERIFY(ytValueColumn->Strings->AvgLength);
     auto avgLength = *ytValueColumn->Strings->AvgLength;
 
-    auto chColumn = TColumn::create(ytColumn.ValueCount, std::forward<Args>(args)...);
+    auto chPlainColumn = TColumn::create(ytColumn.ValueCount, std::forward<Args>(args)...);
+    auto* currentPlainOutput = chPlainColumn->getData().data();
+    DB::ColumnVector<DB::UInt16>::MutablePtr chTzColumn;
+    DB::UInt16* currentTzOutput = nullptr;
 
-    auto* currentOutput = chColumn->getData().data();
-
-    using TDateInt = TTzIntegerType<LogicalType>;
-
-    i64 rowIndex = 0;
-
-    std::function<TDateInt(i64)> fetcher;
-    if (filterHint) {
-        fetcher = [&] (i64 index) {
-            if (!filterHint[rowIndex]) {
-                return static_cast<TDateInt>(0);
-            }
-            auto [startOffset, endOffset] = DecodeStringRange(ytOffsets, avgLength, index);
-            return GetTimestampFromTzString<LogicalType>(std::string_view(ytChars + startOffset, endOffset - startOffset));
-        };
-    } else {
-        fetcher = [&] (i64 index) {
-            auto [startOffset, endOffset] = DecodeStringRange(ytOffsets, avgLength, index);
-            return GetTimestampFromTzString<LogicalType>(std::string_view(ytChars + startOffset, endOffset - startOffset));
-        };
+    if constexpr (!isPlainType) {
+        chTzColumn = DB::ColumnVector<DB::UInt16>::create(ytColumn.ValueCount);
+        currentTzOutput = chTzColumn->getData().data();
     }
 
-    auto consumer = [&] (TDateInt timestamp) {
-        *currentOutput++ = timestamp;
-        ++rowIndex;
+    using TDateInt = TTzIntegerType<LogicalType>;
+    using TFetcherReturnType = std::conditional_t<isPlainType, TDateInt, TTZItem<TDateInt>>;
+    auto nullBitmap = GetNullBitmap(*ytValueColumn);
+
+    auto decode = [&] <bool CheckFilterHint, bool CheckNullBitmap> {
+        i64 rowIndex = 0;
+        auto fetcher = [&] (i64 index) -> TFetcherReturnType {
+            if constexpr (CheckFilterHint) {
+                if (!filterHint[rowIndex]) {
+                    return {};
+                }
+            }
+            if constexpr (CheckNullBitmap) {
+                if (GetBit(nullBitmap, index)) {
+                    return {};
+                }
+            }
+
+            auto [startOffset, endOffset] = DecodeStringRange(ytOffsets, avgLength, index);
+            auto value = std::string_view(ytChars + startOffset, endOffset - startOffset);
+            if constexpr (isPlainType) {
+                return GetTimestampFromTzString<LogicalType>(value);
+            } else {
+                return NTzTypes::ParseTzValue<TDateInt>(value);
+            }
+        };
+
+        auto consumer = [&] (TFetcherReturnType value) {
+            if constexpr (isPlainType) {
+                *currentPlainOutput++ = value;
+            } else {
+                *currentPlainOutput++ = std::get<0>(value);
+                *currentTzOutput++ = std::get<1>(value);
+            }
+            if constexpr (CheckFilterHint) {
+                ++rowIndex;
+            }
+        };
+
+        DecodeRawVector<TFetcherReturnType>(
+            ytColumn.StartIndex,
+            ytColumn.StartIndex + ytColumn.ValueCount,
+            dictionaryIndexes,
+            rleIndexes,
+            fetcher,
+            consumer);
     };
 
-    DecodeRawVector<TDateInt>(
-        ytColumn.StartIndex,
-        ytColumn.StartIndex + ytColumn.ValueCount,
-        dictionaryIndexes,
-        rleIndexes,
-        fetcher,
-        consumer);
+    // For RLE input, DecodeRawVector calls the fetcher once per run and passes the result to the consumer
+    // for every row in that run. If the hint is [0, 1] for a two-row run, checking only the first row would
+    // return a default value for both rows, including the selected one. This is why we carefully decide what checks
+    // to perform depending on what we have.
+    bool checkFilterHint = filterHint && !rleIndexes;
+    if (checkFilterHint && nullBitmap) {
+        decode.template operator()<true, true>();
+    } else if (checkFilterHint) {
+        decode.template operator()<true, false>();
+    } else if (nullBitmap) {
+        decode.template operator()<false, true>();
+    } else {
+        decode.template operator()<false, false>();
+    }
 
-    return chColumn;
+    if constexpr (isPlainType) {
+        return chPlainColumn;
+    } else {
+        return std::pair<DB::MutableColumnPtr, DB::MutableColumnPtr>(std::move(chPlainColumn), std::move(chTzColumn));
+    }
+}
+
+template <bool isPlainType>
+using TTzColumnConvertedType = std::conditional_t<
+    isPlainType,
+    DB::MutableColumnPtr,
+    std::pair<DB::MutableColumnPtr, DB::MutableColumnPtr>
+>;
+
+template <bool isPlainType>
+TTzColumnConvertedType<isPlainType> ConvertTzYTColumnToCHColumn(
+    const IUnversionedColumnarRowBatch::TColumn& ytColumn,
+    TRange<DB::UInt8> filterHint,
+    NTableClient::ESimpleLogicalValueType type)
+{
+    switch(type) {
+        #define XX(ytType, columnType, ...) \
+                case ESimpleLogicalValueType::ytType: { \
+                    return ConvertTzYTColumnToCHColumnImpl<isPlainType, ESimpleLogicalValueType::ytType, columnType>(__VA_ARGS__); \
+                }
+        #define XX_ARGS ytColumn, filterHint
+        #define XX_VECTOR_COLUMN(ytType, chType) XX(ytType, DB::ColumnVector<chType>, XX_ARGS)
+        #define XX_DECIMAL_COLUMN(ytType, decimalScale) XX(ytType, DB::ColumnDecimal<DB::DateTime64>, XX_ARGS, decimalScale)
+
+        XX_VECTOR_COLUMN(TzDate,     UInt16)
+        XX_VECTOR_COLUMN(TzDate32,   Int32)
+        XX_VECTOR_COLUMN(TzDatetime, UInt32)
+
+        XX_DECIMAL_COLUMN(TzDatetime64,  0)
+        XX_DECIMAL_COLUMN(TzTimestamp,   6)
+        XX_DECIMAL_COLUMN(TzTimestamp64, 6)
+
+        #undef XX
+        #undef XX_ARGS
+        #undef XX_VECTOR_COLUMN
+        #undef XX_DECIMAL_COLUMN
+
+        default:
+            YT_ABORT();
+    }
 }
 
 DB::MutableColumnUniquePtr ConvertStringLikeYtColumnDictionaryToChColumnUniqueImpl(
@@ -897,7 +997,144 @@ DB::MutableColumnPtr ConvertStringLikeYtColumnToLowCardinalityChColumnImpl(
         /*is_shared*/ false);
 }
 
+template <class TValue, class TFetcher>
+void VisitNullableYTColumnValues(
+    const IUnversionedColumnarRowBatch::TColumn& ytColumn,
+    TRange<ui64> rleIndexes,
+    TRange<ui32> dictionaryIndexes,
+    TRange<DB::UInt8> filterHint,
+    TFetcher fetcher,
+    TFunctionRef<void(std::optional<TValue>)> visitor)
+{
+    if (dictionaryIndexes) {
+        const auto& encodedColumn = ytColumn.Rle ? *ytColumn.Rle->ValueColumn : ytColumn;
+        YT_VERIFY(encodedColumn.Dictionary->ZeroMeansNull);
+    }
+
+    auto nullBitmap = dictionaryIndexes ? TRef() : GetNullBitmap(ytColumn);
+    i64 rowIndex = 0;
+    DecodeRawVector<std::optional<TValue>>(
+        ytColumn.StartIndex,
+        ytColumn.StartIndex + ytColumn.ValueCount,
+        dictionaryIndexes,
+        rleIndexes,
+        [&] (i64 index) -> std::optional<TValue> {
+            if (nullBitmap && GetBit(nullBitmap, index)) {
+                return std::nullopt;
+            }
+            return fetcher(index);
+        },
+        [&] (std::optional<TValue> value) {
+            visitor(filterHint && !filterHint[rowIndex] ? std::nullopt : value);
+            ++rowIndex;
+        });
+}
+
+template <class TValue, class TStoredValue = TValue>
+void VisitNullableFloatingPointYTColumnValues(
+    const IUnversionedColumnarRowBatch::TColumn& ytColumn,
+    TRange<DB::UInt8> filterHint,
+    TFunctionRef<void(std::optional<TValue>)> visitor)
+{
+    YT_VERIFY(!ytColumn.Rle && !ytColumn.Dictionary);
+    auto values = ytColumn.GetTypedValues<TStoredValue>();
+    VisitNullableYTColumnValues<TValue>(
+        ytColumn,
+        /*rleIndexes*/ {},
+        /*dictionaryIndexes*/ {},
+        filterHint,
+        [&] (i64 index) {
+            return static_cast<TValue>(values[index]);
+        },
+        visitor);
+}
+
 } // namespace
+
+void VisitNullableIntegerYTColumnValues(
+    const IUnversionedColumnarRowBatch::TColumn& ytColumn,
+    TRange<DB::UInt8> filterHint,
+    TFunctionRef<void(std::optional<ui64>)> visitor)
+{
+    auto [ytValueColumn, rleIndexes, dictionaryIndexes] = AnalyzeColumnEncoding(ytColumn);
+    auto values = ytValueColumn->GetTypedValues<ui64>();
+    auto baseValue = ytValueColumn->Values->BaseValue;
+    auto zigZagEncoded = ytValueColumn->Values->ZigZagEncoded;
+
+    VisitNullableYTColumnValues<ui64>(
+        ytColumn,
+        rleIndexes,
+        dictionaryIndexes,
+        filterHint,
+        [&] (i64 index) {
+            return DecodeIntegerValue<ui64>(values[index], baseValue, zigZagEncoded);
+        },
+        visitor);
+}
+
+void VisitNullableStringLikeYTColumnValues(
+    const IUnversionedColumnarRowBatch::TColumn& ytColumn,
+    TRange<DB::UInt8> filterHint,
+    TFunctionRef<void(std::optional<TStringBuf>)> visitor)
+{
+    auto [ytValueColumn, rleIndexes, dictionaryIndexes] = AnalyzeColumnEncoding(ytColumn);
+    YT_VERIFY(ytValueColumn->Values);
+    YT_VERIFY(ytValueColumn->Values->BaseValue == 0);
+    YT_VERIFY(ytValueColumn->Values->ZigZagEncoded);
+    YT_VERIFY(ytValueColumn->Strings && ytValueColumn->Strings->AvgLength);
+
+    auto offsets = ytValueColumn->GetTypedValues<ui32>();
+    const auto* data = ytValueColumn->Strings->Data.Begin();
+    auto avgLength = *ytValueColumn->Strings->AvgLength;
+
+    VisitNullableYTColumnValues<TStringBuf>(
+        ytColumn,
+        rleIndexes,
+        dictionaryIndexes,
+        filterHint,
+        [&] (i64 index) {
+            auto [begin, end] = DecodeStringRange(offsets, avgLength, index);
+            return begin == end ? TStringBuf() : TStringBuf(data + begin, end - begin);
+        },
+        visitor);
+}
+
+void VisitNullableBooleanYTColumnValues(
+    const IUnversionedColumnarRowBatch::TColumn& ytColumn,
+    TRange<DB::UInt8> filterHint,
+    TFunctionRef<void(std::optional<bool>)> visitor)
+{
+    auto values = ytColumn.GetBitmapValues();
+    VisitNullableYTColumnValues<bool>(
+        ytColumn,
+        /*rleIndexes*/ {},
+        /*dictionaryIndexes*/ {},
+        filterHint,
+        [&] (i64 index) {
+            return GetBit(values, index);
+        },
+        visitor);
+}
+
+void VisitNullableFloatYTColumnValues(
+    const IUnversionedColumnarRowBatch::TColumn& ytColumn,
+    TRange<DB::UInt8> filterHint,
+    TFunctionRef<void(std::optional<float>)> visitor)
+{
+    VisitNullableFloatingPointYTColumnValues<float>(ytColumn, filterHint, visitor);
+}
+
+void VisitNullableDoubleYTColumnValues(
+    const IUnversionedColumnarRowBatch::TColumn& ytColumn,
+    TRange<DB::UInt8> filterHint,
+    TFunctionRef<void(std::optional<double>)> visitor)
+{
+    if (ytColumn.Values->BitWidth == sizeof(float) * 8) {
+        VisitNullableFloatingPointYTColumnValues<double, float>(ytColumn, filterHint, visitor);
+    } else {
+        VisitNullableFloatingPointYTColumnValues<double>(ytColumn, filterHint, visitor);
+    }
+}
 
 DB::MutableColumnPtr ConvertDoubleYTColumnToCHColumn(
     const IUnversionedColumnarRowBatch::TColumn& ytColumn)
@@ -1062,36 +1299,20 @@ DB::MutableColumnPtr ConvertIntegerYTColumnToCHColumn(
     }
 }
 
-DB::MutableColumnPtr ConvertTzYTColumnToCHColumn(
+DB::MutableColumnPtr ConvertTzYTColumnToCHPlainColumn(
     const IUnversionedColumnarRowBatch::TColumn& ytColumn,
     TRange<DB::UInt8> filterHint,
     NTableClient::ESimpleLogicalValueType type)
 {
-    switch(type) {
-        #define XX(ytType, columnType, ...) \
-                case ESimpleLogicalValueType::ytType: { \
-                    return ConvertTzYTColumnToCHColumnImpl<ESimpleLogicalValueType::ytType, columnType>(__VA_ARGS__); \
-                }
-        #define XX_ARGS ytColumn, filterHint
-        #define XX_VECTOR_COLUMN(ytType, chType) XX(ytType, DB::ColumnVector<chType>, XX_ARGS)
-        #define XX_DECIMAL_COLUMN(ytType, decimalScale) XX(ytType, DB::ColumnDecimal<DB::DateTime64>, XX_ARGS, decimalScale)
+    return ConvertTzYTColumnToCHColumn</* isPlainType */ true>(ytColumn, filterHint, type);
+}
 
-        XX_VECTOR_COLUMN(TzDate,        UInt16)
-        XX_VECTOR_COLUMN(TzDate32,      Int32)
-        XX_VECTOR_COLUMN(TzDatetime,    UInt32)
-
-        XX_DECIMAL_COLUMN(TzDatetime64, 0)
-        XX_DECIMAL_COLUMN(TzTimestamp, 6)
-        XX_DECIMAL_COLUMN(TzTimestamp64, 6)
-
-        #undef XX
-        #undef XX_ARGS
-        #undef XX_VECTOR_COLUMN
-        #undef XX_DECIMAL_COLUMN
-
-        default:
-            YT_ABORT();
-    }
+std::pair<DB::MutableColumnPtr, DB::MutableColumnPtr> ConvertTzYTColumnToCHTupleColumn(
+    const IUnversionedColumnarRowBatch::TColumn& ytColumn,
+    TRange<DB::UInt8> filterHint,
+    NTableClient::ESimpleLogicalValueType type)
+{
+    return ConvertTzYTColumnToCHColumn</*isPlainType*/ false>(ytColumn, filterHint, type);
 }
 
 DB::MutableColumnPtr ConvertIntegerYTColumnToLowCardinalityCHColumn(

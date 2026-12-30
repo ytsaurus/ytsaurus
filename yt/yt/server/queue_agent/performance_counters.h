@@ -14,9 +14,15 @@ struct TPerformanceCounters
 
     TEmaCounter<i64, WindowCount> RowCount{WindowDurations};
     TEmaCounter<i64, WindowCount> DataWeight{WindowDurations};
-};
 
-TPerformanceCounters& operator+=(TPerformanceCounters& lhs, const TPerformanceCounters& rhs);
+    // Aggregates retain sums of last observed rates, even for different intervals.
+    std::optional<double> RowCountRateEstimate;
+    std::optional<double> DataWeightRateEstimate;
+
+    void Merge(const TPerformanceCounters& other, TInstant currentTimestamp);
+    double GetRowCountRate() const;
+    double GetDataWeightRate() const;
+};
 
 ////////////////////////////////////////////////////////////////////////////////
 

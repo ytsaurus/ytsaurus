@@ -12,6 +12,7 @@
 #include <yt/yt/client/chunk_client/chunk_replica.h>
 
 #include <yt/yt/core/phoenix/type_def.h>
+#include <yt/yt/core/phoenix/yson_def.h>
 
 namespace NYT::NChunkServer {
 
@@ -113,6 +114,7 @@ void TChunkTree::RegisterMetadata(auto&& registrar)
 }
 
 PHOENIX_DEFINE_TYPE(TChunkTree);
+PHOENIX_DEFINE_YSON_DUMPABLE_TYPE_MIXIN(TChunkTree);
 
 ////////////////////////////////////////////////////////////////////////////////
 

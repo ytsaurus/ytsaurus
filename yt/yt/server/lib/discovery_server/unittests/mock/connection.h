@@ -214,6 +214,13 @@ public:
         YT_UNIMPLEMENTED();
     }
 
+    NRpc::IChannelPtr GetFlowControllerChannel(
+        const std::string& /*address*/,
+        const std::optional<std::string>& /*certificatePem*/) override
+    {
+        YT_UNIMPLEMENTED();
+    }
+
     NRpc::IChannelPtr FindQueueAgentChannel(TStringBuf /*stage*/) const override
     {
         YT_UNIMPLEMENTED();

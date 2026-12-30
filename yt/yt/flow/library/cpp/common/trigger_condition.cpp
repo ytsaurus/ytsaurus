@@ -10,12 +10,33 @@ namespace NYT::NFlow {
 
 ////////////////////////////////////////////////////////////////////////////////
 
+namespace {
+
+TSystemTimestamp ApplyDelay(TSystemTimestamp timestamp, TDuration delay)
+{
+    return TSystemTimestamp(std::max(timestamp.Underlying(), delay.Seconds()) - delay.Seconds());
+}
+
+TSystemTimestamp GetRequiredTimestamp(TSystemTimestamp triggerTimestamp, TDuration delay)
+{
+    return triggerTimestamp.Underlying() > std::numeric_limits<ui64>::max() - delay.Seconds()
+        ? InfinitySystemTimestamp
+        : TSystemTimestamp(triggerTimestamp.Underlying() + delay.Seconds());
+}
+
+} // namespace
+
+////////////////////////////////////////////////////////////////////////////////
+
 TTimerTriggerCondition BuildTimerTriggerCondition(
     const TTimerCondition& spec,
     const THashSet<TStreamId>& defaultStreams)
 {
     TTimerTriggerCondition condition;
     condition.TimeType = spec.TimeType;
+    if (spec.TimeType == ETimeType::CurrentTime) {
+        condition.CurrentTimeDelay = spec.Delay;
+    }
     if (spec.StreamsWithDelays) {
         condition.StreamsWithDelays = *spec.StreamsWithDelays;
     } else {
@@ -46,16 +67,14 @@ TSystemTimestamp ComputeTriggerWatermark(
     const TWatermarkState& watermarkState,
     const TTimerTriggerCondition& condition)
 {
-    // Watched streams and their delays do not apply to current time.
     if (condition.TimeType == ETimeType::CurrentTime) {
-        return watermarkState.GetCurrentTimestamp();
+        return ApplyDelay(watermarkState.GetCurrentTimestamp(), condition.CurrentTimeDelay);
     }
 
     auto watermark = InfinitySystemTimestamp;
     for (const auto& [streamId, delay] : condition.StreamsWithDelays) {
         auto streamWatermark = watermarkState.GetWatermark(streamId, condition.TimeType);
-        auto delayedWatermark = TSystemTimestamp(std::max(streamWatermark.Underlying(), delay.Seconds()) - delay.Seconds());
-        watermark = std::min(watermark, delayedWatermark);
+        watermark = std::min(watermark, ApplyDelay(streamWatermark, delay));
     }
     return watermark;
 }
@@ -107,13 +126,17 @@ std::optional<TSystemTimestamp> ResolveTriggerReach(
     const TPipelineWatermarkHistory& history,
     TSystemTimestamp now)
 {
-    // Current-time timers trigger at their trigger timestamp; watched streams and delays do not apply.
-    if (condition.TimeType == ETimeType::CurrentTime) {
-        return triggerTimestamp <= now ? triggerTimestamp : InfinitySystemTimestamp;
+    // The delayed watermark saturates at zero.
+    if (triggerTimestamp == ZeroSystemTimestamp) {
+        return ZeroSystemTimestamp;
     }
 
-    // The trigger watermark of an empty condition is infinite, and the delayed watermark saturates at zero.
-    if (condition.StreamsWithDelays.empty() || triggerTimestamp == ZeroSystemTimestamp) {
+    if (condition.TimeType == ETimeType::CurrentTime) {
+        auto reach = GetRequiredTimestamp(triggerTimestamp, condition.CurrentTimeDelay);
+        return reach <= now ? reach : InfinitySystemTimestamp;
+    }
+
+    if (condition.StreamsWithDelays.empty()) {
         return ZeroSystemTimestamp;
     }
 
@@ -124,9 +147,7 @@ std::optional<TSystemTimestamp> ResolveTriggerReach(
     std::optional<TSystemTimestamp> maxUnresolvedStartTime;
     bool unresolvable = false;
     for (const auto& [streamId, delay] : condition.StreamsWithDelays) {
-        auto key = triggerTimestamp.Underlying() > std::numeric_limits<ui64>::max() - delay.Seconds()
-            ? InfinitySystemTimestamp
-            : TSystemTimestamp(triggerTimestamp.Underlying() + delay.Seconds());
+        auto key = GetRequiredTimestamp(triggerTimestamp, delay);
         const auto* streamHistory = histories.FindPtr(streamId);
         if (!streamHistory || streamHistory->Elements.empty()) {
             unresolvable = true;

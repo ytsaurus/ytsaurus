@@ -8,6 +8,7 @@ import pytest
 from yt.wrapper import yson
 
 from yt.yt.flow.tools.reshard_flow_tables.lib import (
+    ReshardRequest,
     computation_tablet_counts,
     get_args,
     key_sort_value,
@@ -184,11 +185,15 @@ def test_key_visitor_states_table_of_a_pipeline_without_such_streams_is_skipped(
 
 
 class FakeSpecClient:
-    def __init__(self, computations, minimums=None, partitions=None):
+    def __init__(self, computations, minimums=None, partitions=None, missing_tables=()):
         self.computations = computations
         self.minimums = minimums or {}
         self.attribute_reads = []
         self.partitions = partitions or {}
+        self.missing_tables = missing_tables
+
+    def exists(self, path):
+        return path not in self.missing_tables
 
     def get(self, path, attributes=None):
         assert attributes == ["type", "tablet_balancer_config"]
@@ -736,3 +741,43 @@ def test_timer_page_meta_pivots_distribute_the_hash_space_evenly():
     hashes = [pivot[1] for pivot in plan.parameters["pivot_keys"][1:]]
     assert hashes == [(2**64 * k) // 10 for k in range(1, 10)]
     assert all(isinstance(value, yson.YsonUint64) for value in hashes)
+
+
+FRONTIER_COMPUTATIONS = {
+    "b": {"input_deduplication": "frontier"},
+    "a": {"input_deduplication": "frontier_shadow"},
+    "c": {"input_deduplication": "input_messages"},
+    "d": {},
+}
+
+
+def frontier_plans(plans):
+    tables = [plan.table if isinstance(plan, ReshardRequest) else plan[0] for plan in plans]
+    return {table: plan for table, plan in zip(tables, plans) if "frontier_deduplication" in table}
+
+
+def test_frontier_deduplication_tables_are_planned_for_frontier_computations_only():
+    client = FakeSpecClient(FRONTIER_COMPUTATIONS)
+    args = argparse.Namespace(pipeline_path="//pipeline", tablet_count=3, table=None)
+
+    plans = frontier_plans(plan_pipeline_tables(client, args))
+
+    assert plans["//pipeline/frontier_deduplication"] == (
+        "//pipeline/frontier_deduplication",
+        {"tablet_count": 6, "uniform": True},
+    )
+    ranges = plans["//pipeline/frontier_deduplication_ranges"]
+    assert ranges.parameters["pivot_keys"] == [[], ["b"]]
+    assert ranges.computation_ids == ("a", "b")
+
+
+def test_missing_frontier_deduplication_tables_are_skipped():
+    missing = ("//pipeline/frontier_deduplication", "//pipeline/frontier_deduplication_ranges")
+    client = FakeSpecClient(FRONTIER_COMPUTATIONS, missing_tables=missing)
+    args = argparse.Namespace(pipeline_path="//pipeline", tablet_count=3, table=None)
+
+    plans = plan_pipeline_tables(client, args)
+
+    assert frontier_plans(plans) == {}
+    assert not any("frontier_deduplication" in path for path in client.attribute_reads)
+    assert any(isinstance(plan, tuple) and plan[0] == "//pipeline/partition_states" for plan in plans)

@@ -7,7 +7,7 @@
 
 #include <yt/yt/flow/library/cpp/misc/load_throughput_throttler.h>
 #include <yt/yt/flow/library/cpp/misc/retryable_transaction.h>
-#include <yt/yt/flow/library/cpp/misc/status_profiler.h>
+#include <yt/yt/flow/library/cpp/status_profiler/status_profiler.h>
 
 #include <yt/yt/client/api/rowset.h>
 
@@ -57,12 +57,12 @@ public:
     MOCK_METHOD(i64, GetAvailable, (), (const, override));
 };
 
-class TFailedMessagesTest
+class TFailedMessagesStoreTest
     : public Test
 {
 protected:
     const NProfiling::TSolomonRegistryPtr Registry_ = New<NProfiling::TSolomonRegistry>();
-    TFailedMessagesPtr Table_;
+    TFailedMessagesStorePtr Table_;
     TIntrusivePtr<StrictMock<TMockWriteThrottler>> WriteThrottler_;
     IStatusProfilerPtr StatusProfiler_;
     TStreamSpecsPtr StreamSpecs_;
@@ -72,6 +72,11 @@ protected:
     void SetUp() override
     {
         Registry_->SetWindowSize(12);
+        CreateStore();
+    }
+
+    void CreateStore(bool source = false)
+    {
         auto context = New<TContext>();
         context->PipelinePath = "//pipeline";
         context->Profiler = NProfiling::TProfiler(Registry_, "/failed_messages_test");
@@ -88,9 +93,9 @@ protected:
         });
         WriteThrottler_ = New<StrictMock<TMockWriteThrottler>>();
         StatusProfiler_ = CreateSyncStatusProfiler();
-        Table_ = New<TFailedMessages>(
+        Table_ = New<TFailedMessagesStore>(
             context,
-            StreamSpecs_,
+            source ? nullptr : StreamSpecs_,
             "capture-worker:9012",
             TFlowCoreTarget("capture-core-target"),
             WriteThrottler_,
@@ -132,9 +137,18 @@ protected:
             TError("Invalid input"),
         };
     }
+
+    TFailedMessage MakeFailureWithUnregisteredSchema()
+    {
+        auto failure = MakeFailure();
+        auto message = New<TInputMessage>(TMessage(*failure.Message), failure.Message->Key);
+        message->PayloadSchema = New<TTableSchema>(*message->PayloadSchema);
+        failure.Message = message;
+        return failure;
+    }
 };
 
-TEST_W(TFailedMessagesTest, PreservesOriginalStreamSpecIdPayloadSourceKeyAndFirstCapture)
+TEST_W(TFailedMessagesStoreTest, PreservesOriginalStreamSpecIdPayloadSourceKeyAndFirstCapture)
 {
     EXPECT_EQ(StreamSpecs_->GetLastSpecId(TStreamId("source")), TStreamSpecId(2));
     auto failure = MakeFailure();
@@ -143,7 +157,8 @@ TEST_W(TFailedMessagesTest, PreservesOriginalStreamSpecIdPayloadSourceKeyAndFirs
     auto transaction = CreateRetryableTransaction();
     EXPECT_CALL(*WriteThrottler_, Throttle(1))
         .WillOnce(Return(OKFuture));
-    Table_->Write(transaction, TComputationId("computation"), PartitionId_, BatchTimestamp_, {failure, duplicate});
+    Table_->Register(TComputationId("computation"), PartitionId_, BatchTimestamp_, {failure, duplicate});
+    Table_->Sync(transaction);
 
     auto attempt = New<StrictMock<TMockTransaction>>();
     attempt->StartTimestamp = NTransactionClient::TTimestamp(100);
@@ -187,13 +202,65 @@ TEST_W(TFailedMessagesTest, PreservesOriginalStreamSpecIdPayloadSourceKeyAndFirs
     EXPECT_EQ(CollectCapturedRows(), 0);
 }
 
-TEST_W(TFailedMessagesTest, RereadsEveryAttemptAndNeverOverwritesAnExistingFailure)
+TEST_W(TFailedMessagesStoreTest, SourceCaptureDoesNotRequireRegisteredSchema)
+{
+    CreateStore(/*source*/ true);
+    auto failure = MakeFailureWithUnregisteredSchema();
+
+    EXPECT_CALL(*WriteThrottler_, Throttle(1))
+        .WillOnce(Return(OKFuture));
+    auto transaction = CreateRetryableTransaction();
+    Table_->Register(TComputationId("source"), PartitionId_, BatchTimestamp_, {failure});
+    Table_->Sync(transaction);
+
+    auto attempt = New<StrictMock<TMockTransaction>>();
+    attempt->StartTimestamp = NTransactionClient::TTimestamp(100);
+    EXPECT_CALL(*attempt, LookupRows("//pipeline/failed_messages", _, _, _))
+        .WillOnce(Return(MakeFuture(TUnversionedLookupRowsResult{
+            .Rowset = CreateRowset(New<TTableSchema>(), MakeSharedRange(std::vector<TUnversionedRow>{TUnversionedRow{}})),
+        })));
+    EXPECT_CALL(*attempt, ModifyRows("//pipeline/failed_messages", _, _, _))
+        .WillOnce([&] (const auto&, const auto& names, const auto& modifications, const auto&) {
+            ASSERT_EQ(modifications.Size(), 1u);
+            const auto row = std::get<NRowModifications::TWriteRow>(modifications[0]).Row;
+            const auto schemaId = names->GetIdOrThrow("stream_spec_id");
+            const auto payloadId = names->GetIdOrThrow("payload");
+            bool foundSchema = false;
+            bool foundPayload = false;
+            for (const auto& value : row) {
+                if (value.Id == schemaId) {
+                    EXPECT_EQ(value.Type, EValueType::Null);
+                    foundSchema = true;
+                }
+
+                if (value.Id == payloadId) {
+                    EXPECT_EQ(value.AsStringBuf(), ToProto<TProtobufString>(failure.Message->Payload));
+                    foundPayload = true;
+                }
+            }
+
+            EXPECT_TRUE(foundSchema);
+            EXPECT_TRUE(foundPayload);
+        });
+    transaction->DoAttempt(attempt);
+}
+
+TEST_W(TFailedMessagesStoreTest, TransformCaptureRejectsUnregisteredSchema)
+{
+    auto failure = MakeFailureWithUnregisteredSchema();
+    EXPECT_THROW_WITH_SUBSTRING(
+        Table_->Prepare(PartitionId_, BatchTimestamp_, {failure}),
+        "Unregistered pointer to schema");
+}
+
+TEST_W(TFailedMessagesStoreTest, RereadsEveryAttemptAndNeverOverwritesAnExistingFailure)
 {
     EXPECT_CALL(*WriteThrottler_, Throttle(1))
         .Times(2)
         .WillRepeatedly(Return(OKFuture));
     auto transaction = CreateRetryableTransaction();
-    Table_->Write(transaction, TComputationId("computation"), PartitionId_, BatchTimestamp_, {MakeFailure()});
+    Table_->Register(TComputationId("computation"), PartitionId_, BatchTimestamp_, {MakeFailure()});
+    Table_->Sync(transaction);
     auto attempt = New<StrictMock<TMockTransaction>>();
     attempt->StartTimestamp = NTransactionClient::TTimestamp(100);
     bool exists = false;
@@ -216,27 +283,30 @@ TEST_W(TFailedMessagesTest, RereadsEveryAttemptAndNeverOverwritesAnExistingFailu
     auto repeatedFailure = MakeFailure();
     repeatedFailure.Reason = TError("Repeated failure");
     auto repeatedCapture = CreateRetryableTransaction();
-    Table_->Write(repeatedCapture, TComputationId("computation"), PartitionId_, TSystemTimestamp(124), {repeatedFailure});
+    Table_->Register(TComputationId("computation"), PartitionId_, TSystemTimestamp(124), {repeatedFailure});
+    Table_->Sync(repeatedCapture);
     repeatedCapture->DoAttempt(attempt);
 
     EXPECT_EQ(CollectCapturedRows(), 2);
 }
 
-TEST_W(TFailedMessagesTest, EmptyWriteDoesNotIncrementCaptureCount)
+TEST_W(TFailedMessagesStoreTest, EmptyWriteDoesNotIncrementCaptureCount)
 {
     auto transaction = CreateRetryableTransaction();
-    Table_->Write(transaction, TComputationId("computation"), PartitionId_, BatchTimestamp_, {});
+    Table_->Register(TComputationId("computation"), PartitionId_, BatchTimestamp_, {});
+    Table_->Sync(transaction);
 
     EXPECT_TRUE(transaction->IsEmpty());
     EXPECT_EQ(CollectCapturedRows(), 0);
 }
 
-TEST_W(TFailedMessagesTest, FailedLookupDoesNotRepeatCaptureCount)
+TEST_W(TFailedMessagesStoreTest, FailedLookupDoesNotRepeatCaptureCount)
 {
     auto transaction = CreateRetryableTransaction();
     EXPECT_CALL(*WriteThrottler_, Throttle(1))
         .WillOnce(Return(OKFuture));
-    Table_->Write(transaction, TComputationId("computation"), PartitionId_, BatchTimestamp_, {MakeFailure()});
+    Table_->Register(TComputationId("computation"), PartitionId_, BatchTimestamp_, {MakeFailure()});
+    Table_->Sync(transaction);
     auto attempt = New<StrictMock<TMockTransaction>>();
     attempt->StartTimestamp = NTransactionClient::TTimestamp(100);
     EXPECT_CALL(*attempt, LookupRows("//pipeline/failed_messages", _, _, _))
@@ -252,29 +322,32 @@ TEST_W(TFailedMessagesTest, FailedLookupDoesNotRepeatCaptureCount)
     EXPECT_EQ(CollectCapturedRows(), 0);
 }
 
-TEST_W(TFailedMessagesTest, AcquiresQuotaInSingleMessagePortions)
+TEST_W(TFailedMessagesStoreTest, AcquiresQuotaInSingleMessagePortions)
 {
     auto transaction = CreateRetryableTransaction();
     EXPECT_CALL(*WriteThrottler_, Throttle(1))
         .Times(3)
         .WillRepeatedly(Return(OKFuture));
-    Table_->Write(transaction, TComputationId("computation"), PartitionId_, BatchTimestamp_, {MakeFailure("first"), MakeFailure("second"), MakeFailure("third")});
+    Table_->Register(TComputationId("computation"), PartitionId_, BatchTimestamp_, {MakeFailure("first"), MakeFailure("second"), MakeFailure("third")});
+    Table_->Sync(transaction);
     EXPECT_FALSE(transaction->IsEmpty());
 }
 
-TEST_W(TFailedMessagesTest, WaitsForQuotaBeforePreparingWrites)
+TEST_W(TFailedMessagesStoreTest, WaitsForQuotaBeforePreparingWrites)
 {
     auto queue = New<NConcurrency::TActionQueue>("WriteQuotaTest");
     auto transaction = CreateRetryableTransaction();
     auto requested = NewPromise<void>();
     auto granted = NewPromise<void>();
+    Table_->Register(TComputationId("computation"), PartitionId_, BatchTimestamp_, {MakeFailure()});
+    EXPECT_TRUE(transaction->IsEmpty());
     EXPECT_CALL(*WriteThrottler_, Throttle(1))
         .WillOnce([&] (i64) {
             requested.Set();
             return granted.ToFuture();
         });
-    auto futureWrite = BIND([this, transaction] {
-        Table_->Write(transaction, TComputationId("computation"), PartitionId_, BatchTimestamp_, {MakeFailure()});
+    auto futureSync = BIND([this, transaction] {
+        Table_->Sync(transaction);
     }).AsyncVia(queue->GetInvoker())
         .Run();
     NConcurrency::WaitFor(requested.ToFuture())
@@ -283,23 +356,27 @@ TEST_W(TFailedMessagesTest, WaitsForQuotaBeforePreparingWrites)
     }).AsyncVia(queue->GetInvoker())
             .Run())
         .ThrowOnError();
-    EXPECT_FALSE(futureWrite.IsSet());
+    EXPECT_FALSE(futureSync.IsSet());
     EXPECT_TRUE(transaction->IsEmpty());
     granted.Set();
-    NConcurrency::WaitFor(futureWrite)
+    NConcurrency::WaitFor(futureSync)
         .ThrowOnError();
     EXPECT_FALSE(transaction->IsEmpty());
+    auto nextTransaction = CreateRetryableTransaction();
+    Table_->Sync(nextTransaction);
+    EXPECT_TRUE(nextTransaction->IsEmpty());
     queue->Shutdown();
 }
 
-TEST_W(TFailedMessagesTest, EmptyCaptureDoesNotRequestQuota)
+TEST_W(TFailedMessagesStoreTest, EmptyCaptureDoesNotRequestQuota)
 {
     auto transaction = CreateRetryableTransaction();
-    Table_->Write(transaction, TComputationId("computation"), PartitionId_, BatchTimestamp_, {});
+    Table_->Register(TComputationId("computation"), PartitionId_, BatchTimestamp_, {});
+    Table_->Sync(transaction);
     EXPECT_TRUE(transaction->IsEmpty());
 }
 
-TEST_W(TFailedMessagesTest, RetriesQuotaWithoutReacquiringGrantedPrefix)
+TEST_W(TFailedMessagesStoreTest, RetriesQuotaWithoutReacquiringGrantedPrefix)
 {
     auto transaction = CreateRetryableTransaction();
     EXPECT_CALL(*WriteThrottler_, Throttle(1))
@@ -311,18 +388,20 @@ TEST_W(TFailedMessagesTest, RetriesQuotaWithoutReacquiringGrantedPrefix)
             return OKFuture;
         })
         .WillOnce(Return(OKFuture));
-    Table_->Write(transaction, TComputationId("computation"), PartitionId_, BatchTimestamp_, {MakeFailure("first"), MakeFailure("second"), MakeFailure("third")});
+    Table_->Register(TComputationId("computation"), PartitionId_, BatchTimestamp_, {MakeFailure("first"), MakeFailure("second"), MakeFailure("third")});
+    Table_->Sync(transaction);
     EXPECT_FALSE(transaction->IsEmpty());
     EXPECT_TRUE(StatusProfiler_->GetStatus().Errors.empty());
 }
 
-TEST_W(TFailedMessagesTest, ThrottlingCancellationDoesNotPrepareWrites)
+TEST_W(TFailedMessagesStoreTest, ThrottlingCancellationDoesNotPrepareWrites)
 {
     auto transaction = CreateRetryableTransaction();
     EXPECT_CALL(*WriteThrottler_, Throttle(1))
         .WillOnce(Return(MakeFuture<void>(TError(NYT::EErrorCode::Canceled, "Capture throttler canceled"))));
+    Table_->Register(TComputationId("computation"), PartitionId_, BatchTimestamp_, {MakeFailure()});
     EXPECT_THROW_WITH_SUBSTRING(
-        Table_->Write(transaction, TComputationId("computation"), PartitionId_, BatchTimestamp_, {MakeFailure()}),
+        Table_->Sync(transaction),
         "Capture throttler canceled");
     EXPECT_TRUE(transaction->IsEmpty());
 }

@@ -5,7 +5,7 @@ import argparse
 import logging
 
 
-_DEFAULT_GROUPS = ["common", "account", "admin"]
+_DEFAULT_GROUPS = ["common", "account", "admin", "flow"]
 
 
 def get_app_args():
@@ -30,6 +30,7 @@ def get_app_args():
     parser.add_argument("--tools-common", action="store_const", const="common", default=None, help="Enable common tools")
     parser.add_argument("--tools-account", action="store_const", const="account", default=None, help="Enable account tools")
     parser.add_argument("--tools-admin", action="store_const", const="admin", default=None, help="Enable admin tools")
+    parser.add_argument("--tools-flow", action="store_const", const="flow", default=None, help="Enable YT Flow tools")
     parser.add_argument("--tools-query-tracker", action="store_const", const="query_tracker", default=None, help="Enable query tracker tools (not included by default)")
 
     args = parser.parse_args()
@@ -58,7 +59,7 @@ def main():
     tools_groups = get_tools_groups()
 
     tools = []
-    for group in [app_args.tools_common, app_args.tools_account, app_args.tools_admin, app_args.tools_query_tracker]:
+    for group in [app_args.tools_common, app_args.tools_account, app_args.tools_admin, app_args.tools_query_tracker, app_args.tools_flow]:
         if group:
             tools.extend(tools_groups[group])
     if not tools:

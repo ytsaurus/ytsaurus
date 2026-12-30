@@ -1,9 +1,11 @@
 #include "yql_ytflow_provider_impl.h"
+#include "yql_ytflow_aggregate.h"
 #include "yql_ytflow_constants.h"
 #include "yql_ytflow_join_utils.h"
+#include "yql_ytflow_lambda_utils.h"
+#include "yql_ytflow_session_aggregate.h"
 #include "yql_ytflow_utils.h"
 
-#include <yql/essentials/ast/yql_ast.h>
 #include <yql/essentials/ast/yql_expr.h>
 #include <yql/essentials/core/expr_nodes/yql_expr_nodes.h>
 #include <yql/essentials/core/type_ann/type_ann_expr.h>
@@ -13,13 +15,12 @@
 #include <yql/essentials/core/yql_opt_hopping.h>
 #include <yql/essentials/core/yql_opt_utils.h>
 #include <yql/essentials/providers/common/transform/yql_optimize.h>
+#include <yql/essentials/providers/result/expr_nodes/yql_res_expr_nodes.h>
 #include <yql/essentials/utils/log/log_component.h>
 
 #include <yt/yql/providers/ytflow/expr_nodes/yql_ytflow_expr_nodes.h>
 #include <yt/yql/providers/ytflow/integration/interface/yql_ytflow_integration.h>
 #include <yt/yql/providers/ytflow/integration/interface/yql_ytflow_optimization.h>
-
-#include <library/cpp/iterator/enumerate.h>
 
 #include <util/generic/vector.h>
 
@@ -29,37 +30,6 @@
 namespace NYql {
 
 using namespace NNodes;
-
-namespace {
-
-TExprNode::TPtr BuildLambdaFromSExprFactory(
-    TStringBuf factorySExpr,
-    TExprNode::TListType dependencies,
-    TPositionHandle pos,
-    TExprContext& ctx,
-    TTypeAnnotationContext& types)
-{
-    auto factoryAst = ParseAst(factorySExpr);
-    YQL_ENSURE(factoryAst.IsOk());
-
-    TExprNode::TPtr factory;
-    YQL_ENSURE(CompileExpr(*factoryAst.Root, factory, ctx, nullptr, nullptr));
-
-    dependencies.insert(dependencies.begin(), std::move(factory));
-    auto factoryApply = ctx.NewCallable(pos, "Apply", std::move(dependencies));
-
-    TExprNode::TPtr lambda;
-    ctx.Step.Repeat(TExprStep::ExpandApplyForLambdas);
-    YQL_ENSURE(
-        ExpandApplyNoRepeat(factoryApply, lambda, ctx, types) == IGraphTransformer::TStatus::Ok
-    );
-
-    YQL_ENSURE(lambda->IsLambda());
-
-    return lambda;
-}
-
-} // anonymous namespace
 
 class TYtflowPhysicalOptProposalTransformer: public TOptimizeTransformerBase {
 public:
@@ -72,6 +42,10 @@ public:
         AddHandler(0, &TCoExtend::Match, HNDL(Extend));
         AddHandler(0, &TCoEquiJoin::Match, HNDL(EquiJoin));
         AddHandler(0, &TYtflowWriteWrap::Match, HNDL(WriteWrapWithReadWrap));
+        AddHandler(0, &TResWrite::Match, HNDL(ResWriteWithReadWrap));
+        AddHandler(0, &TResWrite::Match, HNDL(ResWriteWithRowsLimit));
+        AddHandler(0, &TCoTake::Match, HNDL(TakeOverReadWrap));
+        AddHandler(0, &TCoTake::Match, HNDL(TakeOverOutput));
         AddHandler(1, &TYtflowWriteWrap::Match, HNDL(WriteWrapOverOutput));
         AddHandler(0, &TCoAggregate::Match, HNDL(Aggregate));
 #undef HNDL
@@ -174,6 +148,8 @@ private:
 
         auto output = Build<TYtflowOutput>(ctx, node.Pos())
             .Operation(std::move(map))
+            .Settings()
+                .Build()
             .OutputIndex()
                 .Value(0)
                 .Build()
@@ -213,6 +189,8 @@ private:
 
         return Build<TYtflowOutput>(ctx, position)
             .Operation(std::move(sourceMap))
+            .Settings()
+                .Build()
             .OutputIndex()
                 .Value(0)
                 .Build()
@@ -260,20 +238,24 @@ private:
                 .Add(std::move(sources))
                 .Build()
             .Settings()
+                .Add<TCoNameValueTuple>()
+                    .Name()
+                        .Value(SHUFFLE_BY_MESSAGE_ID_SETTING)
+                        .Build()
+                    .Build()
                 .Build()
             .Lambda()
                 .Args({"stream"})
                 .Body("stream")
                 .Build()
             .GroupByColumns()
-                .Add<TCoAtom>()
-                    .Value(YTFLOW_INPUT_MESSAGE_ID_FIELD)
-                    .Build()
                 .Build()
             .Done();
 
         return Build<TYtflowOutput>(ctx, node.Pos())
             .Operation(std::move(operation))
+            .Settings()
+                .Build()
             .OutputIndex()
                 .Value(0)
                 .Build()
@@ -455,12 +437,125 @@ private:
 
         auto output = Build<TYtflowOutput>(ctx, node.Pos())
             .Operation(std::move(renameMap))
+            .Settings()
+                .Build()
             .OutputIndex()
                 .Value(outputIndex)
                 .Build()
             .Done().Ptr();
 
         return output;
+    }
+
+    TMaybeNode<TExprBase> TakeOverReadWrap(TExprBase node, TExprContext& ctx) {
+        const auto take = node.Cast<TCoTake>();
+        const auto maybeRead = take.Input().Maybe<TYtflowReadWrap>();
+        if (!maybeRead) {
+            return node;
+        }
+
+        if (!take.Count().Maybe<TCoUint64>()) {
+            return node;
+        }
+
+        auto output = BuildPassthroughSourceMapOutput(maybeRead.Cast(), take.Pos(), ctx);
+        if (!output) {
+            return {};
+        }
+
+        return Build<TCoTake>(ctx, take.Pos())
+            .InitFrom(take)
+            .Input(std::move(output))
+            .Done();
+    }
+
+    TMaybeNode<TExprBase> TakeOverOutput(TExprBase node, TExprContext& ctx) {
+        const auto take = node.Cast<TCoTake>();
+        const auto maybeOutput = take.Input().Maybe<TYtflowOutput>();
+        if (!maybeOutput) {
+            return node;
+        }
+
+        const auto maybeCount = take.Count().Maybe<TCoUint64>();
+        if (!maybeCount) {
+            return node;
+        }
+
+        const auto output = maybeOutput.Cast();
+        auto limit = FromString<ui64>(maybeCount.Cast().Literal().Value());
+        if (const auto outputTake = GetSetting(output.Settings().Ref(), TAKE_SETTING)) {
+            const auto outputLimit = FromString<ui64>(outputTake->Child(1)->Content());
+            limit = Min(outputLimit, limit);
+        }
+
+        return Build<TYtflowOutput>(ctx, node.Pos())
+            .InitFrom(output)
+            .Settings(ReplaceSetting(
+                output.Settings().Ref(),
+                node.Pos(),
+                TString(TAKE_SETTING),
+                ctx.NewAtom(node.Pos(), ToString(limit)),
+                ctx))
+            .Done();
+    }
+
+    TMaybeNode<TExprBase> ResWriteWithReadWrap(TExprBase node, TExprContext& ctx) {
+        auto write = node.Cast<TResWrite>();
+        auto maybeRead = write.Data().Maybe<TYtflowReadWrap>();
+        if (!maybeRead) {
+            return node;
+        }
+
+        auto output = BuildPassthroughSourceMapOutput(maybeRead.Cast(), node.Pos(), ctx);
+        if (!output) {
+            return {};
+        }
+
+        return Build<TResWrite>(ctx, write.Pos())
+            .InitFrom(write)
+            .Data(std::move(output))
+            .Done();
+    }
+
+    TMaybeNode<TExprBase> ResWriteWithRowsLimit(TExprBase node, TExprContext& ctx) {
+        const auto write = node.Cast<TResWrite>();
+
+        // The global PRAGMA ResultRowsLimit is translated into the take setting on ResWrite.
+        const auto take = GetSetting(write.Settings().Ref(), TAKE_SETTING);
+        if (!take) {
+            return node;
+        }
+        YQL_ENSURE(take->ChildrenSize() == 2,
+            "Expected two elements in the ResWrite take setting, got " << take->ChildrenSize());
+
+        const auto maybeOutput = write.Data().Maybe<TYtflowOutput>();
+        if (!maybeOutput) {
+            return node;
+        }
+
+        const auto output = maybeOutput.Cast();
+        auto limit = FromString<ui64>(take->Child(1)->Content());
+        if (const auto outputTake = GetSetting(output.Settings().Ref(), TAKE_SETTING)) {
+            const auto outputLimit = FromString<ui64>(outputTake->Child(1)->Content());
+            limit = Min(outputLimit, limit);
+
+            if (limit == outputLimit) {
+                return node;
+            }
+        }
+
+        return Build<TResWrite>(ctx, write.Pos())
+            .InitFrom(write)
+            .Data<TYtflowOutput>()
+                .InitFrom(output)
+                .Settings(ReplaceSetting(
+                    output.Settings().Ref(),
+                    take->Pos(),
+                    TString(TAKE_SETTING),
+                    ctx.NewAtom(take->Child(1)->Pos(), ToString(limit)),
+                    ctx))
+                .Build()
+            .Done();
     }
 
     TMaybeNode<TExprBase> WriteWrapWithReadWrap(TExprBase node, TExprContext& ctx) {
@@ -524,12 +619,190 @@ private:
             .Done();
 
         auto output = maybeOutput.Cast();
+        const auto writeWorld = ytflowIntegration->GetWriteWorld(
+            trimmedWriteWrap.Input().Ref(), ctx);
         return Build<TYtflowPersistentSink>(ctx, node.Pos())
             .World<TCoSync>()
-                .Add({output.Operation().World(), trimmedWriteWrap})
+                .Add({output.Operation().World(), TExprBase(writeWorld)})
                 .Build()
             .Output(output)
             .Write(std::move(trimmedWriteWrap))
+            .Done();
+    }
+
+    TExprNode::TPtr BuildAggregateTimeExtractorMap(
+        TExprNode::TPtr input,
+        const TString& timeColumn,
+        TExprNode::TPtr timeExtractorLambda,
+        TPositionHandle pos,
+        TExprContext& ctx)
+    {
+        TSyncMap syncList;
+        auto source = BuildOperationSource(input, syncList, ctx, *State_->Types);
+
+        auto lambda = BuildLambdaFromSExprFactory(
+            R"((
+            (let factory (lambda '(column extractor)
+                (lambda '(stream)
+                    (OrderedFlatMap stream
+                        (lambda '(row) (Just
+                            (AddMember row column (Unwrap (Apply extractor row)))))))))
+            (return factory)
+            ))",
+            {
+                ctx.NewAtom(pos, timeColumn),
+                std::move(timeExtractorLambda),
+            },
+            pos,
+            ctx,
+            *State_->Types);
+
+        auto map = Build<TYtflowMapBase>(ctx, pos)
+            .CallableName(TMaybeNode<TYtflowPersistentSource>(source)
+                ? TYtflowSourceMap::CallableName()
+                : TYtflowMap::CallableName())
+            .World(MakeSyncNodeFromSyncList(syncList, pos, ctx))
+            .Sources()
+                .Add(std::move(source))
+                .Build()
+            .Settings()
+                .Build()
+            .Lambda(std::move(lambda))
+            .Done();
+
+        return Build<TYtflowOutput>(ctx, pos)
+            .Operation(map)
+            .Settings()
+                .Build()
+            .OutputIndex()
+                .Value(0)
+                .Build()
+            .Done().Ptr();
+    }
+
+    TMaybeNode<TExprBase> SessionAggregate(TCoAggregate aggregate, TExprContext& ctx) {
+        const auto pos = aggregate.Pos();
+
+        for (const auto& handler : aggregate.Handlers()) {
+            if (handler.Ref().ChildrenSize() != 2) {
+                ctx.AddError(TIssue(
+                    ctx.GetPosition(pos),
+                    "DISTINCT is not supported for ytflow SessionWindow"));
+
+                return {};
+            }
+        }
+
+        auto maybeTraits = ExtractSessionTraits(aggregate, ctx);
+        if (!maybeTraits) {
+            return {};
+        }
+
+        const auto& traits = *maybeTraits;
+
+        auto* rowType = aggregate.Input().Ref().GetTypeAnn()
+            ->Cast<TListExprType>()->GetItemType()
+            ->Cast<TStructExprType>();
+
+        NHopping::TKeysDescription keys(*rowType, aggregate.Keys(), traits.Column);
+        if (keys.GetActualGroupKeys().empty()) {
+            ctx.AddError(TIssue(
+                ctx.GetPosition(pos),
+                "Whole stream session aggregate is not supported yet"));
+
+            return {};
+        }
+
+        if (keys.NeedPickle()) {
+            ctx.AddError(TIssue(
+                ctx.GetPosition(pos),
+                "Aggregate with composite key types is not supported yet"));
+
+            return {};
+        }
+
+        auto settings = RemoveSetting(aggregate.Settings().Ref(), "session", ctx);
+        if (!EnsureValidSettings(*settings, {}, {}, ctx)) {
+            return {};
+        }
+
+        if (rowType->FindItemType(traits.Column)) {
+            ctx.AddError(TIssue(
+                ctx.GetPosition(pos),
+                TStringBuilder() << "SessionWindow column '" << traits.Column
+                    << "' already exists in the input row"));
+
+            return {};
+        }
+
+        auto combineRowItems = rowType->GetItems();
+        combineRowItems.push_back(ctx.MakeType<TItemExprType>(
+            traits.Column,
+            ctx.MakeType<TDataExprType>(EDataSlot::Timestamp)));
+
+        auto* combineRowType = ctx.MakeType<TStructExprType>(combineRowItems);
+
+        const auto aggregateLambdas = BuildSessionAggregateLambdas(
+            aggregate, keys.GetActualGroupKeys(), traits.Column, ctx);
+
+        const auto* savedPayloadType = InferSessionSavedPayloadType(
+            *combineRowType, aggregateLambdas, ctx, *State_->Types);
+        if (!savedPayloadType) {
+            return {};
+        }
+
+        auto sessionCombineLambdas = BuildSessionCombineLambdas(
+            pos, *combineRowType, keys, traits, aggregateLambdas, *savedPayloadType, ctx, *State_->Types);
+
+        const auto* savedStateType = BuildSessionSavedStateType(*savedPayloadType, ctx);
+        auto updateStateLambda = BuildSessionUpdateStateLambda(
+            pos, traits, aggregateLambdas, ctx, *State_->Types);
+
+        auto postprocessLambda = BuildSessionPostprocessLambda(
+            pos, traits, aggregateLambdas, ctx, *State_->Types);
+
+        auto mapOutput = BuildAggregateTimeExtractorMap(
+            aggregate.Input().Ptr(), traits.Column, traits.TimeExtractor, pos, ctx);
+
+        auto combineRowsMap = BuildSessionCombineMap(
+            std::move(mapOutput),
+            std::move(sessionCombineLambdas.CombineRowsLambda),
+            /*allowSourceMapFuse*/ true,
+            pos,
+            ctx,
+            *State_->Types);
+        auto combineStatesMap = BuildSessionCombineMap(
+            std::move(combineRowsMap),
+            std::move(sessionCombineLambdas.CombineStatesLambda),
+            /*allowSourceMapFuse*/ false,
+            pos,
+            ctx,
+            *State_->Types);
+
+        TSyncMap syncList;
+        auto source = BuildOperationSource(
+            std::move(combineStatesMap), syncList, ctx, *State_->Types);
+
+        auto operation = Build<TYtflowSessionAggregate>(ctx, pos)
+            .World(MakeSyncNodeFromSyncList(syncList, pos, ctx))
+            .Sources()
+                .Add(std::move(source))
+                .Build()
+            .Settings()
+                .Build()
+            .Keys(MakeAtomList(pos, keys.GetActualGroupKeys(), ctx))
+            .UpdateStateLambda(std::move(updateStateLambda))
+            .PostprocessLambda(std::move(postprocessLambda))
+            .SavedStateType(ExpandType(pos, *savedStateType, ctx))
+            .Done();
+
+        return Build<TYtflowOutput>(ctx, pos)
+            .Operation(operation)
+            .Settings()
+                .Build()
+            .OutputIndex()
+                .Value(0)
+                .Build()
             .Done();
     }
 
@@ -564,6 +837,19 @@ private:
             return node;
         }
 
+        if (GetSetting(aggregate.Settings().Ref(), "session")) {
+            return SessionAggregate(aggregate, ctx);
+        }
+
+        const auto maxSetSize = State_->Configuration->DistinctAggregationMaxSetSize.Get();
+        YQL_ENSURE(maxSetSize, "Ytflow.DistinctAggregationMaxSetSize pragma is not set");
+
+        aggregate = WrapYtflowDistinctAggregates(
+            aggregate,
+            ctx,
+            *State_->Types,
+            *maxSetSize);
+
         auto maybeHopTraits = NHopping::ExtractHopTraits(
             aggregate,
             ctx,
@@ -587,8 +873,6 @@ private:
         if (!EnsureValidSettings(*settings, {}, {}, ctx)) {
             return {};
         }
-
-        NHopping::EnsureNotDistinct(aggregate);
 
         auto* inputStructItemType = inputItemType->Cast<TStructExprType>();
 
@@ -620,60 +904,7 @@ private:
             hopTraits.Column,
             ctx);
 
-        TExprNode::TPtr buildCombineOutputLambda;
-        const TTypeAnnotationNode* combineKeyType = nullptr;
-
-        {
-            auto keyArgument = ctx.NewArgument(node.Pos(), "key");
-            auto savedStateArgument = ctx.NewArgument(node.Pos(), "savedState");
-
-            TVector<TExprBase> outputItems;
-
-            const auto& keysList = keysDescription.GetKeysList(ctx, node.Pos());
-            if (keysList.size() > 1) {
-                TVector<const TTypeAnnotationNode*> keyTypes;
-
-                for (const auto& [index, key] : Enumerate(keysList)) {
-                    outputItems.push_back(Build<TCoNameValueTuple>(ctx, node.Pos())
-                        .Name(key)
-                        .Value<TCoNth>()
-                            .Tuple(keyArgument)
-                            .Index()
-                                .Value(index)
-                                .Build()
-                            .Build()
-                        .Done());
-
-                    keyTypes.push_back(inputStructItemType->FindItemType(key));
-                }
-
-                combineKeyType = ctx.MakeType<TTupleExprType>(keyTypes);
-            } else {
-                outputItems.push_back(Build<TCoNameValueTuple>(ctx, node.Pos())
-                    .Name(keysList[0])
-                    .Value(keyArgument)
-                    .Done());
-
-                combineKeyType = inputStructItemType->FindItemType(keysList[0]);
-            }
-
-            outputItems.push_back(Build<TCoNameValueTuple>(ctx, node.Pos())
-                .Name()
-                    .Value(YTFLOW_COMBINED_STATE_FIELD)
-                    .Build()
-                .Value(savedStateArgument)
-                .Done());
-
-            buildCombineOutputLambda = Build<TCoLambda>(ctx, node.Pos())
-                .Args({keyArgument, savedStateArgument})
-                .Body<TCoAsStruct>()
-                    .Add(outputItems)
-                    .Build()
-                .Done().Ptr();
-        }
-
         const TTypeAnnotationNode* combinePayloadType = nullptr;
-        const TTypeAnnotationNode* combineItemType = nullptr;
         const TTypeAnnotationNode* combineSavedStateType = nullptr;
 
         {
@@ -721,13 +952,6 @@ private:
                 return {};
             }
 
-            TVector<const TItemExprType*> combineItemTypes;
-            for (const auto& key : keysDescription.MemberKeys) {
-                combineItemTypes.push_back(ctx.MakeType<TItemExprType>(
-                    key,
-                    inputStructItemType->FindItemType(key)));
-            }
-
             auto combineStateItemTypes = TVector<const TTypeAnnotationNode*>{
                 ctx.MakeType<TDataExprType>(EDataSlot::Timestamp),
                 saveLambdaClone->GetTypeAnn()
@@ -735,13 +959,14 @@ private:
 
             combineSavedStateType = ctx.MakeType<TListExprType>(
                 ctx.MakeType<TTupleExprType>(combineStateItemTypes));
-
-            combineItemTypes.push_back(ctx.MakeType<TItemExprType>(
-                YTFLOW_COMBINED_STATE_FIELD,
-                combineSavedStateType));
-
-            combineItemType = ctx.MakeType<TStructExprType>(combineItemTypes);
         }
+
+        const auto combineOutput = BuildAggregateCombineOutput(
+            node.Pos(),
+            keysDescription.GetKeysList(ctx, node.Pos()),
+            *inputStructItemType,
+            *combineSavedStateType,
+            ctx);
 
         auto combineByKeyLambda = BuildLambdaFromSExprFactory(
             R"((
@@ -809,9 +1034,9 @@ private:
             (return factory)
             ))",
             {
-                ExpandType(node.Pos(), *combineKeyType, ctx),
+                ExpandType(node.Pos(), *combineOutput.KeyType, ctx),
                 ExpandType(node.Pos(), *combinePayloadType, ctx),
-                buildCombineOutputLambda,
+                combineOutput.Lambda,
                 saveLambda,
             },
             node.Pos(),
@@ -954,7 +1179,7 @@ private:
             keyExtractorLambda, updateRawInnerStateLambda);
 
         auto combinedStateKeyExtractorLambda = keysDescription.GetKeySelector(
-            ctx, node.Pos(), combineItemType->Cast<TStructExprType>());
+            ctx, node.Pos(), combineOutput.RowType);
 
         // NOTE: combineStatesLambda gets following items:
         //   * stream of key + aggregationState
@@ -967,55 +1192,8 @@ private:
         TExprNode::TPtr combineMapOutput;
 
         {
-            TSyncMap timeExtractorMapSyncList;
-            auto timeExtractorMapSource = BuildOperationSource(
-                input.Ptr(), timeExtractorMapSyncList, ctx, *State_->Types);
-
-            auto timeExtractorMap = ctx.Builder(node.Pos())
-                .Callable(
-                    TMaybeNode<TYtflowPersistentSource>(timeExtractorMapSource)
-                        ? TYtflowSourceMap::CallableName()
-                        : TYtflowMap::CallableName())
-                    .Add(0, MakeSyncNodeFromSyncList(
-                        timeExtractorMapSyncList, node.Pos(), ctx))
-                    .List(1)
-                        .Add(0, std::move(timeExtractorMapSource))
-                        .Seal()
-                    .List(2)
-                        .List(0)
-                            .Atom(0, "inject_input_message_id")
-                            .Atom(1, "")
-                            .Seal()
-                        .Seal()
-                    .Lambda(3)
-                        .Param("stream")
-                        .Callable(0, TCoOrderedFlatMap::CallableName())
-                            .Arg(0, "stream")
-                            .Lambda(1)
-                                .Param("item")
-                                .Callable(0, TCoJust::CallableName())
-                                    .Callable(0, TCoAddMember::CallableName())
-                                        .Arg(0, "item")
-                                        .Atom(1, hopTraits.Column)
-                                        .Callable(2, TCoUnwrap::CallableName())
-                                            .Apply(0, timeExtractorLambda)
-                                                .With(0, "item")
-                                                .Seal()
-                                            .Seal()
-                                        .Seal()
-                                    .Seal()
-                                .Seal()
-                            .Seal()
-                        .Seal()
-                    .Seal()
-                .Build();
-
-            auto timeExtractorMapOutput = Build<TYtflowOutput>(ctx, node.Pos())
-                .Operation(TYtflowMapBase(timeExtractorMap))
-                .OutputIndex()
-                    .Value(0)
-                    .Build()
-                .Done().Ptr();
+            auto timeExtractorMapOutput = BuildAggregateTimeExtractorMap(
+                input.Ptr(), hopTraits.Column, std::move(timeExtractorLambda), node.Pos(), ctx);
 
             TSyncMap combineMapSyncList;
             auto combineMapSource = BuildOperationSource(
@@ -1029,23 +1207,24 @@ private:
                 .Settings()
                     .Add<TCoNameValueTuple>()
                         .Name()
-                            .Value(INJECT_INPUT_MESSAGE_ID_SETTING)
+                            .Value(SHUFFLE_BY_MESSAGE_ID_SETTING)
                             .Build()
-                        .Value<TCoAtom>()
-                            .Value("")
+                        .Build()
+                    .Add<TCoNameValueTuple>()
+                        .Name()
+                            .Value(ALLOW_SOURCE_MAP_FUSE_SETTING)
                             .Build()
                         .Build()
                     .Build()
                 .Lambda(TCoLambda(combineLambda))
                 .GroupByColumns()
-                    .Add<TCoAtom>()
-                        .Value(YTFLOW_INPUT_MESSAGE_ID_FIELD)
-                        .Build()
                     .Build()
                 .Done();
 
             combineMapOutput = Build<TYtflowOutput>(ctx, node.Pos())
                 .Operation(combineMap)
+                .Settings()
+                    .Build()
                 .OutputIndex()
                     .Value(0)
                     .Build()
@@ -1065,17 +1244,21 @@ private:
                     .Add(std::move(combineStatesMapSource))
                     .Build()
                 .Settings()
+                    .Add<TCoNameValueTuple>()
+                        .Name()
+                            .Value(SHUFFLE_BY_MESSAGE_ID_SETTING)
+                            .Build()
+                        .Build()
                     .Build()
                 .Lambda(TCoLambda(combineStatesLambda))
                 .GroupByColumns()
-                    .Add<TCoAtom>()
-                        .Value(YTFLOW_INPUT_MESSAGE_ID_FIELD)
-                        .Build()
                     .Build()
                 .Done();
 
             combineStatesMapOutput = Build<TYtflowOutput>(ctx, node.Pos())
                 .Operation(combineStatesMap)
+                .Settings()
+                    .Build()
                 .OutputIndex()
                     .Value(0)
                     .Build()
@@ -1185,6 +1368,7 @@ private:
         //   * stream with triggered postprocessed frames (stream allows for further composition)
         //   * list with remaining frames
         //   * flag whether state should be removed
+        //   * new timers (hopping does not rearm timers during postprocessing).
 
         auto postprocessLambda = BuildLambdaFromSExprFactory(
             R"((
@@ -1210,7 +1394,8 @@ private:
                     (return '(
                         (Iterator postprocessedFrames)
                         remainingFrames
-                        (Not (HasItems remainingFrames)))))))))
+                        (Not (HasItems remainingFrames))
+                        (List (ListType (TupleType (DataType 'Timestamp) (DataType 'Timestamp)))))))))))
             (return factory)
             ))",
             {
@@ -1251,6 +1436,8 @@ private:
 
         auto output = Build<TYtflowOutput>(ctx, node.Pos())
             .Operation(hoppingAggregate.Ptr())
+            .Settings()
+                .Build()
             .OutputIndex()
                 .Value(0)
                 .Build()

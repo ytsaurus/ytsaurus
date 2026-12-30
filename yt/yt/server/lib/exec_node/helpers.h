@@ -4,7 +4,15 @@
 
 #include <yt/yt/server/lib/scheduler/public.h>
 
+#include <yt/yt/ytlib/chunk_client/public.h>
+
+#include <yt/yt/ytlib/controller_agent/public.h>
+
+#include <yt/yt/client/node_tracker_client/public.h>
+
 #include <yt/yt/core/misc/error.h>
+
+#include <util/generic/hash_set.h>
 
 namespace NYT::NExecNode {
 
@@ -32,6 +40,13 @@ std::optional<NScheduler::EAbortReason> DeduceJobAbortReason(
     const TJobCommonConfig& config,
     bool abortJobIfAccountLimitExceeded,
     bool hasFailedChunks);
+
+////////////////////////////////////////////////////////////////////////////////
+
+THashSet<NNodeTrackerClient::TNodeId> CollectLocalInputNodeIds(
+    const NControllerAgent::NProto::TJobSpecExt& jobSpecExt,
+    const NChunkClient::TDataSourceDirectoryPtr& dataSourceDirectory,
+    bool includeHunkChunks);
 
 ////////////////////////////////////////////////////////////////////////////////
 

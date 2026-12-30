@@ -39,6 +39,7 @@ target_link_libraries(yt-flow-extensions-static_table_export-group_by_system_tim
   library-cpp-cpuid_check
   cpp-testing-gtest
   cpp-testing-gtest_main
+  client-unittests-mock
   extensions-static_table_export-group_by_system_timestamp
   yt-core-test_framework
 )
@@ -61,6 +62,7 @@ target_link_options(yt-flow-extensions-static_table_export-group_by_system_times
 
 target_sources(yt-flow-extensions-static_table_export-group_by_system_timestamp-unittests PRIVATE
   ${PROJECT_SOURCE_DIR}/yt/yt/flow/extensions/static_table_export/group_by_system_timestamp/unittests/static_table_export_ut.cpp
+  ${PROJECT_SOURCE_DIR}/yt/yt/flow/extensions/static_table_export/group_by_system_timestamp/unittests/writer_resource_ut.cpp
 )
 
 

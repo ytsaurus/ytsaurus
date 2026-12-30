@@ -3,7 +3,7 @@
 #include "config.h"
 #include "public.h"
 
-#include <yt/yt/flow/library/cpp/misc/public.h>
+#include <yt/yt/flow/library/cpp/status_profiler/public.h>
 
 #include <yt/yt/core/concurrency/throughput_throttler.h>
 
