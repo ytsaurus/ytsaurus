@@ -2428,7 +2428,7 @@ class TestUserJobIOTracking(TestJobIOTrackingBase):
                 f"dd if=/dev/urandom of={disk_path}/myfile {dd_size_args} oflag=direct && "
                 f"dd if={disk_path}/myfile of={disk_path}/myfile2 {dd_size_args} iflag=direct oflag=direct && "
                 f"dd if=/dev/urandom of={disk_path}/myfile3 {dd_size_args} oflag=direct && "
-                "sync && cat && BREAKPOINT"
+                f"sync {disk_path}/myfile {disk_path}/myfile2 {disk_path}/myfile3 && cat && BREAKPOINT"
             ),
         )
 
