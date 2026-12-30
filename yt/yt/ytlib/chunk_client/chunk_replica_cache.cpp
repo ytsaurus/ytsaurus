@@ -147,6 +147,12 @@ public:
     std::vector<TFuture<TAllyReplicasInfo>> GetReplicas(
         const std::vector<TChunkId>& chunkIds) override
     {
+        auto connection = Connection_.Lock();
+        if (!connection) {
+            auto error = TError(NYT::EErrorCode::Canceled, "Connection destroyed");
+            return std::vector<TFuture<TAllyReplicasInfo>>(chunkIds.size(), MakeFuture<TAllyReplicasInfo>(error));
+        }
+
         std::vector<TFuture<TAllyReplicasInfo>> futures(chunkIds.size());
         std::vector<int> missingIndices;
 
@@ -173,12 +179,22 @@ public:
             }
         }
 
-        std::vector<int> stillMissingIndices;
-        std::vector<TPromise<TAllyReplicasInfo>> stillMissingPromises(chunkIds.size());
+        if (missingIndices.empty()) {
+            HitsCounter_.Increment(hitCount);
+            return futures;
+        }
 
-        if (!missingIndices.empty()) {
+        // Sequoia returns bare node ids, so it requires an active node directory synchronizer.
+        bool useSequoia = EnableSequoiaReplicasLocate_.load(std::memory_order::relaxed) &&
+            HasActiveNodeDirectorySynchronizer(connection);
+        bool includeJournals = EnableSequoiaJournalReplicasLocate_.load(std::memory_order::relaxed);
+
+        std::vector<int> masterIndices;
+        std::vector<int> sequoiaIndices;
+        std::vector<TPromise<TAllyReplicasInfo>> promises(chunkIds.size());
+        {
             auto entriesGuard = WriterGuard(EntriesLock_);
-            for (int index = 0; index < std::ssize(chunkIds); ++index) {
+            for (auto index : missingIndices) {
                 auto chunkId = chunkIds[index];
                 auto it = Entries_.find(chunkId);
                 if (it == Entries_.end()) {
@@ -189,8 +205,12 @@ public:
                     entry->Future = entry->Promise.ToFuture().ToUncancelable();
                     it = EmplaceOrCrash(Entries_, chunkId, std::move(entry));
                     NewlyAddedChunkIds_.Enqueue(chunkId);
-                    stillMissingPromises[index] = std::move(promise);
-                    stillMissingIndices.push_back(index);
+                    promises[index] = std::move(promise);
+                    if (useSequoia && (includeJournals || IsBlobChunkId(chunkId))) {
+                        sequoiaIndices.push_back(index);
+                    } else {
+                        masterIndices.push_back(index);
+                    }
                 } else {
                     ++hitCount;
                 }
@@ -208,32 +228,18 @@ public:
         HitsCounter_.Increment(hitCount);
         MissesCounter_.Increment(missCount);
 
-        if (!missingIndices.empty()) {
-            auto connection = Connection_.Lock();
-            // Sequoia lookup returns bare node ids without node descriptors, so it requires
-            // an active node directory synchronizer. Fall back to master locate otherwise.
-            bool useSequoia = EnableSequoiaReplicasLocate_.load(std::memory_order::relaxed) &&
-                connection &&
-                HasActiveNodeDirectorySynchronizer(connection);
-            auto handler = useSequoia
-                ? &TChunkReplicaCache::SequoiaLocateReplicas
-                : &TChunkReplicaCache::MasterLocateReplicas;
-            (this->*handler)(std::move(chunkIds), std::move(stillMissingIndices), std::move(stillMissingPromises));
-        }
+        MasterLocateReplicas(connection, chunkIds, masterIndices, promises);
+        SequoiaLocateReplicas(chunkIds, sequoiaIndices, promises);
 
         return futures;
     }
 
     void MasterLocateReplicas(
-        std::vector<TChunkId> chunkIds,
-        std::vector<int> missingIndices,
-        std::vector<TPromise<TAllyReplicasInfo>> promises)
+        const NApi::NNative::IConnectionPtr& connection,
+        const std::vector<TChunkId>& chunkIds,
+        const std::vector<int>& missingIndices,
+        const std::vector<TPromise<TAllyReplicasInfo>>& promises)
     {
-        auto connection = Connection_.Lock();
-        if (!connection) {
-            return;
-        }
-
         THashMap<TCellTag, std::vector<int>> cellTagToMissingIndices;
         for (auto index : missingIndices) {
             auto chunkId = chunkIds[index];
@@ -333,15 +339,10 @@ public:
     }
 
     void SequoiaLocateReplicas(
-        std::vector<TChunkId> chunkIds,
-        std::vector<int> missingIndices,
-        std::vector<TPromise<TAllyReplicasInfo>> promises)
+        const std::vector<TChunkId>& chunkIds,
+        const std::vector<int>& missingIndices,
+        const std::vector<TPromise<TAllyReplicasInfo>>& promises)
     {
-        auto connection = Connection_.Lock();
-        if (!connection) {
-            return;
-        }
-
         const auto& idMapping = NSequoiaClient::NRecords::TChunkReplicasDescriptor::Get()->GetIdMapping();
         TColumnFilter columnFilter{idMapping.StoredReplicas};
 
@@ -523,6 +524,7 @@ public:
         MaxChunksPerMasterLocate_.store(config->MaxChunksPerMasterLocate);
         bool sequoiaConfigured = connection->IsSequoiaConfigured();
         EnableSequoiaReplicasLocate_.store(sequoiaConfigured && config->EnableSequoiaReplicasLocate);
+        EnableSequoiaJournalReplicasLocate_.store(config->EnableSequoiaJournalReplicasLocate);
         EnableSequoiaReplicasRefresh_.store(sequoiaConfigured && config->EnableSequoiaReplicasRefresh);
         MaxChunksPerSequoiaRefreshRound_.store(config->MaxChunksPerSequoiaRefreshRound);
         SequoiaReplicasRefreshPeriod_.store(config->SequoiaReplicasRefreshPeriod);
@@ -556,6 +558,7 @@ private:
     std::atomic<TDuration> ExpirationTime_;
     std::atomic<int> MaxChunksPerMasterLocate_;
     std::atomic<bool> EnableSequoiaReplicasLocate_;
+    std::atomic<bool> EnableSequoiaJournalReplicasLocate_;
     std::atomic<bool> EnableSequoiaReplicasRefresh_;
     std::atomic<int> MaxChunksPerSequoiaRefreshRound_ = 1;
     std::atomic<TDuration> SequoiaReplicasRefreshPeriod_;
@@ -868,6 +871,7 @@ private:
             RefreshQueue_.push_back(chunkId);
         }
 
+        bool includeJournals = EnableSequoiaJournalReplicasLocate_.load(std::memory_order::relaxed);
         int maxChunks = MaxChunksPerSequoiaRefreshRound_.load(std::memory_order::relaxed);
         int chunksDequeued = 0;
         int chunksEnqueued = 0;
@@ -876,7 +880,7 @@ private:
         bool generationStarted = false;
         {
             auto entriesGuard = ReaderGuard(EntriesLock_);
-            while (!RefreshQueue_.empty() && std::ssize(chunkIdsToRefresh) < maxChunks && !generationStarted) {
+            while (!RefreshQueue_.empty() && chunksEnqueued < maxChunks && !generationStarted) {
                 auto chunkId = RefreshQueue_.front();
                 RefreshQueue_.pop_front();
                 if (chunkId == GenerationSentinel) {
@@ -886,7 +890,9 @@ private:
                 } else {
                     ++chunksDequeued;
                     if (Entries_.contains(chunkId)) {
-                        chunkIdsToRefresh.push_back(chunkId);
+                        if (includeJournals || IsBlobChunkId(chunkId)) {
+                            chunkIdsToRefresh.push_back(chunkId);
+                        }
                         chunkIdsToReenqueue.push_back(chunkId);
                         ++chunksEnqueued;
                     }
@@ -909,7 +915,12 @@ private:
             CurrentGenerationStartInstant_ = TInstant::Now();
         }
 
-        ChunksRefreshedInCurrentGeneration_ += std::ssize(chunkIdsToRefresh);
+        ChunksRefreshedInCurrentGeneration_ += chunksEnqueued;
+
+        if (chunkIdsToRefresh.empty()) {
+            ScheduleNextRefreshRound();
+            return;
+        }
 
         if (EnableSequoiaReplicasRefresh_.load(std::memory_order::relaxed) &&
             HasActiveNodeDirectorySynchronizer(connection))
