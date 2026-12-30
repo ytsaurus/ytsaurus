@@ -706,6 +706,11 @@ TFuture<std::vector<TOrderedSourceBase::TRecord>> TOrderedSourceBase::DoReadRang
     return DoReadNextBatch(settings, std::move(nextOffset), std::move(endExclusive));
 }
 
+bool TOrderedSourceBase::AreStableReadGroupsEnabled() const
+{
+    return StableReadGroups_;
+}
+
 void TOrderedSourceBase::EnableStableReadGroups()
 {
     YT_VERIFY(!State_.IsInitialized());

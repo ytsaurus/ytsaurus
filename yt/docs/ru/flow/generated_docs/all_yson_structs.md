@@ -214,6 +214,8 @@
 
 {% include [_](./NYT_NFlow_TDynamicTimerStoreSpec.md) %}
 
+{% include [_](./NYT_NFlow_TDynamicUnitedParameters_NYT_NFlow_NCompanion_TCompanionOrderedSource.md) %}
+
 {% include [_](./NYT_NFlow_TDynamicUnitedParameters_NYT_NFlow_NCompanion_TSwiftMapCompanionComputation.md) %}
 
 {% include [_](./NYT_NFlow_TDynamicUnitedParameters_NYT_NFlow_NCompanion_TSwiftOrderedSourceCompanionComputation.md) %}
@@ -411,6 +413,8 @@
 {% include [_](./NYT_NFlow_TTimerSpec.md) %}
 
 {% include [_](./NYT_NFlow_TUnavailablePartitionGroupsSpec.md) %}
+
+{% include [_](./NYT_NFlow_TUnitedParameters_NYT_NFlow_NCompanion_TCompanionOrderedSource.md) %}
 
 {% include [_](./NYT_NFlow_TUnitedParameters_NYT_NFlow_NCompanion_TSwiftMapCompanionComputation.md) %}
 

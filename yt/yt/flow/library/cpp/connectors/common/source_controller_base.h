@@ -4,6 +4,8 @@
 
 #include <yt/yt/flow/library/cpp/common/source_controller.h>
 
+#include <vector>
+
 namespace NYT::NFlow {
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -59,6 +61,7 @@ private:
 //! Builds the source identity from the given identifying fields: a 128-bit hash of their
 //! unambiguous serialized form. Intended for #ISourceController::GetSourceIdentity implementations.
 std::string MakeSourceIdentity(std::initializer_list<std::string_view> fields);
+std::string MakeSourceIdentity(const std::vector<std::string>& fields);
 
 ////////////////////////////////////////////////////////////////////////////////
 

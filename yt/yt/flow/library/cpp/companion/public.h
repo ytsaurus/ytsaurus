@@ -8,6 +8,9 @@ namespace NYT::NFlow::NCompanion {
 
 ////////////////////////////////////////////////////////////////////////////////
 
+DECLARE_REFCOUNTED_CLASS(TCompanionOrderedSource);
+DECLARE_REFCOUNTED_CLASS(TCompanionOrderedSourceController);
+
 DECLARE_REFCOUNTED_CLASS(TSwiftMapCompanionComputation);
 DECLARE_REFCOUNTED_CLASS(TSwiftOrderedSourceCompanionComputation);
 DECLARE_REFCOUNTED_CLASS(TTransformCompanionComputation);
