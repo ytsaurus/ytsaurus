@@ -605,7 +605,22 @@ private:
         Reader_->FailedProbingRequestCounter_.Increment(failedProbingRequestCount);
 
         YT_TLOG_DEBUG("Chunk fragment reader probing session completed")
-            .With("WallTime", Timer_.GetElapsedTime());
+            .With("WallTime", Timer_.GetElapsedTime())
+            .With("ProbingResults", MakeFormattableView(
+                chunkProbingResults,
+                [] (auto* builder, const TChunkProbingResult& result) {
+                    builder->AppendFormat("{ChunkId: %v, Replicas: %v}",
+                        result.ChunkId,
+                        MakeFormattableView(
+                            result.ReplicasWithRevision.Replicas,
+                            [] (auto* replicaBuilder, const TChunkReplicaInfo& replica) {
+                                replicaBuilder->AppendFormat("{ReplicaIndex: %v, NodeId: %v, Address: %v, Penalty: %v}",
+                                    replica.ReplicaIndex,
+                                    replica.PeerInfo->NodeId,
+                                    replica.PeerInfo->Address,
+                                    replica.Penalty);
+                            }));
+                }));
 
         OnFinished(
             std::ssize(probingInfos),
