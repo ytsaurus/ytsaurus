@@ -1453,11 +1453,9 @@ print(row + table_index)
 
         mapper = b"""#!/usr/bin/env python3
 import json
-import os
 import sys
 
-unbuffered_stdin = os.fdopen(sys.stdin.fileno(), "rb", buffering=0)
-input = json.loads(unbuffered_stdin.readline())
+input = json.loads(sys.stdin.buffer.raw.readline())
 
 old_value = input["value"]
 input["value"] = "(job)"
@@ -2995,11 +2993,9 @@ for row in sys.stdin.buffer:
         MAPPER = """
 python3 -u -c '
 import json
-import os
 import sys
 
-unbuffered_stdin = os.fdopen(sys.stdin.fileno(), "rb", buffering=0)
-input = json.loads(unbuffered_stdin.readline())
+input = json.loads(sys.stdin.buffer.raw.readline())
 
 print(json.dumps(input))
 '"""
