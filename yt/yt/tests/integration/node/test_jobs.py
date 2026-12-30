@@ -19,6 +19,7 @@ import builtins
 
 import json
 import os
+from pathlib import Path
 
 
 ##################################################################
@@ -586,18 +587,18 @@ class TestJobOomScore(YTEnvSetup):
     }
 
     def _get_oom_score_adj(self, pid: int) -> int:
-        return int(open(f"/proc/{pid}/oom_score_adj").read())
+        return int(Path(f"/proc/{pid}/oom_score_adj").read_text())
 
     def _get_ppid(self, pid: int) -> int:
-        return int(open(f"/proc/{pid}/stat").read().split()[3])
+        return int(Path(f"/proc/{pid}/stat").read_text().split()[3])
 
     def _find_pid(self, inner_pid: int, cgroup: str) -> int:
         for dir in os.listdir("/proc"):
             try:
                 pid = int(dir)
-                if cgroup != open(f"/proc/{pid}/cgroup").read():
+                if cgroup != Path(f"/proc/{pid}/cgroup").read_text():
                     continue
-                for line in open(f"/proc/{pid}/status").readlines():
+                for line in Path(f"/proc/{pid}/status").read_text().splitlines():
                     if not line.startswith("NSpid:"):
                         continue
                     if int(line.split()[-1]) == inner_pid:
@@ -632,10 +633,11 @@ import os
 import sys
 import subprocess
 import time
+from pathlib import Path
 
 data = {{
     "pid": int(os.getpid()),
-    "cgroup": open("/proc/self/cgroup").read(),
+    "cgroup": Path("/proc/self/cgroup").read_text(),
 }}
 
 print(json.dumps(data), file=sys.stderr, flush=True)

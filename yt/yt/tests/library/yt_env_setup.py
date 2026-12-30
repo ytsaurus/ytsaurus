@@ -1616,8 +1616,16 @@ class YTEnvSetup(object):
             cls.modify_offshore_data_gateway_config(config, multidaemon_config)
             multidaemon_config["daemons"][f"offshore_data_gateway_{index}"]["config"] = config
 
+        yt_output = os.environ.get("YT_OUTPUT")
+        job_python_dir = os.environ.get("YT_JOB_PYTHON_DIR")
         for index, config in enumerate(configs["controller_agent"]):
             update_inplace(config, YTEnvSetup._DEFAULT_DELTA_CONTROLLER_AGENT_CONFIG)
+
+            if yt_output and job_python_dir and cls._get_effective_job_environment_type() in (None, "simple"):
+                # YT recipe stages build dependencies in tmpfs.
+                python_dir = os.path.join(get_build_root(), job_python_dir)
+                environment = config["controller_agent"]["environment"]
+                environment["PATH"] = os.pathsep.join([python_dir, os.defpath])
 
             master_version = "trunk"
             controller_agent_version = "trunk"
@@ -1703,7 +1711,6 @@ class YTEnvSetup(object):
             cls.assign_store_location_media(config, cluster_index, index)
             cls.modify_node_config(config, cluster_index)
 
-            yt_output = os.environ.get("YT_OUTPUT")
             if auto_setup_mr_porto_layers and yt_output:
                 # Ytrecipe binds YT_OUTPUT from the outer job's tmpfs. Each Porto
                 # MR test imports a large rootfs layer there; charging unpacking
