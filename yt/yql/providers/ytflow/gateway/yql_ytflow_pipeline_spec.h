@@ -49,6 +49,7 @@ struct TBuildPipelineSpecContext: public NPrepare::TContext
     THashMap<TString, TString> SecureParams;
     bool EnableComputationPatternResources;
     const TString OptLLVM;
+    const TString LambdaFileNameSuffix;
     TVector<TFile> Files;
     THashMap<TString, ui32> StreamCounters;
     // Intermediate streams use (operation, output index); persistent streams use (source/sink, 0).

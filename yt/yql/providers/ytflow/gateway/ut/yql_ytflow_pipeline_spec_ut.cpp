@@ -40,6 +40,8 @@
 
 #include <google/protobuf/any.pb.h>
 
+#include <util/generic/guid.h>
+
 #include <utility>
 
 namespace NYql::NYtflow::NPrivate {
@@ -302,7 +304,7 @@ protected:
             .Done().Ptr();
     }
 
-    NYT::NFlow::TPipelineSpecPtr BuildSpec(TExprNode::TListType roots)
+    TBuildPipelineSpecResult BuildSpecWithFiles(TExprNode::TListType roots)
     {
         TTypeAnnotationContext types;
         types.RuntimeSettings = MakeRuntimeSettings();
@@ -329,13 +331,16 @@ protected:
         TUserDataTable userDataBlocks;
         TBuildPipelineSpecContext buildCtx(prepareCtx, computationCounters, registry.Get(), userDataBlocks, {});
 
-        auto spec = BuildPipelineSpec(
+        auto result = BuildPipelineSpec(
             Ctx_.NewList(Pos_, std::move(roots)),
-            buildCtx).PipelineSpec;
+            buildCtx);
+        result.PipelineSpec->Postprocess();
+        return result;
+    }
 
-        spec->Postprocess();
-
-        return spec;
+    NYT::NFlow::TPipelineSpecPtr BuildSpec(TExprNode::TListType roots)
+    {
+        return BuildSpecWithFiles(std::move(roots)).PipelineSpec;
     }
 
     TString BuildSpecError(TExprNode::TListType roots)
@@ -917,6 +922,106 @@ TEST_F(TPipelineStreamsTest, SharedOutputCreatesOneStreamForTwoConsumers)
     AssertSharedStream(BuildSpec({first, second}));
 }
 
+TEST_F(TPipelineStreamsTest, LambdaFilesShareOneTagPerDeployment)
+{
+    auto source = MakeSourceMap("primary", "//tmp/consumer");
+    auto session = MakeSession(MakeOutput(source));
+    auto sink = MakeQueueSink(MakeOutput(session), "primary", "");
+    auto first = BuildSpecWithFiles({sink});
+    auto second = BuildSpecWithFiles({sink});
+
+    ASSERT_EQ(2u, first.PipelineSpec->Computations.size());
+    ASSERT_EQ(6u, first.Files.size());
+    THashSet<TString> files;
+    for (const auto& file : first.Files) {
+        EXPECT_TRUE(files.insert(file.Name).second);
+    }
+
+    TString tag;
+    for (const auto& [id, computation] : first.PipelineSpec->Computations) {
+        const auto it = second.PipelineSpec->Computations.find(id);
+        ASSERT_NE(second.PipelineSpec->Computations.end(), it) << id.Underlying();
+        const auto& next = it->second;
+        for (const auto* key : {"lambda_file", "update_state_lambda_file", "postprocess_lambda_file"}) {
+            auto node = computation->Parameters->FindChild(key);
+            if (!node) {
+                continue;
+            }
+
+            const auto name = node->GetValue<TString>();
+            EXPECT_NE(name, next->Parameters->GetChildValueOrThrow<TString>(key));
+            EXPECT_EQ(1u, files.erase(name));
+            EXPECT_EQ(1u, files.erase(name + ".yqls"));
+            const auto suffix = TStringBuf(name).RAfter('.');
+            if (tag.empty()) {
+                TGUID uuid;
+                ASSERT_TRUE(GetUuid(suffix, uuid));
+                tag = suffix;
+            }
+            EXPECT_EQ(tag, suffix);
+        }
+    }
+    EXPECT_TRUE(files.empty());
+}
+
+TEST_F(TPipelineStreamsTest, LambdaFileNameSuffixCanBeFixedOrEmpty)
+{
+    for (const TString& suffix : {TString("test_1-a"), TString()}) {
+        SCOPED_TRACE(suffix);
+        TYtflowGatewayConfig config;
+        auto* setting = config.AddDefaultSettings();
+        setting->SetName("_LambdaFileNameSuffix");
+        setting->SetValue(suffix);
+        Configuration_->Init(config);
+
+        auto result = BuildSpecWithFiles({MakeSourceMap()});
+        const TString expected = suffix.empty()
+            ? "computation_YtflowSourceMap_0_lambda"
+            : "computation_YtflowSourceMap_0_lambda.test_1-a";
+        ASSERT_EQ(2u, result.Files.size());
+        EXPECT_EQ(result.Files[0].Name, expected);
+        EXPECT_EQ(result.Files[1].Name, expected + ".yqls");
+        ASSERT_EQ(1u, result.PipelineSpec->Computations.size());
+        const auto& parameters = result.PipelineSpec->Computations.begin()->second->Parameters;
+        EXPECT_EQ(parameters->GetChildValueOrThrow<TString>("lambda_file"), expected);
+    }
+}
+
+TEST_F(TPipelineStreamsTest, RejectsInvalidLambdaFileNameSuffix)
+{
+    for (const TString& suffix : {TString("../file"), TString("a/b"), TString(37, 'x')}) {
+        SCOPED_TRACE(suffix);
+        EXPECT_FALSE(Configuration_->Dispatch(
+            NCommon::ALL_CLUSTERS,
+            "_LambdaFileNameSuffix",
+            suffix,
+            NCommon::ISettingDispatcher::EStage::CONFIG,
+            [] (const TString&, bool) {
+                return false;
+            }));
+    }
+}
+
+TEST_F(TPipelineStreamsTest, LongComputationPrefixFitsInLambdaFileNames)
+{
+    auto source = WithSourcePrefix(MakeSourceMap(), TString(220, 'x'));
+    auto result = BuildSpecWithFiles({source});
+    ASSERT_EQ(2u, result.Files.size());
+    ASSERT_EQ(1u, result.PipelineSpec->Computations.size());
+    const auto& parameters = result.PipelineSpec->Computations.begin()->second->Parameters;
+    EXPECT_EQ(result.Files[0].Name, parameters->GetChildValueOrThrow<TString>("lambda_file"));
+    EXPECT_EQ(result.Files[1].Name, result.Files[0].Name + ".yqls");
+    EXPECT_LE(result.Files[1].Name.size(), 255u);
+
+    auto rebuilt = BuildSpecWithFiles({source});
+    ASSERT_EQ(2u, rebuilt.Files.size());
+    TGUID firstId;
+    TGUID secondId;
+    ASSERT_TRUE(GetUuid(TStringBuf(result.Files[0].Name).RAfter('.'), firstId));
+    ASSERT_TRUE(GetUuid(TStringBuf(rebuilt.Files[0].Name).RAfter('.'), secondId));
+    EXPECT_NE(firstId, secondId);
+}
+
 TEST_F(TPipelineStreamsTest, SessionAggregateHasOnlyOrdinaryKeysAndEventTimeTimer)
 {
     auto source = MakeSourceMap("primary", "//tmp/consumer");
@@ -1161,7 +1266,7 @@ TEST(TPipelineOptLLVMTest, SerializesEffectiveValueForOperationsAndPatterns)
                 AssertComputationPatternResource(
                     pipelineSpec,
                     NYT::NFlow::TResourceId("computation_YtflowSourceMap_0-lambda-computation-pattern"),
-                    "computation_YtflowSourceMap_0_lambda",
+                    computationSpec->Parameters->GetChildValueOrThrow<TString>("lambda_file"),
                     types,
                     expectedOptLLVM);
             } else {

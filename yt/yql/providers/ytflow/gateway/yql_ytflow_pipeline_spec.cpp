@@ -35,6 +35,7 @@
 #include <yt/yql/providers/ytflow/job/yql_ytflow_source_transformer.h>
 
 #include <util/generic/algorithm.h>
+#include <util/generic/guid.h>
 #include <util/generic/queue.h>
 #include <util/generic/yexception.h>
 #include <util/stream/str.h>
@@ -64,6 +65,17 @@ constexpr const char* FunctionRegistryResourceClassName =
 constexpr int ComputationPatternResourceRecipeVersion = 1;
 constexpr int FunctionRegistryResourceRecipeVersion = 1;
 
+TString MakeLambdaFileNameSuffix(const TYtflowSettings& settings)
+{
+    if (auto suffix = settings._LambdaFileNameSuffix.Get()) {
+        return suffix->empty() ? TString() : "." + *suffix;
+    }
+
+    // The static spec references files by name. Give each build its own suffix
+    // so even a redeploy of the same SQL changes the spec.
+    return "." + TGUID::Create().AsUuidString();
+}
+
 TString PrettyPrintLambda(
     const TExprNode& lambdaNode,
     TExprContext& ctx)
@@ -86,7 +98,7 @@ TString PrettyPrintLambda(
 
 void AddLambdaFiles(
     TStringBuf parameterName,
-    const TString& fileName,
+    const TString& baseName,
     TCoLambda lambda,
     const TVector<TLambdaArgument>& arguments,
     TYtflowLambdaBuilder& lambdaBuilder,
@@ -102,8 +114,18 @@ void AddLambdaFiles(
         ctx.RunOptions.Types()->LangVer,
         ctx.RunOptions.Types()->RuntimeSettings);
 
+    constexpr TStringBuf SourceFileExtension = ".yqls";
+    constexpr size_t MaxFileNameLength = 255;
+
+    // Both files must fit the sandbox file name limit, including the source extension.
+    auto fileName = baseName + ctx.LambdaFileNameSuffix;
+    if (fileName.size() + SourceFileExtension.size() > MaxFileNameLength) {
+        fileName = TStringBuilder() << "lambda_" << ctx.Files.size() << ctx.LambdaFileNameSuffix;
+    }
+
     computationSpec->Parameters->AddChild(
-        parameterName, NYT::NYTree::ConvertToNode(fileName));
+        parameterName,
+        NYT::NYTree::ConvertToNode(fileName));
 
     ctx.Files.push_back({
         .Name = fileName,
@@ -112,7 +134,7 @@ void AddLambdaFiles(
     });
 
     ctx.Files.push_back({
-        .Name = fileName + ".yqls",
+        .Name = fileName + SourceFileExtension,
         .Content = PrettyPrintLambda(lambda.Ref(), ctx.ExprContext),
         .Disposition = EFileDisposition::InlineData
     });
@@ -1476,6 +1498,7 @@ TBuildPipelineSpecContext::TBuildPipelineSpecContext(
     , EnableComputationPatternResources(
         prepareCtx.RunOptions.Config()->GetEnableComputationPatternResources())
     , OptLLVM(prepareCtx.RunOptions.Types()->OptLLVM.GetOrElse(TString()))
+    , LambdaFileNameSuffix(NPrivate::MakeLambdaFileNameSuffix(*prepareCtx.RunOptions.Config()))
 { }
 
 TBuildPipelineSpecResult BuildPipelineSpec(

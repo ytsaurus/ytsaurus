@@ -226,6 +226,11 @@ Ytflow {
     }
 
     DefaultSettings {
+        Name: "_LambdaFileNameSuffix"
+        Value: ""
+    }
+
+    DefaultSettings {
         Name: "_DumpPipelineSpecToDirectory"
         Value: "%s"
     }

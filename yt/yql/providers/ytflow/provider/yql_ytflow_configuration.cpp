@@ -5,6 +5,10 @@
 #include <yql/essentials/ast/yql_expr.h>
 #include <yql/essentials/utils/yql_panic.h>
 
+#include <util/generic/algorithm.h>
+#include <util/generic/yexception.h>
+
+#include <util/string/ascii.h>
 #include <util/string/cast.h>
 #include <util/string/join.h>
 #include <util/string/split.h>
@@ -397,6 +401,19 @@ TYtflowConfiguration::TYtflowConfiguration()
     REGISTER_SETTING(*this, _ResultCleanupBackoffMultiplier);
     REGISTER_SETTING(*this, _ResultCleanupBackoffJitter);
 
+    REGISTER_SETTING(*this, _LambdaFileNameSuffix)
+        .Validator([] (const TYtflowSettings&, const TString&, const TString& value) {
+            // Limit test suffixes to the length of the default UUID.
+            constexpr size_t MaxSuffixLength = 36;
+            const auto isValidChar = [] (char c) {
+                return IsAsciiAlnum(c) || c == '-' || c == '_';
+            };
+
+            if (value.size() > MaxSuffixLength || !AllOf(value, isValidChar)) {
+                ythrow yexception() << "Expected at most " << MaxSuffixLength
+                    << " ASCII letters, digits, hyphens or underscores";
+            }
+        });
     REGISTER_SETTING(*this, _DumpPipelineSpecToDirectory);
 }
 
