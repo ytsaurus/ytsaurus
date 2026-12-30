@@ -18,7 +18,6 @@
 #include <yt/yt/server/query_tracker/program.h>
 #include <yt/yt/server/tablet_balancer/program.h>
 #include <yt/yt/server/cypress_proxy/program.h>
-#include <yt/yt/server/tcp_proxy/program.h>
 #include <yt/yt/server/kafka_proxy/program.h>
 #include <yt/yt/server/replicated_table_tracker/program.h>
 #include <yt/yt/server/offshore_data_gateway/program.h>
@@ -142,7 +141,6 @@ const TProgramMap& GetProgramMap()
             .Add(NTabletBalancer::RunTabletBalancerProgram, "tablet-balancer")
             .Add(NCypressProxy::RunCypressProxyProgram, "cypress-proxy")
             .Add(NQueryTracker::RunQueryTrackerProgram, "query-tracker")
-            .Add(NTcpProxy::RunTcpProxyProgram, "tcp-proxy")
             .Add(NKafkaProxy::RunKafkaProxyProgram, "kafka-proxy")
             .Add(NReplicatedTableTracker::RunReplicatedTableTrackerProgram, "replicated-table-tracker")
             .Add(NOffshoreDataGateway::RunOffshoreDataGatewayProgram, "offshore-data-gateway")

@@ -8003,7 +8003,6 @@
   "yt/yt/server/scheduler/unittests/CMakeLists.txt":"",
   "yt/yt/server/sequoia_reconstructor/CMakeLists.txt":"",
   "yt/yt/server/tablet_balancer/CMakeLists.txt":"",
-  "yt/yt/server/tcp_proxy/CMakeLists.txt":"",
   "yt/yt/server/timestamp_provider/CMakeLists.txt":"",
   "yt/yt/server/tools/CMakeLists.darwin-arm64.txt":"",
   "yt/yt/server/tools/CMakeLists.darwin-x86_64.txt":"",

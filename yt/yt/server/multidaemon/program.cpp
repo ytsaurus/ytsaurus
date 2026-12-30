@@ -53,9 +53,6 @@
 #include <yt/yt/server/tablet_balancer/bootstrap.h>
 #include <yt/yt/server/tablet_balancer/config.h>
 
-#include <yt/yt/server/tcp_proxy/bootstrap.h>
-#include <yt/yt/server/tcp_proxy/config.h>
-
 #include <yt/yt/server/timestamp_provider/bootstrap.h>
 #include <yt/yt/server/timestamp_provider/config.h>
 
@@ -156,7 +153,6 @@ const TDaemonTypeMap& GetDaemonTypeMap()
         .Add("queue_agent", NQueueAgent::CreateQueueAgentBootstrap)
         .Add("replicated_table_tracker", NReplicatedTableTracker::CreateReplicatedTableTrackerBootstrap)
         .Add("tablet_balancer", NTabletBalancer::CreateTabletBalancerBootstrap)
-        .Add("tcp_proxy", NTcpProxy::CreateTcpProxyBootstrap)
         .Add("timestamp_provider", NTimestampProvider::CreateTimestampProviderBootstrap)
         .Finish();
     return result;

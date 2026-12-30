@@ -23,7 +23,6 @@ RECURSE(
     cell_balancer
     tablet_balancer
     cypress_proxy
-    tcp_proxy
     replicated_table_tracker
     offshore_data_gateway
 )
