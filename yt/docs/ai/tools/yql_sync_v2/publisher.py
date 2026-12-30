@@ -6,7 +6,7 @@ import re
 import tempfile
 from pathlib import Path
 
-from . import discussion, series
+from . import discussion, queue_state, sandbox_state, series
 from .agent import digest
 from .labels import import_fields
 from .discover import CHECKPOINT, HASH
@@ -295,6 +295,7 @@ def publish_imports(repo, state):
         source = items[-1]["commit"]
         if prepared["source"] != source:
             raise ValueError("Нарушен порядок проверенных импортов")
+        pending.extend(queue_state.preceding(batch, items[0]["commit"]))
         pending.extend(items)
         if prepared["status"] == "skipped":
             continue
@@ -305,6 +306,8 @@ def publish_imports(repo, state):
         decisions = [d for d in state["decisions"] if d["id"] in ids]
         current = dict(batch, items=pending, stack=stack, target_revision=base)
         prepared["metadata"] = import_fields(current, claims, state["draft"]["outcomes"])
+        if state.get("verified_resource"):
+            prepared["metadata"].append(f"{sandbox_state.FIELD}: {sandbox_state.link(state['verified_resource'])}")
         result = publish_pr(repo, current, prepared, decisions)
         pr = int(result["url"].rstrip("/").split("/")[-1])
         head = result["head"]

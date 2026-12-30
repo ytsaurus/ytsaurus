@@ -30,6 +30,20 @@ else:
 
 
 class CIContractTest(unittest.TestCase):
+    def test_sandbox_state_is_bound_to_the_run_and_verified_input(self):
+        jobs = yaml.safe_load((ROOT / "ci/flow.a.yaml").read_text())["ci"]["flows"]["yql-docs-sync-v2"]["jobs"]
+        for stage in ("discover", "verify", "publish"):
+            config = jobs[stage]["input"]["config"]
+            values = config["prepare"]["environment"]["values"]
+            attrs = config["result"]["sandbox"]["resources"]["data"]["spec"]["attributes"]
+            self.assertEqual(attrs["yql_sync_v2"], stage)
+            self.assertEqual(attrs["ttl"], "30")
+            self.assertIn("context.launch_number", values["SYNC_LAUNCH"])
+            self.assertEqual(attrs["yql_sync_run"], values["SYNC_LAUNCH"])
+        self.assertIn("tasks.verify.resources", values["SYNC_VERIFIED_RESOURCE"])
+        self.assertEqual(attrs["yql_sync_verify"], values["SYNC_VERIFIED_RESOURCE"])
+        self.assertIn("tasks.verify.result_output.status", attrs["yql_sync_no_edits"])
+
     def test_all_following_jobs_use_discover_status(self):
         jobs = yaml.safe_load((ROOT / "ci/flow.a.yaml").read_text())["ci"]["flows"]["yql-docs-sync-v2"]["jobs"]
         self.assertNotIn("if", jobs["discover"])

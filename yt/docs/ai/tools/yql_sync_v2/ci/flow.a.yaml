@@ -23,6 +23,7 @@ any:
     spec: {id: "${context.secret_uid}", key: eliza_token}
   parameters: &parameters
     SYNC_PROFILE: live
+    SYNC_LAUNCH: ${to_string(context.launch_number)}
     SYNC_DATE_FROM: ${to_string(not_null(flow-vars.date_from, ''))}
     SYNC_DATE_TO: ${to_string(not_null(flow-vars.date_to, ''))}
     SYNC_PR: ${to_string(not_null(flow-vars.source_pr, ''))}
@@ -56,7 +57,7 @@ any:
           spec: {type: OTHER_RESOURCE, description: 'Краткий отчёт этапа'}
           file: {label: summary}
           options: {pack_type: raw}
-        data:
+        data: &stage-data
           spec: {type: OTHER_RESOURCE, description: 'YQL docs v2: stage data'}
           file: {label: data}
           options: {pack_type: raw}
@@ -99,7 +100,20 @@ ci:
                   sources:
                     ARC_TOKEN: *arc-token
               run: *run
-              result: *result
+              result:
+                <<: *result
+                sandbox:
+                  resources:
+                    <<: *result-resources
+                    data:
+                      <<: *stage-data
+                      spec:
+                        type: OTHER_RESOURCE
+                        description: 'YQL docs v2: discover'
+                        attributes:
+                          ttl: "30"
+                          yql_sync_v2: discover
+                          yql_sync_run: ${to_string(context.launch_number)}
         analyze:
           <<: *job
           title: Разобрать изменения по исходным PR
@@ -244,7 +258,20 @@ ci:
                     SYNC_INPUT: *input-resource
                     ELIZA_TOKEN: *model-token
               run: *run
-              result: *result
+              result:
+                <<: *result
+                sandbox:
+                  resources:
+                    <<: *result-resources
+                    data:
+                      <<: *stage-data
+                      spec:
+                        type: OTHER_RESOURCE
+                        description: 'YQL docs v2: verify'
+                        attributes:
+                          ttl: "30"
+                          yql_sync_v2: verify
+                          yql_sync_run: ${to_string(context.launch_number)}
         publish:
           <<: *job
           title: Создать черновики PR в YT и поставить замечания
@@ -265,6 +292,7 @@ ci:
                   values:
                     <<: *parameters
                     SYNC_STAGE: publish
+                    SYNC_VERIFIED_RESOURCE: &verified-resource ${to_string(single(tasks.verify.resources[?type == 'OTHER_RESOURCE'].id))}
                   sources:
                     ARC_TOKEN: *arc-token
                     SYNC_INPUT: *input-resource
@@ -277,6 +305,17 @@ ci:
                 sandbox:
                   resources:
                     <<: *result-resources
+                    data:
+                      <<: *stage-data
+                      spec:
+                        type: OTHER_RESOURCE
+                        description: 'YQL docs v2: publish'
+                        attributes:
+                          ttl: "30"
+                          yql_sync_v2: publish
+                          yql_sync_run: ${to_string(context.launch_number)}
+                          yql_sync_verify: *verified-resource
+                          yql_sync_no_edits: ${to_string(to_json(single(tasks.verify.result_output.status.strings)).no_edits)}
                     preview:
                       spec: {type: OTHER_RESOURCE, description: 'YQL docs v2: proposal.md'}
                       file: {label: preview}

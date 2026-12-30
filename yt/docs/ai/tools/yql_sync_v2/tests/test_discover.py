@@ -122,6 +122,18 @@ class DiscoverTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "несовместим"):
             discover(Mock(), SNAPSHOT, None, self.output, date_from="2026-09-10", source_pr=17)
 
+    def test_select_whole_source_pr_by_number(self):
+        _, arc = reader([landing(10, "17"), landing(11, "17"), landing(12, "18")])
+        result = discover(arc, SNAPSHOT, None, self.output, source_pr=17)
+        self.assertTrue(result["contiguous"])
+        self.assertEqual([r["revision"] for r in result["items"]], [10, 11])
+
+    def test_a_period_that_splits_a_source_pr_can_only_produce_a_report(self):
+        _, arc = reader([dict(landing(10, "17"), date="2026-09-09"), landing(11, "17")])
+        result = discover(arc, SNAPSHOT, None, self.output, date_from="2026-09-09")
+        self.assertFalse(result["contiguous"])
+        self.assertEqual([r["revision"] for r in result["items"]], [10])
+
     def test_scoped_patches_in_landing_order_and_limit(self):
         entries = [landing(12, "102"), landing(11), landing(10, "100")]
         _, arc = reader(entries)

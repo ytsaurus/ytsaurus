@@ -9,9 +9,9 @@ import tempfile
 import time
 from pathlib import Path
 
-from . import discussion, planning, series
+from . import discussion, planning, queue_state, sandbox_state, series
 from .agent import Eliza, Offline, write_json
-from .labels import sync_labels
+from .labels import existing_source, mark_skipped, sync_labels
 from .pipeline import STAGES, run_stage
 from .publisher import IMPORT_EDITOR, publish_imports, publish_repair, share_import
 from .repository import Repository
@@ -110,6 +110,8 @@ def run_job(
     replay=None,
     date_from="",
     date_to="",
+    archive=None,
+    verified_resource=None,
 ):
     idx = STAGES.index(stage)
     if replay and (profile != "shadow" or publish):
@@ -126,35 +128,47 @@ def run_job(
         config["replay"] = list(replay)
     if idx and previous["config"] != config:
         raise ValueError("Конфигурация пакета изменилась")
-    state = previous.get("state", {})
-    state = run_stage(
-        stage,
-        state,
-        repo,
-        backend,
-        work,
-        revision,
-        source_pr=source_pr,
-        replay=replay,
-        date_from=date_from,
-        date_to=date_to,
-    )
+    live = profile == "live" and os.environ.get("SYNC_ALLOW_PUBLISH") == "yes"
+    if archive and live and stage in ("discover", "publish"):
+        archive.check_run(publishing=stage == "publish")
+    accounted = None
+    if stage == "discover" and live and archive and source_pr and not (date_from or date_to):
+        accounted = existing_source(repo, revision, source_pr)
+    if accounted:
+        state = dict(batch=dict(items=[], snapshot=revision, accounted=accounted, stack=[], contiguous=False))
+    else:
+        state = run_stage(
+            stage,
+            previous.get("state", {}),
+            repo,
+            backend,
+            work,
+            revision,
+            source_pr=source_pr,
+            replay=replay,
+            date_from=date_from,
+            date_to=date_to,
+        )
     updates = list(previous.get("label_sync", []))
     sharing = list(previous.get("sharing", []))
-    if (
-        stage == "discover"
-        and profile == "live"
-        and not (source_pr or date_from or date_to)
-        and os.environ.get("SYNC_ALLOW_PUBLISH") == "yes"
-    ):
-        for node in state["batch"]["stack"]:
+    batch = state["batch"]
+    if stage == "discover" and live and archive and not accounted:
+        batch["sync_launch"] = archive.launch
+        if not batch.get("repair"):
+            queue_state.restore(batch, archive.closed(batch["source_queue"]))
+    if stage == "discover" and live and not (source_pr or date_from or date_to):
+        updates.append(sync_labels(repo, revision, batch=batch))
+        if archive:
+            batch["storage_warnings"] = archive.maintain(repo, batch["stack"])
+            batch["renewed"] = archive.renewed
+        for node in batch["stack"]:
             if node.get("threads_hash"):
                 resumed = discussion.resume(repo, node)
+                batch.setdefault("bindings", {})[str(node["id"])] = resumed
                 created = [b for b in resumed if b["status"] == "created"]
                 if created:
-                    state["batch"].setdefault("resumed", []).append(dict(pr=node["id"], issues=created))
-        sharing.extend(share_import(node["id"], node["end"]) for node in state["batch"]["stack"])
-        updates.append(sync_labels(repo, revision))
+                    batch.setdefault("resumed", []).append(dict(pr=node["id"], issues=created))
+        sharing.extend(share_import(node["id"], node["end"]) for node in batch["stack"])
     if profile == "live" and source_pr and state["batch"].get("repair"):
         raise ValueError("Сначала разберите конфликт открытого импорта запуском без source_pr")
     if profile in ("live", "shadow") and stage == "verify":
@@ -164,20 +178,33 @@ def run_job(
     if publish:
         if stage != "publish" or profile != "live" or not isinstance(backend, Eliza):
             raise ValueError("Публикация доступна только в отдельном последнем задании live")
+        if archive:
+            if batch.get("sync_launch") != archive.launch:
+                raise ValueError("Результат verify относится к другому запуску")
+            state["verified_resource"] = sandbox_state.number(verified_resource)
+            state["processed_answers"] = []
+            state["no_changes"] = queue_state.no_changes(state)
         if state["proposal"]["status"] in ("ready", "needs_review") and state["batch"]["contiguous"]:
             require_built(state)
             state["publications"] = []
             state["comment_ids"] = []
+            verified_skips = {
+                int(row["pr_id"])
+                for row in batch.get("carried", []) + state.get("no_changes", [])
+                if row["pr_id"] and row["outcome"] == "skipped"
+            }
             for result in publish_imports(repo, state):
                 state["publications"].append(result)
                 state["comment_ids"].extend(b["comment_id"] for b in result["questions"])
                 sharing.append(share_import(result["pr"], result["source"]))
-                updates.append(sync_labels(repo, revision, result))
+                updates.append(sync_labels(repo, revision, result, verified_skips=verified_skips))
             if len(state["publications"]) == 1:
                 state["publication"] = state["publications"][0]
         elif state["proposal"]["status"] == "repair_ready":
             require_built(state)
             state["publication"] = publish_repair(repo, state)
+        if state.get("no_changes"):
+            updates.append(mark_skipped(state["no_changes"]))
     history = list(previous.get("attempts", []))
     history.extend(json.loads(f.read_bytes()) for f in sorted((work / "attempts").glob("*.json")))
     return {
@@ -261,6 +288,12 @@ def main():
                     date_to=os.environ.get("SYNC_DATE_TO", "").strip(),
                     publish=(profile == "live" and stage == "publish"),
                     replay=replay,
+                    archive=(
+                        sandbox_state.Archive(os.environ.get("SYNC_LAUNCH"))
+                        if profile == "live" and stage in ("discover", "publish")
+                        else None
+                    ),
+                    verified_resource=os.environ.get("SYNC_VERIFIED_RESOURCE"),
                 )
             finally:
                 attempts = [json.loads(p.read_bytes()) for p in (work / "attempts").glob("*.json")]
@@ -288,8 +321,16 @@ def main():
         if stage == "discover":
             batch = state["batch"]
             event["has_work"] = bool(batch["items"] or batch.get("repair"))
+            for key in ("sync_launch", "retry_sources", "accounted", "blocked_source", "storage_warnings", "renewed"):
+                if batch.get(key):
+                    event[key] = batch[key]
             if not event["has_work"]:
-                event["outcome"] = "empty"
+                event["outcome"] = "blocked_source" if batch.get("blocked_source") else "empty"
+        if stage == "verify":
+            draft = state["draft"]
+            event["no_edits"] = not state["batch"].get("repair") and any(
+                not part["files"] for part in draft.get("parts", [draft])
+            )
         research_errors = []
         for part in (state, state["batch"].get("deferred", {})):
             for claim, row in zip(part.get("claims", []), part.get("decisions", [])):
@@ -370,6 +411,8 @@ def main():
                 preview += "\n## Предложенные правки\n\n```diff\n" + prop["patch"] + "\n```\n"
             (dest / "proposal.md").write_text(preview)
             event["outcome"] = prop["status"]
+            if state.get("no_changes"):
+                event["no_changes"] = state["no_changes"]
             event["publications"] = [
                 dict(
                     pr=r["pr"],

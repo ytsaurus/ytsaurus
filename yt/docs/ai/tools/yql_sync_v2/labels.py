@@ -1,4 +1,4 @@
-"""Метки на исходных PR YQL. Состояние очереди определяется только историей Arc."""
+"""Метки исходных PR. Основание для изменений — история Arc и проверенные решения CI."""
 
 import http.client
 import json
@@ -27,7 +27,7 @@ def outcome_field(items, claims, outcomes):
         if item.get("pr_id"):
             pr = str(int(item["pr_id"]))
             results.setdefault(pr, "skipped")
-            if item["commit"] in covered:
+            if item["commit"] in covered or item.get("prior_outcome") == "already":
                 results[pr] = "done"
     return FIELD + ": " + json.dumps(results, sort_keys=True, separators=(",", ":"))
 
@@ -140,7 +140,35 @@ def check_sources(repo, record, snapshot, expected):
         raise ValueError("Источники импорта не совпадают с историей YQL")
 
 
-def sync_labels(repo, snapshot, publication=None):
+def existing_source(repo, snapshot, source_pr):
+    """Повтор точечного запуска для уже учтённого PR не должен создавать новый импорт."""
+    for record in repo.imports("all"):
+        if record["status"] not in ("merged", *ACTIVE_PR_STATUSES):
+            continue
+        plan = label_plan(record)
+        if source_pr in plan:
+            check_sources(repo, record, snapshot, plan)
+            return dict(pr=record["id"], source_pr=source_pr, status=record["status"])
+    return None
+
+
+def update(result, pr, label):
+    try:
+        if set_label(pr, label):
+            result["changed"][str(pr)] = label or "removed"
+    except ERRORS as error:
+        result["warnings"].append(f"Исходный PR {pr}: {error}")
+
+
+def mark_skipped(rows):
+    result = {"changed": {}, "warnings": []}
+    for row in rows:
+        if row["pr_id"] and row["outcome"] == "skipped":
+            update(result, int(row["pr_id"]), SKIPPED)
+    return result
+
+
+def sync_labels(repo, snapshot, publication=None, *, batch=None, verified_skips=()):
     """Сбой Arcanum виден в CI. Следующий запуск повторит недостающие записи."""
     result = {"changed": {}, "warnings": []}
     try:
@@ -150,35 +178,70 @@ def sync_labels(repo, snapshot, publication=None):
             index = {}
         else:
             records = repo.imports("all")
-            index = label_index() if any(FIELD in r["description"] for r in records) else {}
+            try:
+                index = label_index() if batch is not None or any(FIELD in r["description"] for r in records) else {}
+            except ERRORS as error:
+                result["warnings"].append(f"Не удалось получить список меток: {error}")
+                index = None
     except ERRORS as error:
         result["warnings"].append(f"Не удалось получить статусы PR для меток: {error}")
         return result
 
     # Открытый или влитый импорт имеет приоритет над закрытым без слияния.
-    active = set()
+    active, discarded = set(), {}
+    selected = {int(i["pr_id"]) for i in (batch or {}).get("items", []) if i.get("pr_id")}
     for record in sorted(records, key=lambda r: r["status"] not in ("merged", *ACTIVE_PR_STATUSES)):
         try:
             plan = label_plan(record)
             changes = {}
-            for pr, label in plan.items():
+            for pr, label in plan.items() if index is not None else ():
                 known = index.get(pr, set())
                 if label:
-                    active.add(pr)
+                    if label == PENDING and (SKIPPED in known or pr in verified_skips):
+                        continue
                     if known != {label}:
                         changes[pr] = label
                 elif pr not in active and PENDING in known:
                     changes[pr] = None
-            if not changes:
+            if not plan or (
+                not changes and not selected.intersection(plan) and record["status"] not in ACTIVE_PR_STATUSES
+            ):
                 continue
             check_sources(repo, record, snapshot, plan)
         except ERRORS as error:
             result["warnings"].append(f"Импортный PR {record['id']}: {error}")
             continue
+        if record["status"] in ("discarded", "closed"):
+            discarded.update({pr: record["id"] for pr in plan if pr not in active})
+        else:
+            active.update(plan)
         for pr, label in changes.items():
-            try:
-                if set_label(pr, label):
-                    result["changed"][str(pr)] = label or "removed"
-            except ERRORS as error:
-                result["warnings"].append(f"Исходный PR {pr}: {error}")
+            update(result, pr, label)
+
+    if batch is not None and batch["contiguous"] and not batch.get("repair"):
+        # Один активный запуск на действие. Оставшаяся без импорта pending означает прерванную работу.
+        queued = set()
+        for i, item in enumerate(batch["items"]):
+            if not item.get("pr_id"):
+                continue
+            pr = int(item["pr_id"])
+            if pr in active or pr in discarded:
+                reason = (
+                    f"Импорт {discarded[pr]} закрыт, нужно решение редактора"
+                    if pr in discarded
+                    else "Уже есть открытый или влитый импорт"
+                )
+                batch["blocked_source"] = dict(pr=pr, reason=reason)
+                batch["items"] = batch["items"][:i]
+                batch["remaining_source_changes"] = batch["total_source_changes"] - i
+                break
+            if pr in queued:
+                continue
+            queued.add(pr)
+            if index is not None and PENDING in index.get(pr, set()):
+                batch.setdefault("retry_sources", []).append(pr)
+            update(result, pr, PENDING)
+        for row in batch.get("carried", []):
+            if row["pr_id"] and row["outcome"] == "skipped":
+                update(result, int(row["pr_id"]), SKIPPED)
     return result

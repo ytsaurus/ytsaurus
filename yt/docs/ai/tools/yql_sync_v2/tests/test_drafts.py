@@ -9,7 +9,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from yt.docs.ai.tools.yql_sync_v2 import ci_step, discussion, publisher
+from yt.docs.ai.tools.yql_sync_v2 import ci_step, discussion, publisher, queue_state, sandbox_state
 from yt.docs.ai.tools.yql_sync_v2.agent import digest
 from yt.docs.ai.tools.yql_sync_v2.discover import CHECKPOINT, SOURCE
 from yt.docs.ai.tools.yql_sync_v2.example import SNAP, PAGE, ExampleRepository, ExampleAgent
@@ -185,7 +185,8 @@ def verify_and_build(state, model, directory):
     ) as builds:
         state["verification"]["build"] = ci_step.build_candidate(repo, state, directory)
     state = run_stage("publish", json.loads(json.dumps(state)), repo, model, directory / "work", revision)
-    ci_step.require_built(state)
+    if state["proposal"]["status"] != "skipped":
+        ci_step.require_built(state)
     return state, builds.call_count
 
 
@@ -195,7 +196,7 @@ class DraftTest(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         self.directory = Path(tmp.name)
 
-    def prepare(self, counts):
+    def prepare(self, counts, launch=None):
         repo, model = ExampleRepository(), DraftRobot()
         repo.rows = [
             dict(repo.rows[0], commit=str(i) * 40, revision=i, attributes={"pr.id": str(40 + i)})
@@ -218,6 +219,8 @@ class DraftTest(unittest.TestCase):
                         )
                 rows.append(entry)
         state.update(claims=claims, decisions=rows)
+        if launch:
+            state["batch"]["sync_launch"] = launch
         result, self.builds = verify_and_build(state, model, self.directory)
         self.repo = Workspace(self.directory / "publish", state["batch"])
         self.api = Arcanum(self.repo)
@@ -338,6 +341,8 @@ class DraftTest(unittest.TestCase):
 
     def test_skipped_source_is_covered_without_separate_pr(self):
         state = self.prepare([-1, 1])
+        (skip,) = queue_state.no_changes(state)
+        self.assertEqual((skip["pr_id"], skip["outcome"]), ("43", "skipped"))
         results = list(publisher.publish_imports(self.repo, state))
         self.assertEqual(len(results), 1)
         self.assertEqual(self.builds, 1)
@@ -345,6 +350,89 @@ class DraftTest(unittest.TestCase):
             json.loads(metadata(self.repo.prs[500]["description"], "YQL_DOC_SYNC_OUTCOMES")),
             {"43": "skipped", "44": "done"},
         )
+
+    def test_only_skipped_source_requires_verification_but_no_draft(self):
+        state = self.prepare([-1])
+        (row,) = queue_state.no_changes(state)
+        self.assertEqual(row["outcome"], "skipped")
+        self.assertTrue(row["reasons"])
+        self.assertFalse(list(publisher.publish_imports(self.repo, state)))
+        self.assertFalse(self.repo.prs)
+        self.assertFalse(self.api.posts)
+        broken = copy.deepcopy(state)
+        broken["verification"]["review"]["items"][0]["verdict"] = "reject"
+        with self.assertRaisesRegex(ValueError, "пропуск"):
+            queue_state.no_changes(broken)
+        state["draft"]["outcomes"][0]["reason"] = "Изменено после проверки"
+        with self.assertRaisesRegex(ValueError, "пропуск"):
+            queue_state.no_changes(state)
+
+    def test_previous_skip_is_accounted_for_in_next_real_import(self):
+        state = self.prepare([1])
+        source = state["batch"]["items"][0]["commit"]
+        state["verified_resource"] = 12345
+        state["batch"]["carried"] = [
+            dict(pr_id=40, commits=["a" * 40], outcome="skipped", before=source),
+            dict(pr_id=41, commits=["b" * 40], outcome="already", before=source),
+            dict(pr_id=44, commits=["c" * 40], outcome="skipped"),
+        ]
+        (first,) = publisher.publish_imports(self.repo, state)
+        (again,) = publisher.publish_imports(self.repo, state)
+        description = self.repo.prs[first["pr"]]["description"]
+        self.assertEqual(first["pr"], again["pr"])
+        self.assertEqual(len(self.api.posts), 1)
+        self.assertEqual(metadata(description, sandbox_state.FIELD), sandbox_state.link(12345))
+        self.assertIn(sandbox_state.link(12345), description.partition("<!--")[2])
+        self.assertEqual(
+            json.loads(metadata(description, "YQL_DOC_SYNC_OUTCOMES")),
+            {"40": "skipped", "41": "done", "43": "done"},
+        )
+        self.assertTrue(self.repo.read(first["head"], CHECKPOINT).startswith(source + ";"))
+
+    def test_skip_only_publish_and_next_discover_without_running_the_model(self):
+        state = self.prepare([-1], launch=31)
+        state.pop("proposal")
+        previous = dict(
+            profile="live",
+            stage="verify",
+            revision=SNAP,
+            state=state,
+            config=dict(date_from="", date_to="", source_pr=None, backend=ci_step.Eliza.model),
+        )
+        archive = sandbox_state.Archive(31)
+        with patch.dict(os.environ, SYNC_ALLOW_PUBLISH="yes"), patch.object(archive, "check_run"), patch.object(
+            ci_step, "publish_imports"
+        ) as create, patch("yt.docs.ai.tools.yql_sync_v2.labels.set_label", return_value=True) as label:
+            result = ci_step.run_job(
+                "publish",
+                "live",
+                self.repo,
+                ci_step.Eliza(self.repo),
+                SNAP,
+                previous,
+                self.directory,
+                publish=True,
+                archive=archive,
+                verified_resource=123,
+            )
+            create.assert_not_called()
+            label.assert_called_once_with(43, "yt/yql-sync-skipped")
+        resource = dict(id=555, attributes=dict(yql_sync_verify="123"))
+        repo = ExampleRepository()
+        repo.rows[0]["attributes"]["pr.id"] = "43"
+        daily = sandbox_state.Archive(32)
+        with patch.dict(os.environ, SYNC_ALLOW_PUBLISH="yes"), patch.object(daily, "check_run"), patch.object(
+            daily, "resources", return_value=[resource]
+        ), patch.object(sandbox_state, "fetch", return_value=dict(result, status="passed")), patch.object(
+            ci_step, "sync_labels", return_value={}
+        ):
+            agent = ExampleAgent()
+            next_run = ci_step.run_job("discover", "live", repo, agent, SNAP, {}, self.directory, archive=daily)
+        batch = next_run["state"]["batch"]
+        self.assertEqual(batch["items"], [])
+        self.assertEqual(batch["carried"][0]["resource"], 555)
+        self.assertFalse(agent.calls)
+        self.assertFalse(self.api.posts)
 
     def test_tampering_with_first_draft_or_question_is_rejected(self):
         state = self.prepare([1, 1])

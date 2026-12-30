@@ -39,7 +39,9 @@ def brief(value, size=165):
 
 
 def source(item):
-    return f"PR {item['pr_id']}" if item.get("pr_id") else "Коммит " + item["commit"][:12]
+    if item.get("pr_id"):
+        return f"PR {item['pr_id']}"
+    return "Коммит " + (item.get("commit") or item["commits"][0])[:12]
 
 
 def day_label(day, *, omit_year=False):
@@ -128,18 +130,30 @@ def stage_lines(stage, state):
             for row in state["decisions"]:
                 yield f"{row['path']} — {row['reason']}"
     elif stage == "discover":
+        if existing := batch.get("accounted"):
+            yield f"PR YQL {existing['source_pr']} уже учтён в PR YT {existing['pr']}. Повторная обработка не нужна."
+            return
+        if blocked := batch.get("blocked_source"):
+            yield f"Очередь остановлена перед PR {blocked['pr']}. {blocked['reason']}."
+        if batch.get("retry_sources"):
+            yield "Возобновляем обработку после прерывания для PR " + ", ".join(map(str, batch["retry_sources"]))
+        for row in batch.get("carried", []):
+            yield f"{source(row)} — учтено решение из Sandbox {row['resource']}. {row['reasons'][0]}"
+        yield from batch.get("storage_warnings", [])
         for entry in batch.get("resumed", []):
             yield f"PR YT {entry['pr']} — восстановлено замечаний — {len(entry['issues'])}."
-        if batch.get("period"):
+        if batch.get("period") and not blocked:
             yield from period_lines(batch)
         for item in items:
             yield f"{source(item)} — {brief(item['title'], 110)}"
         if not items:
             yield (
-                "Остальные этапы пропущены." if batch.get("period") else "Новых правок нет. Остальные этапы пропущены."
+                "Остальные этапы пропущены."
+                if blocked or batch.get("period") or batch.get("carried")
+                else "Новых правок нет. Остальные этапы пропущены."
             )
         elif not batch["contiguous"]:
-            yield "Сначала нужно разобрать более ранние правки. Флоу подготовит только отчёт, без PR и комментариев."
+            yield "Остались более ранние правки или выбран только фрагмент PR. Флоу подготовит только отчёт, без PR и комментариев."
     elif stage == "analyze":
         claims = state["claims"] + deferred.get("analyzed_claims", [])
         if claims:
@@ -220,6 +234,9 @@ def stage_lines(stage, state):
             yield "Успешная сборка " + check["build"]["target"]
     elif stage == "publish":
         proposal = state["proposal"]
+        for row in state.get("no_changes", []):
+            action = "Уже описано" if row["outcome"] == "already" else "Пропущено после проверки"
+            yield f"{source(row)} — {action}. " + " ".join(row["reasons"])
         url = (state.get("publication") or {}).get("url")
         if state.get("publications"):
             for pr in state["publications"]:
@@ -241,6 +258,9 @@ def write_summary(dest, stage, event, state):
         lines = ["Ошибка. " + brief(event.get("error", "Не удалось выполнить этап."))]
     else:
         lines = [brief(line, 240) for line in stage_lines(stage, state)]
+        if stage == "discover":
+            for entry in event.get("label_sync", []):
+                lines.extend(brief(warning) for warning in entry["warnings"])
     text = "\n".join(lines) + "\n"
     (dest / "summary.txt").write_text(text, encoding="utf-8")
     print(text, end="", flush=True)

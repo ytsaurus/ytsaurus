@@ -96,6 +96,94 @@ class SourceLabelsTest(unittest.TestCase):
         self.assertEqual(self.current[42], {"yt/doc-translation-not-needed"})
         self.assertEqual(self.writes, [42])
 
+    def test_publishing_after_a_verified_skip_does_not_restore_pending(self):
+        self.current[43].add(labels.SKIPPED)
+        publication = dict(url="https://a.yandex-team.ru/review/11")
+        first = labels.sync_labels(self.repo, SNAP, publication, verified_skips={43})
+        self.assertEqual(first, dict(changed={"42": labels.PENDING}, warnings=[]))
+        self.assertEqual(labels.sync_labels(self.repo, SNAP), dict(changed={}, warnings=[]))
+        self.assertEqual(self.current[43], {labels.SKIPPED})
+        self.assertEqual(self.writes, [42])
+
+    def test_invalid_description_cannot_block_unrelated_sources(self):
+        self.repo.pr = record("discarded")
+        self.repo.pr["description"] = self.repo.pr["description"].replace("42", "91")
+        self.current[91] = set()
+        batch = dict(contiguous=True, items=[dict(pr_id=91)], total_source_changes=1)
+        result = labels.sync_labels(self.repo, SNAP, batch=batch)
+        self.assertIn("историей", result["warnings"][0])
+        self.assertNotIn("blocked_source", batch)
+        self.assertEqual(self.writes, [91])
+
+    def test_label_search_failure_does_not_bypass_a_closed_import(self):
+        self.repo.pr = record("discarded")
+        batch = dict(contiguous=True, items=[dict(pr_id=42)], total_source_changes=1)
+        with patch.object(labels, "label_index", side_effect=OSError("unavailable")):
+            result = labels.sync_labels(self.repo, SNAP, batch=batch)
+        self.assertTrue(result["warnings"])
+        self.assertEqual(batch["blocked_source"]["pr"], 42)
+        self.assertFalse(self.writes)
+
+    def test_daily_marks_before_analysis_and_recovers_orphan_pending(self):
+        batch = dict(contiguous=True, items=[dict(pr_id="42"), dict(pr_id="42"), dict(pr_id=43), dict(pr_id=None)])
+        with patch.object(self.repo, "imports", return_value=[]):
+            first = labels.sync_labels(self.repo, SNAP, batch=batch)
+            self.assertEqual(first["changed"], {"42": labels.PENDING, "43": labels.PENDING})
+            retry = labels.sync_labels(self.repo, SNAP, batch=batch)
+        self.assertEqual(batch["retry_sources"], [42, 43])
+        self.assertEqual(len(batch["items"]), 4)
+        self.assertEqual(retry, {"changed": {}, "warnings": []})
+        self.assertEqual(self.current[42], {labels.PENDING, "yt/doc-translation-not-needed"})
+        self.assertEqual(self.writes, [42, 43])
+
+    def test_discarded_import_blocks_tail_without_reapplying_pending(self):
+        self.repo.pr["status"] = "discarded"
+        self.current[42].add(labels.PENDING)
+        batch = dict(contiguous=True, total_source_changes=3, items=[dict(pr_id=i) for i in [40, 42, 41]])
+        self.current.update({40: set(), 41: set()})
+        result = labels.sync_labels(self.repo, SNAP, batch=batch)
+        self.assertEqual(batch["blocked_source"]["pr"], 42)
+        self.assertEqual(batch["items"], [dict(pr_id=40)])
+        self.assertEqual(result["changed"], {"42": "removed", "40": labels.PENDING})
+        self.assertFalse(self.current[41])
+
+    def test_targeted_repeat_checks_history_before_skipping(self):
+        self.repo.pr["status"] = "draft"
+        self.assertEqual(labels.existing_source(self.repo, SNAP, 42)["pr"], 11)
+        self.assertIsNone(labels.existing_source(self.repo, SNAP, 91))
+        self.repo.pr["description"] = record()["description"].replace("42", "91")
+        with self.assertRaisesRegex(ValueError, "историей"):
+            labels.existing_source(self.repo, SNAP, 91)
+        self.assertFalse(self.writes)
+
+    def test_daily_does_not_overwrite_or_trust_unconfirmed_terminal_label(self):
+        batch = dict(contiguous=True, items=[dict(pr_id=42)])
+        self.current[42].add(labels.SKIPPED)
+        with patch.object(self.repo, "imports", return_value=[]):
+            result = labels.sync_labels(self.repo, SNAP, batch=batch)
+        self.assertEqual(batch["items"], [dict(pr_id=42)])
+        self.assertTrue(result["warnings"])
+        self.assertFalse(self.writes)
+
+    def test_early_pending_is_limited_to_daily_live(self):
+        for profile, enabled, mode in [
+            ("live", "yes", {}),
+            ("live", "yes", dict(source_pr=42)),
+            ("live", "yes", dict(date_from="2026-09-10")),
+            ("live", "no", {}),
+            ("example", "yes", {}),
+            ("shadow", "yes", {}),
+        ]:
+            with self.subTest(profile=profile, enabled=enabled, mode=mode), tempfile.TemporaryDirectory() as work:
+                repo = ExampleRepository()
+                repo.imports = lambda status: []
+                self.current[42] = set()
+                with patch.dict(os.environ, SYNC_ALLOW_PUBLISH=enabled):
+                    ci_step.run_job("discover", profile, repo, ExampleAgent(), SNAP, {}, Path(work), **mode)
+                self.assertEqual(
+                    labels.PENDING in self.current[42], profile == "live" and enabled == "yes" and not mode
+                )
+
     def test_draft_keeps_pending_despite_older_discarded_import(self):
         self.repo.pr = record("draft")
         result = labels.sync_labels(self.repo, SNAP, dict(url="https://a.yandex-team.ru/review/11"))

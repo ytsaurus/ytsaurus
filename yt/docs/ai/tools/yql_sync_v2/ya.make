@@ -13,8 +13,10 @@ PY_SRCS(
     pipeline.py
     planning.py
     publisher.py
+    queue_state.py
     report.py
     repository.py
+    sandbox_state.py
     series.py
     summary.py
 )

@@ -10,6 +10,7 @@ TEST_SRCS(
     test_planning.py
     test_publication.py
     test_quality.py
+    test_queue_state.py
     test_topics.py
 )
 

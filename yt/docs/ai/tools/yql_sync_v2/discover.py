@@ -53,6 +53,18 @@ def select_period(entries, date_from="", date_to="", *, today=None):
     )
 
 
+def complete_prefix(items, queue):
+    """Курсор не должен разделять коммиты одного исходного PR."""
+    end = len(items)
+    if len(queue) < end or any(
+        row["commit"] != original["commit"] or str(row.get("pr_id")) != str(original.get("pr_id"))
+        for row, original in zip(items, queue)
+    ):
+        return False
+    selected = {str(row["pr_id"]) for row in items if row.get("pr_id")}
+    return not any(str(row.get("pr_id")) in selected for row in queue[end:])
+
+
 def discover(arc, revision, limit, destination, *, target_revision=None, source_pr=None, date_from="", date_to=""):
     """Читает курсор в revision. Записывает результат в новый каталог целиком."""
     if not HASH.fullmatch(revision) or (limit is not None and limit < 1):
@@ -75,8 +87,8 @@ def discover(arc, revision, limit, destination, *, target_revision=None, source_
     period = None
     if source_pr is not None:
         selected = [entry for entry in entries if str(entry.get("attributes", {}).get("pr.id")) == str(source_pr)]
-        if len(selected) != 1:
-            raise ValueError(f"PR {source_pr} не найден однозначно в новом интервале")
+        if not selected:
+            raise ValueError(f"PR {source_pr} не найден в новом интервале")
     elif limit is not None:
         selected = entries[:limit]
     else:
@@ -115,7 +127,6 @@ def discover(arc, revision, limit, destination, *, target_revision=None, source_
             "snapshot": revision,
             "period": period,
             "target_revision": target_revision or revision,
-            "contiguous": selected == entries[: len(selected)],
             "merged_checkpoint": base,
             "open_import_prs_checked": False,
             "source_queue": [
@@ -131,6 +142,7 @@ def discover(arc, revision, limit, destination, *, target_revision=None, source_
             "remaining_source_changes": len(entries) - len(items),
             "items": items,
         }
+        manifest["contiguous"] = complete_prefix(items, manifest["source_queue"])
         serialized = json.dumps(manifest, ensure_ascii=False, indent=2)
         (batch / "manifest.json").write_text(serialized + "\n", encoding="utf-8")
         batch.rename(destination)
@@ -154,9 +166,7 @@ def main():
     try:
         if Path(arc("root").decode().strip()).resolve() != args.arc_root.resolve():
             raise ValueError("--arc-root должен указывать на корень рабочей копии")
-        manifest = discover(
-            arc, args.revision, args.limit, args.output, date_from=args.date_from, date_to=args.date_to
-        )
+        manifest = discover(arc, args.revision, args.limit, args.output, date_from=args.date_from, date_to=args.date_to)
     except (OSError, ValueError, KeyError, IndexError, subprocess.CalledProcessError) as error:
         print(f"Ошибка подготовки пакета: {error}", file=sys.stderr)
         return 1

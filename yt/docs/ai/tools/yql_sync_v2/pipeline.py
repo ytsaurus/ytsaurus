@@ -279,6 +279,14 @@ def needs_research(claim, hunks, product_parts=()):
     return False
 
 
+def source_start(items, index):
+    """При сбое откладываем весь исходный PR, включая предыдущие коммиты этого PR."""
+    pr = items[index].get("pr_id")
+    while pr and index and items[index - 1].get("pr_id") == pr:
+        index -= 1
+    return index
+
+
 def analyze(repo, state, calls):
     rules = repo.read(state["batch"]["snapshot"], SYNC_RULES)
 
@@ -372,6 +380,7 @@ def analyze(repo, state, calls):
         results = list(pool.map(one, items))
     for i, item in enumerate(items):
         if item.get("analysis_error"):
+            i = source_start(items, i)
             batch["deferred"] = {
                 "items": items[i:],
                 "claims": [],
@@ -603,6 +612,7 @@ def keep_checked_prefix(state):
         return
     commits = {c["commit"] for c in state["claims"] if c["id"] in blocked}
     first = next(i for i, item in enumerate(batch["items"]) if item["commit"] in commits)
+    first = source_start(batch["items"], first)
     prior_tail = batch.get("deferred", {})
     deferred = {**prior_tail, "items": batch["items"][first:]}
     ids = {c["id"] for c in state["claims"] if c["commit"] in {i["commit"] for i in deferred["items"]}}
