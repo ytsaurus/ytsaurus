@@ -386,11 +386,21 @@ private:
             timeoutFuture
         ] (const NYT::TErrorOr<TResultRunOperationResult>& result) {
             timeoutFuture.Cancel(NYT::TError(NYT::EErrorCode::Canceled, "Ytflow result execution finished"));
-            if (!result.IsOK()) {
-                resultCancelationContext->Cancel(NYT::TError(result));
-                resultExecutionContext->Shutdown();
+            if (result.IsOK()) {
+                return NYT::MakeFuture(result);
             }
-            return NYT::MakeFuture(result);
+
+            const NYT::TError& error = result;
+            // Cancel preserves the first error if the context was already canceled.
+            resultCancelationContext->Cancel(error);
+            resultExecutionContext->Shutdown();
+
+            const auto& cancelationError = resultCancelationContext->GetCancelationError();
+            if (error.GetCode() == NYT::EErrorCode::Canceled || error == cancelationError) {
+                return NYT::MakeFuture<TResultRunOperationResult>(cancelationError);
+            }
+            return NYT::MakeFuture<TResultRunOperationResult>(
+                cancelationError.With(error));
         })).ToUncancelable();
 
         finalizationPromise.SetFrom(NYT::AllSet(std::vector{resultFuture.AsVoid(), resultExecutionContext->GetShutdownFuture()})
