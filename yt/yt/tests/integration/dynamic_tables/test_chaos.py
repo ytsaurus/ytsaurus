@@ -1548,7 +1548,9 @@ class TestChaos(ChaosTestBase):
         wait(lambda: get("#{0}/@era".format(card_id)) == 1)
 
         assert get("//tmp/crt/@era") == get("#{0}/@era".format(card_id))
-        wait(lambda: get("//tmp/crt/@coordinator_cell_ids") == get("#{0}/@coordinator_cell_ids".format(card_id)))
+        wait(lambda: get("#{0}/@coordinator_cell_ids".format(card_id)) == [cell_id])
+        wait(lambda: get("//tmp/crt/@coordinator_cell_ids") == [cell_id])
+        wait(lambda: get("//tmp/t/@coordinator_cell_ids") == [cell_id])
         for attribute in card_attributes:
             if attribute != "replicas":
                 assert get("//tmp/t/@" + attribute) == get("//tmp/crt/@" + attribute)
