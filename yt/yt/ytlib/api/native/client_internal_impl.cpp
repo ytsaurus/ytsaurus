@@ -452,8 +452,7 @@ TSharedRef TClient::DoExecutePlugin(
     auto location = WaitFor(masterProxy.Execute(locateRequest))
         .ValueOrThrow();
 
-    // TODO(aleksandra-zh): Maybe limit.
-    // TODO(aleksandra-zh): Actually don't read all.
+    // TODO(aleksandra-zh): Actually don't read all..
     auto payload = inputStream->ReadAll();
 
     auto remoteAddress = ConvertToNode(TYsonString(location->remote_address()));
