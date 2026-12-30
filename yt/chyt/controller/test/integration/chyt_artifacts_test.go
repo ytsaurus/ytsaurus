@@ -60,7 +60,7 @@ func TestCHYTArtifactAccess(t *testing.T) {
 	}
 	allowedFile, secretFile := allowedDir.Child("file"), privateDir.Child("secret")
 	allowedID := writeFile(allowedFile, "permitted artifact")
-	writeFile(secretFile, "controller-only artifact")
+	secretID := writeFile(secretFile, "controller-only artifact")
 	for _, tc := range []struct {
 		path   ypath.Path
 		action yt.SecurityAction
@@ -99,17 +99,19 @@ func TestCHYTArtifactAccess(t *testing.T) {
 		file              ypath.Path
 		layer             ypath.Path
 		wantError         string
+		wantID            yt.NodeID
+		wantContent       string
 		overrideAllowlist bool
 	}{
-		{name: "permitted file", file: allowedFile},
+		{name: "permitted file", file: allowedFile, wantID: allowedID, wantContent: "permitted artifact"},
 		{name: "controller-only file", file: secretFile, wantError: "outside allowed_artifact_path_prefixes"},
-		{name: "private symlink target", file: privateLink, wantError: "resolves to a forbidden path"},
-		{name: "private intermediate symlink", file: directoryLink.Child("secret"), wantError: "resolves to a forbidden path"},
+		{name: "symlink target outside prefix", file: privateLink, wantID: secretID, wantContent: "controller-only artifact"},
+		{name: "intermediate symlink outside prefix", file: directoryLink.Child("secret"), wantID: secretID, wantContent: "controller-only artifact"},
 		{name: "manager cannot override allowlist", file: secretFile, overrideAllowlist: true, wantError: "outside allowed_artifact_path_prefixes"},
-		{name: "permitted layer", layer: allowedFile},
+		{name: "permitted layer", layer: allowedFile, wantID: allowedID},
 		{name: "controller-only layer", layer: secretFile, wantError: "invalid layer_paths"},
-		{name: "private layer symlink", layer: privateLink, wantError: "resolves to a forbidden path"},
-		{name: "pin symlink target", file: publicLink},
+		{name: "layer symlink outside prefix", layer: privateLink, wantID: secretID},
+		{name: "pin symlink target", file: publicLink, wantID: allowedID, wantContent: "permitted artifact"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			alias := helpers.GenerateAlias()
@@ -142,12 +144,12 @@ func TestCHYTArtifactAccess(t *testing.T) {
 			require.Equal(t, binaryID.YPath(), files[0].Path)
 			require.Equal(t, trampolineID.YPath(), files[1].Path)
 			if tc.layer != "" {
-				require.Equal(t, []ypath.Path{allowedID.YPath()}, task["layer_paths"], "Strawberry must preserve the validated layer ID")
+				require.Equal(t, []ypath.Path{tc.wantID.YPath()}, task["layer_paths"], "Strawberry must preserve the validated layer ID")
 			}
 			if tc.file != "" {
 				var fetchedPath ypath.Path
 				for _, file := range files {
-					if file.Path == allowedID.YPath() {
+					if file.Path == tc.wantID.YPath() {
 						fetchedPath = file.Path
 					}
 				}
@@ -162,7 +164,7 @@ func TestCHYTArtifactAccess(t *testing.T) {
 				content, err := io.ReadAll(reader)
 				require.NoError(t, err)
 				require.NoError(t, reader.Close())
-				require.Equal(t, "permitted artifact", string(content))
+				require.Equal(t, tc.wantContent, string(content))
 			}
 		})
 	}

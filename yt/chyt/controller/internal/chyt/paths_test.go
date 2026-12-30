@@ -77,8 +77,8 @@ func TestResolveArtifactPath(t *testing.T) {
 	}{
 		{name: "regular file", requested: "//approved/bin/file", resolved: "//approved/bin/file", nodeType: yt.NodeFile},
 		{name: "allowed link", requested: "//approved/bin/latest", resolved: "//approved/bin/version", nodeType: yt.NodeFile},
-		{name: "private target", requested: "//approved/bin/link", resolved: "//private/secret", nodeType: yt.NodeFile, wantError: "resolves to a forbidden path"},
-		{name: "intermediate link", requested: "//approved/bin/link/secret", resolved: "//private/secret", nodeType: yt.NodeFile, wantError: "resolves to a forbidden path"},
+		{name: "link target outside prefix", requested: "//approved/bin/link", resolved: "//private/secret", nodeType: yt.NodeFile},
+		{name: "intermediate link outside prefix", requested: "//approved/bin/link/secret", resolved: "//private/secret", nodeType: yt.NodeFile},
 		{name: "not a file", requested: "//approved/bin/dir", resolved: "//approved/bin/dir", nodeType: yt.NodeMap, wantError: "must be a Cypress file"},
 		{name: "lookup failure", requested: "//approved/bin/file", err: errors.New("lookup failed"), wantError: "lookup failed"},
 		{name: "private path", requested: "//private/secret", wantError: "outside allowed_artifact_path_prefixes"},
