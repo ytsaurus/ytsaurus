@@ -4940,20 +4940,33 @@ class TestCriJobStatistics(YTEnvSetup):
         create("table", "//tmp/t_output")
         write_table("//tmp/t_input", {"foo": "bar"})
 
+        allocation_size = 200_000_000
+        # Keep the allocation alive until releasing the breakpoint closes the pipe.
         op = map(
-            command="python3 -c 'import time; x = \"X\" * (200 * 1000 * 1000); time.sleep(5)'",
+            command=with_breakpoint(
+                f"BREAKPOINT | python3 -c 'import sys; x = b\"X\" * {allocation_size}; sys.stdin.read()'"
+            ),
             in_="//tmp/t_input",
             out="//tmp/t_output",
+            track=False,
             spec={
                 "max_failed_job_count": 1,
             },
         )
 
-        statistics = op.get_statistics()
+        # job.memory.rss is a snapshot of the cgroup at the time of the heartbeat.
+        def check_running_rss():
+            statistics = get(op.get_path() + "/@progress/job_statistics_v2", default={})
+            rss = extract_statistic_v2(statistics, "job.memory.rss", job_state="running", summary_type="max")
+            assert rss is not None and rss > allocation_size
 
-        validate_operation_statistics_descriptions(statistics)
-
-        assert extract_statistic_v2(statistics, "job.memory.rss", summary_type="max") > 200 * 1000 * 1000
+        wait_breakpoint(op)
+        try:
+            wait_no_assert(check_running_rss)
+        finally:
+            release_breakpoint()
+        op.track()
+        validate_operation_statistics_descriptions(op.get_statistics())
 
 
 ##################################################################

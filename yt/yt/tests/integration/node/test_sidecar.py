@@ -42,8 +42,6 @@ class SidecarVanillaEnvironmentBase(YTEnvSetup):
     NUM_NODES = 5
     NUM_SCHEDULERS = 1
 
-    USE_PORTO = None
-
     DELTA_CONTROLLER_AGENT_CONFIG = {
         "controller_agent": {
             "snapshot_period": 200,
@@ -1709,16 +1707,6 @@ class TestSimpleSidecar(YTEnvSetup):
 
 class TestCriSidecar(SidecarVanillaBase):
     JOB_ENVIRONMENT_TYPE = "cri"
-
-    DELTA_NODE_CONFIG = {
-        "exec_node": {
-            "slot_manager": {
-                "job_environment": {
-                    "container_user_group_name": "docker",
-                },
-            },
-        },
-    }
 
     def get_docker_image(self):
         return self.Env.yt_config.default_docker_image

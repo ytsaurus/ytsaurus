@@ -363,6 +363,14 @@ class TestJobProber(YTEnvSetup):
         job_id = wait_breakpoint(op)[0]
         wait(lambda: op.get_job_phase(job_id) == "running")
 
+        if not self.USE_PORTO:
+            # Check the job image, since the test runner has a different filesystem.
+            probe = "command -v capsh >/dev/null && command -v strace >/dev/null || echo MISSING"
+            if run_job_shell_command(job_id, command=probe).strip() == b"MISSING":
+                release_breakpoint()
+                op.track()
+                pytest.skip("The CRI job image needs capsh and strace")
+
         r = poll_job_shell(
             job_id,
             operation="spawn",
@@ -511,10 +519,14 @@ class TestJobProber(YTEnvSetup):
         job_id = wait_breakpoint(op)[0]
         wait(lambda: op.get_job_phase(job_id) == "running")
 
+        runtime_dir = "/yt_runtime" if self.USE_PORTO else "/usr/local/bin"
         r = poll_job_shell(
             job_id,
             operation="spawn",
-            command="cd /yt_runtime; ls ytserver-tools; (echo 123456 > ytserver-tools) > /dev/null 2>&1 || rm ytserver-tools > /dev/null 2>&1 || echo SUCCESS",
+            command=(
+                f"cd {runtime_dir} || exit 1; ls ytserver-tools; "
+                "(echo 123456 > ytserver-tools) > /dev/null 2>&1 || rm ytserver-tools > /dev/null 2>&1 || echo SUCCESS"
+            ),
         )
 
         shell_id = r["shell_id"]
@@ -524,6 +536,9 @@ class TestJobProber(YTEnvSetup):
 
     @authors("krasovav")
     def test_write_job_shell(self):
+        if not self.USE_PORTO:
+            pytest.skip("Only Porto bind-mounts .bashrc and .motd read-only")
+
         op = run_test_vanilla(with_breakpoint("BREAKPOINT"), spec={"enable_porto": "isolate"})
         job_id = wait_breakpoint(op)[0]
         wait(lambda: op.get_job_phase(job_id) == "running")
@@ -542,7 +557,7 @@ class TestJobProber(YTEnvSetup):
 
 
 class TestJobProberCri(TestJobProber):
-    ENABLE_MULTIDAEMON = False  # Use profiling counters.
+    USE_PORTO = False
     JOB_ENVIRONMENT_TYPE = "cri"
 
 
@@ -567,6 +582,16 @@ class TestJobShellInSubcontainer(TestJobProber):
     # make such a configuration in tests, so we simply run job proxy and user job
     # under the same user.
     USE_SLOT_USER_ID = False
+
+    def _run_job_with_shells(self, spec, **kwargs):
+        # CRI runs named shells in the job container. Only Porto can target a subcontainer.
+        command = "BREAKPOINT"
+        task_patch = {}
+        if self.USE_PORTO:
+            command = "portoctl create N && BREAKPOINT"
+            spec["enable_porto"] = "isolate"
+            task_patch["enable_porto"] = "isolate"
+        return run_test_vanilla(with_breakpoint(command), spec=spec, task_patch=task_patch, **kwargs)
 
     @authors("gritukan", "bystrovserg")
     @pytest.mark.parametrize("use_run_job_shell_command", [True, False])
@@ -605,10 +630,8 @@ class TestJobShellInSubcontainer(TestJobProber):
                 )
                 return self._poll_until_shell_exited(job_id, r["shell_id"])
 
-        op = run_test_vanilla(
-            with_breakpoint("portoctl create N && BREAKPOINT"),
+        op = self._run_job_with_shells(
             spec={
-                "enable_porto": "isolate",
                 "job_shells": [
                     {
                         "name": "default",
@@ -617,7 +640,7 @@ class TestJobShellInSubcontainer(TestJobProber):
                     },
                     {
                         "name": "nirvana",
-                        "subcontainer": "/N",
+                        "subcontainer": "/N" if self.USE_PORTO else "",
                         "owners": [
                             "taxi_boss",
                             "taxi_devs",
@@ -627,11 +650,10 @@ class TestJobShellInSubcontainer(TestJobProber):
                     },
                     {
                         "name": "non_existent",
-                        "subcontainer": "/Z",
+                        "subcontainer": "/Z" if self.USE_PORTO else "",
                     },
                 ],
             },
-            task_patch={"enable_porto": "isolate"},
             authenticated_user="taxi_dev",
         )
         try:
@@ -648,12 +670,14 @@ class TestJobShellInSubcontainer(TestJobProber):
             js = output.find("/js")
             return output[uj + 3: js]
 
-        assert get_subcontainer_name("default") == ""
-        assert get_subcontainer_name(None) == ""
-        assert get_subcontainer_name("nirvana") == "N"
+        if self.USE_PORTO:
+            assert get_subcontainer_name("default") == ""
+            assert get_subcontainer_name(None) == ""
+            assert get_subcontainer_name("nirvana") == "N"
 
-        with raises_yt_error(code=yt_error_codes.ContainerDoesNotExist):
-            poll_shell("non_existent", "echo $PORTO_NAME", job_id, authenticated_user="root")
+            with raises_yt_error(code=yt_error_codes.ContainerDoesNotExist):
+                poll_shell("non_existent", "echo $PORTO_NAME", job_id, authenticated_user="root")
+
         with raises_yt_error(code=yt_error_codes.NoSuchJobShell):
             poll_shell("brrr", "echo hi", job_id, authenticated_user="root")
 
@@ -685,10 +709,8 @@ class TestJobShellInSubcontainer(TestJobProber):
         create("table", "//tmp/t2")
         write_table("//tmp/t1", {"key": "foo"})
 
-        op = run_test_vanilla(
-            with_breakpoint("portoctl create N && BREAKPOINT"),
+        op = self._run_job_with_shells(
             spec={
-                "enable_porto": "isolate",
                 "job_shells": [
                     {
                         "name": "default",
@@ -697,7 +719,6 @@ class TestJobShellInSubcontainer(TestJobProber):
                 ],
                 "ignore_yt_variables_in_shell_environment": True,
             },
-            task_patch={"enable_porto": "isolate"},
         )
         try:
             job_id = wait_breakpoint(op)[0]
@@ -730,10 +751,8 @@ class TestJobShellInSubcontainer(TestJobProber):
     @authors("gritukan")
     def test_job_shell_in_subcontainer_invalid(self):
         with raises_yt_error("Job shell names should be distinct"):
-            run_test_vanilla(
-                with_breakpoint("portoctl create N ; BREAKPOINT"),
+            self._run_job_with_shells(
                 spec={
-                    "enable_porto": "isolate",
                     "job_shells": [
                         {
                             "name": "x",
@@ -747,7 +766,6 @@ class TestJobShellInSubcontainer(TestJobProber):
                         },
                     ],
                 },
-                task_patch={"enable_porto": "isolate"},
             )
 
     @authors("krasovav")
@@ -757,10 +775,8 @@ class TestJobShellInSubcontainer(TestJobProber):
     )
     def test_job_shell_invalid_subcontainer(self, subcontainer):
         with raises_yt_error("Container subpath"):
-            run_test_vanilla(
-                with_breakpoint("BREAKPOINT"),
+            self._run_job_with_shells(
                 spec={
-                    "enable_porto": "isolate",
                     "job_shells": [
                         {
                             "name": "evil",
@@ -769,7 +785,6 @@ class TestJobShellInSubcontainer(TestJobProber):
                         },
                     ],
                 },
-                task_patch={"enable_porto": "isolate"},
             )
 
     @authors("gritukan")
@@ -787,10 +802,8 @@ class TestJobShellInSubcontainer(TestJobProber):
         add_member("taxi_dev", "taxi_devs")
         add_member("market_dev", "market_devs")
 
-        op = run_test_vanilla(
-            with_breakpoint("portoctl create N && BREAKPOINT"),
+        op = self._run_job_with_shells(
             spec={
-                "enable_porto": "isolate",
                 "job_shells": [
                     {
                         "name": "default",
@@ -799,7 +812,7 @@ class TestJobShellInSubcontainer(TestJobProber):
                     },
                     {
                         "name": "nirvana",
-                        "subcontainer": "/N",
+                        "subcontainer": "/N" if self.USE_PORTO else "",
                         "owners": [
                             "taxi_devs",
                             "nirvana_devs",
@@ -807,7 +820,6 @@ class TestJobShellInSubcontainer(TestJobProber):
                     },
                 ],
             },
-            task_patch={"enable_porto": "isolate"},
             authenticated_user="taxi_dev",
         )
         try:
@@ -831,9 +843,10 @@ class TestJobShellInSubcontainer(TestJobProber):
             js = output.find("/js")
             return output[uj + 3: js]
 
-        assert get_subcontainer_name("default") == ""
-        assert get_subcontainer_name(None) == ""
-        assert get_subcontainer_name("nirvana") == "N"
+        if self.USE_PORTO:
+            assert get_subcontainer_name("default") == ""
+            assert get_subcontainer_name(None) == ""
+            assert get_subcontainer_name("nirvana") == "N"
 
         # Check job shell permissions.
         def check_job_shell_permission(shell_name, user, allowed):
@@ -893,7 +906,7 @@ class TestJobShellInSubcontainer(TestJobProber):
 
 
 class TestJobShellInSubcontainerCri(TestJobShellInSubcontainer):
-    ENABLE_MULTIDAEMON = False  # Use profiling counters.
+    USE_PORTO = False
     JOB_ENVIRONMENT_TYPE = "cri"
 
 

@@ -1642,12 +1642,22 @@ public:
     {
         for (const auto& [name, sidecar] : sidecars) {
             PrepareSidecar(name, sidecar);
-            StartSidecar(name);
+        }
+        for (const auto& [name, _] : RunningSidecars_) {
+            Invoker_->Invoke(BIND(&TCriJobProxyEnvironment::StartSidecar, MakeStrong(this), name));
         }
     }
 
     void StartSidecar(const std::string& name)
     {
+        // Sidecars can start in parallel. Shutdown must wait for both CreateContainer
+        // and StartContainer inside Spawn() before calling Kill().
+        auto guard = WaitFor(TAsyncLockReaderGuard::Acquire(&SidecarsLock_))
+            .ValueOrThrow();
+        if (ShutdownStarted_) {
+            return;
+        }
+
         auto& sidecar = GetOrCrash(RunningSidecars_, name);
 
         // The given command is passed into the containerd as:
@@ -1660,19 +1670,13 @@ public:
             CriJobEnvironmentConfig_->PodSpec);
         process->AddArguments(std::vector<std::string>{"-c", sidecar.Config.Command});
         process->SetWorkingDirectory(ProcessWorkingDirectory_);
-        sidecar.Process = process;
-
-        auto sidecarFuture = BIND([process = std::move(process)] {
-                return process->Spawn();
-            })
-            // This Invoker is cached in Spawn via CurrentInvoker().
-            .AsyncVia(Invoker_)
-            .Run();
-        sidecar.FutureCallbackCookie = sidecarFuture.Subscribe(BIND_NO_PROPAGATE(
+        sidecar.Process = std::move(process);
+        sidecar.Future = sidecar.Process->Spawn();
+        sidecar.FutureCallbackCookie = sidecar.Future.Subscribe(BIND_NO_PROPAGATE(
             &TCriJobProxyEnvironment::OnSidecarFinished,
             MakeStrong(this),
-            name));
-        sidecar.Future = std::move(sidecarFuture);
+            name)
+            .Via(Invoker_));
     }
 
     void OnSidecarFinished(const std::string& sidecarName, const TErrorOr<void>& exitValue)
@@ -1717,27 +1721,43 @@ public:
                     .With("SidecarName", sidecarName)
                     .With("RestartPolicy", restartPolicy)
                     .With("ExitValue", exitValue);
-                ShutdownSidecars();
-                FailedSidecarCallback_(TError("Failing the job because sidecar with \"fail_on_error\" policy has failed")
-                    .With("sidecar_name", sidecarName)
-                    .With("sidecar_exit_value", exitValue));
+                if (TryShutdownSidecars()) {
+                    FailedSidecarCallback_(TError("Failing the job because sidecar with \"fail_on_error\" policy has failed")
+                        .With("sidecar_name", sidecarName)
+                        .With("sidecar_exit_value", exitValue));
+                }
                 break;
         }
     }
 
     void ShutdownSidecars() override
     {
-        for (const auto& [name, sidecar] : RunningSidecars_) {
-            if (!sidecar.Process->IsFinished()) {
-                YT_TLOG_DEBUG("Killing a CRI sidecar")
-                    .With("Name", name);
-                sidecar.Future.Unsubscribe(sidecar.FutureCallbackCookie);
-                sidecar.Process->Kill(SIGKILL);
-            }
-        }
+        TryShutdownSidecars();
     }
 
 private:
+    bool TryShutdownSidecars()
+    {
+        auto guard = WaitFor(TAsyncLockWriterGuard::Acquire(&SidecarsLock_))
+            .ValueOrThrow();
+        if (std::exchange(ShutdownStarted_, true)) {
+            return false;
+        }
+
+        for (const auto& [name, sidecar] : RunningSidecars_) {
+            if (!sidecar.Process) {
+                continue;
+            }
+            sidecar.Future.Unsubscribe(sidecar.FutureCallbackCookie);
+            if (sidecar.Process->IsStarted() && !sidecar.Process->IsFinished()) {
+                YT_TLOG_DEBUG("Killing a CRI sidecar")
+                    .With("Name", name);
+                sidecar.Process->Kill(SIGKILL);
+            }
+        }
+        return true;
+    }
+
     const TCriJobProxyConfig CriJobProxyConfig_;
     const TCriJobEnvironmentConfigPtr CriJobEnvironmentConfig_;
     const IInvokerPtr Invoker_;
@@ -1754,6 +1774,8 @@ private:
         TFutureCallbackCookie FutureCallbackCookie;
     };
 
+    TAsyncReaderWriterLock SidecarsLock_;
+    bool ShutdownStarted_ = false;
     THashMap<std::string, TRunningSidecar> RunningSidecars_;
 };
 
