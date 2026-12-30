@@ -318,6 +318,8 @@ CRATE_INPUTS(
 CRATE_FLAGS(--cap-lints=allow)
 
 CRATE_FEATURES(
+    anyhow
+    bytes
     default
     experimental-inspect
     extension-module
@@ -327,12 +329,17 @@ CRATE_FEATURES(
 )
 
 PEERDIR(
+    contrib/crates/anyhow-1.0.104
+    contrib/crates/bytes-1.12.1
     contrib/crates/once_cell-1.21.4
     contrib/crates/libc-0.2.191
     contrib/crates/pyo3-ffi-0.30.1
 )
 
-CRATE_PROC_MACROS(contrib/crates/pyo3-macros-0.30.1)
+CRATE_PROC_MACROS(
+    contrib/crates/pyo3-macros-0.30.1
+    contrib/crates/serde_derive-1.0.229
+)
 
 CRATE_BUILD_SCRIPT(contrib/crates/pyo3-0.30.1/build_script)
 
