@@ -230,12 +230,6 @@ private:
         if (auto maybeReadWrap = unordered.Input().Maybe<TYtflowReadWrap>()) {
             auto input = maybeReadWrap.Cast().Input();
 
-            // TODO(artemmashin): remove this after contrib sync
-            auto providerName = GetYtflowIntegrationWithProviderName(input.Ref(), *State_->Types).first;
-            if (providerName == PqProviderName) {
-                return maybeReadWrap.Cast();
-            }
-
             if (auto ytflowOptimization = GetYtflowOptimization(input.Ref(), *State_->Types)) {
                 auto newReadNode = ytflowOptimization->ApplyUnordered(input.Ptr(), ctx);
                 if (!newReadNode) {
