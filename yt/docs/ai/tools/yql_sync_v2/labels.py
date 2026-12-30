@@ -8,7 +8,7 @@ from urllib.parse import quote
 
 from .discover import HASH, SOURCE
 from .discussion import ROBOT, request
-from .repository import REMOTE_IMPORT_BRANCH, metadata
+from .repository import ACTIVE_PR_STATUSES, REMOTE_IMPORT_BRANCH, metadata
 
 FIELD = "YQL_DOC_SYNC_OUTCOMES"
 PENDING = "yt/yql-sync-pending"
@@ -115,8 +115,10 @@ def label_plan(record):
     status = record["status"]
     if status == "merged":
         return {int(pr): DONE if action == "done" else SKIPPED for pr, action in results.items()}
-    if status in ("open", "discarded", "closed"):
-        return {int(pr): PENDING if status == "open" else None for pr in results}
+    if status in ACTIVE_PR_STATUSES:
+        return {int(pr): PENDING for pr in results}
+    if status in ("discarded", "closed"):
+        return {int(pr): None for pr in results}
     raise ValueError("Неизвестный статус импорта")
 
 
@@ -155,7 +157,7 @@ def sync_labels(repo, snapshot, publication=None):
 
     # Открытый или влитый импорт имеет приоритет над закрытым без слияния.
     active = set()
-    for record in sorted(records, key=lambda r: r["status"] not in ("merged", "open")):
+    for record in sorted(records, key=lambda r: r["status"] not in ("merged", *ACTIVE_PR_STATUSES)):
         try:
             plan = label_plan(record)
             changes = {}

@@ -143,6 +143,7 @@ class Arcanum:
     def __init__(self, repo):
         self.repo, self.rows, self.posts = repo, {}, []
         self.failure = None
+        self.diff_status = "draft"
 
     def __call__(self, path, data=None):
         pr = int(re.search(r"/(\d+)(?:/|\?)", path)[1])
@@ -151,7 +152,7 @@ class Arcanum:
         if "/pull-request/" in path:
             return rows
         if "/review-requests/" in path:
-            return dict(diff_sets=[dict(id=pr, status="draft")])
+            return dict(diff_sets=[dict(id=pr, status=self.diff_status)])
         tree = self.repo.trees[self.repo.prs[pr]["from_id"]]
         if "/changelist" in path:
             return [dict(path=p, entry_id="entry:" + p) for p in tree]
@@ -264,6 +265,76 @@ class DraftTest(unittest.TestCase):
         results = list(publisher.publish_imports(self.repo, state))
         self.assertEqual([p["status"] for p in results], ["existing", "created"])
         self.assertEqual(len(self.api.posts), 5)
+
+    def test_retry_after_draft_creation_when_list_and_status_disagree(self):
+        state = self.prepare([2])
+        self.api.failure = 0
+        with self.assertRaises(OSError):
+            list(publisher.publish_imports(self.repo, state))
+        self.api.failure = None
+        pr = self.repo.prs[500]
+        self.assertEqual(pr["status"], "open")
+        # В запуске №29 arc pr list вернул draft, а arc pr status — open для того же PR.
+        with patch.object(self.repo, "imports", return_value=[dict(pr, status="draft")]):
+            (result,) = publisher.publish_imports(self.repo, state)
+            self.assertEqual((result["pr"], result["status"]), (500, "existing"))
+            self.assertEqual([q["status"] for q in result["questions"]], ["created", "created"])
+            pr["status"] = "draft"
+            resumed = discussion.resume(self.repo, self.repo.open_stack[0])
+            self.assertEqual([q["status"] for q in resumed], ["existing", "existing"])
+        self.assertEqual(len(self.api.posts), 2)
+        self.assertEqual(sum(cmd[:2] == ("pr", "create") for cmd in self.repo.commands), 1)
+
+    def test_draft_status_does_not_allow_issues_on_published_diff(self):
+        state = self.prepare([1])
+        self.api.diff_status = "published"
+        with self.assertRaisesRegex(ValueError, "черновик"):
+            list(publisher.publish_imports(self.repo, state))
+        self.repo.prs[500]["status"] = "draft"
+        with self.assertRaisesRegex(ValueError, "черновик"):
+            discussion.resume(self.repo, self.repo.open_stack[0])
+        self.assertFalse(self.api.posts)
+
+    def test_incomplete_card_retries_only_the_first_read_after_creation(self):
+        state = self.prepare([1])
+        arc = self.repo.arc
+        reads = []
+
+        def delayed(*cmd):
+            raw = arc(*cmd)
+            if cmd[:2] == ("pr", "status") and not reads:
+                reads.append(cmd)
+                return json.dumps(dict(json.loads(raw), status="draft", from_id="")).encode()
+            return raw
+
+        with patch.object(self.repo, "arc", side_effect=delayed), patch.object(discussion.time, "sleep") as sleep:
+            (result,) = publisher.publish_imports(self.repo, state)
+            sleep.assert_called_once_with(1)
+            self.repo.prs[500]["from_id"] = ""
+            with self.assertRaisesRegex(ValueError, "from_id"):
+                discussion.resume(self.repo, self.repo.open_stack[0])
+            self.assertEqual(sleep.call_count, 1)
+        self.assertEqual(result["status"], "created")
+        self.assertEqual(len(self.api.posts), 1)
+        self.assertEqual(sum(cmd[:2] == ("pr", "create") for cmd in self.repo.commands), 1)
+
+    def test_draft_identity_mismatch_or_inactive_status_stops_before_writing(self):
+        state = self.prepare([1])
+        self.api.failure = 0
+        with self.assertRaises(OSError):
+            list(publisher.publish_imports(self.repo, state))
+        self.api.failure = None
+        node = self.repo.open_stack[0]
+        original = dict(self.repo.prs[500], status="draft")
+        for field, value in (("from_id", "a" * 40), ("author", "other"), ("status", "merged"), ("status", "unknown")):
+            with self.subTest(field=field, value=value), patch.object(discussion.time, "sleep") as sleep:
+                self.repo.prs[500] = {**original, field: value}
+                with self.assertRaises(ValueError):
+                    discussion.import_record(self.repo, 500, node["head"], node["end"], created=True)
+                sleep.assert_not_called()
+                with self.assertRaises(ValueError):
+                    discussion.resume(self.repo, node)
+        self.assertFalse(self.api.posts)
 
     def test_skipped_source_is_covered_without_separate_pr(self):
         state = self.prepare([-1, 1])

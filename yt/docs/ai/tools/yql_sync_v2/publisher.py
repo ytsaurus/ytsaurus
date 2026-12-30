@@ -12,7 +12,7 @@ from .labels import import_fields
 from .discover import CHECKPOINT, HASH
 from .conflicts import exact_repair, reviewed_paths
 from .discussion import ROBOT, request
-from .repository import IMPORT_BRANCH, REMOTE_IMPORT_BRANCH, editable, is_import, metadata
+from .repository import ACTIVE_PR_STATUSES, IMPORT_BRANCH, REMOTE_IMPORT_BRANCH, editable, is_import, metadata
 
 IMPORT_EDITOR = "ogorbacheva"
 
@@ -27,7 +27,7 @@ def share_import(pr, source):
         )
         if (
             data["id"] != int(pr)
-            or data["status"] != "open"
+            or data["status"] not in ACTIVE_PR_STATUSES
             or data["author"]["name"] != ROBOT
             or data["vcs"]["to_branch"] != "trunk"
             or not HASH.fullmatch(source)
@@ -110,12 +110,12 @@ def publish_pr(repo, batch, prepared, decisions):
         if records[0]["status"] in ("discarded", "closed"):
             raise ValueError("Импортный PR был закрыт, требуется решение человека")
         record = records[0]
-        if (
-            record["status"] != "open"
-            or metadata(record["description"], "YQL_DOC_SYNC_THREADS_HASH") != threads_hash
-            or metadata(record["description"], "YQL_DOC_SYNC_VALIDATION_BASE") != batch["target_revision"]
-        ):
-            raise ValueError("Импорт уже завершён или изменился состав вопросов либо родитель")
+        if record["status"] not in ACTIVE_PR_STATUSES:
+            raise ValueError(f"Импорт {record['url']} нельзя продолжить со статусом {record['status']}")
+        if metadata(record["description"], "YQL_DOC_SYNC_THREADS_HASH") != threads_hash:
+            raise ValueError(f"Изменился состав вопросов импорта {record['url']}")
+        if metadata(record["description"], "YQL_DOC_SYNC_VALIDATION_BASE") != batch["target_revision"]:
+            raise ValueError(f"Изменилась базовая ревизия импорта {record['url']}")
         return {"status": "existing", "url": record["url"], "head": record["from_id"]}
 
     def fresh():
@@ -228,7 +228,7 @@ def publish_repair(repo, state):
             or not is_import(pr)
             or not re.fullmatch(r"users/robot-infradocs-exp/[A-Za-z0-9_][A-Za-z0-9_./-]*", branch)
             or ".." in branch
-            or pr.get("status") != "open"
+            or pr.get("status") not in ACTIVE_PR_STATUSES
         ):
             raise ValueError("Публикация требует открытого импортного PR робота в trunk")
         return pr
@@ -308,7 +308,7 @@ def publish_imports(repo, state):
         result = publish_pr(repo, current, prepared, decisions)
         pr = int(result["url"].rstrip("/").split("/")[-1])
         head = result["head"]
-        record = discussion.import_record(repo, pr, head, source)
+        record = discussion.import_record(repo, pr, head, source, created=result["status"] == "created")
         threads = discussion.manifest(prepared["questions"], stack)
         if (
             not all(field in record["description"].splitlines() for field in prepared["metadata"])

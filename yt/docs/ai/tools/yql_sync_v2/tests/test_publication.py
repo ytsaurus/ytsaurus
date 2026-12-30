@@ -130,6 +130,14 @@ class SharingTest(unittest.TestCase):
                 self.assertEqual(publisher.share_import(111, CHANGE)["status"], "existing")
                 self.assertEqual(request.call_count, 5)
 
+    def test_share_draft_with_editor_and_confirm_open_record(self):
+        draft = dict(self.record, status="draft")
+        with patch.object(publisher, "request", side_effect=[draft, draft, None, self.shared]) as request:
+            self.assertEqual(publisher.share_import(111, CHANGE)["status"], "granted")
+            request.assert_any_call(
+                "/v2/pull-requests/111/shared", {"shared_type": "for_some", "users": ["ogorbacheva"]}, method="PUT"
+            )
+
     def test_does_not_replace_changed_or_unrelated_access(self):
         for record in (
             dict(self.record, status="merged"),

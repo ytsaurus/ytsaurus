@@ -14,6 +14,8 @@ ROOTS = (TARGET, EN, INTERNAL)
 LEGACY_MARKER = "YQL_DOCS_YFM_TO_YT-"
 IMPORT_BRANCH = "yql-docs-sync-v2-"
 REMOTE_IMPORT_BRANCH = "users/robot-infradocs-exp/" + IMPORT_BRANCH
+# Один черновик может иметь статус draft в arc pr list --status open и open в arc pr status.
+ACTIVE_PR_STATUSES = ("open", "draft")
 
 
 def is_import(record):

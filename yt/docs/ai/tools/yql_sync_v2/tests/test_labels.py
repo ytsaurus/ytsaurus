@@ -96,6 +96,15 @@ class SourceLabelsTest(unittest.TestCase):
         self.assertEqual(self.current[42], {"yt/doc-translation-not-needed"})
         self.assertEqual(self.writes, [42])
 
+    def test_draft_keeps_pending_despite_older_discarded_import(self):
+        self.repo.pr = record("draft")
+        result = labels.sync_labels(self.repo, SNAP, dict(url="https://a.yandex-team.ru/review/11"))
+        self.assertEqual(result, dict(changed={"42": labels.PENDING, "43": labels.PENDING}, warnings=[]))
+        discarded = dict(record("discarded"), id=10)
+        with patch.object(self.repo, "imports", return_value=[discarded, self.repo.pr]):
+            self.assertEqual(labels.sync_labels(self.repo, SNAP), dict(changed={}, warnings=[]))
+        self.assertEqual(self.writes, [42, 43])
+
     def test_no_writes_for_invalid_or_legacy_imports(self):
         for field, value in (
             ("author", "other"),

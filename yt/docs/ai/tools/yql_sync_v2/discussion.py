@@ -4,11 +4,12 @@ import difflib
 import json
 import os
 import re
+import time
 import urllib.request
 
 from .agent import NoRedirect, digest, encoded
 from .discover import CHECKPOINT, HASH
-from .repository import REMOTE_IMPORT_BRANCH, editable, metadata
+from .repository import ACTIVE_PR_STATUSES, REMOTE_IMPORT_BRANCH, editable, metadata
 
 ROBOT = "robot-infradocs-exp"
 BASE = "https://a.yandex-team.ru/api"
@@ -215,21 +216,26 @@ def manifest(questions, stack):
     return threads
 
 
-def import_record(repo, pr, head, source):
-    record = json.loads(repo.arc("pr", "status", "--json", str(pr)))
-    if (
-        record.get("id") != pr
-        or record.get("status") != "open"
-        or record.get("author") != ROBOT
-        or record.get("to_branch") != "trunk"
-        or record.get("from_id") != head
-        or not HASH.fullmatch(head)
-        or not HASH.fullmatch(source)
-        or record.get("from_branch") != REMOTE_IMPORT_BRANCH + source
-        or metadata(record["description"], "YQL_DOC_SYNC_SOURCE_REVISION") != source
-    ):
-        raise ValueError(f"Не подтверждена версия импортного PR {pr}")
-    return record
+def import_record(repo, pr, head, source, *, created=False):
+    if not HASH.fullmatch(head) or not HASH.fullmatch(source):
+        raise ValueError(f"Некорректная ревизия импортного PR {pr}")
+    expected = dict(
+        id=pr, author=ROBOT, to_branch="trunk", from_branch=REMOTE_IMPORT_BRANCH + source, from_id=head, source=source
+    )
+    # Сразу после создания повторяем только чтение неполной карточки. При расхождении останавливаемся.
+    for delay in ((0, 1, 2) if created else (0,)):
+        if delay:
+            time.sleep(delay)
+        record = json.loads(repo.arc("pr", "status", "--json", str(pr)))
+        if record.get("status") not in ACTIVE_PR_STATUSES:
+            raise ValueError(f"Импортный PR {pr} не активен, статус {record.get('status')}")
+        actual = dict(record, source=metadata(record.get("description") or "", "YQL_DOC_SYNC_SOURCE_REVISION"))
+        mismatch = [key for key, value in expected.items() if actual.get(key) != value]
+        if not mismatch:
+            return record
+        if any(actual.get(key) not in (None, "") for key in mismatch):
+            break
+    raise ValueError(f"Не подтверждена версия импортного PR {pr}. Проверьте поля {', '.join(mismatch)}")
 
 
 def parent_issue(parent):
