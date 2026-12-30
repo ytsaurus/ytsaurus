@@ -9,6 +9,8 @@
 
 #include <yt/yt/library/profiling/solomon/config.h>
 
+#include <optional>
+
 namespace NYT::NFlow::NCompanion {
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -34,6 +36,9 @@ struct TCompanionConfig
     int Port{};
     int MonitoringPort{};
     int CompanionProcessCount{};
+
+    //! Native processing pool size; defaults to the node CPU budget or host CPU count.
+    std::optional<int> ProcessingThreadCount;
 
     //! HTTP clients handed to the process functions hosted by a C++ companion
     //! (IRuntimeInitContext::GetHttpClient); mirror the same-named TFlowNodeConfig

@@ -180,6 +180,81 @@ TEST(TJobTest, MalformedSpecThrows)
         "Failed to parse job specs");
 }
 
+TEST(TJobTest, BatchProcessorDoesNotRequireNativeFunction)
+{
+    NProto::NCompanion::TJobInfo jobInfo;
+    jobInfo.set_spec(R"({computation_class_name = "Shim"})");
+    jobInfo.set_dynamic_spec("{}");
+
+    auto jobId = TJobId(TGuid::Create());
+    int calls = 0;
+    auto processor = BIND([&] (const TJobBatchInput& input, TJobBatchOutput* output) {
+        ++calls;
+        EXPECT_EQ(input.Attachments.at(0).ToStringBuf(), "payload");
+        EXPECT_EQ(input.StreamSpecs->GetStreamId(TStreamSpecId(23)), TStreamId("source"));
+        auto& group = output->Groups.emplace_back();
+        group.ParentIds.emplace_back(input.Request.computation_id());
+    });
+    auto job = New<TJob>(
+        jobId,
+        TComputationId("c"),
+        jobInfo,
+        /*resourceStore*/ nullptr,
+        NProfiling::TProfiler{},
+        /*counters*/ nullptr,
+        /*serverContext*/ nullptr,
+        processor);
+
+    NProto::NCompanion::TReqProcessBatch request;
+    auto* stream = request.add_streams();
+    stream->set_stream_id("source");
+    stream->set_stream_spec_id(23);
+    stream->set_schema("[]");
+    request.set_computation_id("c");
+    ToProto(request.mutable_job_id(), jobId.Underlying());
+    NProto::NCompanion::TResponseData data;
+    std::vector<TSharedRef> responseAttachments;
+    EXPECT_TRUE(job->ProcessBatch(
+        request,
+        New<TDynamicComputationSpec>(),
+        &data,
+        {TSharedRef::FromString(std::string("payload"))},
+        &responseAttachments));
+    EXPECT_TRUE(responseAttachments.empty());
+    ASSERT_EQ(data.output_size(), 1);
+    EXPECT_EQ(data.output(0).parent_ids(0), "c");
+    EXPECT_EQ(calls, 1);
+}
+
+TEST(TJobTest, BatchProcessorFailurePropagates)
+{
+    NProto::NCompanion::TJobInfo jobInfo;
+    jobInfo.set_spec(R"({computation_class_name = "Shim"})");
+    jobInfo.set_dynamic_spec("{}");
+    auto jobId = TJobId(TGuid::Create());
+    auto processor = BIND([] (const TJobBatchInput&, TJobBatchOutput*) {
+        THROW_ERROR_EXCEPTION("Foreign handler failed");
+    });
+    auto job = New<TJob>(
+        jobId,
+        TComputationId("c"),
+        jobInfo,
+        /*resourceStore*/ nullptr,
+        NProfiling::TProfiler{},
+        /*counters*/ nullptr,
+        /*serverContext*/ nullptr,
+        processor);
+
+    NProto::NCompanion::TReqProcessBatch request;
+    request.set_computation_id("c");
+    ToProto(request.mutable_job_id(), jobId.Underlying());
+    NProto::NCompanion::TResponseData data;
+    std::vector<TSharedRef> responseAttachments;
+    EXPECT_THROW_WITH_SUBSTRING(
+        Y_UNUSED(job->ProcessBatch(request, New<TDynamicComputationSpec>(), &data, {}, &responseAttachments)),
+        "Foreign handler failed");
+}
+
 ////////////////////////////////////////////////////////////////////////////////
 
 } // namespace

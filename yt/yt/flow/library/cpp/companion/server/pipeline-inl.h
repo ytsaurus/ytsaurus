@@ -44,6 +44,8 @@ void TPipeline::AddResource()
 template <class TFunction, class TStaticParameters, class TDynamicParameters>
 void TPipeline::RegisterFunction()
 {
+    ValidateRegistration(/*batchProcessor*/ false);
+
     // A function type may be declared by several computations and several
     // TPipeline instances; register each instantiation exactly once per
     // process (the registry throws on a genuine duplicate).

@@ -129,17 +129,20 @@ def _yson_to_proto(data: Any) -> bytes:
 
 def streams_from_proto(proto_streams, streams_context: FlowStreamsContext) -> StreamSpecs:
     """Map proto TStream list to StreamSpecs."""
+    return _streams_from_fields(
+        ((stream.stream_id, stream.stream_spec_id, stream.schema) for stream in proto_streams), streams_context
+    )
+
+
+def _streams_from_fields(streams, streams_context: FlowStreamsContext) -> StreamSpecs:
     mapping = StreamIdsMapping()
     flow_streams = []
-    for proto_stream in proto_streams:
-        stream_id = proto_stream.stream_id
-        spec_id = proto_stream.stream_spec_id
+    for stream_id, spec_id, schema in streams:
         mapping.add_mapping(stream_id, spec_id)
 
         stream = streams_context.get_stream(stream_id)
         if stream is None:
-            schema = _table_schema_from_yson(proto_stream.schema)
-            stream = RawStream(stream_id, schema)
+            stream = RawStream(stream_id, _table_schema_from_yson(schema))
         flow_streams.append(stream)
 
     return StreamSpecs(mapping, flow_streams)
@@ -359,6 +362,17 @@ def external_states_to_proto(states_holder: StatesHolder, TState, TStateItem):
 # ---------- High-level Mapping Functions ----------
 
 
+def _watermarks_from_fields(fields):
+    watermarks = {}
+    system_watermarks = {}
+    min_watermark = 2**63 - 1
+    for stream_id, event, system in fields:
+        min_watermark = min(min_watermark, event)
+        watermarks[stream_id] = event
+        system_watermarks[stream_id] = system
+    return watermarks, system_watermarks, min_watermark
+
+
 def map_process_batch_request(request, job: Job, streams_context: FlowStreamsContext) -> RequestContext:
     """Map TReqProcessBatch to RequestContext."""
     job_id = _guid_to_str(request.job_id)
@@ -384,13 +398,9 @@ def map_process_batch_request(request, job: Job, streams_context: FlowStreamsCon
         request.joined_external_states, job_id, request_id, key_schema
     )
 
-    watermarks = {}
-    system_watermarks = {}
-    min_watermark = 2**63 - 1
-    for pw in request.watermarks:
-        min_watermark = min(min_watermark, pw.watermark)
-        watermarks[pw.stream_id] = pw.watermark
-        system_watermarks[pw.stream_id] = pw.system_watermark
+    watermarks, system_watermarks, min_watermark = _watermarks_from_fields(
+        (pw.stream_id, pw.watermark, pw.system_watermark) for pw in request.watermarks
+    )
 
     return RequestContext(
         job_id=job_id,

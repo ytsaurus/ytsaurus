@@ -39,21 +39,33 @@ TCompanionServer::TCompanionServer(
     , Monitoring_(New<TCompanionMonitoring>(Config_, registry))
 {
     ValidateCompanionRpcEndpoint(*Config_);
+    THROW_ERROR_EXCEPTION_UNLESS(!Config_->ProcessingThreadCount || *Config_->ProcessingThreadCount > 0,
+        "processing_thread_count must be positive");
+    auto threadCount = Config_->ProcessingThreadCount;
+    if (!threadCount && Config_->NodeInfo) {
+        threadCount = Config_->NodeInfo->GetCpuCount();
+    }
     ThreadPool_ = CreateThreadPool(
-        (Config_->NodeInfo ? Config_->NodeInfo->GetCpuCount() : std::nullopt)
-            .value_or(static_cast<int>(NSystemInfo::CachedNumberOfCpus())),
+        threadCount.value_or(static_cast<int>(NSystemInfo::CachedNumberOfCpus())),
         "Companion");
     YT_VERIFY(maxBatchRpcSize > 0 && maxBatchRpcSize <= NCompanion::MaxCompanionBatchRpcSize);
-    Context_ = CreateCompanionServerContext(Config_, ThreadPool_->GetInvoker());
+    auto invoker = ThreadPool_->GetInvoker();
+    THROW_ERROR_EXCEPTION_IF(Config_->ProcessingThreadCount &&
+            *Config_->ProcessingThreadCount != ThreadPool_->GetThreadCount(),
+        "processing_thread_count exceeds the native processing pool limit (Requested: %v, Maximum: %v)",
+        *Config_->ProcessingThreadCount,
+        ThreadPool_->GetThreadCount());
+    Context_ = CreateCompanionServerContext(Config_, std::move(invoker));
     Context_->MaxBatchRpcSize = maxBatchRpcSize;
     auto busConfig = Config_->UnixDomainSocketPath
         ? NBus::NTcp::TBusServerConfig::CreateUds(*Config_->UnixDomainSocketPath)
         : NBus::NTcp::TBusServerConfig::CreateTcp(Config_->Port);
     RpcServer_ = NRpc::NBus::CreateBusServer(NBus::NTcp::CreateBusServer(std::move(busConfig)));
-    RpcServer_->RegisterService(CreateCompanionService(
+    Service_ = CreateCompanionService(
         std::move(pipeline),
         Context_,
-        std::move(registry)));
+        std::move(registry));
+    RpcServer_->RegisterService(Service_);
 }
 
 void TCompanionServer::Start()
@@ -69,11 +81,22 @@ void TCompanionServer::Stop()
 {
     YT_TLOG_INFO("Stopping companion server");
     // NB: Stop is called from the plain main thread at shutdown, not from a fiber.
-    RpcServer_->Stop().BlockingGet().ThrowOnError();
+    auto stopError = RpcServer_->Stop().BlockingGet();
     ThreadPool_->Shutdown();
+    // The bus poller can retain the stopped RPC server past interpreter shutdown.
+    // Detach the drained service here so its job callbacks are released during Stop.
+    if (Service_) {
+        RpcServer_->UnregisterService(std::move(Service_));
+    }
     // User code on the pool may hold the HTTP clients; the pool goes first.
     Context_->HttpPoller->Shutdown();
     Monitoring_->Stop();
+    stopError.ThrowOnError();
+}
+
+int TCompanionServer::GetProcessingThreadCount() const
+{
+    return ThreadPool_->GetThreadCount();
 }
 
 const TCompanionMonitoringPtr& TCompanionServer::GetMonitoring() const

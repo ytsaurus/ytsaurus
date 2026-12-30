@@ -46,10 +46,18 @@ ENDIF()
 
 END()
 
+IF (NOT OPENSOURCE)
+    RECURSE(benchmarks)
+ENDIF()
+
 RECURSE(
+    cpp
+    native
     test_harness
 )
 
 RECURSE_FOR_TESTS(
+    cpp_tests
     test
+    test_client
 )

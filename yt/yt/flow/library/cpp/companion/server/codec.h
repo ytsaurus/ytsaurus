@@ -65,6 +65,8 @@ struct TOutputGroup
     std::vector<TOutputMessageIdSuffix> MessageIdSuffixes;
     std::vector<NCompanion::TNewTimer> Timers;
     std::vector<TMessageId> ParentIds;
+    //! Present only at positions where a custom SDK stream supplied the wire payload.
+    std::vector<std::optional<std::string>> EncodedPayloads;
 };
 
 void SerializeProcessBatchResponse(

@@ -2,6 +2,7 @@ RECURSE(
     all_states_cpp
     http_client
     passthrough_transform
+    python_cpp
     resource/common
     resource/cpp
     resource/cpp/companion

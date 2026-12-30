@@ -2,6 +2,8 @@
 
 #include "public.h"
 
+#include "batch_processor.h"
+
 #include "profiling.h"
 
 #include "server_context.h"
@@ -72,7 +74,8 @@ public:
         TResourceStorePtr resourceStore = nullptr,
         NProfiling::TProfiler profiler = {},
         TComputationCountersPtr counters = nullptr,
-        TCompanionServerContextPtr serverContext = nullptr);
+        TCompanionServerContextPtr serverContext = nullptr,
+        TJobBatchProcessor batchProcessor = {});
 
     const TJobId& GetJobId() const;
     const TComputationId& GetComputationId() const;
@@ -126,6 +129,7 @@ private:
     //! Process-wide facilities of the hosting companion; null only when a test
     //! constructs the job directly.
     const TCompanionServerContextPtr ServerContext_;
+    const TJobBatchProcessor BatchProcessor_;
 
     const std::string SpecYson_;
     TComputationSpecPtr Spec_;

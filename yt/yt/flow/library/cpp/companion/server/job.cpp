@@ -104,13 +104,15 @@ TJob::TJob(
     TResourceStorePtr resourceStore,
     NProfiling::TProfiler profiler,
     TComputationCountersPtr counters,
-    TCompanionServerContextPtr serverContext)
+    TCompanionServerContextPtr serverContext,
+    TJobBatchProcessor batchProcessor)
     : JobId_(jobId)
     , ComputationId_(std::move(computationId))
     , ResourceStore_(std::move(resourceStore))
     , Profiler_(std::move(profiler))
     , Counters_(std::move(counters))
     , ServerContext_(std::move(serverContext))
+    , BatchProcessor_(std::move(batchProcessor))
     , SpecYson_(jobInfo.spec())
     // A companion never evaluates expression columns: stream schemas cannot have them, keys arrive
     // on the wire, and joined-state keys are stripped by TCompanionExternalStateJoiner. This keeps
@@ -271,7 +273,9 @@ std::vector<TResourceId> TJob::FindUnavailableResources() const
 
 bool TJob::CanReconfigure(const TJob& other) const
 {
-    return ComputationId_ == other.ComputationId_ &&
+    // Wire processors capture the entire job info, including its dynamic spec.
+    return !BatchProcessor_ && !other.BatchProcessor_ &&
+        ComputationId_ == other.ComputationId_ &&
         PartitionId_ == other.PartitionId_ &&
         CompanionResources_ == other.CompanionResources_ &&
         SpecYson_ == other.SpecYson_ &&
@@ -406,7 +410,7 @@ bool TJob::ProcessBatch(
     std::vector<TSharedRef>* responseAttachments,
     TBatchCallbacksPtr callbacks)
 {
-    if (!EnsureInitialized()) {
+    if (!BatchProcessor_ && !EnsureInitialized()) {
         return false;
     }
 
@@ -416,6 +420,22 @@ bool TJob::ProcessBatch(
     auto messageStreamSpecs = hasStreamOverride
         ? OverrideSpecCache_.Resolve(request.streams())
         : StreamSpecs_;
+
+    if (BatchProcessor_) {
+        THROW_ERROR_EXCEPTION_UNLESS(
+            TComputationId(request.computation_id()) == ComputationId_ && NYT::FromProto<TJobId>(request.job_id()) == JobId_,
+            "ProcessBatch does not belong to the registered job");
+        TJobBatchOutput output;
+        BatchProcessor_({request, messageStreamSpecs, requestAttachments}, &output);
+        SerializeProcessBatchResponse(
+            data,
+            output.Groups,
+            output.InternalStates,
+            output.ExternalStates,
+            messageStreamSpecs,
+            responseAttachments);
+        return true;
+    }
 
     auto input = ParseProcessBatchRequest(request, messageStreamSpecs, Spec_->GroupBySchema, requestAttachments);
     StateStore_->LoadBatch(input);

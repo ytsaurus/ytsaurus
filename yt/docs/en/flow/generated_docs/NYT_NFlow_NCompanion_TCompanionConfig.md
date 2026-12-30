@@ -14,6 +14,8 @@ The port that exposes metrics and profiling in companion SDKs that provide them.
 || `companion_process_count` | **Type**: `int`
 **Default value**: `0`
  ||
+|| `processing_thread_count` | **Type**: `std::optional<int>`
+Number of threads the C++ companion server uses to process batches, including when it hosts Python handlers. Set a value from `1` to `64`. By default, the server uses the node's CPU budget or, if unavailable, the host's CPU count, up to 64 threads. The Python gRPC server ignores this setting. ||
 || `http_client_config` | **Type**: `NYT::TIntrusivePtr<`[NYT::NHttp::TClientConfig](./all_yson_structs#NYT_NHttp_TClientConfig)`>`
 **Default value**: `{}`
 Config of the HTTP client a C++ companion hands to process functions through `IRuntimeInitContext::GetHttpClient()`. Mirrors the same-named `TFlowNodeConfig` field; companions in other languages ignore it. ||

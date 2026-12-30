@@ -4,6 +4,8 @@
 
 #include <yt/yt/flow/library/cpp/common/process_function.h>
 
+#include <yt/yt/core/actions/bind.h>
+
 #include <yt/yt/core/ytree/convert.h>
 
 #include <util/system/getpid.h>
@@ -104,6 +106,28 @@ TEST(TPipelineTest, DuplicateIdThrows)
     EXPECT_THROW_WITH_SUBSTRING(
         pipeline.AddSource<TPipelineUnittestFunction>("computation"),
         "already registered");
+}
+
+TEST(TPipelineTest, RejectsMixedThrottlerCapabilities)
+{
+    auto factory = BIND([] (const TJobId&, const TComputationId&, const NProto::NCompanion::TJobInfo&) {
+        return TJobBatchProcessor{};
+    });
+
+    TPipeline native;
+    native.AddTransform<TPipelineUnittestFunction>("transform");
+    EXPECT_THROW_WITH_SUBSTRING(
+        native.AddBatchProcessor("batch", ECompanionComputationType::Transform, factory),
+        "Cannot mix");
+    EXPECT_FALSE(native.HasComputation("batch"));
+    EXPECT_TRUE(native.BuildCompanionInfo()->SupportsThrottlerCallbacks);
+
+    TPipeline sdk;
+    sdk.AddBatchProcessor("batch", ECompanionComputationType::Transform, factory);
+    EXPECT_THROW_WITH_SUBSTRING(sdk.AddTransform<TPipelineUnittestFunction>("transform"), "Cannot mix");
+    EXPECT_THROW_WITH_SUBSTRING(sdk.AddSource<TPipelineUnittestFunction>("source"), "Cannot mix");
+    EXPECT_EQ(std::ssize(sdk.GetComputations()), 1);
+    EXPECT_FALSE(sdk.BuildCompanionInfo()->SupportsThrottlerCallbacks);
 }
 
 TEST(TPipelineTest, PayloadRoundTripsThroughCompanionInfoParser)

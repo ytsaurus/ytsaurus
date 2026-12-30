@@ -1,5 +1,7 @@
 """Tests for the Pythonic Pipeline API."""
 
+import sys
+
 import pytest
 from google.protobuf.descriptor_pb2 import FileDescriptorProto, FileDescriptorSet
 from google.protobuf.message import Message as ProtoMessage
@@ -423,12 +425,28 @@ class TestProtoStateDeclarations:
         with pytest.raises(ValueError, match=f"{missing_variable} environment variable is not set"):
             Pipeline().run()
 
+    def test_pipeline_requires_native_module_only_for_yt_rpc(self, monkeypatch):
+        monkeypatch.setitem(sys.modules, "yt.yt.flow.library.python.companion.cpp", None)
+        pipeline = Pipeline()
+        with pytest.raises(ImportError, match=r"PEERDIR\(yt/yt/flow/library/python/companion/cpp\)"):
+            pipeline.start(port=1234, transport="yt_rpc")
+        pipeline.start(port=0, transport="grpc")
+        try:
+            assert pipeline.port > 0
+        finally:
+            pipeline.stop()
+
+    def test_unknown_transport(self):
+        with pytest.raises(ValueError, match="Unknown companion transport"):
+            Pipeline().start(transport="unknown")
+
     @pytest.mark.parametrize("mode", ["Worker", "Controller"])
-    def test_companion_mode_does_not_launch_runner(self, monkeypatch, mode):
+    @pytest.mark.parametrize("config", ["{}", "{transport=grpc}"])
+    def test_companion_mode_does_not_launch_runner(self, monkeypatch, mode, config):
         from yt.yt.flow.library.python.companion import _api
 
         monkeypatch.setenv("YT_FLOW_MODE", mode)
-        monkeypatch.setenv("YT_FLOW_COMPANION_CONFIG", "{}")
+        monkeypatch.setenv("YT_FLOW_COMPANION_CONFIG", config)
         executions = []
 
         class Execution:
