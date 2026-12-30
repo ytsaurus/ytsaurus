@@ -1,6 +1,7 @@
 YQL_LIBRARY()
 
 PEERDIR(
+    library/cpp/containers/stack_vector
     contrib/ydb/core/kqp/expr_nodes
     contrib/ydb/core/kqp/opt/cbo
     contrib/ydb/library/yql/dq/common
