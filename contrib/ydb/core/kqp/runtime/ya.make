@@ -66,6 +66,7 @@ PEERDIR(
     contrib/ydb/core/scheme/mkql
     contrib/ydb/core/sys_view/scan_factory
     contrib/ydb/core/tablet_flat/base
+    contrib/ydb/core/tx/data_events/common
     contrib/ydb/core/tx/scheme_board
     contrib/ydb/core/ydb_convert
     contrib/ydb/library/aclib
