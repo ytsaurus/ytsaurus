@@ -164,7 +164,7 @@ public:
 
     bool HasCustomPlan(const TExprNode& node) override {
         return TMaybeNode<TYtflowOpBase>(&node) || TMaybeNode<TYtflowPublish>(&node) ||
-            TMaybeNode<TYtflowPersistentSink>(&node);
+            TMaybeNode<TYtflowPersistentSink>(&node) || TMaybeNode<TYtflowResultRun>(&node);
     }
 
     void WriteDetails(const TExprNode& node, NYson::TYsonWriter& writer) override {
