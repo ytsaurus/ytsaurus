@@ -16,6 +16,8 @@
 
 #include "private.h"
 
+#include <yt/yt/core/misc/async_expiring_cache.h>
+
 namespace NYT::NHttpProxy::NClickHouse {
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -34,6 +36,8 @@ public:
 
     NScheduler::TOperationId GetOperationId(const std::string& alias) const;
 
+    TFuture<std::string> GetClusterSecret(const std::string& alias, NScheduler::TOperationId operationId);
+
 private:
     TBootstrap* const Bootstrap_;
     const TCoordinatorPtr Coordinator_;
@@ -51,6 +55,7 @@ private:
     NSecurityClient::TPermissionCachePtr PermissionCache_;
     //! Used for instance discovery.
     TDiscoveryCachePtr DiscoveryCache_;
+    TIntrusivePtr<TAsyncExpiringCache<std::pair<std::string, NScheduler::TOperationId>, std::string>> ClusterSecretCache_;
 
     NProfiling::TCounter QueryCount_;
     NProfiling::TCounter ForceUpdateCount_;

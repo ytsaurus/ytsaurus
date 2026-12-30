@@ -136,6 +136,8 @@ public:
 
     const NChunkClient::IMultiReaderMemoryManagerPtr& GetMultiReaderMemoryManager() const;
 
+    const std::string& GetClusterSecret() const;
+
     const TYtConfigPtr& GetConfig() const;
     TYtConfigPtr GetEffectiveConfig() const;
 

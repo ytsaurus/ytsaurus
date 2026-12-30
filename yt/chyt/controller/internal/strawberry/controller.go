@@ -9,6 +9,12 @@ import (
 	"go.ytsaurus.tech/yt/go/yt"
 )
 
+// OperationStartObserver is an optional hook executed before publishing an operation
+// in Strawberry state. It must also be idempotent when an existing start is adopted.
+type OperationStartObserver interface {
+	OnOperationStarted(ctx context.Context, oplet *Oplet, operationID yt.OperationID) error
+}
+
 type PrepareResult struct {
 	Spec        map[string]any
 	Description map[string]any

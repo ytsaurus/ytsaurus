@@ -56,6 +56,7 @@ extern const std::string CacheUserName;
 extern const std::string ChytSqlObjectsUserName;
 extern const std::string DictionariesUserName;
 extern const std::string InternalRemoteUserName;
+extern const std::string InternalClusterName;
 
 //! Contains the main attributes of the table that are used in CHYT, with the exception of schema and schema_id.
 extern const std::vector<std::string> TableAttributesToFetch;

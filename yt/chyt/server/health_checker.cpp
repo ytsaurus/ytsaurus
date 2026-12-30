@@ -65,7 +65,7 @@ void ValidateQueryResult(DB::BlockIO& blockIO)
 
 void THealthChecker::ExecuteQuery(const TString& query)
 {
-    auto session = std::make_shared<DB::Session>(getContext(), DB::ClientInfo::Interface::TCP);
+    auto session = std::make_shared<DB::Session>(getContext(), DB::ClientInfo::Interface::LOCAL);
     auto context = PrepareContextForQuery(session, DatabaseUser_, Config_->Timeout, Host_, "HealthCheckerQuery");
     auto blockIO = DB::executeQuery(query, context, {.internal=true}).second;
     NDetail::ValidateQueryResult(blockIO);

@@ -2,6 +2,7 @@ package chyt
 
 import (
 	"context"
+	"fmt"
 
 	"go.ytsaurus.tech/library/go/core/log"
 	"go.ytsaurus.tech/yt/chyt/controller/internal/strawberry"
@@ -14,6 +15,7 @@ const (
 	YTClickHouseCacheUser        = "yt-clickhouse-cache"
 	YTClickHouseDictionariesUser = "yt-clickhouse-dictionaries"
 	CHYTSQLObjectsUser           = "chyt-sql-objects"
+	CHYTHTTPProxyUser            = "chyt-http-proxy"
 )
 
 type ClusterInitializer struct {
@@ -160,6 +162,12 @@ func (initializer *ClusterInitializer) InitializeCluster(robotUsername string) e
 	}
 	if err := initializer.createUserIfNotExists(ctx, YTClickHouseCacheUser); err != nil {
 		return err
+	}
+	if err := initializer.createUserIfNotExists(ctx, CHYTHTTPProxyUser); err != nil {
+		return err
+	}
+	if robotUsername == CHYTHTTPProxyUser {
+		return fmt.Errorf("CHYT controller and HTTP proxy must use different service identities")
 	}
 	return initializer.setUpRobotPermissions(ctx, robotUsername)
 }

@@ -5,6 +5,8 @@
 
 #include <yt/yt/library/re2/re2.h>
 
+#include <yt/yt/core/crypto/crypto.h>
+
 #include <Access/AccessControl.h>
 #include <Access/User.h>
 
@@ -21,6 +23,9 @@
 #include <DBPoco/Util/LayeredConfiguration.h>
 
 #include <DBPoco/URI.h>
+#include <DBPoco/String.h>
+
+#include <algorithm>
 
 #include <util/string/cast.h>
 
@@ -154,6 +159,20 @@ public:
             response.setStatusAndReason(statusCode);
             (*response.send()) << ToString(error);
         };
+        auto key = request.get("X-ClickHouse-Key", "");
+        // Poco's getAll() compares header names case-sensitively.
+        auto keyCount = std::count_if(request.begin(), request.end(), [] (const auto& header) {
+            return DBPoco::icompare(header.first, "X-ClickHouse-Key") == 0;
+        });
+        // Credentials must not enter ClientInfo, query logs, or diagnostics.
+        request.erase("X-ClickHouse-Key");
+        if (keyCount != 1 || key.empty() ||
+            !NCrypto::ConstantTimeCompare(Host_->GetClusterSecret(), key))
+        {
+            replyError(DB::HTTPResponse::HTTP_UNAUTHORIZED, TError("Invalid clique credentials"));
+            return;
+        }
+
         auto userName = request.get("X-ClickHouse-User", "");
         const auto& userNameBlacklist = Host_->GetConfig()->UserNameBlacklist;
         const auto& userNameWhitelist = Host_->GetConfig()->UserNameWhitelist;

@@ -333,7 +333,7 @@ func (c *Controller) getPatchedYtConfig(ctx context.Context, oplet *strawberry.O
 		}
 	}
 
-	const always_blocked_headers = "authentication|x-clickhouse-user"
+	const always_blocked_headers = "authentication|authorization|x-clickhouse-user|x-clickhouse-key"
 	if val, ok := configAsMap["http_header_blacklist"]; !ok {
 		configAsMap["http_header_blacklist"] = always_blocked_headers
 	} else if !strings.HasPrefix(val.(string), always_blocked_headers) {
