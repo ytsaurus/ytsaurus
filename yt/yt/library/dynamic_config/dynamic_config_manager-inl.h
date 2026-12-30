@@ -163,6 +163,7 @@ bool TDynamicConfigManagerBase<TConfig>::LoadConfigFromSnapshot(const NYTree::IM
     YT_ASSERT_INVOKER_AFFINITY(Invoker_);
 
     try {
+        LastProcessedFetch_.reset();
         ApplyConfigNode(configNode, configNode);
         ConfigLoadedPromise_.TrySet();
         return true;
