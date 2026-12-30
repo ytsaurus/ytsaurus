@@ -86,7 +86,6 @@ PEERDIR(
     contrib/ydb/core/kqp/common/shutdown
     contrib/ydb/core/kqp/common/warmup
     contrib/ydb/core/kqp/runtime
-    contrib/ydb/core/load_test
     contrib/ydb/core/log_backend
     contrib/ydb/core/memory_controller
     contrib/ydb/core/metering
