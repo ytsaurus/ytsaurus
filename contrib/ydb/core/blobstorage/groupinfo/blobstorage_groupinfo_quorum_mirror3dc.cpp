@@ -254,7 +254,7 @@ ui32 TBlobStorageGroupInfo::TBlobQuorum::GetForgottenParts(const TSubgroupPartLa
     const std::array<ui32, 3> copies = CountParts(parts);
     const ui32 localRealm = idxInSubgroup % 3;
     const bool localPartPresent = parts.GetDisksWithPart(localRealm) & (1u << idxInSubgroup);
-    if (!IsIncluded(Realms[localRealm]) || localPartPresent || copies[localRealm] >= 2 || CheckEnsuredLayout(copies)) {
+    if (!IsReadable(Realms[localRealm]) || localPartPresent || copies[localRealm] >= 2 || CheckEnsuredLayout(copies)) {
         return 0; // no layout needs more than two copies in a realm
     }
     for (ui32 realm = 0; realm < 3; ++realm) {
@@ -323,6 +323,21 @@ bool CheckMirror3dcQuorumForSubgroup(const TSubgroupVDisks& subgroupDisks) {
     return num1 == 3 || num2 == 2;
 }
 
+bool CheckMirror3dcSnapshotQuorum(const TBlobStorageGroupInfo& info, const TGroupVDisks& peers,
+        const TGroupVDisks& lostHull) {
+    if (!info.GetTopology().IsMirror3dc3x3() || lostHull.GetTopology() != &info.GetTopology()
+            || !info.CheckQuorumForConfiguredGroup(peers)) {
+        return false;
+    }
+    const auto& state = info.GetMirror3dcState();
+    const TMirror3dcGroupConfiguration config{state.State, state.FailRealmStates};
+    // Confirmed destinations at promotion contain E and intersect every E.
+    // Either condition on snapshot sources guarantees an overlap with them.
+    const auto missing = ~peers | lostHull;
+    return !TBlobStorageGroupInfo::CanHideMirror3dcEnsuredLayout(config, missing)
+        || TBlobStorageGroupInfo::HasMirror3dcEnsuredLayout(config, missing);
+}
+
 bool IsMirror3dcDegraded(const TGroupVDisks& failedDisks) {
     ui32 num1 = 0; // number of realms with at least one fail domain
     for (const auto& realm : failedDisks.GetTopology()->FailRealms) {
@@ -389,6 +404,14 @@ bool TBlobStorageGroupInfo::CheckFailureModelForGroup(const TGroupVDisks& failed
 
 bool TBlobStorageGroupInfo::CheckQuorumForGroup(const TGroupVDisks& disks, EQuorum quorum) const {
     return CheckFailureModelForGroup(~disks, quorum);
+}
+
+bool TBlobStorageGroupInfo::CheckQuorumForGuid(const TGroupVDisks& disks) const {
+    // Only mirror-3-dc restarts the GUID survey when the generation changes.
+    // Other schemes finish the survey on its original topology.
+    return Type.GetErasure() == TBlobStorageGroupType::ErasureMirror3dc
+        ? CheckQuorumForGroup(disks)
+        : CheckGeometryQuorumForGroup(disks);
 }
 
 bool TBlobStorageGroupInfo::CheckMetadataQuorumForGroup(const TGroupVDisks& disks, ui32 sourceRealms) const {
