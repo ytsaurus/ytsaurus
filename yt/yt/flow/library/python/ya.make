@@ -3,6 +3,7 @@ RECURSE(
     client
     companion
     describe
+    flea
     integration_test_base
     integration_test_base/yt_sync_preset
     yt_sync_mini
