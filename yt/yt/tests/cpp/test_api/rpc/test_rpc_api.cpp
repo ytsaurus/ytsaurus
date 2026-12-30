@@ -1241,14 +1241,14 @@ class TPartitionTableTest
     : public TClearTmpTestBase
 { };
 
-class TPartitionTableTestParam
+class TParametrizedPartitionTableTest
     : public TPartitionTableTest
     , public ::testing::WithParamInterface<bool>
 { };
 
 ////////////////////////////////////////////////////////////////////////////////
 
-TEST_P(TPartitionTableTestParam, PartitionTableTest)
+TEST_P(TParametrizedPartitionTableTest, PartitionTableTest)
 {
     const bool fetchCookieNodeDescriptors = GetParam();
 
@@ -1314,7 +1314,7 @@ TEST_P(TPartitionTableTestParam, PartitionTableTest)
 
 INSTANTIATE_TEST_SUITE_P(
     TPartitionTableTestWithFetchNodeDescriptors,
-    TPartitionTableTestParam,
+    TParametrizedPartitionTableTest,
     ::testing::Bool());
 
 TEST_F(TPartitionTableTest, PartitionTableColumnFilterTest)
