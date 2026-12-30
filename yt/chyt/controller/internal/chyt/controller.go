@@ -41,8 +41,6 @@ type Config struct {
 	// This directory should contain trampoline and chyt binaries.
 	LocalBinariesDir *string `yson:"local_binaries_dir"`
 	// AllowedArtifactPathPrefixes lists trusted directories for files and layers.
-	// Only administrators may write to these directories. Nil uses the built-in
-	// binary/geodata directories; an explicit empty list denies all artifacts.
 	AllowedArtifactPathPrefixes *[]ypath.Path `yson:"allowed_artifact_path_prefixes"`
 	// LocalLogsDir persists local clique logs outside job sandboxes.
 	LocalLogsDir                              *string                             `yson:"local_logs_dir"`
