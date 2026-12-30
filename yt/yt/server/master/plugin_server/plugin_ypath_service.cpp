@@ -53,7 +53,7 @@ public:
     // There are a lot of things inside that look really dangerous (if we are in mutation),
     // but since this whole function is transient, we should be ok.
 
-    // TODO(aleksandra-zh): Do not schedule mutation at all for plagin "mutating" requests.
+    // TODO(aleksandra-zh): Do not schedule mutation at all for plugin "mutating" requests.
     void Invoke(const IYPathServiceContextPtr& context) override
     {
         context->AnnotateRequest();

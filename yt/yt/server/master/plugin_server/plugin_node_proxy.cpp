@@ -112,11 +112,14 @@ IYPathServicePtr CreateService(
             Format("Plugin@%v", pluginType),
             std::move(endpointAttributes)));
 
-    return CreatePluginYPathService(bootstrap, nodeId, TPluginYPathServiceOptions{
-        .Channel = std::move(channel),
-        .PluginId = pluginId,
-        .Timeout = manifest->Timeout,
-    });
+    return CreatePluginYPathService(
+        bootstrap,
+        nodeId,
+        TPluginYPathServiceOptions{
+            .Channel = std::move(channel),
+            .PluginId = pluginId,
+            .Timeout = manifest->Timeout,
+        });
 }
 
 ////////////////////////////////////////////////////////////////////////////////

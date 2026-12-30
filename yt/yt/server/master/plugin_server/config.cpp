@@ -29,7 +29,7 @@ TBalancingChannelConfigPtr TPluginTypeConfig::GetChannelConfig(const INodePtr& r
         case ENodeType::Map:
             config->Endpoints = ConvertTo<TServiceDiscoveryEndpointsConfigPtr>(remoteAddress);
             if (config->Endpoints->EndpointSetId.empty()) {
-                THROW_ERROR_EXCEPTION("Plugin endpoint set id must not be empty");
+                THROW_ERROR_EXCEPTION("Plugin endpoint set ID must not be empty");
             }
             for (const auto& cluster : config->Endpoints->Clusters) {
                 if (cluster.empty()) {
