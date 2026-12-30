@@ -5,6 +5,7 @@
 #include <yt/yt/ytlib/chunk_client/input_chunk_slice.h>
 
 #include <library/cpp/int128/int128.h>
+
 #include <library/cpp/iterator/enumerate.h>
 
 #include <algorithm>
@@ -84,13 +85,13 @@ TTableRowRangeIndex::TTableRowRangeIndex(const std::vector<TChunkSpec>& chunkSpe
     }
 
     std::ranges::sort(Entries_, {}, &TEntry::Begin);
-    auto overlap = std::ranges::adjacent_find(Entries_, [] (const TEntry& lhs, const TEntry& rhs) {
+    auto overlapIt = std::ranges::adjacent_find(Entries_, [] (const TEntry& lhs, const TEntry& rhs) {
         return lhs.End > rhs.Begin;
     });
-    if (overlap != Entries_.end()) {
+    if (overlapIt != Entries_.end()) {
         THROW_ERROR_EXCEPTION("Overlapping table row ranges in chunk specs %v and %v",
-            overlap->ChunkSpecIndex,
-            std::next(overlap)->ChunkSpecIndex);
+            overlapIt->ChunkSpecIndex,
+            std::next(overlapIt)->ChunkSpecIndex);
     }
 }
 
@@ -104,9 +105,9 @@ TRange<TTableRowRangeIndex::TEntry> TTableRowRangeIndex::FindEntries(i64 lowerRo
     }
 
     auto entries = TRange(Entries_);
-    auto first = std::ranges::upper_bound(entries, lowerRowIndex, {}, &TEntry::End);
-    auto last = std::ranges::lower_bound(first, entries.End(), upperRowIndex, {}, &TEntry::Begin);
-    return {first, last};
+    auto firstIt = std::ranges::upper_bound(entries, lowerRowIndex, {}, &TEntry::End);
+    auto lastIt = std::ranges::lower_bound(firstIt, entries.End(), upperRowIndex, {}, &TEntry::Begin);
+    return {firstIt, lastIt};
 }
 
 ssize_t TTableRowRangeIndex::GetChunkCount(i64 lowerRowIndex, std::optional<i64> upperRowIndex) const
