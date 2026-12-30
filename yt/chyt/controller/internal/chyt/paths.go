@@ -63,9 +63,6 @@ func (c *Controller) resolveArtifactPath(ctx context.Context, path ypath.Path) (
 	if node.Type != yt.NodeFile {
 		return "", fmt.Errorf("artifact %q must be a Cypress file, got %q", path, node.Type)
 	}
-	if err := c.validateAllowedArtifactPath(node.Path); err != nil {
-		return "", fmt.Errorf("artifact %q resolves to a forbidden path: %w", path, err)
-	}
 	// Never let a subsequently replaced symlink select a different object.
 	return node.ID.YPath(), nil
 }
