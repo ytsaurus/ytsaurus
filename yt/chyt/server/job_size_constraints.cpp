@@ -28,6 +28,7 @@ TClickHouseJobSizeSpec CreateClickHouseJobSizeSpec(
     int jobCount,
     std::optional<double> samplingRate,
     EReadInOrderMode readInOrderMode,
+    bool distributedInsert,
     const TLogger& logger)
 {
     const auto& Logger = logger;
@@ -62,7 +63,10 @@ TClickHouseJobSizeSpec CreateClickHouseJobSizeSpec(
 
     TJobSizeTrackerOptions jobSizeTrackerOptions;
 
-    if (readInOrderMode != EReadInOrderMode::None) {
+    // TODO(ivanzhukov):
+    // * either evolve EReadInOrderMode into two separate modes: read-in-order and how data should be sliced into jobs input
+    // * or add more EReadInOrderMode values: ForwardProgressive and BackwardProgressive
+    if (readInOrderMode != EReadInOrderMode::None && !distributedInsert) {
         jobSizeTrackerOptions = TJobSizeTrackerOptions{
             .LimitProgressionRatio = 2,
             .GeometricResources = {EResourceKind::DataWeight, EResourceKind::PrimaryDataWeight},
@@ -71,7 +75,7 @@ TClickHouseJobSizeSpec CreateClickHouseJobSizeSpec(
 
         // This allows configuring the size of the first subquery via query settings.
         // We can logically use this setting, since each thread subquery forms its own
-        // secondary query when reading in order.
+        // secondary query when reading in order (except read-in-order distributed inserts).
         auto startDataWeightPerJob = std::max({
             static_cast<i64>(1),
             executionSettings->MinDataWeightPerSecondaryQuery,

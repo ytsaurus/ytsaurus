@@ -68,7 +68,8 @@ std::vector<TSubquery> BuildThreadSubqueries(
     int jobCount,
     std::optional<double> samplingRate,
     const TStorageContext* storageContext,
-    const TSubqueryConfigPtr& config);
+    const TSubqueryConfigPtr& config,
+    bool distributedInsert);
 
 ////////////////////////////////////////////////////////////////////////////////
 

@@ -288,6 +288,50 @@ class TestMutations(ClickHouseTestBase):
             assert get(f"{self.tmp_path}/t_out/@chunk_count") == 1
 
     @with_tablet_cell
+    @authors("ivanzhukov")
+    @pytest.mark.parametrize("instance_count", [1, 2])
+    def test_distributed_insert_read_in_order(self, instance_count):
+        source = f"{self.tmp_path}/source"
+        target = f"{self.tmp_path}/target"
+        source_schema = [{"name": "k", "type": "int64", "required": True, "sort_order": "ascending"}]
+        create("table", source, attributes={"schema": source_schema})
+        create("table", target, attributes={"schema": [{"name": "k", "type": "int64"}]})
+        rows = [{"k": k} for k in range(100)]
+        for start in range(0, len(rows), 10):
+            write_table(f"<append=%true>{source}", rows[start : start + 10])
+
+        config_patch = {"yt": {"subquery": {"min_data_weight_per_thread": 30, "min_slice_data_weight": 1}}}
+        settings = {
+            "parallel_distributed_insert_select": 1,
+            "chyt.execution.distributed_insert_stage": "with_mergeable_state",
+            "chyt.execution.enable_optimize_read_in_order": 1,
+            "chyt.execution.input_streams_per_secondary_query": 8,
+        }
+        with Clique(instance_count, config_patch=config_patch, export_query_log=True) as clique:
+            select = f"SELECT k FROM `{source}` ORDER BY k"
+            response = clique.make_query(f"{select} LIMIT {len(rows)}", settings=settings, full_response=True)
+            assert response.json()["data"] == rows
+            query_id = response.headers["X-ClickHouse-Query-Id"]
+            initial_query, *secondary_queries = clique.wait_and_get_query_log_rows(query_id)
+            assert initial_query["chyt_query_runtime_variables"]["read_in_order_mode"] == "forward"
+            assert len(secondary_queries) > instance_count
+
+            response = clique.make_query(
+                f"INSERT INTO `{target}` {select} LIMIT 1",
+                settings=settings,
+                full_response=True,
+            )
+            query_id = response.headers["X-ClickHouse-Query-Id"]
+            initial_query, *secondary_queries = clique.wait_and_get_query_log_rows(query_id)
+            assert initial_query["chyt_query_runtime_variables"]["read_in_order_mode"] == "forward"
+            assert len(secondary_queries) == instance_count
+            assert all(query["query_kind"] == "Insert" for query in secondary_queries)
+
+            inserted = read_table(target)
+            assert len(inserted) == instance_count
+            assert rows[0] in inserted
+
+    @with_tablet_cell
     @authors("buyval01")
     def test_distributed_insert_select_profile_offset(self):
         source = f"{self.tmp_path}/source"
