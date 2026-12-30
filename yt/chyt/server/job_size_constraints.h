@@ -25,6 +25,7 @@ TClickHouseJobSizeSpec CreateClickHouseJobSizeSpec(
     int jobCount,
     std::optional<double> samplingRate,
     EReadInOrderMode readInOrderMode,
+    bool distributedInsert,
     const NLogging::TLogger& logger);
 
 ////////////////////////////////////////////////////////////////////////////////

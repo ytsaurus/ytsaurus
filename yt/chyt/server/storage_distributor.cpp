@@ -405,7 +405,8 @@ public:
         TQueryContext* queryContext,
         TStorageContext* storageContext,
         DB::QueryProcessingStage::Enum processingStage,
-        size_t distributionSeed)
+        size_t distributionSeed,
+        bool distributedInsert)
         : RealColumnNames_(realColumnNames)
         , VirtualColumnNames_(virtualColumnNames)
         , QueryInfo_(queryInfo)
@@ -414,6 +415,7 @@ public:
         , StorageContext_(storageContext)
         , ProcessingStage_(processingStage)
         , DistributionSeed_(distributionSeed)
+        , DistributedInsert_(distributedInsert)
         , Logger(StorageContext_->Logger)
     { }
 
@@ -517,6 +519,7 @@ private:
     TStorageContext* const StorageContext_;
     const DB::QueryProcessingStage::Enum ProcessingStage_;
     const size_t DistributionSeed_;
+    const bool DistributedInsert_;
     const TLogger Logger;
 
     TSubquerySpec SpecTemplate_;
@@ -684,9 +687,9 @@ private:
 
         // This limit can only be applied after fetching chunk specs.
         // That's why we do it here and not in GetNodesToDistribute.
-        // When reading in order we produce intentionally small thread subqueries which
+        // When reading in order with LIMIT (except distributed insert) we produce intentionally small thread subqueries which
         // will not be combined, so there is no point in reducing the number of nodes.
-        if (!ReadInOrder() && settings->MinDataWeightPerSecondaryQuery > 0) {
+        if (CanCombineThreadSubqueries() && settings->MinDataWeightPerSecondaryQuery > 0) {
             i64 nodeLimit = DivCeil(QueryInput_.StripeList->GetAggregateStatistics().DataWeight, settings->MinDataWeightPerSecondaryQuery);
             nodeLimit = std::clamp<i64>(nodeLimit, 1, nodes.size());
             nodes.resize(nodeLimit);
@@ -744,7 +747,8 @@ private:
             taskCount,
             SamplingRate_,
             StorageContext_,
-            QueryContext_->Host->GetConfig()->Subquery);
+            QueryContext_->Host->GetConfig()->Subquery,
+            DistributedInsert_);
 
         // NB: this is important for queries to distribute deterministically across the cluster.
         if (QueryAnalysisResult_->PoolKind != EPoolKind::Sorted) {
@@ -781,6 +785,13 @@ private:
         NTracing::GetCurrentTraceContext()->AddTag("chyt.total_chunk_count", totalChunkCount);
     }
 
+    bool CanCombineThreadSubqueries() const
+    {
+        // Ordered SELECTs keep ranges separate so the coordinator can stop at LIMIT.
+        // Distributed INSERTs apply LIMIT independently and must run at most once per node.
+        return !ReadInOrder() || DistributedInsert_;
+    }
+
     TSecondaryQuery CreateSecondaryQueryForPush(
         std::shared_ptr<TSecondaryQueryBuilder> secondaryQueryBuilder,
         int secondaryQueryCount,
@@ -791,8 +802,7 @@ private:
 
         auto threadSubqueries = TRange(ThreadSubqueries_.data() + firstSubqueryIndex, ThreadSubqueries_.data() + lastSubqueryIndex);
         YT_VERIFY(!threadSubqueries.Empty() || ThreadSubqueries_.empty());
-        // Each thread subquery will form its own secondary query when reading in order.
-        YT_VERIFY(!ReadInOrder() || std::ssize(threadSubqueries) <= 1);
+        YT_VERIFY(CanCombineThreadSubqueries() || std::ssize(threadSubqueries) <= 1);
 
         return secondaryQueryBuilder->CreateSecondaryQuery(
             threadSubqueries,
@@ -813,8 +823,7 @@ private:
 
         auto threadSubqueries = TRange(ThreadSubqueries_.data() + firstSubqueryIndex, ThreadSubqueries_.data() + lastSubqueryIndex);
         YT_VERIFY(!threadSubqueries.Empty() || ThreadSubqueries_.empty());
-        // Each thread subquery will form its own secondary query when reading in order.
-        YT_VERIFY(!ReadInOrder() || std::ssize(threadSubqueries) <= 1);
+        YT_VERIFY(CanCombineThreadSubqueries() || std::ssize(threadSubqueries) <= 1);
 
         return secondaryQueryBuilder->CreateSecondaryQuery(
             threadSubqueries,
@@ -827,9 +836,7 @@ private:
     {
         int secondaryQueryCount = ThreadSubqueries_.size();
 
-        // When reading in order we produce intentionally small thread subqueries
-        // which should not be combined at this point.
-        if (!ReadInOrder()) {
+        if (CanCombineThreadSubqueries()) {
             secondaryQueryCount = std::min<int>(secondaryQueryCount, CliqueNodes_.size());
         }
 
@@ -1425,7 +1432,8 @@ public:
             /*metadataSnapshot*/ nullptr,
             selectQueryInfo,
             DB::Context::createCopy(context),
-            DB::QueryProcessingStage::Complete);
+            DB::QueryProcessingStage::Complete,
+            /*distributedInsert*/ true);
 
         if (overwrite) {
             // Trying to override destination table in straightforward way would result in lock conflict.
@@ -1643,7 +1651,8 @@ private:
         DB::StorageMetadataPtr metadataSnapshot,
         DB::SelectQueryInfo& queryInfo,
         DB::ContextPtr context,
-        DB::QueryProcessingStage::Enum processingStage)
+        DB::QueryProcessingStage::Enum processingStage,
+        bool distributedInsert = false)
     {
         if (!metadataSnapshot) {
             metadataSnapshot = getInMemoryMetadataPtr();
@@ -1669,7 +1678,8 @@ private:
             queryContext,
             storageContext,
             processingStage,
-            DistributionSeed_);
+            DistributionSeed_,
+            distributedInsert);
         preparer.PrepareSecondaryQueries();
 
         return preparer.CreateExecutor();
