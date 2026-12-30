@@ -11,6 +11,8 @@
 
 #include <util/generic/algorithm.h>
 
+#include <util/random/shuffle.h>
+
 namespace NYT::NChunkClient {
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -143,9 +145,7 @@ public:
 
         ReplicasWithRevision_ = replicasWithRevision;
 
-        SortBy(ReplicasWithRevision_.Replicas, [] (const TChunkReplicaInfo& replicaInfo) {
-            return std::tuple(replicaInfo.Penalty, replicaInfo.PeerInfo->NodeId);
-        });
+        SortReplicasByPenalty(&ReplicasWithRevision_.Replicas);
 
         for (int index = 0; index < std::min(std::ssize(ReplicasWithRevision_.Replicas), MaxPlans); ++index) {
             Plans_.push_back(TChunkFragmentReadControllerPlan{
@@ -225,6 +225,15 @@ private:
     TReplicasWithRevision ReplicasWithRevision_;
 
     std::vector<TFragmentRequest> FragmentRequests_;
+
+    void SortReplicasByPenalty(TChunkReplicaInfoList* replicas)
+    {
+        // In case replicas have equal penalties (e.g. if they are not loaded) pick at random.
+        Shuffle(replicas->begin(), replicas->end());
+        StableSortBy(*replicas, [] (const TChunkReplicaInfo& replicaInfo) {
+            return replicaInfo.Penalty;
+        });
+    }
 };
 
 ////////////////////////////////////////////////////////////////////////////////
