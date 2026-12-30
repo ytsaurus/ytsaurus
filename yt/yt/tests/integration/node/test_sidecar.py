@@ -12,6 +12,8 @@ import yt_error_codes
 import yt.yson as yson
 from yt.common import YtError
 
+from yt_porto_volume import PortoQuotaEnvSetup
+
 import pytest
 
 import datetime
@@ -132,7 +134,8 @@ class SidecarVanillaEnvironmentBase(YTEnvSetup):
         wait(lambda: len(get(op.get_path() + "/@progress/tasks")) == 1, ignore_exceptions=True)
         return op
 
-    def ensure_operation_finish(self, op):
+    @staticmethod
+    def ensure_operation_finish(op):
         op.track()
 
         data_flow_graph_path = op.get_path() + "/@progress/data_flow_graph"
@@ -1068,71 +1071,6 @@ class TestPortoSidecarVolumes(PortoSidecarEnvironmentBase):
         self.ensure_operation_finish(op)
 
     @authors("krasovav")
-    @pytest.mark.parametrize("limited", [False, True])
-    @pytest.mark.parametrize("job_root", [None, "job", "sidecar"], ids=["sidecar_only", "separate", "shared"])
-    def test_sidecar_root_disk_usage(self, limited: bool, job_root: str | None) -> None:
-        """Check that sidecar root writes are counted when roots are placed in the slot."""
-        volumes = {"sidecar": _local_root_volume(64 * 1024 * 1024 if limited else None)}
-        if job_root is None:
-            remove_default_layer_path()
-        elif job_root == "job":
-            volumes["job"] = _local_root_volume(8 * 1024 * 1024 if limited else None)
-        expected_limit = sum(
-            volume["disk_request"]["disk_space"] for volume in volumes.values()
-        ) if limited else None
-        expected_usage = 16 * 1024 * 1024
-        # Allow space for filesystem metadata and job service files.
-        usage_tolerance = 8 * 1024 * 1024
-
-        op = vanilla(track=False, spec={
-            "enable_root_volume_disk_quota": True,
-            "tasks": {
-                "master": {
-                    "job_count": 1,
-                    "command": " && ".join([
-                        events_on_fs().wait_event_cmd("sidecar_written"),
-                        events_on_fs().breakpoint_cmd("sidecar_written"),
-                        events_on_fs().notify_event_cmd("finish"),
-                    ]),
-                    "volumes": volumes,
-                    "job_volume_mounts": [{"volume_id": job_root, "mount_path": "/"}] if job_root else [],
-                    "sidecars": {
-                        "sidecar": {
-                            "command": " && ".join([
-                                "dd if=/dev/zero of=/sidecar_file bs=1M count=16",
-                                events_on_fs().notify_event_cmd("sidecar_written"),
-                                events_on_fs().wait_event_cmd("finish"),
-                            ]),
-                            "sidecar_volume_mounts": [
-                                {"volume_id": "sidecar", "mount_path": "/"},
-                            ],
-                        },
-                    },
-                },
-            },
-        })
-        events_on_fs().wait_breakpoint("sidecar_written")
-
-        def check_disk_statistics() -> bool:
-            statistics = op.get_statistics()
-            usage = extract_statistic_v2(
-                statistics, key="user_job.disk.usage", job_state="running",
-                job_type=None, summary_type="max",
-            )
-            limit = extract_statistic_v2(
-                statistics, key="user_job.disk.limit", job_state="running",
-                job_type=None, summary_type="max",
-            )
-            return (
-                expected_usage <= (usage or 0) <= expected_usage + usage_tolerance
-                and limit == expected_limit
-            )
-
-        wait(check_disk_statistics)
-        events_on_fs().release_breakpoint("sidecar_written")
-        self.ensure_operation_finish(op)
-
-    @authors("krasovav")
     @pytest.mark.parametrize("disable_rbind_root_volume", [False, True])
     def test_shared_volume(self, disable_rbind_root_volume):
         op = vanilla(
@@ -1784,3 +1722,74 @@ class TestCriSidecar(SidecarVanillaBase):
 
     def get_docker_image(self):
         return self.Env.yt_config.default_docker_image
+
+
+class TestSidecarRootDiskUsage(PortoQuotaEnvSetup):
+    NUM_MASTERS = 1
+    NUM_NODES = 1
+    NUM_SCHEDULERS = 1
+
+    @authors("krasovav")
+    @pytest.mark.parametrize("limited", [False, True])
+    @pytest.mark.parametrize("job_root", [None, "job", "sidecar"], ids=["sidecar_only", "separate", "shared"])
+    def test_sidecar_root_disk_usage(self, limited: bool, job_root: str | None) -> None:
+        """Check that sidecar root writes are counted when roots are placed in the slot."""
+        volumes = {"sidecar": _local_root_volume(64 * 1024 * 1024 if limited else None)}
+        if job_root is None:
+            remove_default_layer_path()
+        elif job_root == "job":
+            volumes["job"] = _local_root_volume(8 * 1024 * 1024 if limited else None)
+        expected_limit = sum(
+            volume["disk_request"]["disk_space"] for volume in volumes.values()
+        ) if limited else None
+        expected_usage = 16 * 1024 * 1024
+        # Allow space for filesystem metadata and job service files.
+        usage_tolerance = 8 * 1024 * 1024
+
+        op = vanilla(track=False, spec={
+            "enable_root_volume_disk_quota": True,
+            "tasks": {
+                "master": {
+                    "job_count": 1,
+                    "command": " && ".join([
+                        events_on_fs().wait_event_cmd("sidecar_written"),
+                        events_on_fs().breakpoint_cmd("sidecar_written"),
+                        events_on_fs().notify_event_cmd("finish"),
+                    ]),
+                    "volumes": volumes,
+                    "job_volume_mounts": [{"volume_id": job_root, "mount_path": "/"}] if job_root else [],
+                    "sidecars": {
+                        "sidecar": {
+                            "command": " && ".join([
+                                "dd if=/dev/zero of=/sidecar_file bs=1M count=16",
+                                events_on_fs().notify_event_cmd("sidecar_written"),
+                                events_on_fs().wait_event_cmd("finish"),
+                            ]),
+                            "sidecar_volume_mounts": [
+                                {"volume_id": "sidecar", "mount_path": "/"},
+                            ],
+                        },
+                    },
+                },
+            },
+        })
+        events_on_fs().wait_breakpoint("sidecar_written")
+
+        def check_disk_statistics() -> bool:
+            statistics = op.get_statistics()
+            usage = extract_statistic_v2(
+                statistics, key="user_job.disk.usage", job_state="running",
+                job_type=None, summary_type="max",
+            )
+            limit = extract_statistic_v2(
+                statistics, key="user_job.disk.limit", job_state="running",
+                job_type=None, summary_type="max",
+            )
+            return (
+                expected_usage <= (usage or 0) <= expected_usage + usage_tolerance
+                and limit == expected_limit
+            )
+
+        wait(check_disk_statistics)
+        events_on_fs().release_breakpoint("sidecar_written")
+        SidecarVanillaEnvironmentBase.ensure_operation_finish(op)
