@@ -10,8 +10,6 @@ SRCS(
 
 PEERDIR(
     library/cpp/cache
-    library/cpp/protobuf/interop
-    library/cpp/protobuf/json
     library/cpp/string_utils/quote
     contrib/ydb/core/actorlib_impl
     contrib/ydb/core/base
@@ -31,30 +29,21 @@ PEERDIR(
     contrib/ydb/core/kqp/script_executions/finalization
     contrib/ydb/core/kqp/script_executions/table_queries
     contrib/ydb/core/kqp/tracing
-    contrib/ydb/core/mind
     contrib/ydb/core/mon
     contrib/ydb/core/protos
     contrib/ydb/core/tx/scheme_cache
     contrib/ydb/core/tx/schemeshard
-    contrib/ydb/core/tx/tx_proxy
     contrib/ydb/library/actors/core
     contrib/ydb/library/actors/http
-    contrib/ydb/library/query_actor
     contrib/ydb/library/security
-    contrib/ydb/library/table_creator
     contrib/ydb/library/yql/dq/actors/common
     contrib/ydb/library/yql/dq/actors/spilling
     contrib/ydb/library/yql/providers/common/http_gateway
-    contrib/ydb/library/yql/providers/pq/proto
     contrib/ydb/library/yql/providers/s3/actors_factory
     contrib/ydb/public/api/protos
-    contrib/ydb/public/lib/scheme_types
-    contrib/ydb/public/sdk/cpp/src/client/params
-    contrib/ydb/public/sdk/cpp/src/library/operation_id
+    contrib/ydb/public/sdk/cpp/src/library/operation_id/protos
     contrib/ydb/services/workload_manager
     contrib/ydb/services/workload_manager/metadata_subscription/resource_pool_classifier
-    contrib/ydb/services/workload_manager/service
-    yql/essentials/providers/common/proto
     yql/essentials/public/issue
 )
 

@@ -24,13 +24,10 @@ SRCS(
 )
 
 PEERDIR(
-    library/cpp/containers/absl
     library/cpp/html/pcdata
-    library/cpp/protobuf/interop
     contrib/ydb/core/actorlib_impl
     contrib/ydb/core/base
     contrib/ydb/core/client/minikql_compile
-    contrib/ydb/core/formats
     contrib/ydb/core/kqp/common
     contrib/ydb/core/kqp/common/events
     contrib/ydb/core/kqp/common/simple
@@ -40,7 +37,6 @@ PEERDIR(
     contrib/ydb/core/kqp/federated_query/actors
     contrib/ydb/core/kqp/gateway/local_rpc
     contrib/ydb/core/kqp/predictor
-    contrib/ydb/core/kqp/query_compiler
     contrib/ydb/core/kqp/query_plan
     contrib/ydb/core/kqp/rm_service
     contrib/ydb/core/kqp/runtime/scheduler
@@ -48,7 +44,6 @@ PEERDIR(
     contrib/ydb/core/kqp/tracing
     contrib/ydb/core/protos
     contrib/ydb/core/scheme/mkql
-    contrib/ydb/core/sys_view/common
     contrib/ydb/core/tx/columnshard/common
     contrib/ydb/core/tx/long_tx_service/public
     contrib/ydb/core/tx/replication/checksum

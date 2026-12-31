@@ -5,6 +5,9 @@
 #include <contrib/ydb/core/tx/scheme_cache/scheme_cache.h>
 
 #include <contrib/ydb/library/actors/core/actor.h>
+#include <contrib/ydb/public/api/protos/ydb_status_codes.pb.h>
+
+#include <yql/essentials/public/issue/yql_issue.h>
 
 #include <library/cpp/cache/cache.h>
 

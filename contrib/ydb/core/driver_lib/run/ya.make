@@ -98,11 +98,8 @@ PEERDIR(
     contrib/ydb/core/mon_alloc
     contrib/ydb/core/node_whiteboard
     contrib/ydb/core/path_aliasing
-    contrib/ydb/core/persqueue
     contrib/ydb/core/persqueue/common/proxy
-    contrib/ydb/core/persqueue/deferred_publish
     contrib/ydb/core/persqueue/pqtablet/blob
-    contrib/ydb/core/persqueue/public/write_sessions_quoter
     contrib/ydb/core/protos
     contrib/ydb/core/quoter
     contrib/ydb/core/raw_socket
@@ -118,7 +115,6 @@ PEERDIR(
     contrib/ydb/core/subsystems/actor_system_monitoring
     contrib/ydb/core/subsystems/inmemory_metrics_monitoring
     contrib/ydb/core/subsystems/inmemory_metrics_monitoring/metric_chart
-    contrib/ydb/core/sys_view
     contrib/ydb/core/sys_view/processor
     contrib/ydb/core/sys_view/service
     contrib/ydb/core/tablet
@@ -136,7 +132,6 @@ PEERDIR(
     contrib/ydb/core/tx/scheme_board
     contrib/ydb/core/tx/schemeshard
     contrib/ydb/core/tx/schemeshard/sql_backup
-    contrib/ydb/core/tx/schemeshard/sql_backup/impl
     contrib/ydb/core/tx/sequenceproxy
     contrib/ydb/core/tx/sequenceshard
     contrib/ydb/core/tx/time_cast

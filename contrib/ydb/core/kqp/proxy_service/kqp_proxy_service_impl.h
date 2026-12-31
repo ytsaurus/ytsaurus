@@ -12,6 +12,7 @@
 #include <contrib/ydb/core/protos/kqp.pb.h>
 
 #include <contrib/ydb/library/actors/core/actorid.h>
+#include <contrib/ydb/public/api/protos/ydb_status_codes.pb.h>
 
 #include <util/datetime/base.h>
 #include <limits>

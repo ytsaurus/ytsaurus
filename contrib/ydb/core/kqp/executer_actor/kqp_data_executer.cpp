@@ -22,6 +22,7 @@
 #include <contrib/ydb/core/kqp/runtime/scheduler/kqp_schedulable_base.h>
 #include <contrib/ydb/core/kqp/runtime/scheduler/kqp_schedulable_task.h>
 #include <contrib/ydb/core/kqp/script_executions/common/kqp_script_executions.h>
+#include <contrib/ydb/core/kqp/topics/kqp_topics.h>
 #include <contrib/ydb/core/persqueue/events/global.h>
 #include <contrib/ydb/core/tx/columnshard/columnshard.h>
 #include <contrib/ydb/core/tx/data_events/common/error_codes.h>

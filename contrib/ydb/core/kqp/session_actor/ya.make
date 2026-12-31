@@ -23,7 +23,6 @@ PEERDIR(
     contrib/ydb/core/tx/schemeshard
     contrib/ydb/library/security
     contrib/ydb/library/yql/dq/actors/protos
-    contrib/ydb/public/sdk/cpp/src/library/operation_id
     contrib/ydb/services/workload_manager/service
 )
 
