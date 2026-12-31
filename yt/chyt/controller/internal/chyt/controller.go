@@ -40,6 +40,8 @@ type Config struct {
 	// LocalBinariesDir is set if we want to execute local binaries on the clique.
 	// This directory should contain trampoline and chyt binaries.
 	LocalBinariesDir *string `yson:"local_binaries_dir"`
+	// AllowedArtifactPathPrefixes lists trusted directories for files and layers.
+	AllowedArtifactPathPrefixes *[]ypath.Path `yson:"allowed_artifact_path_prefixes"`
 	// LocalLogsDir persists local clique logs outside job sandboxes.
 	LocalLogsDir                              *string                             `yson:"local_logs_dir"`
 	LogRotationMode                           *LogRotationModeType                `yson:"log_rotation_mode"`
@@ -327,9 +329,14 @@ func (c *Controller) Prepare(ctx context.Context, oplet *strawberry.Oplet) (*str
 
 	var info chytOpletInfo
 	var filePaths []ypath.Rich
+	layerPaths, err := c.resolveLayerPaths(ctx, oplet.StrawberrySpeclet().LayerPaths)
+	if err != nil {
+		return nil, err
+	}
+	result.LayerPaths = &layerPaths
 
 	// Populate resources.
-	err := c.populateResources(&speclet)
+	err = c.populateResources(&speclet)
 	if err != nil {
 		return nil, err
 	}
@@ -811,6 +818,11 @@ func parseConfig(rawConfig yson.RawValue) Config {
 	if rawConfig != nil {
 		if err := yson.Unmarshal(rawConfig, &controllerConfig); err != nil {
 			panic(err)
+		}
+	}
+	for _, prefix := range controllerConfig.allowedArtifactPathPrefixes() {
+		if err := validateArtifactPath(prefix); err != nil {
+			panic(fmt.Errorf("invalid allowed_artifact_path_prefixes entry %q: %w", prefix, err))
 		}
 	}
 	return controllerConfig
