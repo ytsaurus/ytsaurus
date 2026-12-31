@@ -18,6 +18,7 @@ PEERDIR(
     contrib/ydb/core/tx/columnshard/engines/writer
     contrib/ydb/core/tx/data_events/common
     contrib/ydb/core/tx/columnshard/engines/scheme
+    contrib/ydb/core/tx/columnshard/overload_manager
 )
 
 END()
