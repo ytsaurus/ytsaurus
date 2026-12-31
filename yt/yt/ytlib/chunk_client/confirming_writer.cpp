@@ -313,7 +313,8 @@ private:
                 SessionId_,
                 Options_->ErasureCodec,
                 writers,
-                Config_->WorkloadDescriptor);
+                Config_->WorkloadDescriptor,
+                options->MemoryUsageTracker);
         }
     }
 
