@@ -31,7 +31,6 @@ PEERDIR(
     contrib/ydb/core/tx/datashard
     contrib/ydb/core/tx/scheme_cache
     contrib/ydb/library/formats/arrow
-    contrib/ydb/library/formats/arrow/common
     contrib/ydb/library/formats/arrow/protos
     contrib/ydb/library/yql/dq/actors/compute
     contrib/ydb/library/yql/dq/actors/input_transforms

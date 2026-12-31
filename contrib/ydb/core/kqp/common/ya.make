@@ -25,32 +25,25 @@ SRCS(
 )
 
 PEERDIR(
-    library/cpp/json/writer
     library/cpp/lwtrace
-    library/cpp/protobuf/json
     contrib/ydb/core/base
     contrib/ydb/core/engine
     contrib/ydb/core/grpc_services/cancelation
     contrib/ydb/core/kqp/common/compilation
-    contrib/ydb/core/kqp/common/compile_cache
     contrib/ydb/core/kqp/common/events
     contrib/ydb/core/kqp/common/shutdown
     contrib/ydb/core/kqp/common/simple
     contrib/ydb/core/kqp/common/stats
     contrib/ydb/core/kqp/expr_nodes
     contrib/ydb/core/kqp/provider
-    contrib/ydb/core/kqp/script_executions/common
     contrib/ydb/core/protos
     contrib/ydb/core/scheme
     contrib/ydb/core/tx/long_tx_service/public
     contrib/ydb/core/tx/sharding
     contrib/ydb/library/aclib
     contrib/ydb/library/yql/dq/actors
-    contrib/ydb/library/yql/dq/common
     contrib/ydb/library/yql/dq/expr_nodes
     contrib/ydb/public/api/protos
-    contrib/ydb/public/sdk/cpp/src/library/operation_id
-    contrib/ydb/public/sdk/cpp/src/library/operation_id/protos
     yql/essentials/core/dq_integration
     yql/essentials/core/issue
     yql/essentials/core/services

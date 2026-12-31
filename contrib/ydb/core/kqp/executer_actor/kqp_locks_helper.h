@@ -2,6 +2,7 @@
 
 #include <contrib/ydb/core/protos/tx_datashard.pb.h>
 
+#include <contrib/ydb/library/mkql_proto/protos/minikql.pb.h>
 #include <contrib/ydb/library/yql/dq/common/dq_value.h>
 
 

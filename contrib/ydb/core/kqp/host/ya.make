@@ -32,11 +32,9 @@ PEERDIR(
     contrib/ydb/core/kqp/sql
     contrib/ydb/core/kqp/tracing
     contrib/ydb/core/local_indexes/bloom
-    contrib/ydb/core/path_aliasing
     contrib/ydb/core/tablet_flat/base
     contrib/ydb/core/tx/columnshard/engines/scheme/defaults/common
     contrib/ydb/core/tx/columnshard/engines/storage/indexes/min_max/misc
-    contrib/ydb/core/tx/long_tx_service/public
     contrib/ydb/library/yql/dq/opt
     contrib/ydb/library/yql/providers/common/http_gateway
     contrib/ydb/library/yql/providers/dq/helper

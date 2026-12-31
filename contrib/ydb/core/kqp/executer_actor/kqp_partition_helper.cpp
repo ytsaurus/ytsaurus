@@ -5,6 +5,7 @@
 #include <contrib/ydb/core/scheme/mkql/type_info.h>
 #include <contrib/ydb/core/tx/datashard/range_ops.h>
 #include <contrib/ydb/library/mkql_proto/mkql_proto.h>
+#include <contrib/ydb/library/mkql_proto/protos/minikql.pb.h>
 
 #include <contrib/ydb/library/yql/dq/runtime/dq_columns_resolve.h>
 #include <contrib/ydb/library/yql/dq/runtime/dq_transport.h>
