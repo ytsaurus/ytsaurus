@@ -28,6 +28,7 @@
 
 #include <yt/yt/library/erasure/impl/codec.h>
 
+#include <yt/yt/core/misc/memory_usage_tracker.h>
 #include <yt/yt/core/misc/protobuf_helpers.h>
 
 #include <yt/yt/core/rpc/dispatcher.h>
@@ -237,12 +238,14 @@ public:
         TSessionId sessionId,
         ECodec codecId,
         const std::vector<IChunkWriterPtr>& writers,
-        const TWorkloadDescriptor& workloadDescriptor)
+        const TWorkloadDescriptor& workloadDescriptor,
+        IMemoryUsageTrackerPtr memoryUsageTracker)
         : Config_(std::move(config))
         , SessionId_(sessionId)
         , CodecId_(codecId)
         , Codec_(NErasure::GetCodecOrThrow(CodecId_))
         , WorkloadDescriptor_(workloadDescriptor)
+        , MemoryUsageTracker_(std::move(memoryUsageTracker))
         , ErasureWindowSize_(RoundUp<i64>(Config_->ErasureWindowSize, Codec_->GetParams().WordSize))
         , ReadyEvent_(OKFuture)
         , Writers_(writers)
@@ -351,6 +354,7 @@ private:
     const ECodec CodecId_;
     ICodec* const Codec_;
     const TWorkloadDescriptor WorkloadDescriptor_;
+    const IMemoryUsageTrackerPtr MemoryUsageTracker_;
 
     const i64 ErasureWindowSize_;
 
@@ -485,7 +489,7 @@ TFuture<void> TErasureWriter::EncodeAndWriteParityBlocks(
 
         auto codecOutput = Codec_->Encode(codecInput);
         for (int index = 0; index < std::ssize(codecOutput); ++index) {
-            TBlock block(codecOutput[index]);
+            TBlock block(TrackMemory(MemoryUsageTracker_, std::move(codecOutput[index])));
             block.Checksum = block.GetOrComputeChecksum();
             parityBlocks[index].push_back(block);
         }
@@ -620,14 +624,16 @@ IChunkWriterPtr CreateErasureWriter(
     TSessionId sessionId,
     ECodec codecId,
     const std::vector<IChunkWriterPtr>& writers,
-    const TWorkloadDescriptor& workloadDescriptor)
+    const TWorkloadDescriptor& workloadDescriptor,
+    IMemoryUsageTrackerPtr memoryUsageTracker)
 {
     return New<TErasureWriter>(
         config,
         sessionId,
         codecId,
         writers,
-        workloadDescriptor);
+        workloadDescriptor,
+        std::move(memoryUsageTracker));
 }
 
 ////////////////////////////////////////////////////////////////////////////////

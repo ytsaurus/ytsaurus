@@ -9,6 +9,8 @@
 
 #include <yt/yt/core/concurrency/throughput_throttler.h>
 
+#include <yt/yt/core/misc/memory_usage_tracker.h>
+
 #include <yt/yt/library/erasure/impl/public.h>
 
 #include <yt/yt/core/rpc/public.h>
@@ -22,7 +24,8 @@ IChunkWriterPtr CreateErasureWriter(
     TSessionId sessionId,
     NErasure::ECodec codecId,
     const std::vector<IChunkWriterPtr>& writers,
-    const TWorkloadDescriptor& workloadDescriptor);
+    const TWorkloadDescriptor& workloadDescriptor,
+    IMemoryUsageTrackerPtr memoryUsageTracker = GetNullMemoryUsageTracker());
 
 ////////////////////////////////////////////////////////////////////////////////
 
