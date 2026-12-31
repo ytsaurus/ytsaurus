@@ -1661,10 +1661,14 @@ std::vector<TSharedRef> TLookupSession::ProcessResults(
 TLookupSession::~TLookupSession()
 {
     if (FinishedSuccessfully_) {
+        auto remoteCpuTime = ChunkReadOptions_.ChunkReaderStatistics->RemoteCpuTime.load(std::memory_order::relaxed);
+        if (const auto& hunkStatistics = ChunkReadOptions_.HunkChunkReaderStatistics) {
+            remoteCpuTime += hunkStatistics->GetChunkReaderStatistics()->RemoteCpuTime.load(std::memory_order::relaxed);
+        }
+
         YT_TLOG_DEBUG("Lookup session finished successfully")
             .With("CpuTime", CpuTime_)
-            .With("RemoteCpuTime", TDuration::FromValue(
-                ChunkReadOptions_.ChunkReaderStatistics->RemoteCpuTime.load(std::memory_order::relaxed)))
+            .With("RemoteCpuTime", TDuration::FromValue(remoteCpuTime))
             .With("WallTime", WallTimer_.GetElapsedTime());
     }
 
