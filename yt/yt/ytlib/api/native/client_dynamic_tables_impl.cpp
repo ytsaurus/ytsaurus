@@ -1822,6 +1822,12 @@ TDuration TClient::CheckPermissionsForQuery(
         });
     };
 
+    auto addHierarchicalJoinTables = [&] (const std::vector<TConstHierarchicalJoinClausePtr>& joins) {
+        for (const auto& join : joins) {
+            addTableForPermissionCheck(join->ForeignObjectId, join->ForeignTableSchema);
+        }
+    };
+
     std::function<void(const TPlanFragment&)> grabTablesFromQueryForPermissionCheck = [&] (const TPlanFragment& fragment) {
         if (fragment.SubqueryFragment) {
             grabTablesFromQueryForPermissionCheck(*fragment.SubqueryFragment);
@@ -1837,6 +1843,9 @@ TDuration TClient::CheckPermissionsForQuery(
                 addTableForPermissionCheck(joinClause->ForeignObjectId, joinClause->Schema);
             }
         }
+        addHierarchicalJoinTables(fragment.Query->HierarchicalJoinsInWhereClause);
+        addHierarchicalJoinTables(fragment.Query->HierarchicalJoinsBeforeGroupBy);
+        addHierarchicalJoinTables(fragment.Query->HierarchicalJoinsAfterGroupBy);
     };
 
     grabTablesFromQueryForPermissionCheck(fragment);
