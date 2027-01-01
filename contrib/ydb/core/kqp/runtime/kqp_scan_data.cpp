@@ -1,12 +1,14 @@
 #include "kqp_scan_data.h"
 
-#include "kqp_arrow_memory_pool.h"
+#include <contrib/ydb/core/kqp/arrow_memory_pool/kqp_arrow_memory_pool.h>
 
 #include <contrib/ydb/core/engine/minikql/minikql_engine_host.h>
 #include <contrib/ydb/core/protos/tx_datashard.pb.h>
 #include <contrib/ydb/core/scheme/scheme_types_proto.h>
 #include <contrib/ydb/core/formats/arrow/accessor/plain/accessor.h>
 #include <contrib/ydb/core/formats/arrow/size_calcer.h>
+
+#include <contrib/ydb/library/yverify_stream/yverify_stream.h>
 
 #include <yql/essentials/minikql/mkql_string_util.h>
 #include <yql/essentials/parser/pg_wrapper/interface/arrow.h>

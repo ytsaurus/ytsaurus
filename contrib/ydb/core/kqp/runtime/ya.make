@@ -1,7 +1,6 @@
 YQL_LIBRARY()
 
 SRCS(
-    kqp_arrow_memory_pool.cpp
     kqp_buffer_lock_actor.cpp
     kqp_buffer_lookup_actor.cpp
     kqp_compute.cpp
@@ -40,15 +39,15 @@ SRCS(
 
 PEERDIR(
     contrib/libs/apache/arrow
-    contrib/libs/fmt
-    library/cpp/regex/pire
     library/cpp/threading/hot_swap
     contrib/ydb/core/actorlib_impl
     contrib/ydb/core/base
     contrib/ydb/core/cms/console/events
     contrib/ydb/core/engine
     contrib/ydb/core/engine/minikql
-    contrib/ydb/core/formats
+    contrib/ydb/core/formats/arrow
+    contrib/ydb/core/formats/arrow/accessor/plain
+    contrib/ydb/core/kqp/arrow_memory_pool
     contrib/ydb/core/kqp/common
     contrib/ydb/core/kqp/common/buffer
     contrib/ydb/core/kqp/common/result_set_format
@@ -69,24 +68,16 @@ PEERDIR(
     contrib/ydb/core/tx/data_events/common
     contrib/ydb/core/tx/datashard
     contrib/ydb/core/tx/scheme_board
-    contrib/ydb/core/ydb_convert
     contrib/ydb/library/aclib
     contrib/ydb/library/actors/core
-    contrib/ydb/library/actors/helpers
     contrib/ydb/library/json_index
     contrib/ydb/library/mkql_proto
-    contrib/ydb/library/query_actor
     contrib/ydb/library/yql/dq/actors
-    contrib/ydb/library/yql/dq/actors/common
     contrib/ydb/library/yql/dq/actors/compute
     contrib/ydb/library/yql/dq/actors/protos
-    contrib/ydb/library/yql/dq/actors/spilling
     contrib/ydb/library/yql/dq/common
-    contrib/ydb/library/yql/dq/comp_nodes/operator_memory_quota
     contrib/ydb/library/yql/dq/runtime
     contrib/ydb/library/yverify_stream
-    contrib/ydb/public/sdk/cpp/src/client/params
-    contrib/ydb/services/workload_manager/common
     yql/essentials/minikql/comp_nodes
     yql/essentials/minikql/computation/llvm16
     yql/essentials/utils

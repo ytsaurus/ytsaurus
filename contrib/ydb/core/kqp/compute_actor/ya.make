@@ -20,6 +20,7 @@ SRCS(
 PEERDIR(
     contrib/ydb/core/actorlib_impl
     contrib/ydb/core/base
+    contrib/ydb/core/kqp/arrow_memory_pool
     contrib/ydb/core/kqp/common/events
     contrib/ydb/core/kqp/common/stats
     contrib/ydb/core/kqp/federated_query
