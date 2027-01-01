@@ -82,10 +82,10 @@ PEERDIR(
     contrib/ydb/core/kesus/proxy
     contrib/ydb/core/kesus/tablet
     contrib/ydb/core/keyvalue
+    contrib/ydb/core/kqp/arrow_memory_pool
     contrib/ydb/core/kqp/common/dynamic_function_registry
     contrib/ydb/core/kqp/common/shutdown
     contrib/ydb/core/kqp/common/warmup
-    contrib/ydb/core/kqp/runtime
     contrib/ydb/core/log_backend
     contrib/ydb/core/memory_controller
     contrib/ydb/core/metering

@@ -5,6 +5,7 @@ SRCS(
 )
 
 PEERDIR(
+    contrib/ydb/core/tx/conveyor_composite/usage
     contrib/ydb/core/tx/conveyor/usage
     contrib/ydb/core/tx/data_events
     contrib/ydb/core/formats/arrow

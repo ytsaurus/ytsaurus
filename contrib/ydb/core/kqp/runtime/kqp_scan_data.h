@@ -1,9 +1,9 @@
 #pragma once
 
-#include "kqp_arrow_memory_pool.h"
 #include "kqp_compute.h"
 #include "kqp_scan_data_meta.h"
 
+#include <contrib/ydb/core/kqp/arrow_memory_pool/kqp_arrow_memory_pool.h>
 #include <contrib/ydb/library/services/services.pb.h>
 
 #include <contrib/ydb/core/engine/minikql/minikql_engine_host.h>
@@ -15,6 +15,7 @@
 
 #include <contrib/ydb/library/yql/dq/actors/protos/dq_stats.pb.h>
 #include <contrib/ydb/library/formats/arrow/validation/validation.h>
+#include <contrib/ydb/library/yverify_stream/yverify_stream.h>
 #include <yql/essentials/minikql/computation/mkql_computation_node_holders.h>
 #include <yql/essentials/parser/pg_wrapper/interface/arrow.h>
 

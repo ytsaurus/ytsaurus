@@ -10,7 +10,6 @@ SRCS(
 PEERDIR(
     contrib/ydb/core/kqp/common/stats
     contrib/ydb/core/protos
-    contrib/ydb/core/resource_pools
     contrib/ydb/core/tx/columnshard/column_fetching
     contrib/ydb/core/tx/columnshard/engines/scheme/versions
     contrib/ydb/core/tx/columnshard/data_sharing/protos
