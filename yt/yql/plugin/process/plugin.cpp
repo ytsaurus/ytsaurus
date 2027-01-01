@@ -442,11 +442,16 @@ private:
         return RunningYqlQueries_[queryId];
     }
 
-    void CleanupAfterQueryFinish(std::optional<TQueryId> queryId)
+    void CleanupAfterQueryFinish(const TYqlExecutorProcessPtr& process)
     {
         auto guard = WriterGuard(ProcessesLock_);
-        if (queryId) {
-            RunningYqlQueries_.erase(*queryId);
+        // A process may exit before Run sets ActiveQueryId, or after the same
+        // query id has been retried in another process. Match the process itself.
+        for (const auto& [queryId, queryProcess] : RunningYqlQueries_) {
+            if (queryProcess == process) {
+                RunningYqlQueries_.erase(queryId);
+                break;
+            }
         }
         ActiveProcessesGauge_.Update(RunningYqlQueries_.size());
         StandbyProcessesGauge_.Update(StandbyProcessesQueue_.Size());
@@ -461,7 +466,7 @@ private:
             .With("SlotIndex", process->SlotIndex())
             .With("QueryId", queryId);
         process->Stop();
-        CleanupAfterQueryFinish(queryId);
+        CleanupAfterQueryFinish(process);
     }
 
     void StartPluginInProcess(TYqlExecutorProcessPtr process)
@@ -500,7 +505,7 @@ private:
                 YT_TLOG_DEBUG("Process finished")
                     .With("SlotIndex", slotIndex)
                     .With(result);
-                CleanupAfterQueryFinish(process->ActiveQueryId());
+                CleanupAfterQueryFinish(process);
                 YT_UNUSED_FUTURE(StartPluginProcess(slotIndex));
             }).Via(Invoker_));
 
@@ -514,7 +519,7 @@ private:
             .With("QueryId", queryId)
             .With("SlotIndex", process->SlotIndex());
 
-        CleanupAfterQueryFinish(queryId);
+        CleanupAfterQueryFinish(process);
         process->Stop();
     }
 
