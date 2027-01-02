@@ -2191,11 +2191,14 @@ Value* CheckAdjustedMemLimit(ui64 limit, Value* init, const TCodegenContext& ctx
     const auto adjustor = new LoadInst(Type::getFloatTy(context), adjPtr, "adjustor", block);
 
     const auto curr = GetMemoryUsed(limit, ctx, block);
-    const auto cast = CastInst::Create(Instruction::UIToFP, curr, adjustor->getType(), "cast", block);
+    // Only the delta is adjusted: memory which was in use before can't be released by a flush.
+    const auto delta = BinaryOperator::CreateSub(curr, init, "delta", block);
+    const auto cast = CastInst::Create(Instruction::UIToFP, delta, adjustor->getType(), "cast", block);
     const auto used = BinaryOperator::CreateFMul(cast, adjustor, "used", block);
-    const auto add = BinaryOperator::CreateAdd(init, ConstantInt::get(init->getType(), limit), "add", block);
-    const auto upper = CastInst::Create(Instruction::UIToFP, add, adjustor->getType(), "upper", block);
-    return CmpInst::Create(Instruction::FCmp, FCmpInst::FCMP_OGE, used, upper, "enough", block);
+    const auto upper = ConstantFP::get(adjustor->getType(), static_cast<double>(limit));
+    const auto exceeded = CmpInst::Create(Instruction::FCmp, FCmpInst::FCMP_OGE, used, upper, "exceeded", block);
+    const auto grown = CmpInst::Create(Instruction::ICmp, ICmpInst::ICMP_UGT, curr, init, "grown", block);
+    return BinaryOperator::CreateAnd(grown, exceeded, "enough", block);
 }
 
 template Value* CheckAdjustedMemLimit<false>(ui64 limit, Value* init, const TCodegenContext& ctx, BasicBlock*& block);
