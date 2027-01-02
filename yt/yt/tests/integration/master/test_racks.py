@@ -96,6 +96,12 @@ class TestRacks(YTEnvSetup):
         with raises_yt_error(".* already exists"):
             create_rack("r")
 
+    @authors("xeemoff")
+    def test_create_ignore_existing(self):
+        rack_id = create_rack("r", ignore_existing=True)
+        assert get("//sys/racks/r/@id") == rack_id
+        assert create_rack("r", ignore_existing=True) == rack_id
+
     @authors("babenko", "ignat")
     def test_rename_success(self):
         create_rack("r1")

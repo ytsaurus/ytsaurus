@@ -53,6 +53,17 @@ public:
         return Bootstrap_->GetNodeTracker()->CreateDataCenter(name, hintId);
     }
 
+    std::optional<TObject*> FindObjectByAttributes(
+        const IAttributeDictionary* attributes) override
+    {
+        if (!attributes) {
+            return nullptr;
+        }
+
+        auto name = attributes->Get<std::string>("name");
+        return Bootstrap_->GetNodeTracker()->FindDataCenterByName(name);
+    }
+
 private:
     TCellTagSet DoGetReplicationCellTags(const TDataCenter* /*dc*/) override
     {

@@ -208,6 +208,12 @@ class TestDataCenters(TestDataCentersBase):
         with raises_yt_error(".* already exists"):
             create_data_center("d")
 
+    @authors("xeemoff")
+    def test_create_ignore_existing(self):
+        data_center_id = create_data_center("d", ignore_existing=True)
+        assert get("//sys/data_centers/d/@id") == data_center_id
+        assert create_data_center("d", ignore_existing=True) == data_center_id
+
     @authors("shakurov")
     def test_rename_success(self):
         create_data_center("d1")
