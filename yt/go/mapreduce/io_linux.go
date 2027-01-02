@@ -16,6 +16,8 @@ import (
 	"go.ytsaurus.tech/yt/go/yson"
 )
 
+const jobStatisticsFD = 5
+
 func (c *jobContext) initPipes(nOutputPipes int) error {
 	c.in = os.Stdin
 
@@ -41,6 +43,11 @@ func (c *jobContext) initPipes(nOutputPipes int) error {
 		}
 
 		c.out = append(c.out, pipe)
+	}
+
+	// Without the JobProxy marker, FD 5 can belong to a YaMR output table.
+	if os.Getenv("YT_FIRST_OUTPUT_TABLE_FD") != "" {
+		c.statistics = os.NewFile(jobStatisticsFD, "yt-job-statistics")
 	}
 
 	return nil
